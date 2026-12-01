@@ -1116,9 +1116,12 @@ pub fn insert_batch(conn: &mut Connection, observations: &[Observation]) -> Resu
         if changed > 0 {
             let id = tx.last_insert_rowid();
             // Before the entry is chosen: its triggers read the label and timing to roll them up.
+            // Replace or delete any stale side-table row if SQLite reuses a previously purged id.
             if let Some(entrypoint) = &o.entrypoint {
-                tx.prepare_cached("INSERT INTO usage_entrypoints(id,entrypoint) VALUES(?1,?2)")?
+                tx.prepare_cached("INSERT OR REPLACE INTO usage_entrypoints(id,entrypoint) VALUES(?1,?2)")?
                     .execute(params![id, entrypoint])?;
+            } else {
+                tx.prepare_cached("DELETE FROM usage_entrypoints WHERE id=?1")?.execute(params![id])?;
             }
             speed::record(&tx, id, o)?;
             changed_groups.insert(canonical_key(o));

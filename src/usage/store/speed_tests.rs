@@ -477,3 +477,38 @@ fn only_a_live_stream_measures_speed() {
     assert_eq!(stream_ms(500, Some(3000), 3050), Some(50), "10,000 a second is the limit");
     assert_eq!(stream_ms(10, Some(5000), 100), None, "a first-content time past the total");
 }
+
+#[tokio::test]
+async fn reused_rowids_replace_or_clear_stale_entrypoint_and_timing_side_rows() {
+    let p = temp("reused-rowid");
+    let store = Store::open(&p, 64, 3650, None).unwrap();
+    store
+        .call(|c| {
+            // Simulate orphaned side-table rows left by an older release before rowid 1 and 2 are reused.
+            c.execute("INSERT INTO usage_entrypoints(id,entrypoint) VALUES(1,'stale-ep'),(2,'stale-ep-2')", [])?;
+            c.execute("INSERT INTO usage_timings(id,speed,ttft_ms,total_ms) VALUES(1,2,10,100),(2,2,20,200)", [])?;
+
+            // Row 1: has a new entrypoint, no timing (imported record).
+            let mut o1 = call("one", "claude-opus-5-5", "2026-10-20T08:00:00Z", 10, Some(1), 100);
+            o1.source = "claude_code".into();
+            o1.entrypoint = Some("cli".into());
+            // Row 2: no entrypoint, no timing.
+            let mut o2 = call("two", "claude-opus-5-5", "2026-10-20T08:01:00Z", 10, Some(1), 100);
+            o2.source = "claude_code".into();
+            o2.entrypoint = None;
+
+            insert_batch(c, &[o1, o2])?;
+            let ep1: Option<String> =
+                c.query_row("SELECT entrypoint FROM usage_entrypoints WHERE id=1", [], |r| r.get(0)).optional()?;
+            let ep2: Option<String> =
+                c.query_row("SELECT entrypoint FROM usage_entrypoints WHERE id=2", [], |r| r.get(0)).optional()?;
+            let t_count: i64 = c.query_row("SELECT COUNT(*) FROM usage_timings WHERE id IN (1,2)", [], |r| r.get(0))?;
+            assert_eq!(ep1.as_deref(), Some("cli"));
+            assert_eq!(ep2, None, "stale entrypoint row must be deleted when new observation has none");
+            assert_eq!(t_count, 0, "stale timing rows must be deleted when new observations have no timing");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+}

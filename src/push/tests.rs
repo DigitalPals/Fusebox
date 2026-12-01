@@ -612,3 +612,31 @@ async fn the_android_app_registers_directly_or_through_the_relay() {
     fcm_server.abort();
     server.abort();
 }
+
+#[test]
+fn adding_first_device_while_webhooks_are_active_does_not_reset_notified_state() {
+    let temp = Temp::new();
+    let push = Push::load(&temp.0);
+    // Simulate webhooks having already activated notifications and seeded an existing fault.
+    push.seed(&[Fault {
+        key: "storage:large".into(),
+        event: Event::AccountErrors,
+        title: "Large DB".into(),
+        ..Default::default()
+    }]);
+    assert!(push.active());
+    let sub = Subscription {
+        id: "dev-1".into(),
+        endpoint: "https://push.example/1".into(),
+        p256dh: String::new(),
+        auth: String::new(),
+        origin: String::new(),
+        label: "Phone".into(),
+        created_at: Utc::now(),
+        apns: None,
+        fcm: None,
+        relay: None,
+    };
+    let (_id, needs_seed) = push.subscribe(sub).unwrap();
+    assert!(!needs_seed, "active webhook notifications must not be re-seeded when first device subscribes");
+}

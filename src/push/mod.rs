@@ -173,10 +173,11 @@ impl Push {
         self.stored.lock().subscriptions.clone()
     }
 
-    /// Adds or refreshes a device (by endpoint). Returns its id and whether it is the first.
+    /// Adds or refreshes a device (by endpoint). Returns its id and whether notifications
+    /// were inactive before (so existing faults need seeding).
     fn subscribe(&self, mut sub: Subscription) -> Result<(String, bool)> {
         let mut stored = self.stored.lock();
-        let first = stored.subscriptions.is_empty();
+        let needs_seed = !stored.active;
         if let Some(existing) = stored.subscriptions.iter_mut().find(|s| s.endpoint == sub.endpoint) {
             sub.id = existing.id.clone();
             sub.created_at = existing.created_at;
@@ -186,7 +187,7 @@ impl Push {
             stored.subscriptions.push(sub.clone());
         }
         self.save(&stored);
-        Ok((sub.id, first))
+        Ok((sub.id, needs_seed))
     }
 
     fn remove(&self, matches: impl Fn(&Subscription) -> bool) -> bool {
@@ -1008,9 +1009,10 @@ async fn subscribe_fcm(State(app): State<Arc<App>>, Json(new): Json<NewFcmDevice
 
 fn add(app: &App, sub: Subscription) -> Response {
     match app.push.subscribe(sub) {
-        Ok((id, first)) => {
-            if first {
-                app.push.seed(&faults::faults(&views(app), Utc::now()));
+        Ok((id, needs_seed)) => {
+            if needs_seed {
+                let accounts = views(app);
+                app.push.seed(&all_faults(app, &accounts));
             }
             Json(json!({ "id": id })).into_response()
         }

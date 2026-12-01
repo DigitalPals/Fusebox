@@ -165,8 +165,6 @@ fn add_server_tool_fees(o: &Observation, snapshot: &mut Snapshot) {
                         snapshot.partial = true;
                     }
                 }
-            } else {
-                snapshot.assumptions.push("server_tool_fees_included".into());
             }
         }
         None => {
@@ -926,6 +924,12 @@ mod tier_tests {
         let tokens_only = c.price(&o).cost_nanos;
         o.numeric_metadata.insert("web_search_requests".into(), 1);
         assert_eq!(c.price(&o).cost_nanos, tokens_only.map(|n| n + 10_000_000));
+        // An unpriced model must not claim server tool fees were included in its cost.
+        let mut unpriced = event("anthropic", "claude-unpriced-unknown-99");
+        unpriced.numeric_metadata.insert("web_search_requests".into(), 2);
+        let snap = c.price(&unpriced);
+        assert_eq!(snap.cost_nanos, None);
+        assert!(!snap.assumptions.contains(&"server_tool_fees_included".into()));
     }
 
     #[test]
