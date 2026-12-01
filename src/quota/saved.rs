@@ -87,6 +87,7 @@ impl Saved {
         for a in pool.all() {
             if let Some(h) = self.google_holds.get(&a.id)
                 && a.provider == Provider::Antigravity
+                && a.watch.is_none()
                 && h.identity == a.state.lock().credential_identity
                 && a.google_hold().is_none()
             {

@@ -292,14 +292,16 @@ pub fn add_key(doc: &mut Yaml, k: &NewKey) {
     }
 }
 
-/// Removes an upstream API key from every place it appears (both layouts).
-/// `group` limits compat removal to one openai-compatibility entry.
-pub fn remove_key(doc: &mut Yaml, api_key: &str, compat_group: Option<&str>) {
+/// Removes an upstream API key from the matching provider (both layouts).
+/// `provider` restricts removal to one provider group (e.g. `"claude"`, `"codex"`,
+/// `"openai-compatibility"`); `compat_group` narrows compat removal to one entry.
+pub fn remove_key(doc: &mut Yaml, api_key: &str, provider: Option<&str>, compat_group: Option<&str>) {
     let Some(root) = doc.as_object_mut() else { return };
     let is_it = |v: &Yaml| {
         v.as_object().and_then(|m| m.get("api-key")).and_then(Yaml::as_str).map(str::trim) == Some(api_key)
             || v.as_str().map(str::trim) == Some(api_key)
     };
+    let matches_provider = |name: &str| provider.is_none_or(|p| p == name);
     let prune_compat = |list: &mut Vec<Yaml>| {
         list.retain_mut(|e| {
             let Some(m) = e.as_object_mut() else { return true };
@@ -324,16 +326,24 @@ pub fn remove_key(doc: &mut Yaml, api_key: &str, compat_group: Option<&str>) {
             !(had || api_key.is_empty()) || left
         });
     };
-    for (_, flat) in GROUPS {
+    for (group_name, flat) in GROUPS {
+        if !matches_provider(group_name) {
+            continue;
+        }
         if let Some(Yaml::Array(list)) = root.get_mut(*flat) {
             list.retain(|e| !is_it(e));
         }
     }
-    if let Some(Yaml::Array(list)) = root.get_mut("openai-compatibility") {
+    if matches_provider("openai-compatibility")
+        && let Some(Yaml::Array(list)) = root.get_mut("openai-compatibility")
+    {
         prune_compat(list);
     }
     if let Some(Yaml::Object(groups)) = root.get_mut("api-keys") {
         for (name, list) in groups.iter_mut() {
+            if !matches_provider(name) {
+                continue;
+            }
             let Some(list) = list.as_array_mut() else { continue };
             if name == "openai-compatibility" {
                 prune_compat(list);
@@ -528,9 +538,9 @@ disable-claude-cloak-mode: true
         add_key(&mut v8, &NewKey { group: "claude", api_key: "sk-new", base_url: None, models: vec![], name: None });
         assert_eq!(v8["api-keys"]["claude"][0]["keys"][0]["api-key"], key("sk-new"));
         assert!(v8.get("claude-api-key").is_none());
-        remove_key(&mut v8, "AIza-1", None);
+        remove_key(&mut v8, "AIza-1", Some("gemini"), None);
         assert_eq!(v8["api-keys"]["gemini"][0]["keys"].as_array().unwrap().len(), 1);
-        remove_key(&mut v8, "sk-or-1", Some("openrouter"));
+        remove_key(&mut v8, "sk-or-1", Some("openai-compatibility"), Some("openrouter"));
         assert!(v8["api-keys"]["openai-compatibility"].as_array().unwrap().is_empty());
         // Untouched sections survive.
         assert_eq!(v8["payload"], crate::yaml::from_str("{ default: [] }").unwrap());
@@ -550,10 +560,10 @@ disable-claude-cloak-mode: true
         let ollama = &legacy["openai-compatibility"][0];
         assert_eq!(ollama["api-key-entries"].as_array().unwrap().len(), 2);
         assert_eq!(ollama["models"].as_array().unwrap().len(), 2);
-        remove_key(&mut legacy, "sk-ant-1", None);
+        remove_key(&mut legacy, "sk-ant-1", Some("claude"), None);
         assert!(legacy["claude-api-key"].as_array().unwrap().is_empty());
         // Client keys are never touched.
-        remove_key(&mut legacy, "client-1", None);
+        remove_key(&mut legacy, "client-1", None, None);
         assert_eq!(legacy["api-keys"].as_array().unwrap().len(), 1);
     }
 

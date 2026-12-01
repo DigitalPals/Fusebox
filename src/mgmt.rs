@@ -17,7 +17,9 @@ use axum::routing::{delete, get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::accounts::{Credential, Only, Provider, set_file_disabled, write_oauth_file};
+#[cfg(test)]
+use crate::accounts::write_oauth_file;
+use crate::accounts::{Credential, Only, Provider, set_file_disabled, write_sign_in_file};
 use crate::config::{Config, ModelAlias};
 use crate::oauth;
 use crate::state::App;
@@ -36,6 +38,8 @@ pub struct Login {
     pub verifier: String,
     #[serde(skip)]
     pub created: Instant,
+    #[serde(skip)]
+    pub exchanging: bool,
 }
 
 static CLAUDE_CB: AtomicBool = AtomicBool::new(false);
@@ -50,15 +54,17 @@ fn remember(app: &Arc<App>, state: &str, login: &Login) {
 
 fn settle(app: &Arc<App>, state: &str, result: &Result<String>) {
     if let Some(l) = app.logins.lock().get_mut(state) {
+        l.exchanging = false;
         match result {
             Ok(label) => {
                 l.status = "done";
                 l.message = Some(label.clone());
             }
-            Err(e) => {
+            Err(e) if l.status != "done" => {
                 l.status = "error";
                 l.message = Some(format!("{e:#}"));
             }
+            Err(_) => {}
         }
     }
     app.broadcast("login", json!({ "state": state }));
@@ -81,6 +87,7 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: None,
                 verifier: pkce.verifier,
                 created: Instant::now(),
+                exchanging: false,
             };
             remember(app, &state, &login);
             Ok((state, login))
@@ -97,6 +104,7 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: Some(dev.user_code.clone()),
                 verifier: String::new(),
                 created: Instant::now(),
+                exchanging: false,
             };
             remember(app, &state, &login);
             let (app2, state2) = (app.clone(), state.clone());
@@ -131,6 +139,7 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: None,
                 verifier: pkce.verifier,
                 created: Instant::now(),
+                exchanging: false,
             };
             remember(app, &state, &login);
             Ok((state, login))
@@ -215,7 +224,7 @@ async fn save_sign_in(
     // Deferred saves can retry without the refresh lock. Keep one writer from
     // replacing the new grant with the old grant's tokens, or sharing its temp file.
     let mut pending = existing.as_ref().map(|a| a.pending_oauth_save.lock());
-    write_oauth_file(&path, provider, cred, extra)?;
+    write_sign_in_file(&path, provider, cred, extra)?;
     if let Some(a) = &existing
         && let Some((_, saved, _, _)) = crate::accounts::read_oauth_file(&path)
         && Credential::OAuth(saved.clone()).identity(provider) == a.cred.read().identity(provider)
@@ -226,7 +235,8 @@ async fn save_sign_in(
         }
         *a.cred.write() = Credential::OAuth(saved);
         let mut st = a.state.lock();
-        // Signing in again is the owner's answer to Google's hold too.
+        // Signing in again ends any watch-only state or Google hold too.
+        st.watch = None;
         st.end_google_hold();
         if st
             .last_error(chrono::Utc::now())
@@ -365,14 +375,18 @@ fn html_escape(s: &str) -> String {
 
 pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<String> {
     let (provider, verifier) = {
-        let logins = app.logins.lock();
-        let l = logins.get(state).ok_or_else(|| anyhow!("unknown or expired login, start again"))?;
+        let mut logins = app.logins.lock();
+        let l = logins.get_mut(state).ok_or_else(|| anyhow!("unknown or expired login, start again"))?;
+        if l.exchanging {
+            return Err(anyhow!("this login is already being completed"));
+        }
         if l.status != "pending" {
             return Err(anyhow!("this login was already completed"));
         }
         if l.kind == "device" {
             return Err(anyhow!("approve the code in your browser; there is nothing to paste"));
         }
+        l.exchanging = true;
         (l.provider, l.verifier.clone())
     };
     let result = async {
@@ -655,7 +669,8 @@ fn ok() -> Response {
 
 async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
     let cfg = app.cfg();
-    let accounts = app.pool.all();
+    // Watch-only accounts never route inference and do not count toward pool totals.
+    let accounts: Vec<_> = app.pool.all().into_iter().filter(|a| a.watch.is_none()).collect();
     let (mut active, mut cooling, mut disabled, mut signin) = (0, 0, 0, 0);
     let mut providers = std::collections::BTreeMap::<&str, usize>::new();
     for a in &accounts {
@@ -675,6 +690,7 @@ async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
             || st.cooldowns.get("*").is_some_and(|t| *t > chrono::Utc::now())
             || st.quota_cooldowns.get("*").is_some_and(|t| *t > chrono::Utc::now())
             || st.quota.exhausted_until("").is_some()
+            || st.quota.exhausted("")
         {
             cooling += 1;
         } else {
@@ -1363,8 +1379,9 @@ async fn delete_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
         Credential::ApiKey { key, .. } => key.clone(),
         _ => String::new(),
     };
+    let provider = if acct.provider == Provider::Compat { "openai-compatibility" } else { acct.provider.as_str() };
     let group = if acct.provider == Provider::Compat { acct.group.clone() } else { None };
-    edit_config(&app, |doc| crate::compat::remove_key(doc, &key, group.as_deref()))
+    edit_config(&app, |doc| crate::compat::remove_key(doc, &key, Some(provider), group.as_deref()))
 }
 
 #[derive(Deserialize)]
@@ -1772,31 +1789,82 @@ async fn set_priority(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         ("xai-api-key", "xai"),
         ("meta-api-key", "meta"),
     ];
+    let mut used_ids = std::collections::HashSet::new();
     let mut change = None;
     for (field, provider) in fields {
         let mut list = values[field].as_array().cloned().unwrap_or_default();
-        if let Some(entry) = list
-            .iter_mut()
-            .find(|e| e["api-key"].as_str().is_some_and(|k| crate::accounts::key_account_id(provider, k) == id))
-        {
-            set_entry_priority(entry, b.priority);
+        let mut matched = false;
+        for entry in &mut list {
+            let Some(k) = entry["api-key"].as_str().filter(|k| !k.trim().is_empty()) else { continue };
+            let entry_id = crate::accounts::disambiguated_key_id(
+                &mut used_ids,
+                provider,
+                k,
+                entry["base-url"].as_str(),
+                entry["prefix"].as_str(),
+            );
+            if entry_id == id {
+                set_entry_priority(entry, b.priority);
+                matched = true;
+                break;
+            }
+        }
+        if matched {
             change = Some((field, list));
             break;
         }
     }
     if change.is_none() {
         let mut list = values["openai-compatibility"].as_array().cloned().unwrap_or_default();
-        if let Some(entry) = list.iter_mut().find(|e| {
-            let name = e["name"].as_str().unwrap_or_default();
-            id == format!("compat-{name}:nokey")
-                || e["api-keys"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .any(|k| crate::accounts::key_account_id(&format!("compat-{name}"), k) == id)
-        }) {
-            set_entry_priority(entry, b.priority);
+        let mut matched = false;
+        for entry in &mut list {
+            if entry["disabled"].as_bool() == Some(true) {
+                continue;
+            }
+            let name = entry["name"].as_str().unwrap_or_default();
+            let base_url = entry["base-url"].as_str().unwrap_or_default();
+            let prefix = entry["prefix"].as_str();
+            let keys: Vec<&str> = entry["api-keys"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|k| !k.trim().is_empty())
+                .collect();
+            let hit = if !keys.is_empty() {
+                keys.iter().any(|k| {
+                    crate::accounts::disambiguated_key_id(
+                        &mut used_ids,
+                        &format!("compat-{name}"),
+                        k,
+                        Some(base_url),
+                        prefix,
+                    ) == id
+                })
+            } else if !base_url.is_empty() {
+                let mut nokey = format!("compat-{name}:nokey");
+                if !used_ids.insert(nokey.clone()) {
+                    let mut n = 2usize;
+                    loop {
+                        let candidate = format!("compat-{name}:nokey#{n}");
+                        if used_ids.insert(candidate.clone()) {
+                            nokey = candidate;
+                            break;
+                        }
+                        n += 1;
+                    }
+                }
+                nokey == id
+            } else {
+                false
+            };
+            if hit {
+                set_entry_priority(entry, b.priority);
+                matched = true;
+                break;
+            }
+        }
+        if matched {
             change = Some(("openai-compatibility", list));
         }
     }
@@ -2929,5 +2997,146 @@ mod tests {
         assert_eq!(client_label(&cfg, &format!("key:{}", &hash[..12])), "MacBook Pro (before naming)");
         assert_eq!(client_label(&cfg, &other), format!("Shared key {}…", &other[..8]));
         assert_eq!(client_label(&cfg, "key:"), "Shared key …", "an empty prefix names nobody");
+    }
+
+    #[tokio::test]
+    async fn re_sign_in_clears_watch_only_and_unlinked_disable_while_preserving_operator_disable() {
+        let dir = std::env::temp_dir().join(format!("fusebox-resignin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let app = App::new(cfg, dir.join("config.yaml"));
+
+        // 1. Watch-only account: re-sign-in removes quota_collector and enables the account.
+        let cid = uuid::Uuid::new_v4().to_string();
+        let watch_path = dir.join("antigravity-watch.json");
+        std::fs::write(
+            &watch_path,
+            json!({"type":"antigravity","email":"watch@example.com","quota_collector":cid,"disabled":true}).to_string(),
+        )
+        .unwrap();
+        app.reload_accounts();
+        let fresh = crate::accounts::OAuth {
+            access_token: "fresh-tok".into(),
+            refresh_token: "fresh-ref".into(),
+            email: Some("watch@example.com".into()),
+            ..Default::default()
+        };
+        let saved_path =
+            save_sign_in(&app, Provider::Antigravity, &fresh, "antigravity-watch.json", &[]).await.unwrap();
+        assert_eq!(saved_path, watch_path);
+        let acct = app.pool.get("file:antigravity-watch.json").unwrap();
+        assert!(acct.watch.is_none());
+        assert!(!acct.state.lock().disabled);
+
+        // 2. Unlinked account (linked -> stripped tokens, then unlinked -> disabled: true): re-sign-in clears disabled.
+        crate::accounts::set_file_watch(&watch_path, Some(&cid)).unwrap();
+        crate::accounts::set_file_watch(&watch_path, None).unwrap();
+        app.reload_accounts();
+        assert!(app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
+        save_sign_in(&app, Provider::Antigravity, &fresh, "antigravity-watch.json", &[]).await.unwrap();
+        assert!(!app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
+
+        // 3. Ordinary credentialed account with operator's disabled: true keeps disabled: true.
+        set_file_disabled(&watch_path, true).unwrap();
+        app.reload_accounts();
+        assert!(app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
+        save_sign_in(&app, Provider::Antigravity, &fresh, "antigravity-watch.json", &[]).await.unwrap();
+        assert!(app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn overview_excludes_watch_only_and_counts_unknown_reset_exhaustion_as_cooling() {
+        let dir = std::env::temp_dir().join(format!("fusebox-overview-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cid = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            dir.join("watch.json"),
+            json!({"type":"antigravity","email":"w@example.com","quota_collector":cid}).to_string(),
+        )
+        .unwrap();
+        let cfg = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "sk-oai".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, dir.join("config.yaml"));
+        let codex = app.pool.all().into_iter().find(|a| a.provider == Provider::Codex).unwrap();
+        codex
+            .state
+            .lock()
+            .quota
+            .set(vec![crate::quota::Window { name: "5h".into(), used: 100.0, resets_at: None, model: None }], None);
+        let Json(ov) = overview(State(app)).await;
+        assert_eq!(ov["accounts"]["total"], 1);
+        assert_eq!(ov["accounts"]["disabled"], 0);
+        assert_eq!(ov["accounts"]["cooling"], 1);
+        assert_eq!(ov["accounts"]["active"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleting_api_key_only_removes_target_provider_and_priority_edits_colliding_keys() {
+        let dir = std::env::temp_dir().join(format!("fusebox-del-prio-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.yaml");
+        let yaml = r#"
+claude-api-key:
+  - api-key: sk-shared
+    base-url: https://one.example
+  - api-key: sk-shared
+    base-url: https://two.example
+codex-api-key:
+  - api-key: sk-shared
+"#;
+        std::fs::write(&cfg_path, yaml).unwrap();
+        let mut cfg = Config::parse(yaml).unwrap();
+        cfg.auth_dir = dir.to_string_lossy().into();
+        let app = App::new(cfg, cfg_path.clone());
+        let claude_ids: Vec<String> =
+            app.pool.all().into_iter().filter(|a| a.provider == Provider::Claude).map(|a| a.id.clone()).collect();
+        assert_eq!(claude_ids.len(), 2);
+        // Priority edit on the 2nd colliding Claude entry updates only that entry.
+        let resp =
+            set_priority(State(app.clone()), Path(claude_ids[1].clone()), Json(PriorityBody { priority: 7 })).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(app.pool.get(&claude_ids[0]).unwrap().priority, 0);
+        assert_eq!(app.pool.get(&claude_ids[1]).unwrap().priority, 7);
+
+        // Deleting a Codex account with the same key leaves Claude entries intact.
+        let codex_id = app.pool.all().into_iter().find(|a| a.provider == Provider::Codex).unwrap().id.clone();
+        let resp = delete_account(State(app.clone()), Path(codex_id)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(app.pool.all().iter().filter(|a| a.provider == Provider::Codex).count(), 0);
+        assert_eq!(app.pool.all().iter().filter(|a| a.provider == Provider::Claude).count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn complete_login_prevents_concurrent_exchange_and_preserves_done() {
+        let cfg = Config { auth_dir: "/nonexistent".into(), ..Default::default() };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        let login = Login {
+            provider: Provider::Claude,
+            status: "pending",
+            message: None,
+            url: "https://example.com".into(),
+            callback: false,
+            kind: "redirect",
+            user_code: None,
+            verifier: "v".into(),
+            created: Instant::now(),
+            exchanging: true,
+        };
+        remember(&app, "st-1", &login);
+        let err = complete_login(&app, "st-1", "code").await.unwrap_err();
+        assert!(err.to_string().contains("already being completed"), "{err}");
+        // Once settled as done, a late error cannot overwrite it.
+        settle(&app, "st-1", &Ok("user@example.com".into()));
+        settle(&app, "st-1", &Err(anyhow!("late failure")));
+        let l = app.logins.lock().get("st-1").cloned().unwrap();
+        assert_eq!(l.status, "done");
+        assert_eq!(l.message.as_deref(), Some("user@example.com"));
     }
 }

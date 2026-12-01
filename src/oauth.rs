@@ -941,7 +941,12 @@ fn retry_pending_save(acct: &Account, force: bool) {
     if !force && saved.retry_at > std::time::Instant::now() {
         return;
     }
-    if let Some((provider, disk, _, _)) = crate::accounts::read_oauth_file(path) {
+    if let Some((provider, disk, _, map)) = crate::accounts::read_oauth_file(path) {
+        if map.contains_key(crate::accounts::WATCH_FIELD) {
+            // The file was switched to watch-only externally; never write old tokens back.
+            *pending = None;
+            return;
+        }
         let disk_identity = Credential::OAuth(disk).identity(provider);
         if disk_identity != saved.expected_identity
             && disk_identity != Credential::OAuth(saved.credential.clone()).identity(acct.provider)
@@ -954,6 +959,15 @@ fn retry_pending_save(acct: &Account, force: bool) {
             state.set_error("account identity changed; refresh result discarded");
             return;
         }
+    } else if std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && path.parent().is_some_and(|dir| std::fs::metadata(dir).is_ok_and(|m| m.is_dir()))
+    {
+        // The credential file was externally deleted; never recreate it from a deferred save.
+        *pending = None;
+        let mut state = acct.state.lock();
+        state.disabled = true;
+        state.update_identity(String::new());
+        return;
     }
     let extra: Vec<_> = saved.extra.iter().map(|(key, value)| (key.as_str(), value.clone())).collect();
     match write_oauth_file(path, acct.provider, &saved.credential, &extra) {
@@ -1941,5 +1955,56 @@ mod tests {
             meta_tier_fields(&saved(Some("Max"), Some("t1")), &json!({"subs_tier_id":"t2","subs_tier_name":"  "}))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn retry_pending_save_aborts_if_file_was_deleted_or_became_watch_only() {
+        let dir = std::env::temp_dir().join(format!("fusebox-pending-abort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ag.json");
+        std::fs::write(
+            &path,
+            json!({"type":"antigravity","email":"a@example.com","access_token":"old","refresh_token":"r1"}).to_string(),
+        )
+        .unwrap();
+        let cfg = crate::config::Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().remove(0);
+        let expected_identity = acct.cred.read().identity(acct.provider);
+        let rotated = OAuth {
+            email: Some("a@example.com".into()),
+            access_token: "new-access".into(),
+            refresh_token: "new-refresh".into(),
+            ..Default::default()
+        };
+
+        // 1. Externally switched to watch-only -> deferred save drops without writing tokens back.
+        let cid = uuid::Uuid::new_v4().to_string();
+        crate::accounts::set_file_watch(&path, Some(&cid)).unwrap();
+        *acct.pending_oauth_save.lock() = Some(crate::accounts::PendingOAuthSave {
+            credential: rotated.clone(),
+            expected_identity: expected_identity.clone(),
+            extra: vec![],
+            retry_at: std::time::Instant::now(),
+        });
+        retry_pending_save(&acct, true);
+        assert!(acct.pending_oauth_save.lock().is_none());
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw[crate::accounts::WATCH_FIELD], cid);
+        assert!(raw.get("access_token").is_none());
+
+        // 2. Externally deleted -> deferred save drops without recreating file.
+        std::fs::remove_file(&path).unwrap();
+        *acct.pending_oauth_save.lock() = Some(crate::accounts::PendingOAuthSave {
+            credential: rotated,
+            expected_identity,
+            extra: vec![],
+            retry_at: std::time::Instant::now(),
+        });
+        retry_pending_save(&acct, true);
+        assert!(acct.pending_oauth_save.lock().is_none());
+        assert!(!path.exists(), "deleted credential file must not be resurrected");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

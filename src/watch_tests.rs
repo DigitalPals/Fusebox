@@ -376,3 +376,27 @@ async fn linking_or_creating_asks_for_a_first_read() {
     assert_eq!(linked.status(), StatusCode::OK);
     assert!(contact(&app, &other_credential, true, None).await["read_quota"].is_i64());
 }
+
+#[tokio::test]
+async fn revoking_collector_immediately_marks_watching_accounts_revoked_and_clears_reader() {
+    let temp = Temp::new();
+    let app = app(&temp);
+    let (collector, credential) = enroll(&app, "Laptop").await;
+    contact(&app, &credential, true, None).await;
+    let created = create(State(app.clone()), Path(collector.clone())).await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let acct = app.pool.all().into_iter().find(|a| a.watch.as_deref() == Some(collector.as_str())).unwrap();
+    // No reading has arrived yet, and collector is currently online as a reader.
+    let before = acct.snapshot();
+    assert_eq!(before["watch"]["can_read"], true);
+    assert_eq!(before["watch"]["revoked"], false);
+    let mut rx = app.live.subscribe();
+
+    revoke(&app, &collector);
+    let after = acct.snapshot();
+    assert_eq!(after["watch"]["revoked"], true);
+    assert_eq!(after["watch"]["can_read"], false);
+    assert!(after["watch"]["requested_at"].is_null());
+    let msg = rx.try_recv().expect("revoking a collector broadcasts an accounts update");
+    assert!(msg.contains("\"accounts\""), "{msg}");
+}

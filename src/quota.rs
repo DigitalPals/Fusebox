@@ -682,10 +682,12 @@ pub fn observe_codex_event(acct: &Account, v: &Value, epoch: u64) {
         .filter_map(|which| {
             let w = &rl[*which];
             let minutes = w["window_minutes"].as_i64().filter(|m| *m > 0)?;
-            let reset = w["reset_at"]
-                .as_i64()
-                .and_then(ts)
-                .or_else(|| w["reset_after_seconds"].as_i64().map(|s| Utc::now() + chrono::Duration::seconds(s)));
+            let reset = w["reset_at"].as_i64().or_else(|| w["resets_at"].as_i64()).and_then(ts).or_else(|| {
+                w["reset_after_seconds"]
+                    .as_i64()
+                    .or_else(|| w["resets_in_seconds"].as_i64())
+                    .map(|s| Utc::now() + chrono::Duration::seconds(s))
+            });
             Some(Window {
                 name: label(minutes * 60),
                 used: w["used_percent"].as_f64()?.clamp(0.0, 100.0),
@@ -694,9 +696,10 @@ pub fn observe_codex_event(acct: &Account, v: &Value, epoch: u64) {
             })
         })
         .collect();
+    let plan = rl["plan_type"].as_str().or_else(|| v["plan_type"].as_str()).map(String::from);
     let mut st = acct.state.lock();
     if st.quota_epoch == epoch && !st.quota_refreshing {
-        st.set_quota(windows, v["plan_type"].as_str().map(String::from));
+        st.set_quota(windows, plan);
     }
 }
 
@@ -827,7 +830,7 @@ pub async fn poll_plan(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
     if !matches!(acct.provider, Provider::Claude | Provider::Codex | Provider::Antigravity) || acct.watch.is_some() {
         return Ok(());
     }
-    let epoch = acct.quota_epoch();
+    let identity_epoch = acct.state.lock().identity_epoch;
     let (token, account_id) = match &*acct.cred.read() {
         Credential::OAuth(o) if o.base_url.is_none() => (o.access_token.clone(), o.account_id.clone()),
         _ => return Ok(()),
@@ -863,13 +866,13 @@ pub async fn poll_plan(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
         _ => unreachable!(),
     };
     if let Ok(PlanDetails::Google(standing)) = &details
-        && acct.quota_epoch() == epoch
+        && acct.state.lock().identity_epoch == identity_epoch
     {
         verified(acct, standing);
     }
     let mut st = acct.state.lock();
     // A different account signed in to this file while the plan was read.
-    if st.quota_epoch == epoch {
+    if st.identity_epoch == identity_epoch {
         st.quota.plan_read(Utc::now(), details.as_ref().ok().cloned());
     }
     details.map(drop)
@@ -918,12 +921,10 @@ fn apply_reading(st: &mut crate::accounts::AccountState, reading: Reading) {
                 .iter()
                 .filter(|old| old.model.as_ref().is_none_or(|m| model.contains(m)))
                 .all(|old| retired(old) || windows.iter().any(|new| new.name == old.name && new.model == old.model))
-                && st
-                    .quota
-                    .limits
-                    .iter()
-                    .filter(|old| old.applies(model))
-                    .all(|old| limits.iter().any(|new| new.id == old.id && new.scope == old.scope))
+                && st.quota.limits.iter().filter(|old| old.applies(model)).all(|old| {
+                    replaces_limits.is_some_and(|prefix| old.id.starts_with(prefix) && old.id != GOOGLE_CREDITS)
+                        || limits.iter().any(|new| new.id == old.id && new.scope == old.scope)
+                })
         })
         .cloned()
         .collect();
@@ -962,7 +963,27 @@ fn apply_reading(st: &mut crate::accounts::AccountState, reading: Reading) {
     }
     let quota = &st.quota;
     st.quota_cooldowns.retain(|model, _| {
-        !covered.contains(model) || quota.pressure(if model == "*" { "" } else { model }).is_none_or(|u| u >= 100.0)
+        if !covered.contains(model) {
+            return true;
+        }
+        if model == "*" {
+            let pressure = quota.pressure("").or_else(|| {
+                replaces_limits.and_then(|_| {
+                    quota
+                        .limits
+                        .iter()
+                        .filter(|l| {
+                            l.enabled != Some(false)
+                                && !matches!(l.scope, Scope::Credits | Scope::Overage | Scope::Feature(_))
+                        })
+                        .filter_map(|l| l.used_percent)
+                        .reduce(f64::max)
+                })
+            });
+            pressure.is_none_or(|u| u >= 100.0)
+        } else {
+            quota.pressure(model).is_none_or(|u| u >= 100.0)
+        }
     });
     st.settle_quota_error(Utc::now());
 }
@@ -2060,5 +2081,79 @@ mod tests {
         assert!(q.needs_refresh(later, []));
         assert_eq!(serde_json::to_value(&q).unwrap()["usage_wait_until"], serde_json::json!(until));
         assert!(serde_json::to_value(Quota::default()).unwrap().get("usage_wait_until").is_none());
+    }
+
+    #[test]
+    fn observe_codex_event_reads_nested_plan_and_alt_reset_fields() {
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "sk-1".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().remove(0);
+        let epoch = acct.quota_epoch();
+        observe_codex_event(
+            &acct,
+            &json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "plan_type": "pro",
+                    "primary": {"window_minutes": 300, "used_percent": 42.0, "resets_in_seconds": 3600}
+                }
+            }),
+            epoch,
+        );
+        let st = acct.state.lock();
+        assert_eq!(st.quota.plan.as_deref(), Some("pro"));
+        assert_eq!(st.quota.windows.len(), 1);
+        assert!(st.quota.windows[0].resets_at.is_some());
+    }
+
+    #[test]
+    fn apply_reading_clears_antigravity_wildcard_and_replaced_limit_cooldowns() {
+        let mut st = crate::accounts::AccountState::default();
+        let future = Utc::now() + chrono::Duration::hours(1);
+        st.quota.limits.push(Limit {
+            id: "antigravity:old-group".into(),
+            name: "Old group".into(),
+            scope: Scope::Models(vec!["gemini-3-pro".into()]),
+            used_percent: Some(100.0),
+            used: None,
+            limit: None,
+            remaining: None,
+            unit: None,
+            unlimited: None,
+            enabled: Some(true),
+            resets_at: Some(future),
+        });
+        st.quota_cooldowns.insert("gemini-3-pro".into(), future);
+        st.quota_cooldowns.insert("*".into(), future);
+        apply_reading(
+            &mut st,
+            Reading {
+                limits: vec![Limit {
+                    id: "antigravity:new-group".into(),
+                    name: "New group".into(),
+                    scope: Scope::Models(vec!["gemini-3-pro".into()]),
+                    used_percent: Some(15.0),
+                    used: None,
+                    limit: None,
+                    remaining: None,
+                    unit: None,
+                    unlimited: None,
+                    enabled: Some(true),
+                    resets_at: Some(future),
+                }],
+                replaces_limits: Some("antigravity:"),
+                ..Default::default()
+            },
+        );
+        assert!(
+            st.quota_cooldowns.is_empty(),
+            "replaced antigravity limits and * must clear: {:?}",
+            st.quota_cooldowns
+        );
     }
 }
