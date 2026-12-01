@@ -10,8 +10,15 @@
 //! linking one removes them, it is out of rotation like a disabled account, and every
 //! path that would reach Google for it (refreshes, quota and plan reads, model lists,
 //! tests) refuses.
+//!
+//! The collector reads only when someone asks: pressing Refresh on the account (or
+//! linking it) leaves a request here, the collector finds it in the answer to its next
+//! batch, runs `agy` once and sends what it read. Nothing reads on a timer: Google asks
+//! that `agy -p /quota` not be polled unattended, as each run refreshes the quota from its
+//! servers.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 
 use axum::{
     Json,
@@ -47,10 +54,20 @@ pub struct View {
     pub numbers_read_at: Option<DateTime<Utc>>,
 }
 
-/// The account's `watch` field in the dashboard JSON: the collector, and how its last
-/// reading went (`state` is null until one arrives).
+/// The account's `watch` field in the dashboard JSON: the collector, how its last reading
+/// went (`state` is null until one arrives), whether it can read now and the read asked
+/// of it, if any.
 pub fn snapshot(collector: &str, view: Option<&View>) -> Value {
     let view = view.filter(|v| v.collector_id == collector);
+    let now = Utc::now().timestamp_millis();
+    let (can_read, requested_at) = {
+        let readers = READERS.lock();
+        let reader = readers.get(collector);
+        (
+            reader.is_some_and(|r| r.reads_now(now)),
+            reader.and_then(|r| r.pending(now)).and_then(DateTime::from_timestamp_millis),
+        )
+    };
     json!({
         "collector_id": collector,
         "collector_label": view.map(|v| v.collector_label.clone()),
@@ -59,7 +76,80 @@ pub fn snapshot(collector: &str, view: Option<&View>) -> Value {
         "read_at": view.map(|v| v.read_at),
         "received_at": view.map(|v| v.received_at),
         "numbers_read_at": view.and_then(|v| v.numbers_read_at),
+        "can_read": can_read,
+        "requested_at": requested_at,
     })
+}
+
+/// How long a read request waits for its collector before it lapses.
+pub const REQUEST_LAPSES_MS: i64 = 5 * 60_000;
+/// A collector reads on request while it keeps in touch: it sends a batch every 30 seconds.
+const READER_GONE_MS: i64 = 2 * 60_000;
+/// No new read is asked for within this long of the last reading.
+pub const READ_GAP_MS: i64 = 60_000;
+
+/// What the server knows of a collector's reads. Kept in memory: after a restart a
+/// collector is known again with its next batch, and a lost request is asked again.
+#[derive(Debug, Default)]
+struct Reader {
+    /// When it last sent a batch saying it reads on request.
+    seen_ms: Option<i64>,
+    /// The read asked of it and not yet answered: when it was asked, which is also the
+    /// token the collector answers (each new one is larger).
+    requested_ms: Option<i64>,
+    last_token_ms: i64,
+}
+
+impl Reader {
+    fn reads_now(&self, now: i64) -> bool {
+        self.seen_ms.is_some_and(|seen| now - seen < READER_GONE_MS)
+    }
+    fn pending(&self, now: i64) -> Option<i64> {
+        self.requested_ms.filter(|at| now - at < REQUEST_LAPSES_MS)
+    }
+}
+
+static READERS: LazyLock<parking_lot::Mutex<HashMap<String, Reader>>> = LazyLock::new(Default::default);
+
+/// Whether a collector reads quota on request now.
+pub fn reads_now(collector: &str) -> bool {
+    READERS.lock().get(collector).is_some_and(|r| r.reads_now(Utc::now().timestamp_millis()))
+}
+
+/// A collector's batch was stored. Notes whether it reads on request, ends the read it
+/// was asked for when the batch brought a reading, and returns the read still asked of
+/// it (the token it answers), if it reads on request.
+pub fn contact(collector: &str, reads_on_request: bool, brought_reading: bool) -> Option<i64> {
+    let now = Utc::now().timestamp_millis();
+    let mut readers = READERS.lock();
+    let reader = readers.entry(collector.to_string()).or_default();
+    if brought_reading {
+        reader.requested_ms = None;
+    }
+    if !reads_on_request {
+        reader.seen_ms = None;
+        return None;
+    }
+    reader.seen_ms = Some(now);
+    reader.pending(now)
+}
+
+/// Asks a collector for a read, unless one is already asked or it can't read now.
+/// `Ok(true)` when a new request was made, `Ok(false)` when one was already waiting.
+fn ask(collector: &str) -> Result<bool, ()> {
+    let now = Utc::now().timestamp_millis();
+    let mut readers = READERS.lock();
+    let reader = readers.entry(collector.to_string()).or_default();
+    if !reader.reads_now(now) {
+        return Err(());
+    }
+    if reader.pending(now).is_some() {
+        return Ok(false);
+    }
+    let token = now.max(reader.last_token_ms + 1);
+    reader.requested_ms = Some(token);
+    reader.last_token_ms = token;
+    Ok(true)
 }
 
 /// Shows a stored reading on every account that watches its collector, unless an account
@@ -104,15 +194,51 @@ pub fn show(pool: &Pool, stored: &StoredQuota) -> usize {
     shown
 }
 
-/// Shows the stored readings of one collector, or of all of them (at start-up).
-pub async fn refresh(app: &App, collector: Option<String>) -> anyhow::Result<()> {
-    let Some(store) = app.usage.clone() else { return Ok(()) };
+/// Shows the stored readings of one collector, or of all of them (at start-up). Returns
+/// how many accounts changed.
+pub async fn refresh(app: &App, collector: Option<String>) -> anyhow::Result<usize> {
+    let Some(store) = app.usage.clone() else { return Ok(0) };
     let reports = collector::quota_reports(&store, collector).await?;
     let shown: usize = reports.iter().map(|stored| show(&app.pool, stored)).sum();
     if shown > 0 {
         app.broadcast("accounts", Value::Null);
     }
-    Ok(())
+    Ok(shown)
+}
+
+/// `POST /api/accounts/{id}/watch/read`: asks the account's collector to read the quota
+/// with `agy`, once. Answers with the account, whose `watch.requested_at` shows the
+/// request until the reading arrives, usually within a minute. A reading that arrived in
+/// the last minute is as good as a new one, so none is asked then.
+pub async fn read(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    let Some(collector) = acct.watch.clone() else {
+        return err(StatusCode::BAD_REQUEST, "This account doesn't show a collector's quota");
+    };
+    let label = match linkable(&app, &collector).await {
+        Ok(label) => label,
+        Err(response) => return *response,
+    };
+    let fresh =
+        acct.state.lock().watch.as_ref().is_some_and(|v| {
+            v.collector_id == collector && (Utc::now() - v.received_at).num_milliseconds() < READ_GAP_MS
+        });
+    if !fresh {
+        match ask(&collector) {
+            Ok(true) => app.broadcast("accounts", Value::Null),
+            Ok(false) => {}
+            Err(()) => {
+                return err(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{} can't read the quota now: its collector is offline, or runs without --antigravity-quota",
+                        label.trim()
+                    ),
+                );
+            }
+        }
+    }
+    account_json(&app, &id)
 }
 
 fn err(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -196,10 +322,12 @@ pub async fn link(State(app): State<Arc<App>>, Path(id): Path<String>, Json(body
     }
     forget_reading(&acct);
     app.reload_accounts();
-    if let Some(cid) = collector
-        && let Err(e) = refresh(&app, Some(cid)).await
-    {
-        tracing::warn!("showing a collector's quota failed: {e:#}");
+    if let Some(cid) = collector {
+        if let Err(e) = refresh(&app, Some(cid.clone())).await {
+            tracing::warn!("showing a collector's quota failed: {e:#}");
+        }
+        // Linking is someone asking to see this quota: read it now if the collector can.
+        let _ = ask(&cid);
     }
     app.broadcast("accounts", Value::Null);
     account_json(&app, &id)
@@ -227,8 +355,11 @@ pub async fn create(State(app): State<Arc<App>>, Path(collector_id): Path<String
         return err(status, format!("Could not create the account: {e}"));
     }
     app.reload_accounts();
-    if let Err(e) = refresh(&app, Some(cid)).await {
+    if let Err(e) = refresh(&app, Some(cid.clone())).await {
         tracing::warn!("showing a collector's quota failed: {e:#}");
+    }
+    if ask(&cid) == Ok(true) {
+        app.broadcast("accounts", Value::Null);
     }
     account_json(&app, &format!("file:{name}"))
 }

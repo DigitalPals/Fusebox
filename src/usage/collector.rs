@@ -66,12 +66,14 @@ pub enum CollectorCommand {
         state_dir: PathBuf,
     },
 }
-/// Antigravity quota, read with Google's own `agy` CLI on this machine (see [`QuotaReport`]).
+/// Antigravity quota, read with Google's own `agy` CLI on this machine when someone asks
+/// for it (see [`QuotaReport`]).
 #[derive(Debug, Clone, clap::Args)]
 pub struct QuotaArgs {
-    /// Also read Antigravity quota with Google's own `agy` CLI (its read-only `/quota` and
-    /// `/credits` answers, which start no agent turn) and send it with the usage metadata.
-    /// The CLI uses its own Google sign-in; the collector never reads it.
+    /// Read Antigravity quota with Google's own `agy` CLI when someone presses Refresh on
+    /// the account that shows it (its read-only `/quota` and `/credits` answers, which
+    /// start no agent turn), and send it with the usage metadata. Never on a timer. The
+    /// CLI uses its own Google sign-in; the collector never reads it.
     #[arg(long)]
     pub antigravity_quota: bool,
     /// The `agy` program.
@@ -80,10 +82,11 @@ pub struct QuotaArgs {
     /// The home folder `agy` keeps its sign-in under, when not this user's own.
     #[arg(long)]
     pub agy_home: Option<PathBuf>,
-    /// Seconds between quota reads (60 at least).
-    #[arg(long, default_value_t = 300)]
-    pub quota_every: u64,
 }
+
+/// Sent with every batch by a collector that reads Antigravity quota on request
+/// (`on-request`). Servers that predate it ignore it, and never ask for a read.
+pub const READS_HEADER: &str = "x-fusebox-quota-reads";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -489,17 +492,30 @@ pub async fn collector_label(store: &Store, id: String) -> Result<Option<(String
 
 #[cfg(test)]
 pub async fn ingest(store: &Store, headers: HeaderMap, body: Bytes) -> Response {
-    ingest_reporting(store, headers, body).await.0
+    ingest_reporting(store, headers, body, |_, _| None).await.0
 }
 
-/// [`ingest`], also naming the collector when its batch stored a quota reading.
-pub async fn ingest_reporting(store: &Store, headers: HeaderMap, body: Bytes) -> (Response, Option<String>) {
+/// Stores a collector's batch. Also names the collector when its batch stored a quota
+/// reading. `contact` hears of every stored batch (the collector, and whether it brought
+/// a reading) and returns the quota read the answer asks for, if any.
+pub async fn ingest_reporting(
+    store: &Store,
+    headers: HeaderMap,
+    body: Bytes,
+    contact: impl FnOnce(&str, bool) -> Option<i64>,
+) -> (Response, Option<String>) {
     let mut quota_from = None;
-    let response = ingest_batch(store, headers, body, &mut quota_from).await;
+    let response = ingest_batch(store, headers, body, &mut quota_from, contact).await;
     (response, quota_from)
 }
 
-async fn ingest_batch(store: &Store, headers: HeaderMap, body: Bytes, quota_from: &mut Option<String>) -> Response {
+async fn ingest_batch(
+    store: &Store,
+    headers: HeaderMap,
+    body: Bytes,
+    quota_from: &mut Option<String>,
+    contact: impl FnOnce(&str, bool) -> Option<i64>,
+) -> Response {
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -619,7 +635,12 @@ async fn ingest_batch(store: &Store, headers: HeaderMap, body: Bytes, quota_from
             if quota_count > 0 {
                 *quota_from = Some(id.clone());
             }
-            Json(json!({"version":1,"durable":true,"collector_id":id,"acknowledged":count,"acknowledged_superseded":superseded_count,"acknowledged_quota":quota_count,"result":result})).into_response()
+            let read = contact(&id, quota_count > 0);
+            let mut reply = json!({"version":1,"durable":true,"collector_id":id,"acknowledged":count,"acknowledged_superseded":superseded_count,"acknowledged_quota":quota_count,"result":result});
+            if let Some(read) = read {
+                reply["read_quota"] = read.into();
+            }
+            Json(reply).into_response()
         }
         Err(_) => response(StatusCode::SERVICE_UNAVAILABLE, "batch not committed"),
     }
@@ -817,7 +838,10 @@ fn fill_batch(batch: &mut Batch, records: Vec<(u64, String)>, limit: usize) -> R
     Ok(sequences)
 }
 
-async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot>) -> Result<Value> {
+/// Sends the outbox, with the newest quota reading when `quota` holds one. `quota` is
+/// given only by a collector that reads on request; the server's answer then names the
+/// read it asks for (the request's token), returned beside the result.
+async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot>) -> Result<(Value, Option<i64>)> {
     let url = validate_destination(&state.destination)?;
     // Same roots as every other outbound client: the Mozilla set plus the system store,
     // so a destination behind a locally installed CA verifies too.
@@ -827,6 +851,7 @@ async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot
         .timeout(Duration::from_secs(30))
         .build()?;
     let mut sent = 0_u64;
+    let mut read_request = None;
     // The newest quota reading rides with the first batch; it is a snapshot, not a record.
     let mut reading = quota.and_then(|slot| slot.lock().clone());
     for _ in 0..50 {
@@ -861,7 +886,11 @@ async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot
         let sequences = fill_batch(&mut batch, records, MAX_BODY)?;
         let count = batch.observations.len();
         let superseded_count = superseded.len();
-        let reply = match client.post(url.clone()).bearer_auth(&state.credential).json(&batch).send().await {
+        let mut post = client.post(url.clone()).bearer_auth(&state.credential).json(&batch);
+        if quota.is_some() {
+            post = post.header(READS_HEADER, "on-request");
+        }
+        let reply = match post.send().await {
             Ok(reply) => reply,
             Err(_) => {
                 record_failure(store, "destination unavailable").await?;
@@ -909,6 +938,7 @@ async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot
             .ok_or_else(|| anyhow!("missing server identity"))?
             .to_string();
         id_ok(&server_id)?;
+        read_request = reply.get("read_quota").and_then(Value::as_i64);
         store.call(move|conn|{
             conn.execute_batch("SAVEPOINT collector_ack")?;
             let result=(||->Result<()>{for (sequence,payload) in sequences {conn.execute("DELETE FROM usage_collector_outbox WHERE sequence=?1 AND payload=?2",params![sequence,payload])?;}
@@ -930,7 +960,7 @@ async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot
             break;
         }
     }
-    Ok(json!({"sent":sent,"status":local_status(store,state).await?}))
+    Ok((json!({"sent":sent,"status":local_status(store,state).await?}), read_request))
 }
 /// The newest quota reading not yet delivered.
 type QuotaSlot = std::sync::Arc<parking_lot::Mutex<Option<QuotaReport>>>;
@@ -959,28 +989,17 @@ pub struct Agy {
     work: PathBuf,
     /// The CLI's log, replaced on every run instead of piling up in its own folder.
     log: PathBuf,
-    every: Duration,
     timeout: Duration,
 }
 
 impl Agy {
     fn new(state_dir: &Path, args: QuotaArgs) -> Result<Self> {
-        if args.quota_every < 60 {
-            bail!("--quota-every must be 60 seconds or more")
-        }
         if args.agy.as_os_str().is_empty() {
             bail!("--agy must name the agy program")
         }
         let work = state_dir.join("agy");
         secure_dir(&work)?;
-        Ok(Self {
-            program: args.agy,
-            home: args.agy_home,
-            work,
-            log: state_dir.join("agy.log"),
-            every: Duration::from_secs(args.quota_every),
-            timeout: AGY_TIMEOUT,
-        })
+        Ok(Self { program: args.agy, home: args.agy_home, work, log: state_dir.join("agy.log"), timeout: AGY_TIMEOUT })
     }
 
     /// The `data` of one print-mode answer, or how the CLI failed.
@@ -1122,15 +1141,64 @@ async fn record_quota(store: &Store, report: &QuotaReport) -> Result<()> {
         .await
 }
 
-async fn quota_loop(store: Store, agy: Agy, slot: QuotaSlot) {
-    loop {
-        let report = read_quota(&agy).await;
-        if report.state != QuotaState::Ok {
-            tracing::warn!(state = ?report.state, "agy gave no Antigravity quota");
+/// The shortest time between two reads, however often the server asks.
+const READ_GAP: Duration = Duration::from_secs(60);
+
+/// Reads on request: one at a time, a minute apart at least, each for a request not
+/// taken before. Google asks that `agy -p /quota` not be polled unattended, as each run
+/// refreshes the quota from its servers, so nothing here reads on a timer.
+struct Reads {
+    agy: std::sync::Arc<Agy>,
+    /// The newest reading not yet delivered.
+    slot: QuotaSlot,
+    /// The request the last read was for.
+    taken: Option<i64>,
+    running: Option<AbortOnDrop>,
+    last_start: Option<tokio::time::Instant>,
+    /// Told when a read is done, so it goes out without waiting for the next batch.
+    done: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Reads {
+    fn new(agy: Agy) -> Self {
+        Self {
+            agy: std::sync::Arc::new(agy),
+            slot: QuotaSlot::default(),
+            taken: None,
+            running: None,
+            last_start: None,
+            done: Default::default(),
         }
-        let _ = record_quota(&store, &report).await;
-        *slot.lock() = Some(report);
-        tokio::time::sleep(agy.every).await;
+    }
+
+    /// Starts the read a request asks for, unless it was taken already or a read runs.
+    fn start(&mut self, store: &Store, request: i64) -> bool {
+        if self.taken == Some(request) || self.running.as_ref().is_some_and(|task| !task.0.is_finished()) {
+            return false;
+        }
+        self.taken = Some(request);
+        let now = tokio::time::Instant::now();
+        let at = self.last_start.map_or(now, |last| (last + READ_GAP).max(now));
+        self.last_start = Some(at);
+        let (store, agy, slot, done) = (store.clone(), self.agy.clone(), self.slot.clone(), self.done.clone());
+        self.running = Some(AbortOnDrop(tokio::spawn(async move {
+            tokio::time::sleep_until(at).await;
+            let report = read_quota(&agy).await;
+            if report.state != QuotaState::Ok {
+                tracing::warn!(state = ?report.state, "agy gave no Antigravity quota");
+            }
+            let _ = record_quota(&store, &report).await;
+            *slot.lock() = Some(report);
+            done.notify_one();
+        })));
+        true
+    }
+
+    /// Waits for the running read, if any.
+    async fn finish(&mut self) {
+        if let Some(task) = self.running.as_mut() {
+            let _ = (&mut task.0).await;
+        }
     }
 }
 
@@ -1157,28 +1225,29 @@ async fn stop_signal() -> Result<()> {
 }
 
 async fn run_loop(store: &Store, state: &LocalState, once: bool, quota: Option<Agy>) -> Result<()> {
-    let slot = QuotaSlot::default();
     // Reads run beside the sync loop: a CLI waiting for a sign-in must not hold up delivery.
-    let _reader = match quota {
-        Some(agy) if once => {
-            let report = read_quota(&agy).await;
-            record_quota(store, &report).await?;
-            *slot.lock() = Some(report);
-            None
-        }
-        Some(agy) => Some(AbortOnDrop(tokio::spawn(quota_loop(store.clone(), agy, slot.clone())))),
-        None => None,
-    };
+    let mut reads = quota.map(Reads::new);
     let mut delay = 1;
     loop {
         let scanned = imports::scan_outbox(store).await;
         if scanned.is_err() {
             record_failure(store, "native scan unavailable").await?
         }
-        match synchronize(store, state, Some(&slot)).await {
-            Ok(result) => {
+        match synchronize(store, state, reads.as_ref().map(|r| &r.slot)).await {
+            Ok((mut result, request)) => {
                 delay = 1;
+                let started = match (reads.as_mut(), request) {
+                    (Some(reads), Some(request)) => reads.start(store, request),
+                    _ => false,
+                };
                 if once {
+                    // Asked for a read: take it and deliver it before ending.
+                    if let Some(reads) = reads.as_mut().filter(|_| started) {
+                        reads.finish().await;
+                        (result, _) = synchronize(store, state, Some(&reads.slot))
+                            .await
+                            .map_err(|_| anyhow!("collector sync unavailable; durable outbox retained"))?;
+                    }
                     println!("{}", serde_json::to_string_pretty(&result)?);
                     return Ok(());
                 }
@@ -1190,7 +1259,14 @@ async fn run_loop(store: &Store, state: &LocalState, once: bool, quota: Option<A
                 delay = (delay * 2).min(300);
             }
         }
-        tokio::time::sleep(Duration::from_secs(if delay == 1 { 30 } else { delay })).await;
+        let wait = tokio::time::sleep(Duration::from_secs(if delay == 1 { 30 } else { delay }));
+        match &reads {
+            Some(reads) => tokio::select! {
+                _ = wait => {},
+                _ = reads.done.notified() => {},
+            },
+            None => wait.await,
+        }
     }
 }
 
@@ -1255,7 +1331,7 @@ pub async fn run_command(command: CollectorCommand) -> Result<()> {
             let directory = state_dir.clone();
             let state = tokio::task::spawn_blocking(move || local_state(&directory)).await??;
             let store = local_store(state_dir).await?;
-            print_and_shutdown(&store, synchronize(&store, &state, None).await).await?;
+            print_and_shutdown(&store, synchronize(&store, &state, None).await.map(|(result, _)| result)).await?;
         }
         CollectorCommand::Run { state_dir, once, quota } => {
             let directory = state_dir.clone();

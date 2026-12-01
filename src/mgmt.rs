@@ -429,6 +429,7 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/accounts/{id}/priority", post(set_priority))
         .route("/accounts/{id}/billing", post(set_billing))
         .route("/accounts/{id}/watch", post(crate::watch::link))
+        .route("/accounts/{id}/watch/read", post(crate::watch::read))
         .route("/usage/collectors/{id}/watch-account", post(crate::watch::create))
         .route("/clients/usage", get(client_usage))
         .route("/client-identities", get(client_identities))
