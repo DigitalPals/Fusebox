@@ -2493,13 +2493,20 @@ async fn websocket_native_selection_preserves_decision_when_api_keys_require_htt
     assert_ne!(logs[2].routing_attempts[0].account_id, previous);
     assert_eq!(logs[3].routing_reason, Some("session_reused"));
     assert!(logs[3].routing_attempts[0].previous_account.is_none());
+    let current = logs[2].routing_attempts[0].account_id.clone();
+    fixture.app.pool.get(&previous).unwrap().state.lock().quota_cooldowns.clear();
+    fixture.app.pool.get(&current).unwrap().state.lock().disabled = true;
+    turn(&mut socket, prompt()).await;
+    let logs = fixture.logs(5).await;
+    assert_eq!(logs[4].routing_reason, Some("account_disabled"));
+    assert_eq!(logs[4].routing_attempts[0].previous_account.as_deref(), Some(current.as_str()));
     for log in &logs {
         assert_eq!(log.session_id, logs[0].session_id);
         assert_eq!(log.attempts, 1);
         assert_eq!(log.routing_attempts.len(), 1);
     }
     let calls = fixture.mock.calls.lock();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 5);
     assert!(calls.iter().all(|(_, _, transport)| *transport == "http"));
 }
 
@@ -3583,6 +3590,9 @@ async fn meta_attestation_denials_skip_meta_and_fail_over_only_to_other_provider
             let st = account.state.lock();
             assert_eq!(st.last_error(chrono::Utc::now()), None, "{}", account.id);
             assert!(st.cooldowns.is_empty(), "{}", account.id);
+            assert_eq!(st.counters.requests, 0, "{}", account.id);
+            assert_eq!(st.counters.failures, 0, "{}", account.id);
+            assert!(st.last_used.is_none(), "{}", account.id);
             drop(st);
             assert_eq!(app.stats.account_failures(&account.id), 0, "{}", account.id);
             let crate::accounts::Credential::OAuth(o) = account.cred.read().clone() else { continue };
@@ -3590,6 +3600,72 @@ async fn meta_attestation_denials_skip_meta_and_fail_over_only_to_other_provider
         }
         let _ = std::fs::remove_dir_all(&directory);
     }
+}
+
+/// After Meta refuses a request's tools, Meta accounts are unreachable for that request;
+/// if the sole non-Meta fallback stalls, Fusebox must not bench that lone reachable account.
+#[tokio::test]
+async fn stalled_fallback_after_meta_attestation_denial_is_not_benched() {
+    let denial = "Muse Code subscriptions cover requests from the Muse Code client only.";
+    let upstream = serve(
+        axum::Router::new()
+            .route(
+                "/meta/responses",
+                post(move || async move {
+                    let body = json!({"error":{"code":"client_attestation_denied","message":denial}});
+                    (StatusCode::FORBIDDEN, Json(body))
+                }),
+            )
+            .route(
+                "/other/chat/completions",
+                post(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    StatusCode::OK
+                }),
+            ),
+    )
+    .await;
+    let cfg = Config {
+        auth_dir: "/nonexistent".into(),
+        api_keys: vec!["client-one".into()],
+        first_token_timeout_seconds: 1,
+        meta_api_key: vec![KeyEntry {
+            api_key: "meta-key".into(),
+            base_url: Some(format!("{}/meta", upstream.url)),
+            priority: 1,
+            ..Default::default()
+        }],
+        openai_compatibility: vec![crate::config::CompatEntry {
+            name: "other".into(),
+            base_url: format!("{}/other", upstream.url),
+            api_keys: vec!["other-key".into()],
+            priority: 0,
+            models: vec![crate::config::ModelAlias { name: "muse-spark-1.3".into(), alias: None }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let app = App::new(cfg, "/nonexistent/config.yaml".into());
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.url))
+        .bearer_auth("client-one")
+        .json(&json!({
+            "model": "muse-spark-1.3",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 504);
+    let other = app.pool.all().into_iter().find(|a| a.provider == crate::accounts::Provider::Compat).unwrap();
+    assert_eq!(
+        other.cooling_until("muse-spark-1.3"),
+        None,
+        "skipped Meta accounts must not make the lone fallback look redundant"
+    );
 }
 
 /// A 403 can be a permission for one model, so an account whose refresh token was refused

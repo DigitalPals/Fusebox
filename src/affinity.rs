@@ -878,7 +878,12 @@ impl Sessions {
         let writer = self.persistence.as_ref()?;
         if matches!(
             selected.reason,
-            "new_session" | "quota_exhausted" | "account_removed" | "account_disabled" | "model_unavailable"
+            "new_session"
+                | "expiring_reset"
+                | "quota_exhausted"
+                | "account_removed"
+                | "account_disabled"
+                | "model_unavailable"
         ) {
             Some(writer.flush())
         } else if matches!(selected.reason, "session_reused" | "temporary_detour") {
@@ -1882,6 +1887,27 @@ mod tests {
         assert_ne!(a.id, b.id);
         a.state.lock().quota = Default::default();
         assert_eq!(sessions.pick(&pool, &cfg, "coding", Some("task"), &[], None).unwrap().0.id, b.id);
+    }
+
+    #[tokio::test]
+    async fn begin_persist_flushes_expiring_reset_assignments() {
+        let dir = std::env::temp_dir().join(format!("fusebox-aff-expiring-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sessions = Sessions::load(&dir, 3600);
+        let cfg = config(Routing::RoundRobin);
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let account = pool.all().remove(0);
+        let selected = Selected {
+            account,
+            model: "gpt-6.1-sol".into(),
+            strategy: Routing::RoundRobin,
+            reason: "expiring_reset",
+            previous_account: None,
+        };
+        let rx = sessions.begin_persist(&selected).expect("expiring_reset assignments must flush durably");
+        rx.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
