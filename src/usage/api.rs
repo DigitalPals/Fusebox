@@ -240,7 +240,14 @@ pub async fn ingest(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
         Ok(s) => s,
         Err(r) => return *r,
     };
-    collector::ingest(&s, headers, body).await
+    let (response, quota_from) = collector::ingest_reporting(&s, headers, body).await;
+    // A stored quota reading shows on the watch-only accounts of its collector at once.
+    if let Some(id) = quota_from
+        && let Err(e) = crate::watch::refresh(&app, Some(id)).await
+    {
+        tracing::warn!("showing a collector's quota failed: {e:#}");
+    }
+    response
 }
 
 async fn export(

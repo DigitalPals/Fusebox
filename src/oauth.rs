@@ -450,6 +450,11 @@ pub fn file_safe(s: &str) -> String {
 
 /// Refreshes an account's access token if it expires within `margin`.
 pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Duration, force: bool) -> Result<()> {
+    // Nothing reaches the provider for a watch-only account: model lists, quota checks,
+    // tests and refreshes all start here.
+    if acct.watch.is_some() {
+        bail!("{}", crate::watch::NO_SIGN_IN);
+    }
     // A same-file replacement invalidates the old allocation. It must not
     // refresh and write old credentials over the newly selected account.
     let identity = acct.cred.read().identity(acct.provider);
