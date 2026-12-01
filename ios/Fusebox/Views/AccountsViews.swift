@@ -82,7 +82,8 @@ private enum PendingAction: Identifiable {
 
 /// One account, laid out as the dashboard's account page: the head (logo, email, plan,
 /// status, Refresh and the breaker), then Limits, Banked resets, Cooldowns, Activity, New
-/// sessions and Sign-in.
+/// sessions and Sign-in. A watch-only account has no breaker and no New sessions; its Quota
+/// source follows Limits.
 struct AccountDetail: View {
     @Environment(AppStore.self) private var store
     var account: Account
@@ -92,7 +93,7 @@ struct AccountDetail: View {
     @State private var pending: PendingAction?
     @State private var errorText: String?
 
-    private enum Block: String, Identifiable { case limits, resets, cooldowns, activity, priority, signin; var id: String { rawValue } }
+    private enum Block: String, Identifiable { case limits, source, resets, cooldowns, activity, priority, signin; var id: String { rawValue } }
 
     var body: some View {
         ScrollView {
@@ -131,6 +132,8 @@ struct AccountDetail: View {
     private var blocks: [Block] {
         var b: [Block] = []
         if account.metered { b.append(.limits) }
+        // A watch-only account never takes requests: no New sessions.
+        if account.watch != nil { return b + [.source, .cooldowns, .activity, .signin] }
         if account.hasBankedResets(enabled: store.overview?.bankedResets ?? false) { b.append(.resets) }
         b += [.cooldowns, .activity, .priority, .signin]
         return b
@@ -139,6 +142,7 @@ struct AccountDetail: View {
     @ViewBuilder private func block(_ b: Block) -> some View {
         switch b {
         case .limits: limits
+        case .source: quotaSource
         case .resets: BankedResetsCard(account: account, busy: busy, refresh: { await run("Checked") { try await store.refreshQuota(account.id) } }, use: useReset)
         case .cooldowns: cooldowns
         case .activity: ActivityCard(account: account)
@@ -158,8 +162,16 @@ struct AccountDetail: View {
                         .lineLimit(2).minimumScaleFactor(0.75)
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("account-detail")
-                    Text([account.providerName, account.planName, account.authName].compactMap { $0 }.joined(separator: " · "))
-                        .font(Typeface.meta).foregroundStyle(Palette.fg3)
+                    if account.watch != nil {
+                        // Who read a watch-only account's quota, and when.
+                        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                            Text(account.watchSubtitle(now: ctx.date) ?? account.subtitle)
+                                .font(Typeface.meta).foregroundStyle(Palette.fg3)
+                        }
+                    } else {
+                        Text([account.providerName, account.planName, account.authName].compactMap { $0 }.joined(separator: " · "))
+                            .font(Typeface.meta).foregroundStyle(Palette.fg3)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -183,9 +195,22 @@ struct AccountDetail: View {
             .accessibilityIdentifier("account-status")
     }
 
-    /// Refresh and the on/off switch: the dashboard's breaker.
+    /// Refresh and the on/off switch: the dashboard's breaker. A watch-only account has no
+    /// switch, and its Refresh asks the collector for one read (off while one is asked).
     @ViewBuilder private var actions: some View {
-        if account.kind == "oauth" && ["claude", "codex", "meta"].contains(account.provider) {
+        if account.watch != nil {
+            TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                Button {
+                    Task { await watchRead() }
+                } label: {
+                    Label(account.watchAsked(now: ctx.date) ? "Reading…" : "Refresh", systemImage: "arrow.clockwise").labelStyle(.titleOnly)
+                }
+                .buttonStyle(.outline)
+                .disabled(busy || account.refreshOff(now: ctx.date))
+                .accessibilityHint(account.refreshHint(now: ctx.date))
+                .accessibilityIdentifier("refresh-quota")
+            }
+        } else if account.refreshable {
             Button {
                 Task { await run("Quota refreshed") { try await store.refreshQuota(account.id) } }
             } label: {
@@ -195,6 +220,10 @@ struct AccountDetail: View {
             .disabled(busy)
             .accessibilityIdentifier("refresh-quota")
         }
+        if account.watch == nil { breaker }
+    }
+
+    private var breaker: some View {
         Toggle(isOn: Binding(get: { !account.disabled }, set: { on in pending = on ? .enable : .disable })) {
             Text(account.disabled ? "Disabled" : "Enabled").font(Typeface.sans(15)).foregroundStyle(Palette.fg)
         }
@@ -251,6 +280,39 @@ struct AccountDetail: View {
                 LimitBlock(limit: l, mode: store.quotaDisplay)
             }
         }
+    }
+
+    /// Where a watch-only account's quota comes from (the dashboard's Quota source panel,
+    /// read-only here: linking a collector stays on the web).
+    private var quotaSource: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+            let w = account.watch
+            let at = account.watchWhere
+            Card(spacing: 0) {
+                PanelHead("Quota source").padding(.bottom, 4)
+                Text("Google’s own agy CLI reads this account’s quota on \(at), and the collector sends it here. Fusebox has no sign-in for this account and never sends requests to it.")
+                    .font(Typeface.meta).foregroundStyle(Palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 8)
+                Hairline()
+                KeyValueRow(key: "Collector", value: at)
+                Hairline()
+                KeyValueRow(key: "Reads", value: "When you press Refresh")
+                Hairline()
+                KeyValueRow(key: "Last read", value: w?.readAt.map { "\(Fmt.when($0, now: ctx.date)) · \(Fmt.ago($0, now: ctx.date))" } ?? "Not yet")
+                if let numbers = w?.numbersReadAt, numbers != w?.readAt {
+                    Hairline()
+                    KeyValueRow(key: "Numbers from", value: Fmt.ago(numbers, now: ctx.date))
+                }
+                ForEach(account.watchNotes(now: ctx.date), id: \.text) { note in
+                    Text(note.text).font(Typeface.meta)
+                        .foregroundStyle(note.level == .err ? Palette.err : note.level == .warn ? Palette.warn : Palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 8)
+                }
+            }
+        }
+        .accessibilityIdentifier("quota-source")
     }
 
     private var cooldowns: some View {
@@ -371,6 +433,17 @@ struct AccountDetail: View {
             } catch {
                 errorText = error.localizedDescription
             }
+        }
+    }
+
+    /// Refresh on a watch-only account: the toast says whether a read was asked.
+    private func watchRead() async {
+        busy = true; errorText = nil
+        defer { busy = false }
+        do {
+            toastText = try await store.watchRead(account.id)
+        } catch {
+            errorText = error.localizedDescription
         }
     }
 

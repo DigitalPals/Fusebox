@@ -371,21 +371,22 @@ struct ChildHeading: View {
 }
 
 /// An 8pt dot and a word (DESIGN.md "Status"): Ready is an `ok` dot with an `fg-2` word;
-/// Cooling, Error and Disabled take their state colour.
+/// Cooling, Error and Disabled take their state colour. A watch-only account's "Reading…"
+/// lapses after five minutes, so the dot is redrawn with the word.
 struct StatusLabel: View {
     var account: Account
     var inFlight: Int
     var font = Typeface.row
 
     var body: some View {
-        let st = account.state()
-        HStack(spacing: 7) {
-            StatusDot(inFlight > 0 && st.kind == .ready ? Palette.ok : st.color)
-            TimelineView(.periodic(from: .now, by: 30)) { ctx in
+        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+            let st = account.state(now: ctx.date)
+            HStack(spacing: 7) {
+                StatusDot(inFlight > 0 && st.kind == .ready ? Palette.ok : st.color)
                 Text(account.statusWord(inFlight: inFlight, now: ctx.date))
                     .font(font)
                     .lineLimit(1)
-                    .foregroundStyle(st.kind == .ready ? Palette.fg2 : st.kind == .disabled ? Palette.fg3 : st.color)
+                    .foregroundStyle(st.wordColor)
             }
         }
         .accessibilityElement(children: .combine)

@@ -5,7 +5,8 @@
 #
 #   test     ScreenshotTests method (default testTour; also testPushRegistrationAndTestNotification,
 #            testNotificationTapOpensAccount, testOutageLiveActivity,
-#            testRelayNotificationDecryptsAndOpensAccount with FORCE_RELAY=1 and scripts/relay-e2e)
+#            testRelayNotificationDecryptsAndOpensAccount with FORCE_RELAY=1 and scripts/relay-e2e,
+#            testWatchAccount: a watch-only Antigravity account, looked at only)
 #   display  for a foldable, the panel to capture (the iPhone Duo's inner panel is 3): the test asks,
 #            this script answers with `simctl io screenshot --display`, as XCUIScreen only sees the main one
 #
