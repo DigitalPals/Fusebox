@@ -829,6 +829,17 @@ function usageImportHTML(source) {
   if (!roots.length) return `<div class="u-import"><div class="statline"><span class="dot s7 idle"></span><span class="u-strong">${ux(usageSource(source))}</span><span class="grow"></span><span class="fg2">Not set up</span></div>${form}</div>`;
   return `<div class="u-import">${list}${enabled ? '' : form}</div>`;
 }
+// How a collector's last Antigravity quota read went (`fusebox collector run --antigravity-quota`).
+const USAGE_QUOTA_STATE = { ok: 'read', signed_out: 'agy needs a sign-in', unavailable: 'no answer from agy' };
+function usageQuotaHTML(c, i) {
+  const quota = (c.quota || []).find((q) => q.source === 'antigravity');
+  if (!quota) return '';
+  const watcher = (S.accounts || []).find((a) => a.watch && a.watch.collector_id === c.id);
+  const shown = watcher ? `shown on ${usageSensitive(acctLabel(watcher))}` : 'not shown on any account';
+  const line = `<span class="meta${quota.state === 'ok' ? '' : ' warn'}">Antigravity quota · ${ux(USAGE_QUOTA_STATE[quota.state] || quota.state)} · ${ux(usageTime(quota.read_at_ms))} · ${shown}</span>`;
+  if (watcher || c.revoked) return line;
+  return `${line}<div class="u-actions">${usageButton('watch-account', 'Show as a new account', `data-index="${i}"`, false, 'btn sm')}<span class="meta">Or open an Antigravity account and pick this collector under Quota source.</span></div>`;
+}
 function usageCollectorHTML(c, i) {
   const confirming = Usage.confirm && Usage.confirm.id === c.id ? Usage.confirm : null;
   const state = c.revoked ? ['Revoked', 'idle', 'fg2'] : ({ synced: ['Connected', 'ok', 'fg2'], contacted: ['Contacted, not synced', 'ok', 'fg2'], offline: ['Stale', 'warn', 'warn'], enrolled: ['Not yet contacted', 'idle', 'fg2'] })[c.state] || [c.state || 'Unknown', 'idle', 'fg2'];
@@ -838,6 +849,7 @@ function usageCollectorHTML(c, i) {
     <span class="meta">Last contact ${ux(usageTime(c.last_contact_at_ms))} · last sync ${ux(usageTime(c.last_sync_at_ms))} · ${usageCount(c.pending)} pending</span>
     <span class="meta">${(c.covered_sources || []).map(usageSource).map(ux).join(', ') || 'No sources reported yet'}${range}</span>
     ${(c.progress || []).map((p) => `<span class="meta">${ux(usageSource(p.source))} · ${ux(p.state)} · imported ${usageCount(p.imported)} · duplicates ${usageCount(p.duplicate)} · skipped ${usageCount(p.skipped)} · unsupported ${usageCount(p.unsupported)} · failed ${usageCount(p.failed)} · last scan ${ux(usageTime(p.last_scan_at_ms))} · total historical coverage unknown</span>`).join('')}
+    ${usageQuotaHTML(c, i)}
     ${!c.revoked && !confirming ? `<div class="u-actions">${usageButton('rotate', 'Rotate credential', `data-index="${i}"`, false, 'btn sm')}${usageButton('revoke', 'Revoke', `data-index="${i}"`, false, 'btn sm danger')}</div>` : ''}
     ${confirming ? `<div class="u-confirm" role="alert"><span>${confirming.action === 'revoke' ? `Revoke ${name}? New uploads will be rejected. Stored records stay.` : `Rotate the credential for ${name}? The old one stops working right away. Update the collector with the replacement.`}</span><div class="u-actions">${usageButton('confirm', confirming.action === 'revoke' ? 'Confirm revoke' : 'Confirm rotation', '', false, `btn sm${confirming.action === 'revoke' ? ' u-danger' : ''}`)}${usageButton('cancel', 'Cancel', '', false, 'btn sm ghost')}</div></div>` : ''}
   </article>`;
@@ -1144,6 +1156,10 @@ if (typeof document !== 'undefined') {
       const collector = Usage.status?.collectors?.[index];
       if (collector) Usage.confirm = { action: act, id: collector.id, label: collector.label || collector.id };
       return usageRender('[data-usage-act="confirm"]');
+    }
+    if (act === 'watch-account') {
+      const collector = Usage.status?.collectors?.[index];
+      if (collector) return usageMutate(`/usage/collectors/${encodeURIComponent(collector.id)}/watch-account`, null, () => { toast('Added a watch-only Antigravity account'); if (typeof refreshAccounts === 'function') refreshAccounts(); });
     }
     if (act === 'cancel') { Usage.confirm = null; return usageRender('#usage-enroll input'); }
     if (act === 'confirm' && Usage.confirm) {

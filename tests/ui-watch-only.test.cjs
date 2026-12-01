@@ -1,0 +1,92 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+// Watch-only Antigravity accounts (src/watch.rs): a collector reads their quota with Google's
+// agy CLI. They show their meters, never count as ready and say what their reading needs.
+const ui = (name) => fs.readFileSync(path.join(__dirname, '../ui', name), 'utf8');
+const app = ui('app.js');
+function piece(start) {
+  const at = app.indexOf(start);
+  assert.ok(at >= 0, `app.js no longer has ${start}`);
+  const end = start.startsWith('function') ? app.indexOf('\n}\n', at) + 2 : app.indexOf(';\n', at) + 1;
+  assert.ok(end > at, `app.js no longer ends ${start}`);
+  return app.slice(at, end);
+}
+
+function load(accounts) {
+  const context = {
+    S: { accounts, load: false }, fmt: String, inFlight: () => 0, routingSentence: () => 'smart routing',
+    provName: (a) => (a.provider === 'antigravity' ? 'Antigravity' : 'Claude'), span: () => '5h', liveLeft: () => '',
+  };
+  vm.createContext(context);
+  vm.runInContext([
+    piece("const DEVICE_CODE ="), piece('function ago(iso)'), piece('const SIGNIN_ERR ='), piece('const WATCH_STALE_MS ='),
+    piece('const watchWhere ='), piece('function watchReadText(a)'), piece('function watchAlert(a, st)'),
+    piece('function watchState(a)'), piece('function acctState(a)'), piece('function authName(a)'), piece('function acctSub(a)'),
+    piece('const metered ='), piece('const ovAccounts ='), piece('function subsMeta(short'), piece('function routeStepText(step, a)'),
+  ].join('\n'), context);
+  return (code) => vm.runInContext(code, context);
+}
+
+const minutesAgo = (n) => new Date(Date.now() - n * 60e3).toISOString();
+const watcher = (watch) => ({
+  id: 'file:antigravity-watch-e7b2a50e.json', provider: 'antigravity', kind: 'oauth', disabled: false,
+  quota: { limits: [{ id: 'antigravity:gemini:weekly', used: 20 }] },
+  watch: { collector_id: 'e7b2a50e-2f11-4cc7-a8d2-85f9b0879133', collector_label: 'The Dragon', revoked: false,
+    state: 'ok', read_at: minutesAgo(3), received_at: minutesAgo(3), numbers_read_at: minutesAgo(3), ...watch },
+});
+
+test('each reading state reads plainly', () => {
+  const state = (watch) => {
+    const run = load([watcher(watch)]);
+    return run('acctState(S.accounts[0])');
+  };
+  assert.deepEqual({ ...state({}) }, { cls: 'watch', dot: 'ok', word: 'Watching' });
+  assert.equal(state({ read_at: minutesAgo(30) }).word, 'Stale', 'no reading for 20 minutes');
+  assert.equal(state({ state: 'unavailable' }).word, 'No reading');
+  assert.equal(state({ state: 'signed_out' }).cls, 'error');
+  assert.equal(state({ revoked: true }).word, 'Collector revoked', 'a revoked collector wins over its last state');
+  assert.equal(state({ state: null, read_at: null, numbers_read_at: null }).word, 'Waiting');
+});
+
+test('the account line names the collector and when it read', () => {
+  const run = load([watcher({}), watcher({ state: null, read_at: null, collector_label: null })]);
+  assert.equal(run('acctSub(S.accounts[0])'), 'Antigravity · Watch only · read by The Dragon 3m ago');
+  assert.equal(run('acctSub(S.accounts[1])'), 'Antigravity · Watch only · waiting for its collector');
+  assert.equal(run('routeStepText({ state: "disabled" }, S.accounts[0]).txt'), 'Watch only · skipped');
+});
+
+test('a watch-only account never counts as ready', () => {
+  const claude = { id: 'c', provider: 'claude', kind: 'oauth', disabled: false, counters: { requests: 1 } };
+  assert.equal(load([claude, watcher({})])('subsMeta()'), '1 of 1 ready · smart routing');
+});
+
+test('the alert says what to do at the collector', () => {
+  const run = load([watcher({ state: 'signed_out', numbers_read_at: minutesAgo(90) })]);
+  const alert = run('watchAlert(S.accounts[0], acctState(S.accounts[0]))');
+  assert.equal(alert.title, 'agy signed out');
+  assert.equal(alert.detail, 'agy on The Dragon has no Google sign-in. Run agy there once and sign in. The numbers shown were read 1h ago.');
+  const revoked = load([watcher({ revoked: true })]);
+  assert.match(revoked('watchAlert(S.accounts[0], acctState(S.accounts[0])).detail'), /^Its collector was revoked\. Choose another collector/);
+});
+
+test('the new text has Chinese', () => {
+  const context = {
+    navigator: { languages: ['zh-CN'] }, localStorage: { getItem: () => null, setItem() {} }, location: { reload() {} },
+    document: {
+      readyState: 'loading', addEventListener() {}, createElement: () => ({}),
+      head: { append(script) { vm.runInContext(ui(script.src.replace('/ui/', '')), context); script.onload(); } },
+    },
+  };
+  context.window = context;
+  vm.createContext(context);
+  vm.runInContext(ui('i18n.js'), context);
+  const { tr } = context.FUSEBOX_I18N;
+  assert.equal(tr('Antigravity · Watch only · read by The Dragon 3m ago'), 'Antigravity · 仅查看 · 由 The Dragon 读取 · 3 分钟前');
+  assert.equal(tr('agy on The Dragon has no Google sign-in. Run agy there once and sign in.'), 'The Dragon 上的 agy 没有 Google 登录。在那里运行一次 agy 并登录。');
+  assert.equal(tr('Watch only · skipped'), '仅查看 · 跳过');
+  assert.equal(tr('Antigravity quota · agy needs a sign-in · not shown on any account'), 'Antigravity 额度 · agy 需要登录 · 未显示在任何账号上');
+});

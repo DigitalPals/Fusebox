@@ -204,6 +204,8 @@ h1, h2, h3, p { margin: 0; }
 .status.cooling { color: var(--warn); }
 .status.error { color: var(--err); }
 .status.disabled { color: var(--fg-3); }
+.status.watch { color: var(--fg-2); }
+.status.watch.stale { color: var(--warn); }
 /* A circuit carrying current: the ready dot glows while requests are in flight. */
 .status.serving { color: var(--fg); }
 .dot.lamp { box-shadow: 0 0 0 2px rgb(74 222 128 / .16); animation: lamp 1.6s ease-in-out infinite; }
@@ -719,6 +721,8 @@ html.ios-pull-refresh, .ios-pull-refresh body { overscroll-behavior-y: none; }
 .no-limits { font-size: 12.5px; color: var(--fg-3); }
 .breaker { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .breaker .confirm { display: flex; gap: 4px; }
+/* A watch-only account has no switch: it is never in rotation. */
+.breaker .switch-gap { width: 38px; flex: none; }
 .acct-actions { display: flex; gap: 8px; }
 .acct-actions .btn { flex: 1; height: 44px; font-size: 14px; }
 .m-filters { display: flex; gap: 6px; overflow-x: auto; margin: 0 -16px; padding: 0 16px; scrollbar-width: none; }
