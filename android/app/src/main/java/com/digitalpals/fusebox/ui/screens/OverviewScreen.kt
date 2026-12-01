@@ -131,11 +131,12 @@ fun OverviewScreen(
             }
 
             if (subs.isNotEmpty()) {
-                val ready = subs.count { it.state(now).kind == AccountState.Kind.READY }
-                val servingCount = subs.count { it.state(now).kind == AccountState.Kind.READY && state.inFlight(it.id) > 0 }
+                // A watch-only account shows its quota but never takes requests: it isn't counted.
+                val (ready, counted) = state.readyOf(now)
+                val servingCount = state.routedSubscriptions.count { it.state(now).kind == AccountState.Kind.READY && state.inFlight(it.id) > 0 }
                 val serving = if (state.live == LiveState.LIVE) "$servingCount serving · " else ""
                 val routing = Routing.sentence(state.overview, short = true)
-                val meta = "$serving$ready of ${subs.size} ready" + if (routing.isNotEmpty()) " · $routing" else ""
+                val meta = "$serving$ready of $counted ready" + if (routing.isNotEmpty()) " · $routing" else ""
 
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     SectionHead(title = "Subscriptions", meta = meta) {
