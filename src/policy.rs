@@ -166,8 +166,24 @@ fn denied(status: u16, message: String) -> Denied {
 
 /// Starts of today and of this month in the server's time zone, as UTC milliseconds.
 fn period_starts(now: DateTime<Local>) -> (i64, i64) {
+    period_starts_in(now, |dt| Local.from_local_datetime(&dt))
+}
+
+fn period_starts_in<Tz: TimeZone>(
+    now: DateTime<Tz>,
+    resolve: impl Fn(chrono::NaiveDateTime) -> chrono::LocalResult<DateTime<Tz>>,
+) -> (i64, i64) {
     let start = |date: NaiveDate| {
-        Local.from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap()).earliest().map_or(0, |t| t.timestamp_millis())
+        // Some time zones spring forward at 00:00, leaving local midnight nonexistent.
+        // Advance by minutes to the first valid local instant of that date instead of
+        // falling back to Unix epoch (0).
+        let midnight = date.and_hms_opt(0, 0, 0).unwrap();
+        for mins in 0..=180 {
+            if let Some(t) = resolve(midnight + chrono::Duration::minutes(mins)).earliest() {
+                return t.timestamp_millis();
+            }
+        }
+        now.timestamp_millis()
     };
     let today = now.date_naive();
     (start(today), start(today.with_day(1).unwrap_or(today)))
@@ -184,6 +200,30 @@ pub fn counted_tokens(input_and_writes: u64, output: u64) -> u64 {
 pub fn address_allowed(client: &NamedClient, headers: &HeaderMap) -> bool {
     let known = crate::source::Source::from_headers(headers).filter(|s| s.via != crate::source::Via::Unknown);
     crate::source::allowed(&client.addresses, known.map(|s| s.ip))
+}
+
+fn admit_identity(client: &NamedClient, headers: &HeaderMap) -> Result<(), Denied> {
+    let now = Local::now();
+    if let Some(last) = client.expires
+        && now.date_naive() > last
+    {
+        return Err(denied(401, format!("this key expired on {last}")));
+    }
+    if !address_allowed(client, headers) {
+        let from = match crate::source::Source::from_headers(headers) {
+            Some(s) if s.via != crate::source::Via::Unknown => s.ip.to_string(),
+            Some(_) => "an address the proxy in front didn't give".into(),
+            None => "here".into(),
+        };
+        return Err(denied(403, format!("this key doesn't work from {from}")));
+    }
+    if !client.user_agents.is_empty() {
+        let agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default();
+        if !client.user_agents.iter().any(|p| wildcard(p, agent)) {
+            return Err(denied(403, format!("this key only works from {}", client.user_agents.join(", "))));
+        }
+    }
+    Ok(())
 }
 
 impl Clients {
@@ -205,29 +245,17 @@ impl Clients {
         }
         Ok(())
     }
+    /// Checks for read-only model catalog endpoints: expiry, address allowlist, and
+    /// user-agent rules. Rate limits, token/USD budgets, and usage-accounting availability
+    /// apply only to inference.
+    pub fn admit_listing(&self, client: &NamedClient, headers: &HeaderMap) -> Result<(), Denied> {
+        admit_identity(client, headers)
+    }
+
     /// Checks made before the request body is read: expiry, programs, rate and budgets.
     /// `count` is false for a WebSocket's opening request, whose turns count instead.
     pub fn admit(&self, client: &NamedClient, headers: &HeaderMap, count: bool) -> Result<(), Denied> {
-        let now = Local::now();
-        if let Some(last) = client.expires
-            && now.date_naive() > last
-        {
-            return Err(denied(401, format!("this key expired on {last}")));
-        }
-        if !address_allowed(client, headers) {
-            let from = match crate::source::Source::from_headers(headers) {
-                Some(s) if s.via != crate::source::Via::Unknown => s.ip.to_string(),
-                Some(_) => "an address the proxy in front didn't give".into(),
-                None => "here".into(),
-            };
-            return Err(denied(403, format!("this key doesn't work from {from}")));
-        }
-        if !client.user_agents.is_empty() {
-            let agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default();
-            if !client.user_agents.iter().any(|p| wildcard(p, agent)) {
-                return Err(denied(403, format!("this key only works from {}", client.user_agents.join(", "))));
-            }
-        }
+        admit_identity(client, headers)?;
         let spend = {
             let mut s = self.spend.lock();
             s.roll();
@@ -541,13 +569,17 @@ pub fn validate_model_map(client: &NamedClient) -> Result<(), String> {
                 "model-map patterns \"{other}\" and \"{pattern}\" are equally specific and can match the same model; make one more specific"
             ));
         }
-        let (target_base, _) = crate::ir::split_model_suffix(target);
-        // Matching its own pattern is a narrowing (`claude-*` to one Claude
-        // model) and safe because mapping runs once; matching another
-        // pattern would chain.
-        if client.model_map.keys().any(|p| p != pattern && wildcard(p, &target_base)) {
+    }
+    // Second pass, after duplicate and ambiguity checks: every target must be a fixed
+    // point under `mapped_model` so mapping once never needs a second pass. This allows
+    // a catch-all (`* -> cheap`) alongside narrower overrides (`gpt-* -> gpt-6-astra`)
+    // and idempotent targets, while rejecting chains (`a -> b`, `b -> c`) and suffix changes.
+    for target in client.model_map.values() {
+        if let Some(remapped) = mapped_model(client, target)
+            && !remapped.eq_ignore_ascii_case(target.trim())
+        {
             return Err(format!(
-                "model-map target \"{target}\" matches another pattern; mapped models are not mapped again"
+                "model-map target \"{target}\" would map again to \"{remapped}\"; mapped models are not mapped again"
             ));
         }
     }
@@ -585,17 +617,21 @@ pub async fn refresh(app: &App) {
     if app.cfg().named_clients.is_empty() {
         return;
     }
-    let Some(store) = app.usage.as_ref().filter(|s| s.accounting_available()) else {
-        app.clients.unavailable();
+    refresh_clients(&app.clients, app.usage.as_ref()).await;
+}
+
+pub(crate) async fn refresh_clients(clients: &Clients, store: Option<&Store>) {
+    let Some(store) = store.filter(|s| s.accounting_available()) else {
+        clients.unavailable();
         return;
     };
-    let clients = app.clients.clone();
+    let writer = clients.clone();
     let deadline = Instant::now() + Duration::from_secs(10);
     let result =
-        tokio::time::timeout(Duration::from_secs(10), store.call(move |conn| clients.reconcile_before(conn, deadline)))
+        tokio::time::timeout(Duration::from_secs(10), store.call(move |conn| writer.reconcile_before(conn, deadline)))
             .await;
     if !matches!(result, Ok(Ok(()))) || !store.accounting_available() {
-        app.clients.unavailable();
+        clients.unavailable();
         tracing::warn!("could not establish client usage totals; budget-limited keys are unavailable");
     }
 }
@@ -926,6 +962,32 @@ mod tests {
         assert!(validate_model_map(&mapped_client(&[("", "b")])).is_err(), "empty pattern");
         assert!(validate_model_map(&mapped_client(&[("a-*", "")])).is_err(), "empty target");
         assert!(validate_model_map(&client()).is_ok(), "no map");
+        // Fixed-point validation allows a catch-all beside narrower overrides and idempotent rules,
+        // while rejecting chains and second-pass suffix rewrites.
+        assert!(
+            validate_model_map(&mapped_client(&[("*", "cheap"), ("gpt-*", "gpt-6-astra")])).is_ok(),
+            "catch-all + narrower override is a fixed point"
+        );
+        assert!(
+            validate_model_map(&mapped_client(&[("*", "cheap"), ("gpt-*", "cheap")])).is_ok(),
+            "idempotent catch-all + narrower rule"
+        );
+        assert!(
+            validate_model_map(&mapped_client(&[
+                ("claude-*", "claude-sonnet-5-5"),
+                ("claude-opus-*", "claude-opus-5-5")
+            ]))
+            .is_ok(),
+            "narrowing hierarchy is a fixed point"
+        );
+        assert!(
+            validate_model_map(&mapped_client(&[("gpt-*", "gpt-6-astra(low)"), ("*", "gpt-6-astra")])).is_err(),
+            "second-pass suffix rewrite must be rejected"
+        );
+        assert!(
+            validate_model_map(&mapped_client(&[("*", "cheap"), ("gpt-*", "gpt")])).is_err(),
+            "target matching catch-all instead of its own rule would remap on pass 2"
+        );
     }
 
     #[test]
@@ -934,5 +996,21 @@ mod tests {
         let (day, month) = period_starts(now);
         assert_eq!(Local.timestamp_millis_opt(day).unwrap().naive_local().to_string(), "2026-10-13 00:00:00");
         assert_eq!(Local.timestamp_millis_opt(month).unwrap().naive_local().to_string(), "2026-10-01 00:00:00");
+    }
+
+    #[test]
+    fn period_starts_handles_dst_midnight_gap_without_falling_back_to_epoch() {
+        let now = Utc.with_ymd_and_hms(2026, 10, 18, 12, 0, 0).unwrap();
+        let gap_day = NaiveDate::from_ymd_opt(2026, 10, 18).unwrap();
+        let (day, month) = period_starts_in(now, |dt| {
+            // Simulate a timezone that springs forward 00:00 -> 01:00 on 2026-10-18.
+            if dt.date() == gap_day && dt.time() < chrono::NaiveTime::from_hms_opt(1, 0, 0).unwrap() {
+                chrono::LocalResult::None
+            } else {
+                Utc.from_local_datetime(&dt)
+            }
+        });
+        assert_eq!(day, Utc.with_ymd_and_hms(2026, 10, 18, 1, 0, 0).unwrap().timestamp_millis());
+        assert_eq!(month, Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap().timestamp_millis());
     }
 }

@@ -273,7 +273,7 @@ fn append_provider(doc: &mut Yaml, field: &str, group: &str, entry: &Value) -> R
     let mut entry = without_metadata(entry);
     entry.as_object_mut().context("Invalid provider entry")?.remove("_id");
     let mut entry = serde_json::to_value(entry)?;
-    let nested = v8(doc) && group != "kimi";
+    let nested = v8(doc) && (group != "kimi" || doc["api-keys"]["kimi"].is_array());
     if nested {
         if group == "openai-compatibility" {
             let keys = entry.as_object_mut().unwrap().remove("api-keys").unwrap_or(Yaml::Array(vec![]));
@@ -822,6 +822,9 @@ pub fn restart_fields(startup: &Config, current: &Config) -> Vec<&'static str> {
     if startup.port != current.port {
         fields.push("port");
     }
+    if startup.auth_dir() != current.auth_dir() {
+        fields.push("credentials directory");
+    }
     if startup.proxy_protocol_port != current.proxy_protocol_port {
         fields.push("PROXY protocol port");
     }
@@ -1308,5 +1311,18 @@ mod tests {
         assert_eq!(doc["claude-api-key"][0]["models"][0]["vendor-option"].as_str(), Some("two"));
         assert!(doc["claude-api-key"][0]["models"][1]["vendor-option"].is_null());
         assert!(!out.contains("_row"));
+    }
+
+    #[test]
+    fn changing_auth_dir_requires_restart_and_existing_v8_kimi_group_appends_nested() {
+        let startup = Config::parse("auth-dir: /dir-a\n").unwrap();
+        let current = Config::parse("auth-dir: /dir-b\n").unwrap();
+        assert!(restart_fields(&startup, &current).contains(&"credentials directory"));
+
+        let source = "config-version: 8\napi-keys:\n  kimi:\n    - keys:\n        - api-key: km-1\n";
+        let mut list = values(source).unwrap()["kimi-api-key"].clone();
+        list.as_array_mut().unwrap().push(json!({"api-key": "km-2"}));
+        let (_out, cfg) = edit(source, json!({"kimi-api-key": list}));
+        assert_eq!(cfg.kimi_api_key.len(), 2);
     }
 }

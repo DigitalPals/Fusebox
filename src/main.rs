@@ -627,6 +627,17 @@ fn auth_signature(dir: &Path) -> std::io::Result<Vec<(String, Option<SystemTime>
     Ok(v)
 }
 
+/// Decides whether the auth-dir watcher should reload now. During a quiet window,
+/// the previous signature is left untouched so external edits that arrive during
+/// suppression are still reloaded once the window expires.
+fn should_reload_auth<T: PartialEq>(prev: &mut T, sig: T, suppressed: bool) -> bool {
+    if sig == *prev || suppressed {
+        return false;
+    }
+    *prev = sig;
+    true
+}
+
 /// Hot-reloads the config file and the auth directory.
 async fn watch(app: Arc<App>) {
     let mut cfg_time = mtime(&app.cfg_path);
@@ -655,12 +666,9 @@ async fn watch(app: Arc<App>) {
         match auth_signature(&app.cfg().auth_dir()) {
             Ok(sig) => {
                 unreadable = false;
-                if sig != auth {
-                    auth = sig;
-                    if !app.reload_suppressed() {
-                        tracing::info!("auth directory changed, reloading accounts");
-                        app.reload_accounts();
-                    }
+                if should_reload_auth(&mut auth, sig, app.reload_suppressed()) {
+                    tracing::info!("auth directory changed, reloading accounts");
+                    app.reload_accounts();
                 }
             }
             Err(e) if !unreadable => {
@@ -863,6 +871,17 @@ mod tests {
         assert_eq!(config_path(None, env(&[("CLIPROXYAPI_RUST_CONFIG", "/old.yaml")])), PathBuf::from("/old.yaml"));
         assert_eq!(config_path(None, env(&[("FUSEBOX_CONFIG", "")])), PathBuf::from("config.yaml"));
         assert_eq!(config_path(None, env(&[])), PathBuf::from("config.yaml"));
+    }
+
+    #[test]
+    fn auth_changes_during_suppression_still_reload_after_window_ends() {
+        let mut prev = vec![("a.json".to_string(), None::<SystemTime>)];
+        let changed = vec![("a.json".to_string(), None::<SystemTime>), ("b.json".to_string(), None::<SystemTime>)];
+        assert!(!should_reload_auth(&mut prev, changed.clone(), true));
+        assert_eq!(prev.len(), 1, "suppressed tick must not swallow the new signature");
+        assert!(should_reload_auth(&mut prev, changed.clone(), false));
+        assert_eq!(prev, changed);
+        assert!(!should_reload_auth(&mut prev, changed, false));
     }
 }
 

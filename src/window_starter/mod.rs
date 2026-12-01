@@ -233,7 +233,7 @@ fn current(app: &App, acct: &Arc<Account>, id: &str, root: &std::path::Path, aut
         "Account changed; refresh before starting a window"
     );
     let cfg = app.cfg();
-    ensure!(cfg.auth_dir() == root, "Credentials directory changed; refresh before starting a window");
+    ensure!(cfg.auth_dir() == root, "Credentials directory changed; restart Fusebox before starting a window");
     ensure!(
         !automatic || cfg.window_starter.selected(acct) && cfg.window_starter.in_hours(Utc::now()),
         "Automatic window starting is no longer enabled for this account and time"
@@ -404,7 +404,9 @@ pub async fn start(app: Arc<App>, acct: Arc<Account>, action: Action, automatic:
 
 async fn run(app: &Arc<App>, acct: &Arc<Account>, id: &str, action: Action, automatic: bool) -> Result<View> {
     let cfg = app.cfg();
-    let root = cfg.auth_dir();
+    // Match `banked_resets` by anchoring ledger locks to the startup directory; if
+    // `auth-dir` was hot-reloaded, `current()` refuses until Fusebox restarts.
+    let root = app.startup_config.auth_dir();
     let policy = cfg.window_starter.clone();
     current(app, acct, id, &root, automatic)?;
     let now = Utc::now();

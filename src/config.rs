@@ -873,16 +873,22 @@ impl Config {
             "usage.totals-retention-days must be 0 (keep totals for good) or from retention-days to 36500"
         );
         let mut ids = std::collections::HashSet::new();
+        let mut keys = std::collections::HashSet::new();
         for client in &cfg.named_clients {
             let id = &client.id;
             anyhow::ensure!(!id.trim().is_empty(), "named-clients: every client needs an id");
             anyhow::ensure!(!client.key.trim().is_empty(), "named-clients: {id} needs a key");
+            anyhow::ensure!(
+                client.key == client.key.trim(),
+                "named-clients: {id}'s key must not have leading or trailing whitespace"
+            );
             // fbxc_ keys belong to usage collectors, which may only send usage.
             anyhow::ensure!(
                 !client.key.starts_with("fbxc_"),
                 "named-clients: {id} has a collector key (fbxc_); give it another key"
             );
             anyhow::ensure!(ids.insert(id), "named-clients: the id {id} is used twice");
+            anyhow::ensure!(keys.insert(&client.key), "named-clients: {id}'s key is already used by another client");
             crate::usage::types::valid_label(&client.id).map_err(anyhow::Error::msg)?;
             crate::usage::types::valid_label(&client.label).map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
@@ -1205,5 +1211,17 @@ mod tests {
         // Unset, they stay out of the settings the dashboard reads.
         let values = serde_json::to_value(&defaults).unwrap();
         assert!(values.get("trusted-proxies").is_none() && values.get("proxy-protocol-port").is_none());
+    }
+
+    #[test]
+    fn named_client_keys_reject_duplicates_and_surrounding_whitespace() {
+        let dup =
+            "named-clients:\n  - id: a\n    label: A\n    key: fbx_same\n  - id: b\n    label: B\n    key: fbx_same\n";
+        assert!(Config::parse(dup).unwrap_err().to_string().contains("already used"));
+        let padded = "named-clients:\n  - id: a\n    label: A\n    key: \" fbx_padded \"\n";
+        assert!(Config::parse(padded).unwrap_err().to_string().contains("whitespace"));
+        // Overlap with legacy shared api-keys remains valid (named client wins).
+        let overlap = "api-keys: [fbx_shared]\nnamed-clients:\n  - id: a\n    label: A\n    key: fbx_shared\n";
+        assert!(Config::parse(overlap).is_ok());
     }
 }

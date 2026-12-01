@@ -611,7 +611,7 @@ function configServerHTML() {
   return `<div class="cfg-grid">
     ${configField(['host'], 'Bind address', { restart: true, placeholder: '127.0.0.1' })}
     ${configField(['port'], 'Port', { type: 'number', min: 1, max: 65535, required: true, restart: true })}
-    ${configField(['auth-dir'], 'Credentials directory', { required: true, wide: true, help: 'OAuth credential files are read from this directory.' })}
+    ${configField(['auth-dir'], 'Credentials directory', { required: true, wide: true, restart: true, help: 'OAuth credential files are read from this directory.' })}
     <div class="cfg-divider wide"></div>
     ${configSwitch(['tls', 'enable'], 'HTTPS', 'Serve the endpoint and the dashboard over TLS.', true)}
     ${configField(['tls', 'cert'], 'Certificate path', { required: tls, disabled: !tls, placeholder: '/etc/fusebox/cert.pem' })}
