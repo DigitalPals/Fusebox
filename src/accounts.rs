@@ -564,6 +564,8 @@ pub struct AccountState {
     pub refresh_hold: Option<RefreshHold>,
     /// Google holds this Antigravity account out (suspended, or to be verified).
     pub google_hold: Option<crate::antigravity::Hold>,
+    /// A watch-only account's latest reading from its collector (see [`crate::watch`]).
+    pub watch: Option<crate::watch::View>,
     /// After `invalid_client`, no refresh before this time; and how many came in a row.
     pub refresh_backoff: Option<(DateTime<Utc>, u32)>,
     /// The access token (SHA-256) whose missing refresh token was already reported.
@@ -604,6 +606,7 @@ impl AccountState {
         self.strikes = 0;
         self.refresh_hold = None;
         self.google_hold = None;
+        self.watch = None;
         self.refresh_backoff = None;
         self.no_refresh_reported = None;
         self.clear_error();
@@ -834,6 +837,10 @@ pub struct Account {
     /// The billing day set by hand (the file's `billing`), for subscriptions whose
     /// provider gives no date.
     pub billing: Option<crate::quota::Billing>,
+    /// The usage collector whose reading of this account's quota it shows (the file's
+    /// `quota_collector`): a watch-only account, which never routes and has no sign-in
+    /// here. See [`crate::watch`].
+    pub watch: Option<String>,
 }
 
 /// `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-6-1-sol` -> `gpt-6.1-sol`
@@ -1286,7 +1293,10 @@ impl Account {
             "kind": kind,
             "group": self.group,
             "file": self.path.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string()),
-            "disabled": st.disabled,
+            // A watch-only account is out of rotation by design, not switched off: it
+            // shows like any other, with what its collector read.
+            "disabled": st.disabled && self.watch.is_none(),
+            "watch": self.watch.as_ref().map(|collector| crate::watch::snapshot(collector, st.watch.as_ref())),
             "cooldowns": cooldowns,
             "cooldown_kinds": kinds,
             "quota_reset_unknown": st.quota.reset_unknown(""),
@@ -1393,7 +1403,7 @@ pub fn read_oauth_file(path: &Path) -> Option<(Provider, OAuth, bool, Map<String
     if provider == Provider::Devin {
         access = s("session_token").or_else(|| s("api_key")).or(access);
     }
-    let oauth = OAuth {
+    let mut oauth = OAuth {
         access_token: access.unwrap_or_default(),
         refresh_token: s("refresh_token").unwrap_or_default(),
         expires_at: map.get("expired").or_else(|| map.get("expires_at")).and_then(parse_time),
@@ -1404,8 +1414,73 @@ pub fn read_oauth_file(path: &Path) -> Option<(Provider, OAuth, bool, Map<String
             .or_else(|| map.get("service_account").and_then(|v| v["project_id"].as_str()).map(String::from)),
         raw: map.clone(),
     };
+    // A watch-only account has no sign-in here: whatever tokens its file still holds are
+    // never loaded, so nothing can send them.
+    if map.contains_key(WATCH_FIELD) {
+        oauth.access_token.clear();
+        oauth.refresh_token.clear();
+        oauth.expires_at = None;
+        for key in TOKEN_FIELDS {
+            oauth.raw.remove(*key);
+        }
+    }
     let disabled = map.get("disabled").and_then(Value::as_bool).unwrap_or(false);
     Some((provider, oauth, disabled, map))
+}
+
+/// The credential-file field that makes an account watch-only: the ID of the usage
+/// collector whose reading of the account's quota it shows (see [`crate::watch`]).
+pub const WATCH_FIELD: &str = "quota_collector";
+
+/// Credential-file fields that carry a sign-in. A watch-only file keeps none.
+pub const TOKEN_FIELDS: &[&str] =
+    &["access_token", "refresh_token", "expired", "expires_at", "api_key", "session_token", "id_token"];
+
+/// A credential file's watch-only collector, or why the field can't be used (a problem
+/// that keeps the account off). Only Antigravity accounts can be watch-only.
+fn file_watch(provider: Provider, map: &Map<String, Value>, name: &str) -> (Option<String>, Option<String>) {
+    let Some(value) = map.get(WATCH_FIELD) else { return (None, None) };
+    if provider != Provider::Antigravity {
+        return (None, Some(format!("{WATCH_FIELD} in {name} works only for Antigravity accounts")));
+    }
+    match value.as_str().and_then(|s| uuid::Uuid::parse_str(s.trim()).ok()) {
+        Some(id) => (Some(id.to_string()), None),
+        None => (None, Some(format!("{WATCH_FIELD} in {name} is not a collector ID"))),
+    }
+}
+
+/// Makes a credential file watch-only for a collector, removing its sign-in and its
+/// off switch in the same write; or (`None`) ends that, leaving the account switched off
+/// until someone signs in to it again.
+pub fn set_file_watch(path: &Path, collector: Option<&str>) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut map: Map<String, Value> = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    match collector {
+        Some(id) => {
+            for key in TOKEN_FIELDS {
+                map.remove(*key);
+            }
+            map.remove("disabled");
+            map.insert(WATCH_FIELD.into(), id.into());
+        }
+        None => {
+            map.remove(WATCH_FIELD);
+            map.insert("disabled".into(), Value::Bool(true));
+        }
+    }
+    write_credential(path, &map)
+}
+
+/// Writes a new watch-only Antigravity credential file. It must not exist yet.
+pub fn create_watch_file(path: &Path, collector: &str, name: &str) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "that account file already exists"));
+    }
+    let mut map = Map::new();
+    map.insert("type".into(), Provider::Antigravity.as_str().into());
+    map.insert("user_name".into(), name.into());
+    map.insert(WATCH_FIELD.into(), collector.into());
+    write_credential(path, &map)
 }
 
 /// Writes refreshed tokens back into the credential file, keeping unknown fields.
@@ -1521,6 +1596,8 @@ struct Spec {
     billing: Option<crate::quota::Billing>,
     /// Why this account can't be used as it is (a credential file's invalid proxy).
     problem: Option<String>,
+    /// The collector a watch-only account takes its quota from.
+    watch: Option<String>,
 }
 
 /// Config sections keyed by provider name (`claude`, `codex`, `aistudio`, ...).
@@ -1584,6 +1661,11 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             tracing::error!("{name}: invalid proxy_url, so the account is off until it is fixed: {e}");
             format!("proxy_url in {name} is invalid: {e}")
         });
+        let (watch, watch_problem) = file_watch(provider, &map, &name);
+        if let Some(problem) = &watch_problem {
+            tracing::error!("{problem}, so the account is off until it is fixed");
+        }
+        let problem = problem.or(watch_problem);
         let priority =
             map.get("priority").and_then(Value::as_i64).map(|p| p.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
         specs.push(Spec {
@@ -1593,6 +1675,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             priority: priority.unwrap_or(0),
             billing: map.get("billing").and_then(|v| serde_json::from_value(v.clone()).ok()),
             problem,
+            watch,
             extra: for_provider(&cfg.extra_models, provider),
             id: format!("file:{name}"),
             provider,
@@ -1641,6 +1724,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 priority: e.priority,
                 billing: None,
                 problem: None,
+                watch: None,
             });
         }
     }
@@ -1665,6 +1749,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 priority: c.priority,
                 billing: None,
                 problem: None,
+                watch: None,
             });
         }
         // Keyless local endpoints (Ollama, LM Studio, ...)
@@ -1688,6 +1773,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 priority: c.priority,
                 billing: None,
                 problem: None,
+                watch: None,
             });
         }
     }
@@ -1863,9 +1949,16 @@ impl Pool {
                     // Only a file missing from a directory that is still there was
                     // deleted: `exists()` is also false when the directory can't be read,
                     // and Windows reports NotFound when the directory is gone or isn't one.
-                    if let Some((_, oauth, disabled, _)) = read_oauth_file(path) {
+                    if let Some((provider, oauth, disabled, map)) = read_oauth_file(path) {
                         s.cred = Credential::OAuth(oauth);
                         s.disabled = disabled;
+                        // The file may have become watch-only (or stopped being) since it was collected.
+                        let name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                        let (watch, watch_problem) = file_watch(provider, &map, &name);
+                        s.watch = watch;
+                        if watch_problem.is_some() {
+                            s.problem = watch_problem;
+                        }
                     } else if std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                         && path.parent().is_some_and(|dir| std::fs::metadata(dir).is_ok_and(|m| m.is_dir()))
                     {
@@ -1877,12 +1970,14 @@ impl Pool {
                 let disk_identity = s.cred.identity(s.provider);
                 let older_copy = disk_identity == current_identity
                     || pending.as_ref().is_some_and(|save| save.expected_identity == disk_identity);
-                if (guard.is_err() || pending.is_some()) && older_copy {
+                // A watch-only file's credential is the blank one it loads as: tokens rotated in
+                // memory must not outlive the sign-in the file gave up.
+                if (guard.is_err() || pending.is_some()) && older_copy && s.watch.is_none() {
                     s.cred = current;
                 }
                 let identity = s.cred.identity(s.provider);
                 identity_changed = current_identity != identity || prev.state.lock().credential_identity != identity;
-                if !identity_changed && guard.is_ok() && pending.is_none() {
+                if !identity_changed && ((guard.is_ok() && pending.is_none()) || s.watch.is_some()) {
                     *prev.cred.write() = s.cred.clone();
                 }
                 if identity_changed {
@@ -1902,10 +1997,12 @@ impl Pool {
                     && prev.aliases == s.aliases
                     && prev.extra == s.extra
                     && prev.priority == s.priority
-                    && prev.billing == s.billing;
+                    && prev.billing == s.billing
+                    && prev.watch == s.watch;
                 if same_shape {
                     let mut st = prev.state.lock();
-                    st.disabled = s.disabled || s.problem.is_some();
+                    // Watch-only accounts never route: out of rotation like a disabled one.
+                    st.disabled = s.disabled || s.problem.is_some() || s.watch.is_some();
                     if let Some(problem) = &s.problem {
                         st.set_error(problem.clone());
                     }
@@ -1940,11 +2037,12 @@ impl Pool {
                         window_starter: st.window_starter.clone(),
                         window_starter_cancel: st.window_starter_cancel.clone(),
                         attribution: st.attribution.clone(),
+                        watch: st.watch.clone(),
                         ..Default::default()
                     }
                 })
                 .unwrap_or_default();
-            state.disabled = s.disabled || s.problem.is_some();
+            state.disabled = s.disabled || s.problem.is_some() || s.watch.is_some();
             state.credential_identity = s.cred.identity(s.provider);
             if let Some(problem) = &s.problem {
                 state.set_error(problem.clone());
@@ -2007,6 +2105,7 @@ impl Pool {
                 aliases: s.aliases,
                 priority: s.priority,
                 billing: s.billing,
+                watch: s.watch,
             }));
         }
         // Another program (CLIProxyAPI itself) may be rewriting a credential file
@@ -3565,6 +3664,7 @@ claude-api-key:
             aliases,
             priority: 0,
             billing: None,
+            watch: None,
         };
         let renamed = acct(vec![a(false)]);
         assert_eq!(renamed.resolve("opus").as_deref(), Some("claude-opus-5-5"));

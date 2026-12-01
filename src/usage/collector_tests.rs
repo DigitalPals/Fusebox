@@ -46,6 +46,7 @@ fn batch(o: Vec<Observation>) -> Bytes {
             pending: 1,
             superseded: Vec::new(),
             progress: Vec::new(),
+            quota: Vec::new(),
         })
         .unwrap(),
     )
@@ -54,6 +55,14 @@ async fn body(response: Response) -> Value {
     serde_json::from_slice(&axum::body::to_bytes(response.into_body(), MAX_BODY).await.unwrap()).unwrap()
 }
 async fn endpoint(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
+    ingest(&store, headers, body).await
+}
+// A server from before quota readings: its batch refuses the unknown `quota` field.
+async fn older_endpoint(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
+    let batch: Value = serde_json::from_slice(&body).unwrap();
+    if batch.get("quota").is_some() {
+        return (axum::http::StatusCode::BAD_REQUEST, "invalid metadata batch").into_response();
+    }
     ingest(&store, headers, body).await
 }
 async fn server(store: Store) -> (String, tokio::task::JoinHandle<()>) {
@@ -221,13 +230,13 @@ async fn two_collectors_durable_offline_restart_and_replay() {
         .collect();
     let mut offline = states[0].clone();
     offline.destination = "http://127.0.0.1:1/api/usage-ingest".into();
-    assert!(synchronize(&stores[0], &offline).await.is_err());
+    assert!(synchronize(&stores[0], &offline, None).await.is_err());
     assert_eq!(local_status(&stores[0], &states[0]).await.unwrap()["collector"]["outbox"]["pending"], 1);
     let reopened = local_store(a.0.clone()).await.unwrap();
-    synchronize(&reopened, &states[0]).await.unwrap();
-    synchronize(&stores[1], &states[1]).await.unwrap();
+    synchronize(&reopened, &states[0], None).await.unwrap();
+    synchronize(&stores[1], &states[1], None).await.unwrap();
     for state in &states {
-        synchronize(&reopened, state).await.unwrap();
+        synchronize(&reopened, state, None).await.unwrap();
     }
     let rows = server_store
         .call(|c| {
@@ -290,7 +299,7 @@ async fn acknowledgement_does_not_delete_new_unsent_revision() {
         credential: credential(),
     };
     let cloned_store = store.clone();
-    let task = tokio::spawn(async move { synchronize(&cloned_store, &state).await });
+    let task = tokio::spawn(async move { synchronize(&cloned_store, &state, None).await });
     blocking.seen.notified().await;
     let mut revised = observation("revision");
     revised.tokens.output = Some(5);
@@ -336,6 +345,7 @@ async fn collector_supersession_cannot_suppress_another_identity() {
         pending: 1,
         superseded: vec![CounterSupersession { source_event_id: id.clone() }],
         progress: Vec::new(),
+        quota: Vec::new(),
     };
     assert_eq!(
         ingest(&store, headers(b["credential"].as_str().unwrap()), Bytes::from(serde_json::to_vec(&claim).unwrap()))
@@ -399,7 +409,11 @@ async fn standalone_commands_close_writer_even_when_offline() {
     for command in [
         CollectorCommand::Status { state_dir: dir.0.clone() },
         CollectorCommand::Sync { state_dir: dir.0.clone() },
-        CollectorCommand::Run { state_dir: dir.0.clone(), once: true },
+        CollectorCommand::Run {
+            state_dir: dir.0.clone(),
+            once: true,
+            quota: QuotaArgs { antigravity_quota: false, agy: "agy".into(), agy_home: None, quota_every: 300 },
+        },
     ] {
         let succeeds = matches!(&command, CollectorCommand::Status { .. });
         assert_eq!(run_command(command).await.is_ok(), succeeds);
@@ -432,6 +446,7 @@ fn progress_aggregation_is_allowlisted_and_never_invents_scan_evidence() {
         pending: 0,
         superseded: vec![],
         progress: report,
+        quota: vec![],
     })
     .unwrap();
     assert!(!wire.contains("PRIVATE"));
@@ -636,6 +651,7 @@ fn sizing_fixture(count: usize) -> (Batch, Vec<(u64, String)>) {
             failed: 5,
             last_scan_at_ms: Some(1_800_000_000_000),
         }],
+        quota: Vec::new(),
     };
     (batch, records)
 }
@@ -650,6 +666,7 @@ fn fill_reference(batch: &mut Batch, records: Vec<(u64, String)>, limit: usize) 
             pending: batch.pending,
             superseded: batch.superseded.clone(),
             progress: batch.progress.clone(),
+            quota: batch.quota.clone(),
         };
         if serde_json::to_vec(&tentative)?.len() > limit {
             break;
@@ -766,4 +783,272 @@ async fn antigravity_collector_ingest_validates_provider_and_emits_progress_only
     assert_eq!(progress[2].state, ProgressState::Ready);
     assert_eq!(progress[2].imported, 3);
     store.shutdown().await.unwrap();
+}
+
+/// What `agy -p /quota --output-format json` printed on 1 December 2026 (agy 1.5.14), less
+/// the group and bucket descriptions, with reset times moved to the coming days.
+fn agy_quota_answer() -> Value {
+    let at = |hours: i64| (chrono::Utc::now() + chrono::Duration::hours(hours)).to_rfc3339();
+    let (weekly, short) = (at(49), at(4));
+    json!({"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t69%\t2026-12-03T07:38:58Z\n",
+        "duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},
+        "command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit and a 5-hour limit.","groups":[
+            {"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[
+                {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.6851280927658081,"reset_time":weekly},
+                {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.9962015151977539,"reset_time":short}]},
+            {"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[
+                {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
+                {"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}})
+}
+
+fn good_reading(read_at_ms: i64) -> QuotaReport {
+    QuotaReport {
+        source: QuotaSource::Antigravity,
+        state: QuotaState::Ok,
+        read_at_ms,
+        groups: quota_groups(&agy_quota_answer()["command"]["data"]),
+        credits: Some(0.0),
+    }
+}
+
+#[tokio::test]
+async fn an_older_server_still_gets_the_usage_without_the_reading() {
+    let d = TestDir::new();
+    let store = d.store();
+    let enrolled = enroll(&store, "fake".into()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/usage-ingest", listener.local_addr().unwrap());
+    let app = Router::new().route("/api/usage-ingest", post(older_endpoint)).with_state(store.clone());
+    let _server = AbortOnDrop(tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }));
+    let local = local_store(d.0.join("collector")).await.unwrap();
+    let state = LocalState {
+        version: 1,
+        id: Uuid::new_v4().to_string(),
+        destination: url,
+        credential: enrolled["credential"].as_str().unwrap().into(),
+    };
+    let slot = QuotaSlot::default();
+    *slot.lock() = Some(good_reading(chrono::Utc::now().timestamp_millis()));
+    synchronize(&local, &state, Some(&slot)).await.expect("the usage still syncs");
+    let status = local_status(&local, &state).await.unwrap();
+    assert_eq!(status["collector"]["state"], "ready", "{status}");
+    assert!(quota_reports(&store, None).await.unwrap().is_empty());
+    assert!(slot.lock().is_some(), "kept for a server that takes it");
+}
+
+#[test]
+fn agy_quota_answers_become_bounded_groups() {
+    let groups = quota_groups(&agy_quota_answer()["command"]["data"]);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].name, "Gemini Models");
+    assert_eq!(groups[0].buckets[0].id, "gemini-weekly");
+    assert_eq!(groups[0].buckets[0].window, "weekly");
+    assert!((groups[0].buckets[0].remaining - 0.685_128).abs() < 1e-6);
+    assert!(groups[0].buckets[0].resets_at_ms.is_some());
+    assert_eq!(groups[1].buckets[0].resets_at_ms, None, "an epoch reset means untouched");
+    let report = good_reading(chrono::Utc::now().timestamp_millis());
+    assert!(report.valid());
+    // The server reads the summary into the same limits as Google's own answer.
+    let mut st = crate::accounts::AccountState::default();
+    crate::quota::reported(&mut st, &report.summary(), report.credits);
+    let weekly = st.quota.limits.iter().find(|l| l.id == "antigravity:Gemini Models:gemini-weekly").unwrap();
+    assert!((weekly.used_percent.unwrap() - 31.487).abs() < 0.01);
+    assert_eq!(weekly.scope, crate::quota::Scope::ModelFamilies(vec!["gemini-".into()]));
+    assert!(st.quota.limits.iter().any(|l| l.id == "antigravity:Claude and GPT models:3p-5h"));
+
+    // Odd entries are dropped, not passed on.
+    let odd = json!({"groups":[{"name":"x".repeat(65),"buckets":[{"id":"a","window":"weekly","remaining_fraction":0.5}]},
+        {"name":"Gemini Models","buckets":[{"id":"a","window":"weekly","remaining_fraction":"half"},{"id":"b\u{7}","window":"5h","remaining_fraction":0.5},
+            {"id":"c","window":"5h","remaining_fraction":7}]}]});
+    let groups = quota_groups(&odd);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].buckets.len(), 1);
+    assert_eq!(groups[0].buckets[0].remaining, 1.0, "clamped");
+}
+
+#[test]
+fn quota_readings_from_another_machine_are_bounded() {
+    let now = chrono::Utc::now().timestamp_millis();
+    let ok = good_reading(now);
+    assert!(ok.valid());
+    let bad = |change: &dyn Fn(&mut QuotaReport)| {
+        let mut report = ok.clone();
+        change(&mut report);
+        !report.valid()
+    };
+    assert!(bad(&|r| r.read_at_ms = 1_000));
+    assert!(bad(&|r| r.read_at_ms = now + 2 * 86_400_000));
+    assert!(bad(&|r| r.groups.clear()), "a good read has numbers");
+    assert!(bad(&|r| r.state = QuotaState::SignedOut), "a failed read has none");
+    assert!(bad(&|r| r.groups[0].buckets[0].remaining = 1.5));
+    assert!(bad(&|r| r.groups[0].buckets[0].remaining = f64::NAN));
+    assert!(bad(&|r| r.groups[0].name = "n".repeat(65)));
+    assert!(bad(&|r| r.groups[0].name = "line\nbreak".into()));
+    assert!(bad(&|r| r.groups[0].buckets.clear()));
+    assert!(bad(&|r| r.groups = vec![r.groups[0].clone(); 9]));
+    assert!(bad(&|r| r.groups[0].buckets = vec![r.groups[0].buckets[0].clone(); 9]));
+    assert!(bad(&|r| r.groups[0].buckets[0].resets_at_ms = Some(1)));
+    assert!(bad(&|r| r.credits = Some(-1.0)));
+    let signed_out = QuotaReport { state: QuotaState::SignedOut, groups: vec![], credits: None, ..ok.clone() };
+    assert!(signed_out.valid());
+    // Unknown fields are refused, like the rest of a batch.
+    let mut raw = serde_json::to_value(&ok).unwrap();
+    raw["token"] = "x".into();
+    assert!(serde_json::from_value::<QuotaReport>(raw).is_err());
+}
+
+#[tokio::test]
+async fn ingest_keeps_the_newest_reading_and_the_last_good_one() {
+    let d = TestDir::new();
+    let store = d.store();
+    let enrolled = enroll(&store, "The Dragon".into()).await.unwrap();
+    let token = enrolled["credential"].as_str().unwrap();
+    let id = enrolled["collector"]["id"].as_str().unwrap().to_string();
+    let send = |quota: Vec<QuotaReport>| {
+        let raw = json!({"version":1,"observations":[],"pending":0,"quota":quota});
+        ingest_reporting(&store, headers(token), Bytes::from(serde_json::to_vec(&raw).unwrap()))
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let (response, from) = send(vec![good_reading(now - 10_000)]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["acknowledged_quota"], 1);
+    assert_eq!(from.as_deref(), Some(id.as_str()));
+    // Two readings, or a bad one, are refused whole.
+    let (response, from) = send(vec![good_reading(now), good_reading(now)]).await;
+    assert_eq!((response.status(), from), (StatusCode::BAD_REQUEST, None));
+    let mut wild = good_reading(now);
+    wild.groups[0].buckets[0].remaining = 2.0;
+    assert_eq!(send(vec![wild]).await.0.status(), StatusCode::BAD_REQUEST);
+    // No reading, no account update.
+    let (response, from) = send(vec![]).await;
+    assert_eq!((response.status(), from), (StatusCode::OK, None));
+
+    let signed_out = QuotaReport { state: QuotaState::SignedOut, groups: vec![], credits: None, ..good_reading(now) };
+    assert_eq!(send(vec![signed_out]).await.0.status(), StatusCode::OK);
+    // A delayed older reading is acknowledged but replaces nothing.
+    assert_eq!(send(vec![good_reading(now - 20_000)]).await.0.status(), StatusCode::OK);
+    let stored = quota_reports(&store, Some(id.clone())).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].report.state, QuotaState::SignedOut);
+    assert_eq!(stored[0].report.read_at_ms, now);
+    assert_eq!(stored[0].last_good.as_ref().unwrap().read_at_ms, now - 10_000);
+    assert_eq!(stored[0].collector_label, "The Dragon");
+    let listed = status(&store).await.unwrap();
+    assert_eq!(listed["collectors"][0]["quota"][0]["state"], "signed_out");
+    assert_eq!(listed["collectors"][0]["quota"][0]["source"], "antigravity");
+    assert!(!listed.to_string().contains("gemini-weekly"), "the numbers belong to the account");
+    assert_eq!(collector_label(&store, id.clone()).await.unwrap(), Some(("The Dragon".into(), false)));
+    assert_eq!(collector_label(&store, Uuid::new_v4().to_string()).await.unwrap(), None);
+}
+
+/// A stand-in for `agy`: a script that answers like the real CLI.
+#[cfg(unix)]
+fn fake_agy(dir: &Path, script: &str) -> Agy {
+    use std::os::unix::fs::PermissionsExt;
+    let program = dir.join("agy");
+    fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let work = dir.join("work");
+    fs::create_dir_all(&work).unwrap();
+    Agy {
+        program,
+        home: Some(dir.join("home")),
+        work,
+        log: dir.join("agy.log"),
+        every: Duration::from_secs(300),
+        timeout: Duration::from_secs(3),
+    }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn the_collector_reads_quota_with_agy_and_sends_it_once() {
+    let d = TestDir::new();
+    let answer = agy_quota_answer().to_string();
+    let credits = json!({"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":42}}}).to_string();
+    // Records its arguments and HOME, then answers the command it was given.
+    let agy = fake_agy(
+        &d.0,
+        &format!(
+            "echo \"$@|$HOME|$AGY_CLI_DISABLE_AUTO_UPDATE|$(pwd)\" >> \"{}\"\ncase \"$2\" in /quota) printf '%s\\n' '{answer}';; /credits) printf '%s\\n' '{credits}';; esac",
+            d.0.join("calls").display()
+        ),
+    );
+    let report = read_quota(&agy).await;
+    assert_eq!(report.state, QuotaState::Ok);
+    assert_eq!(report.groups.len(), 2);
+    assert_eq!(report.credits, Some(42.0));
+    assert!(report.valid());
+    let calls = fs::read_to_string(d.0.join("calls")).unwrap();
+    let lines: Vec<_> = calls.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let log = d.0.join("agy.log");
+    let expected = format!(
+        "-p /quota --output-format json --log-file {}|{}|true|{}",
+        log.display(),
+        d.0.join("home").display(),
+        d.0.join("work").display()
+    );
+    assert_eq!(lines[0], expected);
+    assert!(lines[1].starts_with("-p /credits "));
+
+    // Delivered with the next batch, then not again.
+    let store = d.store();
+    let enrolled = enroll(&store, "fake".into()).await.unwrap();
+    let (url, server_task) = server(store.clone()).await;
+    let state_dir = d.0.join("collector");
+    let local = local_store(state_dir.clone()).await.unwrap();
+    let state = LocalState {
+        version: 1,
+        id: Uuid::new_v4().to_string(),
+        destination: url,
+        credential: enrolled["credential"].as_str().unwrap().into(),
+    };
+    let slot = QuotaSlot::default();
+    *slot.lock() = Some(report.clone());
+    synchronize(&local, &state, Some(&slot)).await.unwrap();
+    assert!(slot.lock().is_none(), "delivered");
+    let stored = quota_reports(&store, None).await.unwrap();
+    assert_eq!(stored[0].report, report);
+    synchronize(&local, &state, Some(&slot)).await.unwrap();
+    record_quota(&local, &report).await.unwrap();
+    let shown = local_status(&local, &state).await.unwrap();
+    assert_eq!(shown["collector"]["outbox"]["metadata"]["quota_state"], "ok");
+    local.shutdown().await.unwrap();
+    server_task.abort();
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn agy_without_a_sign_in_or_answer_is_reported_not_retried_forever() {
+    let d = TestDir::new();
+    // Without a sign-in the CLI prints a link and waits for one.
+    let waiting = fake_agy(&d.0, "echo 'Authentication required. Please visit the URL to log in:' >&2\nsleep 30");
+    let started = std::time::Instant::now();
+    let report = read_quota(&waiting).await;
+    assert_eq!(report.state, QuotaState::SignedOut);
+    assert!(started.elapsed() < Duration::from_secs(10), "ended at the timeout");
+    assert!(report.valid() && report.groups.is_empty());
+    // Or gives up on its own.
+    let gave_up = fake_agy(&d.0, r#"echo '{"status":"ERROR","error":"authentication failed or timed out"}'; exit 1"#);
+    assert_eq!(read_quota(&gave_up).await.state, QuotaState::SignedOut);
+    // Anything else is unavailable: a crash, no groups, or no program at all.
+    let crashed = fake_agy(&d.0, "echo boom >&2; exit 3");
+    assert_eq!(read_quota(&crashed).await.state, QuotaState::Unavailable);
+    let empty = fake_agy(&d.0, r#"echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}'"#);
+    assert_eq!(read_quota(&empty).await.state, QuotaState::Unavailable);
+    let mut missing = fake_agy(&d.0, "true");
+    missing.program = d.0.join("not-there");
+    assert_eq!(read_quota(&missing).await.state, QuotaState::Unavailable);
+}
+
+#[test]
+fn quota_options_are_checked() {
+    let d = TestDir::new();
+    let args = |every| QuotaArgs { antigravity_quota: true, agy: "agy".into(), agy_home: None, quota_every: every };
+    assert!(Agy::new(&d.0, args(59)).is_err());
+    let agy = Agy::new(&d.0, args(60)).unwrap();
+    assert_eq!(agy.work, d.0.join("agy"));
+    assert!(agy.work.is_dir());
+    assert_eq!(agy.timeout, AGY_TIMEOUT);
 }

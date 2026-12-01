@@ -428,6 +428,8 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/accounts/{id}/test", post(test_account))
         .route("/accounts/{id}/priority", post(set_priority))
         .route("/accounts/{id}/billing", post(set_billing))
+        .route("/accounts/{id}/watch", post(crate::watch::link))
+        .route("/usage/collectors/{id}/watch-account", post(crate::watch::create))
         .route("/clients/usage", get(client_usage))
         .route("/client-identities", get(client_identities))
         .route("/client-identities/reset", post(reset_client_identities))
@@ -724,8 +726,12 @@ async fn accounts(State(app): State<Arc<App>>) -> Json<Value> {
                 let shared = enabled.get(&a.provider).copied().unwrap_or(0) > 1;
                 snapshot["banked_reset_plan"] =
                     serde_json::to_value(crate::banked_resets::plan(a, &cfg, shared)).unwrap_or_default();
-                snapshot["quota_attribution"] = attribution_json(&a.state.lock().attribution, &cfg);
-                snapshot["window_starter_supported"] = json!(crate::window_starter::supported(a));
+                // No request goes to a watch-only account: its quota has no one to split by.
+                snapshot["quota_attribution"] = match a.watch {
+                    Some(_) => Value::Null,
+                    None => attribution_json(&a.state.lock().attribution, &cfg),
+                };
+                snapshot["window_starter_supported"] = json!(a.watch.is_none() && crate::window_starter::supported(a));
                 snapshot["window_starter_selected"] = json!(cfg.window_starter.selected(a));
                 snapshot
             })
@@ -1007,6 +1013,10 @@ struct ToggleBody {
 
 async fn toggle_account(State(app): State<Arc<App>>, Path(id): Path<String>, Json(b): Json<ToggleBody>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    // Switching one on would put an account with no sign-in into rotation.
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     if let Some(path) = &acct.path {
         let _save = acct.pending_oauth_save.lock();
         if let Err(e) = set_file_disabled(path, b.disabled) {
@@ -1022,6 +1032,9 @@ async fn toggle_account(State(app): State<Arc<App>>, Path(id): Path<String>, Jso
 
 async fn refresh_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     if !acct.is_oauth() {
         return err(StatusCode::BAD_REQUEST, "API keys don't need refreshing");
     }
@@ -1090,6 +1103,9 @@ async fn test_account(
 ) -> Response {
     use futures::StreamExt as _;
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     if acct.state.lock().disabled {
         return err(StatusCode::CONFLICT, "this account is disabled; enable it to test it");
     }
@@ -1240,6 +1256,9 @@ async fn start_window(
     Json(action): Json<crate::window_starter::Action>,
 ) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     // The journal remains authoritative if the browser disconnects mid-request.
     match tokio::spawn(crate::window_starter::start(app, acct, action, false)).await {
         Ok(Ok(view)) => Json(view).into_response(),
@@ -1255,6 +1274,9 @@ async fn banked_resets(State(app): State<Arc<App>>, Path(id): Path<String>) -> R
         return err(StatusCode::NOT_FOUND, RESETS_OFF);
     }
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     match crate::banked_resets::refresh(&app, &acct).await {
         Ok(view) => Json(view).into_response(),
         Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -1269,6 +1291,9 @@ async fn apply_banked_reset(
         return err(StatusCode::NOT_FOUND, RESETS_OFF);
     }
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     match tokio::spawn(crate::banked_resets::apply(app, acct, body)).await {
         Ok(Ok(view)) => Json(view).into_response(),
         Ok(Err(e)) => err(StatusCode::CONFLICT, e.to_string()),
@@ -1279,6 +1304,9 @@ async fn apply_banked_reset(
 }
 async fn refresh_quota(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     if !matches!(acct.provider, Provider::Codex | Provider::Claude | Provider::Meta) || !acct.is_oauth() {
         return err(
             StatusCode::BAD_REQUEST,
@@ -1906,6 +1934,32 @@ async fn client_usage(State(app): State<Arc<App>>) -> Json<Value> {
         "addresses": addresses,
         "connected": connected,
     }))
+}
+
+/// The account endpoints, for other modules' tests.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    pub async fn toggle(app: Arc<App>, id: &str, disabled: bool) -> Response {
+        toggle_account(State(app), Path(id.into()), Json(ToggleBody { disabled })).await
+    }
+
+    pub async fn refresh(app: Arc<App>, id: &str) -> Response {
+        refresh_account(State(app), Path(id.into())).await
+    }
+
+    pub async fn refresh_quota(app: Arc<App>, id: &str) -> Response {
+        super::refresh_quota(State(app), Path(id.into())).await
+    }
+
+    pub async fn test(app: Arc<App>, id: &str) -> Response {
+        test_account(State(app), Path(id.into()), axum::http::HeaderMap::new()).await
+    }
+
+    pub async fn accounts(app: Arc<App>) -> Value {
+        super::accounts(State(app)).await.0
+    }
 }
 
 #[cfg(test)]

@@ -56,6 +56,7 @@ mod token_count;
 mod upstream;
 mod usage;
 mod vertex;
+mod watch;
 mod window_starter;
 mod ws;
 mod yaml;
@@ -349,6 +350,15 @@ async fn serve(app: Arc<App>) -> Result<()> {
     };
 
     let import_task = app.usage.clone().map(|s| tokio::spawn(usage::imports::poller(s)));
+    // Watch-only accounts show their collectors' last readings again after a restart.
+    tokio::spawn({
+        let app = app.clone();
+        async move {
+            if let Err(e) = watch::refresh(&app, None).await {
+                tracing::warn!("showing collectors' quota failed: {e:#}");
+            }
+        }
+    });
     policy::refresh(&app).await;
     let background = [
         tokio::spawn(oauth::refresher(app.clone())),

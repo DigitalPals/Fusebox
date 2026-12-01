@@ -54,6 +54,8 @@ pub enum CollectorCommand {
         state_dir: PathBuf,
         #[arg(long)]
         once: bool,
+        #[command(flatten)]
+        quota: QuotaArgs,
     },
     Status {
         #[arg(long)]
@@ -64,6 +66,25 @@ pub enum CollectorCommand {
         state_dir: PathBuf,
     },
 }
+/// Antigravity quota, read with Google's own `agy` CLI on this machine (see [`QuotaReport`]).
+#[derive(Debug, Clone, clap::Args)]
+pub struct QuotaArgs {
+    /// Also read Antigravity quota with Google's own `agy` CLI (its read-only `/quota` and
+    /// `/credits` answers, which start no agent turn) and send it with the usage metadata.
+    /// The CLI uses its own Google sign-in; the collector never reads it.
+    #[arg(long)]
+    pub antigravity_quota: bool,
+    /// The `agy` program.
+    #[arg(long, default_value = "agy")]
+    pub agy: PathBuf,
+    /// The home folder `agy` keeps its sign-in under, when not this user's own.
+    #[arg(long)]
+    pub agy_home: Option<PathBuf>,
+    /// Seconds between quota reads (60 at least).
+    #[arg(long, default_value_t = 300)]
+    pub quota_every: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalState {
@@ -83,6 +104,134 @@ pub struct Batch {
     pub superseded: Vec<CounterSupersession>,
     #[serde(default)]
     pub progress: Vec<SourceProgress>,
+    /// Quota readings, newest per source; left out when there are none, so a collector
+    /// that reads no quota still talks to servers that predate them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota: Vec<QuotaReport>,
+}
+
+/// Where a quota reading comes from. Only Google's Antigravity CLI so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaSource {
+    Antigravity,
+}
+impl QuotaSource {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+        }
+    }
+}
+
+/// How the last quota read went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaState {
+    Ok,
+    /// The CLI has no sign-in: someone must run it once and sign in.
+    SignedOut,
+    /// The CLI could not be run, timed out, or gave no quota.
+    Unavailable,
+}
+
+/// One account's quota as the provider's own CLI reported it on the collector's machine.
+/// The collector never holds the provider sign-in, and Fusebox never asks the provider
+/// itself: a watch-only account shows this reading (see `crate::watch`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaReport {
+    pub source: QuotaSource,
+    pub state: QuotaState,
+    pub read_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<QuotaGroup>,
+    /// Google AI credits left, when the CLI reported them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<f64>,
+}
+
+/// Models that share limits ("Gemini Models", "Claude and GPT models").
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaGroup {
+    pub name: String,
+    pub buckets: Vec<QuotaBucket>,
+}
+
+/// One limit of a group: its window ("5h", "weekly"), what is left (0 to 1) and when it
+/// is full again.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaBucket {
+    pub id: String,
+    pub window: String,
+    pub remaining: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+}
+
+const MAX_QUOTA_GROUPS: usize = 8;
+const MAX_QUOTA_BUCKETS: usize = 8;
+const MAX_QUOTA_TEXT: usize = 64;
+/// 2020-01-01, before which no reading or reset is real.
+const EARLIEST_MS: i64 = 1_577_836_800_000;
+
+fn quota_text_ok(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= MAX_QUOTA_TEXT && !s.chars().any(char::is_control)
+}
+
+impl QuotaReport {
+    /// Bounds a reading from another machine before it is stored or shown.
+    pub fn valid(&self) -> bool {
+        let now = chrono::Utc::now().timestamp_millis();
+        let read = (EARLIEST_MS..=now + 86_400_000).contains(&self.read_at_ms);
+        let groups = self.groups.len() <= MAX_QUOTA_GROUPS
+            && self.groups.iter().all(|g| {
+                quota_text_ok(&g.name)
+                    && !g.buckets.is_empty()
+                    && g.buckets.len() <= MAX_QUOTA_BUCKETS
+                    && g.buckets.iter().all(|b| {
+                        quota_text_ok(&b.id)
+                            && quota_text_ok(&b.window)
+                            && b.remaining.is_finite()
+                            && (0.0..=1.0).contains(&b.remaining)
+                            && b.resets_at_ms.is_none_or(|at| (EARLIEST_MS..=now + 400 * 86_400_000).contains(&at))
+                    })
+            });
+        let credits = self.credits.is_none_or(|c| c.is_finite() && (0.0..=1e12).contains(&c));
+        // Only a good read carries numbers, and a good read has some.
+        let shape = match self.state {
+            QuotaState::Ok => !self.groups.is_empty(),
+            QuotaState::SignedOut | QuotaState::Unavailable => self.groups.is_empty() && self.credits.is_none(),
+        };
+        read && groups && credits && shape
+    }
+
+    /// The reading in the shape of Google's `retrieveUserQuotaSummary`, which
+    /// `crate::quota` already reads into limits.
+    pub fn summary(&self) -> Value {
+        let groups: Vec<Value> = self
+            .groups
+            .iter()
+            .map(|g| {
+                let buckets: Vec<Value> = g
+                    .buckets
+                    .iter()
+                    .map(|b| {
+                        let mut bucket =
+                            json!({"bucketId": b.id, "window": b.window, "remainingFraction": b.remaining});
+                        if let Some(at) = b.resets_at_ms.and_then(chrono::DateTime::from_timestamp_millis) {
+                            bucket["resetTime"] = at.to_rfc3339().into();
+                        }
+                        bucket
+                    })
+                    .collect();
+                json!({"displayName": g.name, "buckets": buckets})
+            })
+            .collect();
+        json!({ "groups": groups })
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -202,7 +351,8 @@ fn id_ok(id: &str) -> Result<()> {
 }
 async fn init(store: &Store) -> Result<()> {
     store.call(|conn| {conn.execute_batch("CREATE TABLE IF NOT EXISTS usage_collectors(id TEXT PRIMARY KEY,label TEXT NOT NULL,credential_hash TEXT NOT NULL UNIQUE,revoked INTEGER NOT NULL DEFAULT 0,last_contact_at_ms INTEGER,last_sync_at_ms INTEGER,pending INTEGER NOT NULL DEFAULT 0,covered_sources TEXT NOT NULL DEFAULT '[]',time_start_ms INTEGER,time_end_ms INTEGER,rate_minute INTEGER NOT NULL DEFAULT 0,rate_count INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS usage_collector_progress(collector_id TEXT NOT NULL,source TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(collector_id,source));")?;Ok(())}).await
+    CREATE TABLE IF NOT EXISTS usage_collector_progress(collector_id TEXT NOT NULL,source TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(collector_id,source));
+    CREATE TABLE IF NOT EXISTS usage_collector_quota(collector_id TEXT NOT NULL,source TEXT NOT NULL,payload TEXT NOT NULL,read_at_ms INTEGER NOT NULL,received_at_ms INTEGER NOT NULL,good_payload TEXT,PRIMARY KEY(collector_id,source));")?;Ok(())}).await
 }
 pub async fn enroll(store: &Store, label: String) -> Result<Value> {
     valid_label(&label).map_err(|_| anyhow!("invalid collector label"))?;
@@ -266,6 +416,15 @@ pub async fn status(store: &Store) -> Result<Value> {
             let reports=progress.query_map([collector["id"].as_str().unwrap_or("")],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             collector["progress"]=serde_json::to_value(reports.into_iter().map(|v|serde_json::from_str::<SourceProgress>(&v)).collect::<serde_json::Result<Vec<_>>>()?)?;
         }
+        // How each collector's last quota read went; the numbers belong to the account that shows them.
+        let mut quota=conn.prepare("SELECT payload,received_at_ms FROM usage_collector_quota WHERE collector_id=?1 ORDER BY source")?;
+        for collector in &mut rows {
+            let reports=quota.query_map([collector["id"].as_str().unwrap_or("")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            collector["quota"]=Value::Array(reports.into_iter().filter_map(|(payload,received)|{
+                let report:QuotaReport=serde_json::from_str(&payload).ok()?;
+                Some(json!({"source":report.source,"state":report.state,"read_at_ms":report.read_at_ms,"received_at_ms":received}))
+            }).collect());
+        }
         Ok(rows)
     }).await?;
     Ok(json!({"collectors":collectors}))
@@ -274,7 +433,73 @@ fn response(status: StatusCode, code: &str) -> Response {
     (status, Json(json!({"error":code}))).into_response()
 }
 
+/// A collector's latest quota reading, as stored when it arrived, and its latest good one
+/// (the numbers to keep showing while the CLI can't read, also after a restart).
+#[derive(Debug, Clone)]
+pub struct StoredQuota {
+    pub collector_id: String,
+    pub collector_label: String,
+    pub revoked: bool,
+    pub report: QuotaReport,
+    pub last_good: Option<QuotaReport>,
+    pub received_at_ms: i64,
+}
+
+/// The latest quota readings, of every collector or of one.
+pub async fn quota_reports(store: &Store, collector: Option<String>) -> Result<Vec<StoredQuota>> {
+    init(store).await?;
+    store
+        .call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT q.collector_id,c.label,c.revoked,q.payload,q.received_at_ms,q.good_payload FROM usage_collector_quota q \
+                 JOIN usage_collectors c ON c.id=q.collector_id WHERE ?1 IS NULL OR q.collector_id=?1 ORDER BY q.collector_id,q.source",
+            )?;
+            type Row = (String, String, bool, String, i64, Option<String>);
+            let rows = stmt
+                .query_map([collector], |r| -> rusqlite::Result<Row> {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(collector_id, collector_label, revoked, payload, received_at_ms, good)| {
+                    let report: QuotaReport = serde_json::from_str(&payload).ok()?;
+                    let last_good = good.and_then(|good| serde_json::from_str(&good).ok());
+                    Some(StoredQuota { collector_id, collector_label, revoked, report, last_good, received_at_ms })
+                })
+                .collect())
+        })
+        .await
+}
+
+/// A collector's label, and whether it was revoked; `None` when there is no such collector.
+pub async fn collector_label(store: &Store, id: String) -> Result<Option<(String, bool)>> {
+    id_ok(&id)?;
+    init(store).await?;
+    store
+        .call(move |conn| {
+            Ok(conn
+                .query_row("SELECT label,revoked FROM usage_collectors WHERE id=?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?)
+        })
+        .await
+}
+
+#[cfg(test)]
 pub async fn ingest(store: &Store, headers: HeaderMap, body: Bytes) -> Response {
+    ingest_reporting(store, headers, body).await.0
+}
+
+/// [`ingest`], also naming the collector when its batch stored a quota reading.
+pub async fn ingest_reporting(store: &Store, headers: HeaderMap, body: Bytes) -> (Response, Option<String>) {
+    let mut quota_from = None;
+    let response = ingest_batch(store, headers, body, &mut quota_from).await;
+    (response, quota_from)
+}
+
+async fn ingest_batch(store: &Store, headers: HeaderMap, body: Bytes, quota_from: &mut Option<String>) -> Response {
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -330,6 +555,8 @@ pub async fn ingest(store: &Store, headers: HeaderMap, body: Bytes) -> Response 
         || batch.progress.len() > 3
         || batch.progress.iter().any(|p| !p.valid())
         || batch.progress.iter().enumerate().any(|(i, a)| batch.progress[i + 1..].iter().any(|b| a.source == b.source))
+        || batch.quota.len() > 1
+        || batch.quota.iter().any(|q| !q.valid())
     {
         return response(StatusCode::BAD_REQUEST, "unsupported batch or bounds");
     }
@@ -360,6 +587,7 @@ pub async fn ingest(store: &Store, headers: HeaderMap, body: Bytes) -> Response 
     }
     let count = batch.observations.len();
     let superseded_count = batch.superseded.len();
+    let quota_count = batch.quota.len();
     let collector_id = id.clone();
     let result=store.call(move|conn|{
         // Recheck inside the serialized commit: rotate/revoke may have raced authentication.
@@ -372,6 +600,12 @@ pub async fn ingest(store: &Store, headers: HeaderMap, body: Bytes) -> Response 
             for progress in &batch.progress {
                 conn.execute("INSERT INTO usage_collector_progress(collector_id,source,payload) VALUES(?1,?2,?3) ON CONFLICT(collector_id,source) DO UPDATE SET payload=excluded.payload",params![collector_id,progress.source.name(),serde_json::to_string(progress)?])?;
             }
+            // Only the newest reading counts: a delayed batch must not bring back an older one.
+            for report in &batch.quota {
+                let payload=serde_json::to_string(report)?;
+                let good=(report.state==QuotaState::Ok).then(|| payload.clone());
+                conn.execute("INSERT INTO usage_collector_quota(collector_id,source,payload,read_at_ms,received_at_ms,good_payload) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(collector_id,source) DO UPDATE SET payload=excluded.payload,read_at_ms=excluded.read_at_ms,received_at_ms=excluded.received_at_ms,good_payload=COALESCE(excluded.good_payload,usage_collector_quota.good_payload) WHERE excluded.read_at_ms>=usage_collector_quota.read_at_ms",params![collector_id,report.source.name(),payload,report.read_at_ms,chrono::Utc::now().timestamp_millis(),good])?;
+            }
             let old_sources:String=conn.query_row("SELECT covered_sources FROM usage_collectors WHERE id=?1",[&collector_id],|r|r.get(0))?;
             let mut sources:std::collections::BTreeSet<String>=serde_json::from_str(&old_sources).unwrap_or_default();sources.extend(batch.observations.iter().map(|o|o.source.clone()));
             let start=batch.observations.iter().map(|o|o.event_at_ms).min();let end=batch.observations.iter().map(|o|o.event_at_ms).max();
@@ -380,7 +614,15 @@ pub async fn ingest(store: &Store, headers: HeaderMap, body: Bytes) -> Response 
         })();
         match result{Ok(result)=>{conn.execute_batch("RELEASE usage_collector_ingest")?;Ok(result)},Err(e)=>{conn.execute_batch("ROLLBACK TO usage_collector_ingest; RELEASE usage_collector_ingest")?;Err(e)}}
     }).await;
-    match result{Ok(result)=>Json(json!({"version":1,"durable":true,"collector_id":id,"acknowledged":count,"acknowledged_superseded":superseded_count,"result":result})).into_response(),Err(_)=>response(StatusCode::SERVICE_UNAVAILABLE,"batch not committed")}
+    match result {
+        Ok(result) => {
+            if quota_count > 0 {
+                *quota_from = Some(id.clone());
+            }
+            Json(json!({"version":1,"durable":true,"collector_id":id,"acknowledged":count,"acknowledged_superseded":superseded_count,"acknowledged_quota":quota_count,"result":result})).into_response()
+        }
+        Err(_) => response(StatusCode::SERVICE_UNAVAILABLE, "batch not committed"),
+    }
 }
 
 fn validate_destination(destination: &str) -> Result<reqwest::Url> {
@@ -531,7 +773,7 @@ async fn local_status(store: &Store, state: &LocalState) -> Result<Value> {
     let queue=store.call(|conn|{
         let (pending,bytes):(u64,u64)=conn.query_row("SELECT COUNT(*),COALESCE(SUM(length(payload)),0) FROM usage_collector_outbox",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let superseded:u64=conn.query_row("SELECT COUNT(*) FROM usage_collector_supersessions",[],|r|r.get(0))?;
-        let mut stmt=conn.prepare("SELECT key,value FROM usage_collector_local_meta WHERE key IN ('last_contact_at_ms','last_sync_at_ms','last_error','server_id')")?;
+        let mut stmt=conn.prepare("SELECT key,value FROM usage_collector_local_meta WHERE key IN ('last_contact_at_ms','last_sync_at_ms','last_error','server_id','quota_state','quota_read_at_ms')")?;
         let meta=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>()?;
         let page_size:u64=conn.query_row("PRAGMA page_size",[],|r|r.get(0))?;
         let pages:u64=conn.query_row("PRAGMA page_count",[],|r|r.get(0))?;
@@ -575,7 +817,7 @@ fn fill_batch(batch: &mut Batch, records: Vec<(u64, String)>, limit: usize) -> R
     Ok(sequences)
 }
 
-async fn synchronize(store: &Store, state: &LocalState) -> Result<Value> {
+async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot>) -> Result<Value> {
     let url = validate_destination(&state.destination)?;
     // Same roots as every other outbound client: the Mozilla set plus the system store,
     // so a destination behind a locally installed CA verifies too.
@@ -585,6 +827,8 @@ async fn synchronize(store: &Store, state: &LocalState) -> Result<Value> {
         .timeout(Duration::from_secs(30))
         .build()?;
     let mut sent = 0_u64;
+    // The newest quota reading rides with the first batch; it is a snapshot, not a record.
+    let mut reading = quota.and_then(|slot| slot.lock().clone());
     for _ in 0..50 {
         let progress = source_progress(&imports::status(store).await?)?;
         let (records, pending, superseded) = store
@@ -605,8 +849,15 @@ async fn synchronize(store: &Store, state: &LocalState) -> Result<Value> {
                 Ok((rows, pending + tombstones, superseded))
             })
             .await?;
-        let mut batch =
-            Batch { version: 1, observations: Vec::new(), pending, superseded: superseded.clone(), progress };
+        let mut batch = Batch {
+            version: 1,
+            observations: Vec::new(),
+            pending,
+            superseded: superseded.clone(),
+            progress,
+            quota: reading.clone().into_iter().collect(),
+        };
+        let quota_count = batch.quota.len();
         let sequences = fill_batch(&mut batch, records, MAX_BODY)?;
         let count = batch.observations.len();
         let superseded_count = superseded.len();
@@ -619,6 +870,15 @@ async fn synchronize(store: &Store, state: &LocalState) -> Result<Value> {
         };
         // Keep contact distinct from durable acknowledgement.
         store.call(|conn|{conn.execute("INSERT INTO usage_collector_local_meta(key,value) VALUES('last_contact_at_ms',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[chrono::Utc::now().timestamp_millis().to_string()])?;Ok(())}).await?;
+        // A server older than quota readings refuses the unknown field, and would refuse
+        // every batch: the usage goes again without the reading.
+        if reply.status() == reqwest::StatusCode::BAD_REQUEST && quota_count > 0 {
+            tracing::warn!(
+                "the server refused the Antigravity quota reading (is it older than this collector?); sending usage without it"
+            );
+            reading = None;
+            continue;
+        }
         if !reply.status().is_success() {
             record_failure(store, "destination rejected batch").await?;
             bail!("collector destination rejected batch; outbox retained")
@@ -639,6 +899,7 @@ async fn synchronize(store: &Store, state: &LocalState) -> Result<Value> {
             || reply.get("acknowledged").and_then(Value::as_u64) != Some(count as u64)
             || (superseded_count > 0
                 && reply.get("acknowledged_superseded").and_then(Value::as_u64) != Some(superseded_count as u64))
+            || (quota_count > 0 && reply.get("acknowledged_quota").and_then(Value::as_u64) != Some(quota_count as u64))
         {
             bail!("batch was not durably acknowledged; outbox retained")
         }
@@ -658,12 +919,221 @@ async fn synchronize(store: &Store, state: &LocalState) -> Result<Value> {
             match result{Ok(())=>{conn.execute_batch("RELEASE collector_ack")?;Ok(())},Err(e)=>{conn.execute_batch("ROLLBACK TO collector_ack; RELEASE collector_ack")?;Err(e)}}
         }).await?;
         sent += count as u64;
+        // Delivered: unless a newer reading arrived meanwhile, there is nothing left to send.
+        if let (Some(slot), Some(delivered)) = (quota, reading.take()) {
+            let mut latest = slot.lock();
+            if latest.as_ref() == Some(&delivered) {
+                *latest = None;
+            }
+        }
         if pending <= (count + superseded_count) as u64 || (count == 0 && superseded_count == 0) {
             break;
         }
     }
     Ok(json!({"sent":sent,"status":local_status(store,state).await?}))
 }
+/// The newest quota reading not yet delivered.
+type QuotaSlot = std::sync::Arc<parking_lot::Mutex<Option<QuotaReport>>>;
+
+/// A spawned task that ends with whatever owns it.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How long one `agy` answer may take. Without a sign-in the CLI waits for one, so a
+/// read that runs out of time is ended here.
+const AGY_TIMEOUT: Duration = Duration::from_secs(45);
+const AGY_STDOUT_MAX: usize = 256 * 1024;
+const AGY_STDERR_MAX: usize = 16 * 1024;
+
+/// Google's own Antigravity CLI, asked for its read-only `/quota` and `/credits` answers in
+/// print mode, which start no agent turn, spend no quota and leave no conversation. It
+/// uses its own sign-in; the collector never reads or holds it.
+pub struct Agy {
+    program: PathBuf,
+    home: Option<PathBuf>,
+    /// An empty folder of the collector's own to run in, so the CLI never sees a project.
+    work: PathBuf,
+    /// The CLI's log, replaced on every run instead of piling up in its own folder.
+    log: PathBuf,
+    every: Duration,
+    timeout: Duration,
+}
+
+impl Agy {
+    fn new(state_dir: &Path, args: QuotaArgs) -> Result<Self> {
+        if args.quota_every < 60 {
+            bail!("--quota-every must be 60 seconds or more")
+        }
+        if args.agy.as_os_str().is_empty() {
+            bail!("--agy must name the agy program")
+        }
+        let work = state_dir.join("agy");
+        secure_dir(&work)?;
+        Ok(Self {
+            program: args.agy,
+            home: args.agy_home,
+            work,
+            log: state_dir.join("agy.log"),
+            every: Duration::from_secs(args.quota_every),
+            timeout: AGY_TIMEOUT,
+        })
+    }
+
+    /// The `data` of one print-mode answer, or how the CLI failed.
+    async fn answer(&self, command: &str) -> std::result::Result<Value, QuotaState> {
+        let mut cmd = tokio::process::Command::new(&self.program);
+        cmd.args(["-p", command, "--output-format", "json", "--log-file"])
+            .arg(&self.log)
+            .current_dir(&self.work)
+            // A background read must not update the person's CLI behind their back.
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(home) = &self.home {
+            cmd.env("HOME", home);
+            #[cfg(windows)]
+            cmd.env("USERPROFILE", home);
+        }
+        let Ok(mut child) = cmd.spawn() else { return Err(QuotaState::Unavailable) };
+        let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let finished = tokio::time::timeout(self.timeout, async {
+            tokio::join!(
+                read_bounded(stdout.as_mut(), &mut out, AGY_STDOUT_MAX),
+                read_bounded(stderr.as_mut(), &mut err, AGY_STDERR_MAX)
+            );
+            child.wait().await
+        })
+        .await;
+        if finished.is_err() {
+            let _ = child.kill().await;
+        }
+        let value: Option<Value> = serde_json::from_slice(&out).ok();
+        if let Some(value) = &value
+            && value["status"] == "SUCCESS"
+            && value["command"]["data"].is_object()
+        {
+            return Ok(value["command"]["data"].clone());
+        }
+        // Without a sign-in the CLI prints a sign-in link and waits, or gives up.
+        let asks_sign_in = String::from_utf8_lossy(&err).contains("Authentication required")
+            || value
+                .as_ref()
+                .and_then(|v| v["error"].as_str())
+                .is_some_and(|e| e.to_ascii_lowercase().contains("authentication"));
+        Err(if asks_sign_in { QuotaState::SignedOut } else { QuotaState::Unavailable })
+    }
+}
+
+/// Reads to the end, keeping at most `limit` bytes (the rest is drained, so the child
+/// never blocks on a full pipe).
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(reader: Option<&mut R>, into: &mut Vec<u8>, limit: usize) {
+    use tokio::io::AsyncReadExt;
+    let Some(reader) = reader else { return };
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                let room = limit.saturating_sub(into.len()).min(n);
+                into.extend_from_slice(&chunk[..room]);
+            }
+        }
+    }
+}
+
+fn quota_clip(value: &Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    quota_text_ok(text).then(|| text.to_string())
+}
+
+/// The CLI's `/quota` groups: `{groups: [{name, buckets: [{id, window, remaining_fraction,
+/// reset_time}]}]}`. A reset time at the epoch means the window is untouched (no reset).
+pub fn quota_groups(data: &Value) -> Vec<QuotaGroup> {
+    let latest = chrono::Utc::now().timestamp_millis() + 400 * 86_400_000;
+    data["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_QUOTA_GROUPS)
+        .filter_map(|group| {
+            let name = quota_clip(&group["name"])?;
+            let buckets: Vec<QuotaBucket> = group["buckets"]
+                .as_array()?
+                .iter()
+                .take(MAX_QUOTA_BUCKETS)
+                .filter_map(|bucket| {
+                    let remaining = bucket["remaining_fraction"].as_f64().filter(|r| r.is_finite())?;
+                    Some(QuotaBucket {
+                        id: quota_clip(&bucket["id"])?,
+                        window: quota_clip(&bucket["window"]).or_else(|| quota_clip(&bucket["name"]))?,
+                        remaining: remaining.clamp(0.0, 1.0),
+                        resets_at_ms: bucket["reset_time"]
+                            .as_str()
+                            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                            .map(|t| t.timestamp_millis())
+                            .filter(|at| (EARLIEST_MS..=latest).contains(at)),
+                    })
+                })
+                .collect();
+            (!buckets.is_empty()).then_some(QuotaGroup { name, buckets })
+        })
+        .collect()
+}
+
+/// One reading: the quota, and the credit balance when the quota read worked.
+async fn read_quota(agy: &Agy) -> QuotaReport {
+    let read_at_ms = chrono::Utc::now().timestamp_millis();
+    let failed =
+        |state| QuotaReport { source: QuotaSource::Antigravity, state, read_at_ms, groups: vec![], credits: None };
+    let groups = match agy.answer("/quota").await {
+        Ok(data) => quota_groups(&data),
+        Err(state) => return failed(state),
+    };
+    if groups.is_empty() {
+        return failed(QuotaState::Unavailable);
+    }
+    let credits = agy
+        .answer("/credits")
+        .await
+        .ok()
+        .and_then(|data| data["remaining_credits"].as_f64())
+        .filter(|c| c.is_finite() && (0.0..=1e12).contains(c));
+    QuotaReport { source: QuotaSource::Antigravity, state: QuotaState::Ok, read_at_ms, groups, credits }
+}
+
+/// The last read's outcome, for `collector status`.
+async fn record_quota(store: &Store, report: &QuotaReport) -> Result<()> {
+    let state = serde_json::to_value(report.state)?.as_str().unwrap_or("unavailable").to_string();
+    let read_at = report.read_at_ms.to_string();
+    store
+        .call(move |conn| {
+            for (key, value) in [("quota_state", state), ("quota_read_at_ms", read_at)] {
+                conn.execute("INSERT INTO usage_collector_local_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])?;
+            }
+            Ok(())
+        })
+        .await
+}
+
+async fn quota_loop(store: Store, agy: Agy, slot: QuotaSlot) {
+    loop {
+        let report = read_quota(&agy).await;
+        if report.state != QuotaState::Ok {
+            tracing::warn!(state = ?report.state, "agy gave no Antigravity quota");
+        }
+        let _ = record_quota(&store, &report).await;
+        *slot.lock() = Some(report);
+        tokio::time::sleep(agy.every).await;
+    }
+}
+
 async fn print_and_shutdown(store: &Store, result: Result<Value>) -> Result<()> {
     let shutdown = store.shutdown().await;
     let result = result?;
@@ -686,14 +1156,26 @@ async fn stop_signal() -> Result<()> {
     Ok(())
 }
 
-async fn run_loop(store: &Store, state: &LocalState, once: bool) -> Result<()> {
+async fn run_loop(store: &Store, state: &LocalState, once: bool, quota: Option<Agy>) -> Result<()> {
+    let slot = QuotaSlot::default();
+    // Reads run beside the sync loop: a CLI waiting for a sign-in must not hold up delivery.
+    let _reader = match quota {
+        Some(agy) if once => {
+            let report = read_quota(&agy).await;
+            record_quota(store, &report).await?;
+            *slot.lock() = Some(report);
+            None
+        }
+        Some(agy) => Some(AbortOnDrop(tokio::spawn(quota_loop(store.clone(), agy, slot.clone())))),
+        None => None,
+    };
     let mut delay = 1;
     loop {
         let scanned = imports::scan_outbox(store).await;
         if scanned.is_err() {
             record_failure(store, "native scan unavailable").await?
         }
-        match synchronize(store, state).await {
+        match synchronize(store, state, Some(&slot)).await {
             Ok(result) => {
                 delay = 1;
                 if once {
@@ -773,14 +1255,18 @@ pub async fn run_command(command: CollectorCommand) -> Result<()> {
             let directory = state_dir.clone();
             let state = tokio::task::spawn_blocking(move || local_state(&directory)).await??;
             let store = local_store(state_dir).await?;
-            print_and_shutdown(&store, synchronize(&store, &state).await).await?;
+            print_and_shutdown(&store, synchronize(&store, &state, None).await).await?;
         }
-        CollectorCommand::Run { state_dir, once } => {
+        CollectorCommand::Run { state_dir, once, quota } => {
             let directory = state_dir.clone();
             let state = tokio::task::spawn_blocking(move || local_state(&directory)).await??;
+            let agy = match quota.antigravity_quota {
+                true => Some(Agy::new(&state_dir, quota)?),
+                false => None,
+            };
             let store = local_store(state_dir).await?;
             let result = tokio::select! {
-                result = run_loop(&store, &state, once) => result,
+                result = run_loop(&store, &state, once, agy) => result,
                 result = stop_signal() => result,
             };
             let shutdown = store.shutdown().await;

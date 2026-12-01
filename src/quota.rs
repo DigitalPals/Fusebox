@@ -532,19 +532,7 @@ impl Quota {
                         self.plan_name = standing.plan_name;
                         self.limits.retain(|l| l.id != GOOGLE_CREDITS);
                         if let Some((balance, _)) = standing.credits {
-                            self.limits.push(Limit {
-                                id: GOOGLE_CREDITS.into(),
-                                name: "Google AI credits".into(),
-                                scope: Scope::Credits,
-                                used_percent: None,
-                                used: None,
-                                limit: None,
-                                remaining: Some(balance),
-                                unit: None,
-                                unlimited: None,
-                                enabled: None,
-                                resets_at: None,
-                            });
+                            self.limits.push(google_credits(balance));
                         }
                     }
                     // Usage remains the source of the broad Codex plan. The web
@@ -744,6 +732,10 @@ async fn poll_meta(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
 
 /// Asks the provider's usage endpoint (free, no tokens) for current quota.
 pub async fn poll(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
+    // Its collector reads a watch-only account's quota; Fusebox has no sign-in to ask with.
+    if acct.watch.is_some() {
+        return Ok(());
+    }
     if acct.provider == Provider::Meta {
         return poll_meta(app, acct).await;
     }
@@ -832,7 +824,7 @@ fn codex_plan(value: &Value) -> anyhow::Result<PlanDetails> {
 /// Reads Claude and Antigravity plan names and ChatGPT subscription SKUs without using
 /// model tokens.
 pub async fn poll_plan(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
-    if !matches!(acct.provider, Provider::Claude | Provider::Codex | Provider::Antigravity) {
+    if !matches!(acct.provider, Provider::Claude | Provider::Codex | Provider::Antigravity) || acct.watch.is_some() {
         return Ok(());
     }
     let epoch = acct.quota_epoch();
@@ -973,6 +965,34 @@ fn apply_reading(st: &mut crate::accounts::AccountState, reading: Reading) {
         !covered.contains(model) || quota.pressure(if model == "*" { "" } else { model }).is_none_or(|u| u >= 100.0)
     });
     st.settle_quota_error(Utc::now());
+}
+
+/// The Google AI credit balance as a limit: shown with the account's quota, never routed by.
+fn google_credits(balance: f64) -> Limit {
+    Limit {
+        id: GOOGLE_CREDITS.into(),
+        name: "Google AI credits".into(),
+        scope: Scope::Credits,
+        used_percent: None,
+        used: None,
+        limit: None,
+        remaining: Some(balance),
+        unit: None,
+        unlimited: None,
+        enabled: None,
+        resets_at: None,
+    }
+}
+
+/// A watch-only account's quota as Google's own CLI read it on a collector's machine (see
+/// [`crate::watch`]): a summary in `retrieveUserQuotaSummary`'s shape, and the credit
+/// balance when the CLI gave one (otherwise the last one stays).
+pub fn reported(st: &mut crate::accounts::AccountState, summary: &Value, credits: Option<f64>) {
+    apply_reading(st, readings::antigravity(summary));
+    if let Some(balance) = credits {
+        st.quota.limits.retain(|l| l.id != GOOGLE_CREDITS);
+        st.quota.limits.push(google_credits(balance));
+    }
 }
 
 pub fn usage(st: &mut crate::accounts::AccountState, provider: Provider, value: &Value) {
