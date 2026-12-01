@@ -829,14 +829,16 @@ function usageImportHTML(source) {
   if (!roots.length) return `<div class="u-import"><div class="statline"><span class="dot s7 idle"></span><span class="u-strong">${ux(usageSource(source))}</span><span class="grow"></span><span class="fg2">Not set up</span></div>${form}</div>`;
   return `<div class="u-import">${list}${enabled ? '' : form}</div>`;
 }
-// How a collector's last Antigravity quota read went (`fusebox collector run --antigravity-quota`).
+// How a collector's last Antigravity quota read went (`fusebox collector run --antigravity-quota`
+// reads with agy when someone presses Refresh on the account, never on a timer).
 const USAGE_QUOTA_STATE = { ok: 'read', signed_out: 'agy needs a sign-in', unavailable: 'no answer from agy' };
 function usageQuotaHTML(c, i) {
   const quota = (c.quota || []).find((q) => q.source === 'antigravity');
-  if (!quota) return '';
+  if (!quota && !c.reads_quota) return '';
   const watcher = (S.accounts || []).find((a) => a.watch && a.watch.collector_id === c.id);
   const shown = watcher ? `shown on ${usageSensitive(acctLabel(watcher))}` : 'not shown on any account';
-  const line = `<span class="meta${quota.state === 'ok' ? '' : ' warn'}">Antigravity quota · ${ux(USAGE_QUOTA_STATE[quota.state] || quota.state)} · ${ux(usageTime(quota.read_at_ms))} · ${shown}</span>`;
+  const last = quota ? `${ux(USAGE_QUOTA_STATE[quota.state] || quota.state)} · ${ux(usageTime(quota.read_at_ms))}` : 'not read yet';
+  const line = `<span class="meta${!quota || quota.state === 'ok' ? '' : ' warn'}">Antigravity quota · ${c.reads_quota ? 'reads on request · ' : ''}${last} · ${shown}</span>`;
   if (watcher || c.revoked) return line;
   return `${line}<div class="u-actions">${usageButton('watch-account', 'Show as a new account', `data-index="${i}"`, false, 'btn sm')}<span class="meta">Or open an Antigravity account and pick this collector under Quota source.</span></div>`;
 }
