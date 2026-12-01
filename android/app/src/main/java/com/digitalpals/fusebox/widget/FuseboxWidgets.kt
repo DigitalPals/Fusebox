@@ -95,11 +95,11 @@ private object WidgetColors {
         else -> meter
     }
 
-    fun accountState(kind: AccountState.Kind): ColorProvider = when (kind) {
-        AccountState.Kind.READY -> ok
-        AccountState.Kind.COOLING -> warn
-        AccountState.Kind.ERROR -> err
-        AccountState.Kind.DISABLED -> idle
+    fun accountState(st: AccountState): ColorProvider = when (st.dot) {
+        AccountState.Dot.OK -> ok
+        AccountState.Dot.WARN -> warn
+        AccountState.Dot.ERR -> err
+        AccountState.Dot.IDLE -> idle
     }
 }
 
@@ -254,7 +254,7 @@ private fun SubscriptionWidgetContent(data: LoadedWidgetData, account: Account?)
                 modifier = GlanceModifier
                     .size(8.dp)
                     .cornerRadius(4.dp)
-                    .background(WidgetColors.accountState(st.kind)),
+                    .background(WidgetColors.accountState(st)),
             ) {}
         }
         Spacer(GlanceModifier.height(6.dp))

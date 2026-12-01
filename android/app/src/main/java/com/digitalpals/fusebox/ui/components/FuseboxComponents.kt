@@ -600,13 +600,14 @@ fun StatusLabel(
         AccountState.Kind.COOLING -> colors.warn
         AccountState.Kind.ERROR -> colors.err
         AccountState.Kind.DISABLED -> colors.fg3
+        AccountState.Kind.WATCH -> if (st.dot == AccountState.Dot.WARN) colors.warn else colors.fg2
     }
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        StatusDot(colors.accountState(st.kind), size = 7.dp)
+        StatusDot(colors.accountState(st), size = 7.dp)
         Text(
             text = account.statusWord(inFlight, now),
             style = Typeface.meta,

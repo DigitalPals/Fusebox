@@ -69,11 +69,11 @@ data class FuseboxColors(
         else -> fg2
     }
 
-    fun accountState(kind: AccountState.Kind): Color = when (kind) {
-        AccountState.Kind.READY -> ok
-        AccountState.Kind.COOLING -> warn
-        AccountState.Kind.ERROR -> err
-        AccountState.Kind.DISABLED -> idle
+    fun accountState(st: AccountState): Color = when (st.dot) {
+        AccountState.Dot.OK -> ok
+        AccountState.Dot.WARN -> warn
+        AccountState.Dot.ERR -> err
+        AccountState.Dot.IDLE -> idle
     }
 
     fun faultColor(fault: Fault): Color = when (fault.level) {

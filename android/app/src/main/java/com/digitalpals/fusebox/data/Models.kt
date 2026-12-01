@@ -330,6 +330,27 @@ data class BankedResetPlan(
     @SerialName("expiry_redeem_at") val expiryRedeemAt: FbInstant? = null,
 )
 
+/**
+ * Where a watch-only Antigravity account's quota comes from (src/watch.rs): a usage collector
+ * reads it with Google's own agy CLI, only when someone presses Refresh. Fusebox has no sign-in
+ * for the account and never sends requests to it. Absent on every other account.
+ */
+@Serializable
+data class AccountWatch(
+    @SerialName("collector_id") val collectorID: String? = null,
+    @SerialName("collector_label") val collectorLabel: String? = null,
+    val revoked: Boolean = false,
+    /** "ok", "signed_out" or "unavailable"; null until the collector has read it once. */
+    val state: String? = null,
+    @SerialName("read_at") val readAt: FbInstant? = null,
+    @SerialName("received_at") val receivedAt: FbInstant? = null,
+    @SerialName("numbers_read_at") val numbersReadAt: FbInstant? = null,
+    /** The collector is online and reads on request. */
+    @SerialName("can_read") val canRead: Boolean = false,
+    /** A read asked and not answered yet (the server drops it after 5 minutes). */
+    @SerialName("requested_at") val requestedAt: FbInstant? = null,
+)
+
 @Serializable
 data class Account(
     val id: String,
@@ -353,6 +374,7 @@ data class Account(
     @SerialName("banked_resets") val bankedResets: BankedResets? = null,
     @SerialName("banked_reset_plan") val bankedResetPlan: BankedResetPlan? = null,
     val models: List<String>? = null,
+    val watch: AccountWatch? = null,
 ) {
     /** Account with Antigravity group-window normalization applied. */
     fun normalized(): Account = if (quota == null) this else copy(quota = quota.normalized())

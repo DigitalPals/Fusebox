@@ -233,7 +233,7 @@ fun AccountRowContent(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = account.subtitle,
+                    text = account.subtitle(now),
                     style = Typeface.small,
                     color = colors.fg3,
                     maxLines = 1,

@@ -57,6 +57,15 @@ data class AppUiState(
     val subscriptions: List<Account> get() = accounts.filter { it.metered && !it.disabled }
     val otherCircuits: List<Account> get() = accounts.filter { !it.metered && !it.disabled }
 
+    /** The subscriptions counted in "N of M ready": a watch-only account shows its quota but never takes requests. */
+    val routedSubscriptions: List<Account> get() = subscriptions.filter { !it.isWatch }
+
+    /** "5 of 6 ready": how many routed subscriptions are ready, and how many there are. */
+    fun readyOf(now: Instant = Instant.now()): Pair<Int, Int> {
+        val subs = routedSubscriptions
+        return subs.count { it.state(now).kind == AccountState.Kind.READY } to subs.size
+    }
+
     fun account(id: String?): Account? = if (id == null) null else accounts.firstOrNull { it.id == id }
     fun inFlight(id: String): Int = load[id]?.inFlight ?: 0
 
@@ -508,6 +517,25 @@ class AppStore(
             }
             refreshAccounts()
         }
+    }
+
+    /**
+     * Refresh on a watch-only account: asks its collector for one agy read. The reply is the
+     * account, with `watch.requested_at` set when a read was asked (null when it was read less
+     * than a minute ago); it replaces the account at once. The reading arrives later on its own
+     * through the accounts updates.
+     */
+    suspend fun watchRead(id: String): Account? {
+        val currentApi = api ?: return null
+        val gen = generation
+        val raw = currentApi.request("POST", "/accounts/${ConnectionHelper.encodePathSegment(id)}/watch/read")
+        val reply = FuseboxJson.decodeFromString(Account.serializer(), raw).normalized()
+        if (gen == generation) {
+            _state.update { st ->
+                st.copy(accounts = st.accounts.map { if (it.id == id) reply else it })
+            }
+        }
+        return reply
     }
 
     suspend fun setDisabled(id: String, disabled: Boolean) {
