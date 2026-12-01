@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use super::{Frame, StreamParser, StreamRenderer, text_of};
+use super::{Frame, StreamParser, StreamRenderer, args_string, text_of};
 use crate::ir::*;
 use crate::sse::SseEvent;
 
@@ -66,10 +66,27 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     let effort = v["output_config"]["effort"].as_str().map(String::from);
     req.reasoning = match v["thinking"]["type"].as_str() {
         Some("enabled") => Some(Reasoning { budget: v["thinking"]["budget_tokens"].as_u64(), effort, disabled: false }),
-        Some("adaptive") => Some(Reasoning { effort: effort.or(Some("medium".into())), ..Default::default() }),
+        Some("adaptive") => Some(Reasoning {
+            disabled: effort.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("none")),
+            effort: effort.or(Some("medium".into())),
+            ..Default::default()
+        }),
         Some("disabled") => Some(Reasoning { disabled: true, ..Default::default() }),
-        _ => effort.map(|e| Reasoning { effort: Some(e), ..Default::default() }),
+        _ => effort.map(|e| Reasoning {
+            disabled: e.eq_ignore_ascii_case("none"),
+            effort: Some(e),
+            ..Default::default()
+        }),
     };
+    if v["output_config"]["format"]["type"].as_str() == Some("json_schema")
+        && v["output_config"]["format"]["schema"].is_object()
+    {
+        req.response_format = Some(ResponseFormat::JsonSchema {
+            name: "response".into(),
+            schema: v["output_config"]["format"]["schema"].clone(),
+            strict: true,
+        });
+    }
 
     let messages = v["messages"].as_array().ok_or("`messages` must be an array")?;
     let mut added = Vec::new();
@@ -169,7 +186,7 @@ fn blocks_to_parts(content: &Value) -> Vec<Part> {
             Some("tool_use") => parts.push(Part::ToolCall {
                 id: b["id"].as_str().unwrap_or_default().to_string(),
                 name: b["name"].as_str().unwrap_or_default().to_string(),
-                args: b["input"].to_string(),
+                args: args_string(&b["input"]),
                 sig: None,
             }),
             Some("tool_result") => parts.push(Part::ToolResult {
@@ -181,6 +198,8 @@ fn blocks_to_parts(content: &Value) -> Vec<Part> {
             Some("document") => {
                 if let Some(t) = b["source"]["data"].as_str().filter(|_| b["source"]["type"] == "text") {
                     parts.push(Part::Text(t.to_string()));
+                } else if b["source"]["type"] == "content" {
+                    parts.extend(blocks_to_parts(&b["source"]["content"]));
                 }
             }
             _ => {}
@@ -281,14 +300,26 @@ pub fn thinking_budget(max_tokens: u64, requested: u64) -> Result<u64, String> {
     Ok(requested.clamp(1024, ceiling))
 }
 
+fn emits_claude_part(role: Role, part: &Part) -> bool {
+    match part {
+        Part::Text(t) => !t.trim().is_empty(),
+        Part::Image(_) => role != Role::Assistant,
+        Part::Reasoning { sig: Some(Sig::Claude(_)), .. } | Part::RedactedReasoning(_) => role == Role::Assistant,
+        Part::ToolCall { .. } | Part::ToolResult { .. } => true,
+        _ => false,
+    }
+}
+
 fn manual_thinking_allowed(req: &Request) -> bool {
     // Responses encodes reasoning and calls as separate items. They form one
     // assistant turn on Claude even while the IR keeps OpenAI message endings.
+    // Skip turns that emit no Claude blocks (e.g. foreign reasoning) so they
+    // cannot hide an earlier unsigned assistant tool turn.
     let parts = req
         .messages
         .iter()
         .rev()
-        .filter(|message| !message.parts.is_empty())
+        .filter(|message| message.parts.iter().any(|p| emits_claude_part(message.role, p)))
         .skip_while(|message| message.role != Role::Assistant)
         .take_while(|message| message.role == Role::Assistant)
         .flat_map(|message| &message.parts);
@@ -390,7 +421,8 @@ pub fn build_request(req: &Request, model: &str) -> Value {
 
     let max_tokens = req.max_tokens.unwrap_or_else(|| default_max_tokens(model));
     if let Some(r) = &req.reasoning {
-        if r.disabled {
+        let effort_lower = r.effort_level().map(|e| e.to_ascii_lowercase());
+        if r.disabled || effort_lower.as_deref() == Some("none") {
             o.insert("thinking".into(), json!({ "type": "disabled" }));
         } else if uses_budget_thinking(model) {
             if let Some(b) = r.budget_tokens() {
@@ -400,7 +432,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 o.insert("thinking".into(), json!({ "type": "enabled", "budget_tokens": budget }));
             }
         } else {
-            let effort = match r.effort_level().as_deref() {
+            let effort = match effort_lower.as_deref() {
                 Some("minimal") | Some("low") => "low",
                 Some("medium") => "medium",
                 Some("xhigh") if model.contains("4-6") => "max",
@@ -408,6 +440,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                     if crate::discovery::lacks_effort(model, "max") { "high" } else { "max" }
                 }
                 Some("xhigh") => "xhigh",
+                Some("max") if crate::discovery::lacks_effort(model, "max") => "high",
                 Some("max") => "max",
                 _ => "high",
             };
@@ -434,14 +467,14 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         o.insert("system".into(), req.system.iter().map(|t| json!({ "type": "text", "text": t })).collect());
     }
 
-    let mut messages = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
     for m in super::alternating_messages(&req.messages).iter() {
         let mut blocks = Vec::new();
         let mut results = Vec::new();
         for p in &m.parts {
             match p {
                 Part::Text(t) if !t.trim().is_empty() => blocks.push(json!({ "type": "text", "text": t })),
-                Part::Image(i) => blocks.push(image_block(i)),
+                Part::Image(i) if m.role != Role::Assistant => blocks.push(image_block(i)),
                 Part::Reasoning { text, sig: Some(Sig::Claude(s)) } if m.role == Role::Assistant => {
                     blocks.push(json!({ "type": "thinking", "thinking": text, "signature": s }))
                 }
@@ -469,13 +502,23 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 _ => {}
             }
         }
-        // tool_result blocks must lead the user turn.
-        results.extend(blocks);
-        if results.is_empty() {
+        if results.is_empty() && blocks.is_empty() {
             continue;
         }
         let role = if m.role == Role::Assistant { "assistant" } else { "user" };
-        messages.push(json!({ "role": role, "content": results }));
+        // Filtered intermediate turns can leave adjacent messages with the same role;
+        // merge them while keeping `tool_result` blocks at the front of user turns.
+        if let Some(prev) = messages.last_mut().filter(|prev| prev["role"].as_str() == Some(role))
+            && let Some(content) = prev["content"].as_array_mut()
+        {
+            let at = content.iter().take_while(|b| b["type"] == "tool_result").count();
+            content.splice(at..at, results);
+            content.extend(blocks);
+        } else {
+            // tool_result blocks must lead the user turn.
+            results.extend(blocks);
+            messages.push(json!({ "role": role, "content": results }));
+        }
     }
     o.insert("messages".into(), messages.into());
 
@@ -525,6 +568,17 @@ pub fn build_request(req: &Request, model: &str) -> Value {
 #[derive(Default)]
 pub struct Parser {
     started: bool,
+    pending_sig: Option<(usize, String)>,
+}
+
+impl Parser {
+    fn flush_sig(&mut self, out: &mut Vec<Event>) {
+        if let Some((_, sig)) = self.pending_sig.take()
+            && !sig.is_empty()
+        {
+            out.push(Event::ReasoningSig(Sig::Claude(sig)));
+        }
+    }
 }
 
 pub fn finish_of(s: &str) -> Finish {
@@ -592,6 +646,7 @@ impl StreamParser for Parser {
                 out.push(Event::Usage(usage_of(&m["usage"])));
             }
             "content_block_start" => {
+                self.flush_sig(out);
                 let key = v["index"].as_u64().unwrap_or(0) as usize;
                 let b = &v["content_block"];
                 match b["type"].as_str() {
@@ -626,13 +681,27 @@ impl StreamParser for Parser {
                 let key = v["index"].as_u64().unwrap_or(0) as usize;
                 let d = &v["delta"];
                 match d["type"].as_str() {
-                    Some("text_delta") => out.push(Event::Text(d["text"].as_str().unwrap_or_default().to_string())),
-                    Some("thinking_delta") => {
-                        out.push(Event::Reasoning(d["thinking"].as_str().unwrap_or_default().to_string()))
+                    Some("text_delta") => {
+                        if let Some(t) = d["text"].as_str().filter(|t| !t.is_empty()) {
+                            out.push(Event::Text(t.to_string()));
+                        }
                     }
-                    Some("signature_delta") => out.push(Event::ReasoningSig(Sig::Claude(
-                        d["signature"].as_str().unwrap_or_default().to_string(),
-                    ))),
+                    Some("thinking_delta") => {
+                        if let Some(t) = d["thinking"].as_str().filter(|t| !t.is_empty()) {
+                            out.push(Event::Reasoning(t.to_string()));
+                        }
+                    }
+                    Some("signature_delta") => {
+                        if let Some(s) = d["signature"].as_str().filter(|s| !s.is_empty()) {
+                            if self.pending_sig.as_ref().is_some_and(|(k, _)| *k != key) {
+                                self.flush_sig(out);
+                            }
+                            match &mut self.pending_sig {
+                                Some((_, buf)) => buf.push_str(s),
+                                None => self.pending_sig = Some((key, s.to_string())),
+                            }
+                        }
+                    }
                     Some("input_json_delta") => {
                         let p = d["partial_json"].as_str().unwrap_or_default();
                         if !p.is_empty() {
@@ -642,7 +711,14 @@ impl StreamParser for Parser {
                     _ => {}
                 }
             }
+            "content_block_stop" => {
+                let key = v["index"].as_u64().unwrap_or(0) as usize;
+                if self.pending_sig.as_ref().is_some_and(|(k, _)| *k == key) {
+                    self.flush_sig(out);
+                }
+            }
             "message_delta" => {
+                self.flush_sig(out);
                 if let Some(r) = v["delta"]["stop_reason"].as_str() {
                     out.push(Event::Finish(finish_of(r)));
                 }
@@ -650,6 +726,7 @@ impl StreamParser for Parser {
                     out.push(Event::Usage(usage_of(&v["usage"])));
                 }
             }
+            "message_stop" => self.flush_sig(out),
             "error" => {
                 let e = &v["error"];
                 out.push(Event::Error {
@@ -683,7 +760,7 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
                     id: b["id"].as_str().unwrap_or_default().to_string(),
                     name: b["name"].as_str().unwrap_or_default().to_string(),
                 });
-                out.push(Event::ToolArgs { key: i, delta: b["input"].to_string() });
+                out.push(Event::ToolArgs { key: i, delta: args_string(&b["input"]) });
             }
             _ => {}
         }
@@ -708,6 +785,7 @@ pub struct Renderer {
     model: String,
     started: bool,
     block: Block,
+    queued_tools: Vec<(usize, String, String, String)>,
     index: usize,
     usage: Usage,
     finish: Option<Finish>,
@@ -722,6 +800,7 @@ impl Renderer {
             model: model.to_string(),
             started: false,
             block: Block::None,
+            queued_tools: Vec::new(),
             index: 0,
             usage: Usage::default(),
             finish: None,
@@ -753,6 +832,31 @@ impl Renderer {
         ));
     }
 
+    fn flush_queued_tools(&mut self, out: &mut Vec<Frame>) {
+        if self.queued_tools.is_empty() {
+            return;
+        }
+        for (_, id, name, args) in std::mem::take(&mut self.queued_tools) {
+            out.push(Frame::named(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": self.index,
+                    "content_block": { "type": "tool_use", "id": sanitize_tool_id(&id), "name": name, "input": {} }
+                })
+                .to_string(),
+            ));
+            if !args.is_empty() {
+                self.delta(json!({ "type": "input_json_delta", "partial_json": args }), out);
+            }
+            out.push(Frame::named(
+                "content_block_stop",
+                json!({ "type": "content_block_stop", "index": self.index }).to_string(),
+            ));
+            self.index += 1;
+        }
+    }
+
     fn close(&mut self, out: &mut Vec<Frame>) {
         if self.block != Block::None {
             out.push(Frame::named(
@@ -762,6 +866,7 @@ impl Renderer {
             self.index += 1;
             self.block = Block::None;
         }
+        self.flush_queued_tools(out);
     }
 
     fn open(&mut self, block: Block, content: Value, out: &mut Vec<Frame>) {
@@ -827,14 +932,22 @@ impl StreamRenderer for Renderer {
             }
             Event::ToolStart { key, id, name } => {
                 self.any_tool = true;
-                self.open(
-                    Block::Tool(*key),
-                    json!({ "type": "tool_use", "id": sanitize_tool_id(id), "name": name, "input": {} }),
-                    out,
-                );
+                if matches!(self.block, Block::Tool(_)) {
+                    self.queued_tools.push((*key, id.clone(), name.clone(), String::new()));
+                } else {
+                    self.open(
+                        Block::Tool(*key),
+                        json!({ "type": "tool_use", "id": sanitize_tool_id(id), "name": name, "input": {} }),
+                        out,
+                    );
+                }
             }
-            Event::ToolArgs { key, delta } if self.block == Block::Tool(*key) => {
-                self.delta(json!({ "type": "input_json_delta", "partial_json": delta }), out);
+            Event::ToolArgs { key, delta } => {
+                if self.block == Block::Tool(*key) {
+                    self.delta(json!({ "type": "input_json_delta", "partial_json": delta }), out);
+                } else if let Some((_, _, _, args)) = self.queued_tools.iter_mut().rev().find(|(k, _, _, _)| k == key) {
+                    args.push_str(delta);
+                }
             }
             Event::Image { mime, data } => {
                 // Assistant turns can't carry image blocks; inline it as a markdown data URL.
@@ -848,6 +961,7 @@ impl StreamRenderer for Renderer {
             }
             Event::Finish(f) => self.finish = Some(*f),
             Event::Error { status, message } => {
+                self.queued_tools.clear();
                 self.errored = true;
                 out.push(Frame::named("error", super::error_body(Format::Claude, *status, message).to_string()));
             }

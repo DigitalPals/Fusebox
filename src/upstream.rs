@@ -673,19 +673,22 @@ fn cloak_body(body: &mut Value, count_tokens: bool, cache_defaults: bool) {
 
     if let Some(idx) = first_user.filter(|_| !caller.is_empty()) {
         let has_long_cache = caller.iter().any(|b| b["cache_control"]["ttl"] == "1h");
-        let short_cache = |block: &Value| !block["cache_control"].is_null() && block["cache_control"]["ttl"] != "1h";
-        let earlier_short_cache = body["system"].as_array().unwrap().iter().any(short_cache)
+        fn has_short_cache(block: &Value) -> bool {
+            (!block["cache_control"].is_null() && block["cache_control"]["ttl"] != "1h")
+                || block["content"].as_array().is_some_and(|inner| inner.iter().any(has_short_cache))
+        }
+        let earlier_short_cache = body["system"].as_array().unwrap().iter().any(has_short_cache)
             || body["messages"].as_array().unwrap()[..idx]
                 .iter()
-                .any(|message| message["content"].as_array().into_iter().flatten().any(short_cache));
+                .any(|message| message["content"].as_array().into_iter().flatten().any(has_short_cache));
         let content = &mut body["messages"][idx]["content"];
         let mut blocks = match content.take() {
-            Value::String(s) => vec![json!({ "type": "text", "text": s })],
+            Value::String(s) if !s.is_empty() => vec![json!({ "type": "text", "text": s })],
             Value::Array(a) => a,
             _ => vec![],
         };
         let at = blocks.iter().take_while(|b| b["type"] == "tool_result").count();
-        let ttl_conflict = has_long_cache && (earlier_short_cache || blocks[..at].iter().any(short_cache));
+        let ttl_conflict = has_long_cache && (earlier_short_cache || blocks[..at].iter().any(has_short_cache));
         if ttl_conflict {
             // Keep the original system-cache order before any earlier assistant
             // or leading tool-result block with a shorter cache lifetime.
@@ -905,6 +908,15 @@ fn codex(t: &Target, mut body: Value) -> Prepared {
     } else {
         body["model"] = t.model.into();
         body["stream"] = t.stream.into();
+        // Reasoning tunnelled from another provider can't be decrypted by OpenAI.
+        if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+            items.retain(|it| {
+                !(it["type"] == "reasoning" && it["encrypted_content"].as_str().is_some_and(|e| e.starts_with("cpx-")))
+            });
+        }
+    }
+    if let Some(effort) = body["reasoning"]["effort"].as_str() {
+        body["reasoning"]["effort"] = crate::formats::responses::normalize_reasoning_effort(effort, t.model).into();
     }
     // OpenAI routes cache lookups by prefix and this key. Codex always sends one; other
     // clients (and translated requests) get the session's. Custom endpoints may reject it.
@@ -2656,5 +2668,88 @@ mod tests {
         }
         let long = "prefix with enough text".to_string() + &"é🦀".repeat(200_000);
         assert_eq!(cc_fingerprint(&long), reference(&long));
+    }
+
+    #[test]
+    fn codex_api_key_strips_foreign_reasoning_and_normalizes_effort() {
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "sk-test".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().remove(0);
+        let target = Target {
+            acct: &acct,
+            cfg: &cfg,
+            client_headers: &HeaderMap::new(),
+            model: "gpt-6-astra",
+            wire: Format::Responses,
+            passthrough: true,
+            stream: false,
+            count_tokens: false,
+            cache_key: None,
+            provider_session: None,
+            cache_defaults: true,
+        };
+        let prepared = prepare(
+            &target,
+            json!({
+                "model": "gpt-6-astra",
+                "reasoning": { "effort": "none" },
+                "input": [
+                    { "type": "reasoning", "encrypted_content": "cpx-claude:sig" },
+                    { "type": "reasoning", "encrypted_content": "gAAAA_native" },
+                    { "type": "message", "role": "user", "content": "hi" }
+                ]
+            }),
+        );
+        assert_eq!(prepared.body["reasoning"]["effort"], "low");
+        let input = prepared.body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["encrypted_content"], "gAAAA_native");
+    }
+
+    #[test]
+    fn cloak_body_skips_empty_string_text_and_respects_nested_tool_result_cache_ttl() {
+        let mut empty_user = json!({
+            "system": [{ "type": "text", "text": "caller rules" }],
+            "messages": [{ "role": "user", "content": "" }]
+        });
+        cloak_body(&mut empty_user, false, true);
+        let blocks = empty_user["messages"][0]["content"].as_array().unwrap();
+        assert!(blocks.iter().all(|b| b["text"].as_str() != Some("")));
+
+        let mut nested_ttl = json!({
+            "system": [{ "type": "text", "text": "long rules", "cache_control": { "type": "ephemeral", "ttl": "1h" } }],
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [{ "type": "text", "text": "out", "cache_control": { "type": "ephemeral" } }]
+                    },
+                    { "type": "text", "text": "next" }
+                ]
+            }]
+        });
+        cloak_body(&mut nested_ttl, false, true);
+        // 1h caller system block must stay in `system` before the 5m nested tool_result marker.
+        assert!(
+            nested_ttl["system"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["text"].as_str().is_some_and(|t| t.contains("long rules")))
+        );
+        assert!(
+            !nested_ttl["messages"][0]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["text"].as_str().is_some_and(|t| t.contains("long rules")))
+        );
     }
 }

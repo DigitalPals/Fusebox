@@ -171,24 +171,35 @@ fn type_of(v: &Value) -> Option<&str> {
     v.get("type").and_then(Value::as_str)
 }
 
-/// Strongest branch of a union: object > array > other > null.
+fn type_is(v: &Value, expected: &str) -> bool {
+    type_of(v).is_some_and(|t| t.eq_ignore_ascii_case(expected))
+}
+
+/// Strongest branch of a union: object > array > typed scalar > untyped constraint > null.
 fn best_branch(items: &[Value]) -> (usize, Vec<String>) {
     let mut best = (0usize, -1i32);
-    let mut types = Vec::new();
+    let mut types: Vec<String> = Vec::new();
     for (i, it) in items.iter().enumerate() {
         let t = type_of(it).unwrap_or_default();
-        let (score, name) = if t == "object" || it.get("properties").is_some() {
-            (3, "object")
-        } else if t == "array" || it.get("items").is_some() {
-            (2, "array")
-        } else if !t.is_empty() && t != "null" {
-            (1, t)
-        } else if t == "null" {
+        let (score, name) = if t.eq_ignore_ascii_case("object") || it.get("properties").is_some() {
+            (4, "object")
+        } else if t.eq_ignore_ascii_case("array") || it.get("items").is_some() {
+            (3, "array")
+        } else if !t.is_empty() && !t.eq_ignore_ascii_case("null") {
+            (2, t)
+        } else if it.get("enum").is_some()
+            || it.get("const").is_some()
+            || it.get("anyOf").is_some()
+            || it.get("oneOf").is_some()
+            || it.get("allOf").is_some()
+        {
+            (1, "")
+        } else if t.eq_ignore_ascii_case("null") {
             (0, "null")
         } else {
             (0, "")
         };
-        if !name.is_empty() && !types.iter().any(|x| x == name) {
+        if !name.is_empty() && !types.iter().any(|x| x.eq_ignore_ascii_case(name)) {
             types.push(name.to_string());
         }
         if score > best.1 {
@@ -202,7 +213,7 @@ fn clean(v: &Value, opts: Opts) -> Value {
     let mut out = clean_branch(v, opts);
     // Placeholder items come last, so a branch without items never hides another's.
     if let Value::Object(m) = &mut out
-        && m.get("type").and_then(Value::as_str) == Some("array")
+        && m.get("type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("array"))
     {
         m.entry("items").or_insert_with(|| json!({ "type": "string" }));
     }
@@ -237,6 +248,11 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
                             }
                         }
                     }
+                    ("description", Some(_)) => {
+                        if let Some(desc) = bv.as_str().filter(|d| !d.is_empty()) {
+                            hint(&mut m, desc.to_string());
+                        }
+                    }
                     (_, None) => {
                         m.insert(k, bv);
                     }
@@ -252,7 +268,7 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
         if items.is_empty() {
             continue;
         }
-        let has_null = items.iter().any(|i| type_of(i) == Some("null"));
+        let has_null = items.iter().any(|i| type_is(i, "null"));
         if let Some(Value::Object(props)) = m.get_mut("properties") {
             for it in &items {
                 if let Some(Value::Object(bp)) = it.get("properties") {
@@ -266,6 +282,9 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
             if let Value::Object(b) = clean_branch(&items[idx], opts) {
                 for (k, bv) in b {
                     if k == "description" && m.contains_key("description") {
+                        if let Some(desc) = bv.as_str().filter(|d| !d.is_empty()) {
+                            hint(&mut m, desc.to_string());
+                        }
                         continue;
                     }
                     m.insert(k, bv);
@@ -275,15 +294,16 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
                 hint(&mut m, format!("Accepts: {}", types.join(" | ")));
             }
         }
-        if has_null && type_of(&Value::Object(m.clone())) != Some("null") {
+        if has_null && !type_is(&Value::Object(m.clone()), "null") {
             m.insert("nullable".into(), true.into());
         }
     }
 
     // ["string", "null"] -> "string" + nullable.
     if let Some(Value::Array(ts)) = m.get("type").cloned() {
-        let non_null: Vec<&str> = ts.iter().filter_map(Value::as_str).filter(|t| *t != "null").collect();
-        if ts.iter().any(|t| t == "null") {
+        let non_null: Vec<&str> =
+            ts.iter().filter_map(Value::as_str).filter(|t| !t.eq_ignore_ascii_case("null")).collect();
+        if ts.iter().any(|t| t.as_str().is_some_and(|s| s.eq_ignore_ascii_case("null"))) {
             m.insert("nullable".into(), true.into());
         }
         if non_null.len() > 1 {
@@ -297,7 +317,7 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
     }
     if let Some(Value::Array(vals)) = m.remove("enum") {
         let vals: Vec<String> = vals.iter().map(scalar).collect();
-        let boolean = type_of(&Value::Object(m.clone())) == Some("boolean");
+        let boolean = type_is(&Value::Object(m.clone()), "boolean");
         if opts.drop_enums || boolean {
             hint(&mut m, format!("Allowed: {}", vals.join(", ")));
             m.entry("type").or_insert_with(|| "string".into());
@@ -352,7 +372,7 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
         None => {}
     }
     match type_of(&Value::Object(m.clone())) {
-        Some("array") => {}
+        Some(t) if t.eq_ignore_ascii_case("array") => {}
         None if m.contains_key("items") => {
             m.insert("type".into(), "array".into());
         }
@@ -386,7 +406,7 @@ fn add_placeholders(v: &mut Value, root: bool) {
     if let Some(items) = m.get_mut("items") {
         add_placeholders(items, false);
     }
-    if m.get("type").and_then(Value::as_str) != Some("object") {
+    if !m.get("type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("object")) {
         return;
     }
     let empty = m.get("properties").and_then(Value::as_object).is_none_or(|p| p.is_empty());
@@ -483,5 +503,39 @@ mod tests {
         });
         let out = clean_response(&schema);
         assert_eq!(out["properties"]["root"]["properties"]["next"]["type"], "object");
+    }
+
+    #[test]
+    fn uppercase_gemini_types_keep_array_items_and_validated_placeholders() {
+        let schema = json!({
+            "type": "OBJECT",
+            "properties": {
+                "tags": { "type": "ARRAY", "items": { "type": "STRING" } },
+                "empty": { "type": "OBJECT", "properties": {} }
+            }
+        });
+        let cleaned = clean_tool(&schema, true);
+        assert_eq!(cleaned["properties"]["tags"]["items"]["type"], "STRING");
+        assert!(cleaned["properties"]["empty"]["properties"]["reason"].is_object());
+    }
+
+    #[test]
+    fn nullable_untyped_enum_and_branch_hints_are_preserved() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "mode": { "anyOf": [{ "type": "null" }, { "enum": ["fast", "slow"] }] },
+                "speed": {
+                    "description": "Speed",
+                    "anyOf": [{ "type": "string", "enum": ["fast", "slow"] }, { "type": "null" }]
+                }
+            }
+        });
+        let cleaned = clean_tool(&schema, true);
+        assert_eq!(cleaned["properties"]["mode"]["type"], "string");
+        assert_eq!(cleaned["properties"]["mode"]["nullable"], true);
+        assert!(cleaned["properties"]["mode"]["description"].as_str().unwrap().contains("fast"));
+        let speed_desc = cleaned["properties"]["speed"]["description"].as_str().unwrap();
+        assert!(speed_desc.contains("Speed") && speed_desc.contains("Allowed: fast, slow"), "{speed_desc}");
     }
 }

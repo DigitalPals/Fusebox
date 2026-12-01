@@ -51,7 +51,11 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         req.system.push(i.to_string());
     }
     if let Some(e) = v["reasoning"]["effort"].as_str() {
-        req.reasoning = Some(Reasoning { effort: Some(e.to_string()), disabled: e == "none", ..Default::default() });
+        req.reasoning = Some(Reasoning {
+            effort: Some(e.to_string()),
+            disabled: e.eq_ignore_ascii_case("none"),
+            ..Default::default()
+        });
     }
     req.response_format = match v["text"]["format"]["type"].as_str() {
         Some("json_object") => Some(ResponseFormat::JsonObject),
@@ -412,6 +416,7 @@ pub struct Parser {
     had_args: HashSet<usize>,
     custom: HashSet<usize>,
     reasoning_parts: HashMap<usize, u64>,
+    reasoning_seen: HashSet<usize>,
     text_seen: HashSet<usize>,
 }
 
@@ -419,7 +424,7 @@ pub fn usage_of(u: &Value) -> Option<Usage> {
     super::openai_usage(u, crate::ir::Format::Responses)
 }
 
-fn status_of_code(code: &str) -> u16 {
+pub(crate) fn status_of_code(code: &str) -> u16 {
     match code {
         "rate_limit_exceeded"
         | "usage_limit_reached"
@@ -483,9 +488,9 @@ impl StreamParser for Parser {
                     _ => {}
                 }
             }
-            "response.output_text.delta" => {
-                self.text_seen.insert(idx);
+            "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
+                    self.text_seen.insert(idx);
                     out.push(Event::Text(d.to_string()));
                 }
             }
@@ -498,6 +503,7 @@ impl StreamParser for Parser {
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
+                    self.reasoning_seen.insert(idx);
                     out.push(Event::Reasoning(d.to_string()));
                 }
             }
@@ -511,6 +517,25 @@ impl StreamParser for Parser {
                 let item = &v["item"];
                 match item["type"].as_str() {
                     Some("reasoning") => {
+                        if !self.reasoning_seen.contains(&idx) {
+                            let summary: Vec<&str> = item["summary"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|s| s["text"].as_str().filter(|t| !t.is_empty()))
+                                .collect();
+                            let content: Vec<&str> = item["content"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter(|c| c["type"].as_str().is_none_or(|t| t == "reasoning_text"))
+                                .filter_map(|c| c["text"].as_str().filter(|t| !t.is_empty()))
+                                .collect();
+                            let parts: Vec<&str> = summary.into_iter().chain(content).collect();
+                            if !parts.is_empty() {
+                                out.push(Event::Reasoning(parts.join("\n\n")));
+                            }
+                        }
                         if let Some(enc) = item["encrypted_content"].as_str().filter(|s| !s.is_empty()) {
                             out.push(Event::ReasoningSig(sig_from_encrypted(
                                 item["id"].as_str().map(String::from),
@@ -527,7 +552,9 @@ impl StreamParser for Parser {
                     }
                     Some("message") if !self.text_seen.contains(&idx) => {
                         for c in item["content"].as_array().into_iter().flatten() {
-                            if let Some(t) = c["text"].as_str().filter(|t| !t.is_empty()) {
+                            if let Some(t) =
+                                c["text"].as_str().or_else(|| c["refusal"].as_str()).filter(|t| !t.is_empty())
+                            {
                                 out.push(Event::Text(t.to_string()));
                             }
                         }
@@ -556,9 +583,9 @@ impl StreamParser for Parser {
             "error" => {
                 let e = if v["error"].is_object() { &v["error"] } else { v };
                 out.push(Event::Error {
-                    status: v["status"].as_u64().map(|s| s as u16).unwrap_or_else(|| {
-                        status_of_code(e["code"].as_str().or(e["type"].as_str()).unwrap_or_default())
-                    }),
+                    status: v["status"].as_u64().filter(|s| (400..=599).contains(s)).map(|s| s as u16).unwrap_or_else(
+                        || status_of_code(e["code"].as_str().or(e["type"].as_str()).unwrap_or_default()),
+                    ),
                     message: e["message"].as_str().unwrap_or("upstream error").to_string(),
                 });
             }
@@ -585,7 +612,7 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
             }
             Some("message") => {
                 for c in item["content"].as_array().into_iter().flatten() {
-                    if let Some(t) = c["text"].as_str() {
+                    if let Some(t) = c["text"].as_str().or_else(|| c["refusal"].as_str()) {
                         out.push(Event::Text(t.to_string()));
                     }
                 }
@@ -612,11 +639,23 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
     if let Some(u) = usage_of(&r["usage"]) {
         out.push(Event::Usage(u));
     }
-    out.push(Event::Finish(finish_of(r)));
+    if r["status"] == "failed" {
+        out.push(failure_of(r));
+    } else {
+        out.push(Event::Finish(finish_of(r)));
+    }
     out
 }
 
 // ------------------------------------------------------------- stream renderer
+
+struct QueuedTool {
+    key: usize,
+    call_id: String,
+    name: String,
+    args: String,
+    custom: bool,
+}
 
 enum Item {
     None,
@@ -632,6 +671,7 @@ pub struct Renderer {
     seq: u64,
     started: bool,
     item: Item,
+    queued_tools: Vec<QueuedTool>,
     output: Vec<Value>,
     usage: Usage,
     finish: Option<Finish>,
@@ -649,6 +689,7 @@ impl Renderer {
             seq: 0,
             started: false,
             item: Item::None,
+            queued_tools: Vec::new(),
             output: Vec::new(),
             usage: Usage::default(),
             finish: None,
@@ -759,6 +800,45 @@ impl Renderer {
                 self.output.push(item);
             }
         }
+        for queued in std::mem::take(&mut self.queued_tools) {
+            let idx = self.index();
+            let id = new_id(if queued.custom { "ctc_" } else { "fc_" });
+            let args = if queued.args.is_empty() { "{}".to_string() } else { queued.args };
+            let added = if queued.custom {
+                json!({ "id": id, "type": "custom_tool_call", "status": "in_progress", "call_id": queued.call_id, "name": queued.name, "input": "" })
+            } else {
+                json!({ "id": id, "type": "function_call", "status": "in_progress", "call_id": queued.call_id, "name": queued.name, "arguments": "" })
+            };
+            self.emit("response.output_item.added", json!({ "output_index": idx, "item": added }), out);
+            let item = if queued.custom {
+                let input = parse_args(&args)["input"].as_str().map(String::from).unwrap_or(args);
+                self.emit(
+                    "response.custom_tool_call_input.delta",
+                    json!({ "item_id": id, "output_index": idx, "delta": input }),
+                    out,
+                );
+                self.emit(
+                    "response.custom_tool_call_input.done",
+                    json!({ "item_id": id, "output_index": idx, "input": input }),
+                    out,
+                );
+                json!({ "id": id, "type": "custom_tool_call", "status": "completed", "call_id": queued.call_id, "name": queued.name, "input": input })
+            } else {
+                self.emit(
+                    "response.function_call_arguments.delta",
+                    json!({ "item_id": id, "output_index": idx, "delta": args }),
+                    out,
+                );
+                self.emit(
+                    "response.function_call_arguments.done",
+                    json!({ "item_id": id, "output_index": idx, "arguments": args }),
+                    out,
+                );
+                json!({ "id": id, "type": "function_call", "status": "completed", "call_id": queued.call_id, "name": queued.name, "arguments": args })
+            };
+            self.emit("response.output_item.done", json!({ "output_index": idx, "item": item }), out);
+            self.output.push(item);
+        }
     }
 
     fn open_reasoning(&mut self, out: &mut Vec<Frame>) {
@@ -831,6 +911,9 @@ impl StreamRenderer for Renderer {
         self.ensure_started(out);
         match ev {
             Event::Reasoning(t) => {
+                if t.is_empty() {
+                    return;
+                }
                 if !matches!(self.item, Item::Reasoning { sig: None, .. }) {
                     self.open_reasoning(out);
                 }
@@ -890,8 +973,18 @@ impl StreamRenderer for Renderer {
                 }
             }
             Event::ToolStart { key, id: call_id, name } => {
-                self.close(out);
                 let custom = self.custom.contains(name);
+                if matches!(self.item, Item::Tool { .. }) {
+                    self.queued_tools.push(QueuedTool {
+                        key: *key,
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        args: String::new(),
+                        custom,
+                    });
+                    return;
+                }
+                self.close(out);
                 let id = new_id(if custom { "ctc_" } else { "fc_" });
                 let idx = self.index();
                 let item = if custom {
@@ -923,6 +1016,8 @@ impl StreamRenderer for Renderer {
                             out,
                         );
                     }
+                } else if let Some(queued) = self.queued_tools.iter_mut().rev().find(|t| t.key == *key) {
+                    queued.args.push_str(delta);
                 }
             }
             Event::Image { mime, data } => {
@@ -941,6 +1036,7 @@ impl StreamRenderer for Renderer {
                 // A failed partial item must not acquire a *.done event or a
                 // completed tool call that a client might execute.
                 self.item = Item::None;
+                self.queued_tools.clear();
                 self.done = true;
                 let mut r = self.response("failed");
                 r["usage"] = usage_json(&self.usage);

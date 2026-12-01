@@ -76,9 +76,12 @@ impl Frame {
             out.extend_from_slice(event.as_bytes());
             out.push(b'\n');
         }
-        out.extend_from_slice(b"data: ");
-        out.extend_from_slice(self.data.as_bytes());
-        out.extend_from_slice(b"\n\n");
+        for line in self.data.split('\n') {
+            out.extend_from_slice(b"data: ");
+            out.extend_from_slice(line.strip_suffix('\r').unwrap_or(line).as_bytes());
+            out.push(b'\n');
+        }
+        out.push(b'\n');
     }
 }
 
@@ -1015,5 +1018,278 @@ mod tests {
             );
         }
         assert_eq!(error_body(Format::Responses, 400, long)["error"]["code"], 400);
+    }
+
+    #[test]
+    fn multiline_sse_frame_roundtrips_through_decoder() {
+        let frame = Frame::named("message", "{\n  \"a\": 1,\n\n  \"b\": 2\n}");
+        let mut wire = Vec::new();
+        frame.write_sse(&mut wire);
+        let mut dec = crate::sse::SseDecoder::default();
+        let mut events = dec.push(&wire);
+        events.extend(dec.finish());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.as_deref(), Some("message"));
+        assert_eq!(events[0].data, frame.data);
+    }
+
+    #[test]
+    fn zero_arg_claude_tool_stream_renders_valid_json_in_chat() {
+        let mut parser = claude::Parser::default();
+        let mut out = Vec::new();
+        for data in [
+            json!({"type":"message_start","message":{"id":"m1","model":"claude-sonnet-5-5","usage":{"input_tokens":5,"output_tokens":0}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"get_time","input":{}}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}),
+        ] {
+            parser.feed(&crate::sse::SseEvent { event: None, data: data.to_string() }, &mut out);
+        }
+        let mut renderer = chat::Renderer::new("claude-sonnet-5-5", false);
+        let mut frames = Vec::new();
+        for ev in &out {
+            renderer.push(ev, &mut frames);
+        }
+        renderer.finish(&mut frames);
+        let mut args = String::new();
+        for f in &frames {
+            if let Ok(v) = serde_json::from_str::<Value>(&f.data)
+                && let Some(a) = v["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str()
+            {
+                args.push_str(a);
+            }
+        }
+        assert_eq!(args, "{}");
+        assert_eq!(serde_json::from_str::<Value>(&args).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn missing_tool_args_and_non_object_parse_args_stay_valid_objects() {
+        let gem = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "time"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "get_time"}}]}
+            ]
+        });
+        let req = gemini::parse_request(&gem).unwrap();
+        let claude_req = claude::build_request(&req, "claude-sonnet-5-5");
+        assert_eq!(claude_req["messages"][1]["content"][0]["input"], json!({}));
+
+        let mut gp = gemini::Parser::default();
+        let mut evs = Vec::new();
+        gp.feed(
+            &crate::sse::SseEvent {
+                event: None,
+                data: json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"get_time"}}]},"finishReason":"STOP"}]}).to_string(),
+            },
+            &mut evs,
+        );
+        let mut agg = Aggregate::default();
+        evs.iter().for_each(|e| agg.push(e));
+        assert!(matches!(&agg.parts[0], Part::ToolCall { args, .. } if args == "{}"));
+        assert_eq!(crate::ir::parse_args("null"), json!({}));
+        assert_eq!(crate::ir::parse_args("[1,2]"), json!({"_raw": "[1,2]"}));
+    }
+
+    #[test]
+    fn interleaved_parallel_tool_calls_keep_all_arguments_across_renderers() {
+        let events = [
+            Event::ToolStart { key: 0, id: "call_0".into(), name: "first".into() },
+            Event::ToolStart { key: 1, id: "call_1".into(), name: "second".into() },
+            Event::ToolArgs { key: 0, delta: r#"{"a":"#.into() },
+            Event::ToolArgs { key: 1, delta: r#"{"b":2}"#.into() },
+            Event::ToolArgs { key: 0, delta: r#"1}"#.into() },
+            Event::Finish(crate::ir::Finish::ToolCalls),
+        ];
+
+        // Responses renderer
+        let mut rr = responses::Renderer::new("gpt-6-astra", &Request::default());
+        let mut rframes = Vec::new();
+        events.iter().for_each(|e| rr.push(e, &mut rframes));
+        rr.finish(&mut rframes);
+        let completed: Value = rframes
+            .iter()
+            .filter_map(|f| serde_json::from_str::<Value>(&f.data).ok())
+            .find(|v| v["type"] == "response.completed")
+            .unwrap();
+        assert_eq!(completed["response"]["output"][0]["arguments"], r#"{"a":1}"#);
+        assert_eq!(completed["response"]["output"][1]["arguments"], r#"{"b":2}"#);
+
+        // Claude renderer
+        let mut cr = claude::Renderer::new("claude-sonnet-5-5");
+        let mut cframes = Vec::new();
+        events.iter().for_each(|e| cr.push(e, &mut cframes));
+        cr.finish(&mut cframes);
+        let mut cp = claude::Parser::default();
+        let mut cevs = Vec::new();
+        for f in &cframes {
+            cp.feed(
+                &crate::sse::SseEvent { event: f.event.as_ref().map(|s| s.to_string()), data: f.data.clone() },
+                &mut cevs,
+            );
+        }
+        let mut cagg = Aggregate::default();
+        cevs.iter().for_each(|e| cagg.push(e));
+        assert!(matches!(&cagg.parts[0], Part::ToolCall { name, args, .. } if name == "first" && args == r#"{"a":1}"#));
+        assert!(
+            matches!(&cagg.parts[1], Part::ToolCall { name, args, .. } if name == "second" && args == r#"{"b":2}"#)
+        );
+
+        // Gemini renderer
+        let mut gr = gemini::Renderer::new("gemini-4-neon");
+        let mut gframes = Vec::new();
+        events.iter().for_each(|e| gr.push(e, &mut gframes));
+        gr.finish(&mut gframes);
+        let calls: Vec<Value> = gframes
+            .iter()
+            .filter_map(|f| serde_json::from_str::<Value>(&f.data).ok())
+            .flat_map(|v| v["candidates"][0]["content"]["parts"].as_array().cloned().unwrap_or_default())
+            .filter(|p| p.get("functionCall").is_some())
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["functionCall"]["args"], json!({"a": 1}));
+        assert_eq!(calls[1]["functionCall"]["args"], json!({"b": 2}));
+    }
+
+    #[test]
+    fn filtered_empty_turns_merge_same_role_neighbors_in_claude_and_gemini() {
+        let req = Request {
+            messages: vec![
+                Message { role: Role::User, parts: vec![Part::Text("u1".into())] },
+                Message { role: Role::Assistant, parts: vec![Part::Text("a1".into())] },
+                Message { role: Role::User, parts: vec![Part::Text("   ".into())] },
+                Message { role: Role::Assistant, parts: vec![Part::Text("a2".into())] },
+                Message { role: Role::User, parts: vec![Part::Text("u2".into())] },
+            ],
+            ..Default::default()
+        };
+        let c = claude::build_request(&req, "claude-sonnet-5-5");
+        let roles: Vec<&str> = c["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"]);
+        assert_eq!(c["messages"][1]["content"].as_array().unwrap().len(), 2);
+
+        let req_gem = Request {
+            messages: vec![
+                Message { role: Role::User, parts: vec![Part::Text("u1".into())] },
+                Message {
+                    role: Role::Assistant,
+                    parts: vec![Part::Reasoning { text: "t".into(), sig: Some(Sig::Claude("c".into())) }],
+                },
+                Message { role: Role::User, parts: vec![Part::Text("u2".into())] },
+            ],
+            ..Default::default()
+        };
+        let g = gemini::build_request(&req_gem, "gemini-4-neon");
+        let groles: Vec<&str> = g["contents"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(groles, vec!["user"]);
+        assert_eq!(g["contents"][0]["parts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn claude_parse_request_preserves_output_config_format_and_skips_assistant_images() {
+        let body = json!({
+            "model": "gpt-6-astra",
+            "output_config": { "format": { "type": "json_schema", "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } } } },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let req = claude::parse_request(&body).unwrap();
+        assert!(matches!(req.response_format, Some(crate::ir::ResponseFormat::JsonSchema { .. })));
+
+        let with_assistant_img = Request {
+            messages: vec![
+                Message { role: Role::User, parts: vec![Part::Text("draw".into())] },
+                Message {
+                    role: Role::Assistant,
+                    parts: vec![
+                        Part::Text("here".into()),
+                        Part::Image(crate::ir::Image::Base64 { mime: "image/png".into(), data: "AA==".into() }),
+                    ],
+                },
+            ],
+            ..Default::default()
+        };
+        let built = claude::build_request(&with_assistant_img, "claude-sonnet-5-5");
+        let assistant_blocks = built["messages"][1]["content"].as_array().unwrap();
+        assert!(assistant_blocks.iter().all(|b| b["type"] != "image"));
+    }
+
+    #[test]
+    fn stream_parsers_handle_null_error_array_chunks_refusals_and_split_signatures() {
+        // Chat: `"error": null` must not fail stream, and string rate-limit code maps to 429.
+        let mut cp = chat::Parser::default();
+        let mut evs = Vec::new();
+        cp.feed(
+            &crate::sse::SseEvent {
+                event: None,
+                data: json!({"id":"1","error":null,"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})
+                    .to_string(),
+            },
+            &mut evs,
+        );
+        assert!(evs.iter().any(|e| matches!(e, Event::Text(t) if t == "ok")));
+        assert!(!evs.iter().any(|e| matches!(e, Event::Error { .. })));
+
+        let mut cp2 = chat::Parser::default();
+        let mut evs2 = Vec::new();
+        cp2.feed(
+            &crate::sse::SseEvent {
+                event: None,
+                data: json!({"error":{"code":"rate_limit_exceeded","message":"slow down"}}).to_string(),
+            },
+            &mut evs2,
+        );
+        assert!(matches!(evs2.last(), Some(Event::Error { status: 429, .. })));
+
+        // Gemini: array-wrapped SSE error chunk must emit Event::Error, and thoughtSignature on text must survive.
+        let mut gp = gemini::Parser::default();
+        let mut gevs = Vec::new();
+        gp.feed(
+            &crate::sse::SseEvent { event: None, data: json!([{"error":{"code":429,"message":"quota"}}]).to_string() },
+            &mut gevs,
+        );
+        assert!(matches!(gevs.last(), Some(Event::Error { status: 429, .. })));
+
+        let mut gp2 = gemini::Parser::default();
+        let mut gevs2 = Vec::new();
+        gp2.feed(
+            &crate::sse::SseEvent {
+                event: None,
+                data: json!({"candidates":[{"content":{"parts":[{"text":"Answer","thoughtSignature":"sig_txt"}]},"finishReason":"STOP"}]}).to_string(),
+            },
+            &mut gevs2,
+        );
+        assert!(gevs2.iter().any(|e| matches!(e, Event::ReasoningSig(Sig::Gemini(s)) if s == "sig_txt")));
+
+        // Responses: summary-only reasoning on output_item.done + refusal delta/done.
+        let mut rp = responses::Parser::default();
+        let mut revs = Vec::new();
+        for data in [
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"step 1"},{"type":"summary_text","text":"step 2"}],"encrypted_content":"enc_1"}}),
+            json!({"type":"response.refusal.delta","output_index":1,"delta":"cannot comply"}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ] {
+            rp.feed(&crate::sse::SseEvent { event: None, data: data.to_string() }, &mut revs);
+        }
+        assert!(matches!(&revs[0], Event::Reasoning(t) if t == "step 1\n\nstep 2"));
+        assert!(matches!(&revs[1], Event::ReasoningSig(Sig::Codex { encrypted, .. }) if encrypted == "enc_1"));
+        assert!(revs.iter().any(|e| matches!(e, Event::Text(t) if t == "cannot comply")));
+
+        // Claude: split signature_delta joins into a single ReasoningSig at content_block_stop, and empty deltas are ignored.
+        let mut clp = claude::Parser::default();
+        let mut clevs = Vec::new();
+        for data in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"part2"}}),
+            json!({"type":"content_block_stop","index":0}),
+        ] {
+            clp.feed(&crate::sse::SseEvent { event: None, data: data.to_string() }, &mut clevs);
+        }
+        let sigs: Vec<_> = clevs.iter().filter(|e| matches!(e, Event::ReasoningSig(_))).collect();
+        assert_eq!(sigs.len(), 1);
+        assert!(matches!(sigs[0], Event::ReasoningSig(Sig::Claude(s)) if s == "sig_part2"));
+        assert!(!clevs.iter().any(|e| matches!(e, Event::Reasoning(t) if t.is_empty())));
     }
 }

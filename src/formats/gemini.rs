@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::{Value, json};
 
-use super::{Frame, StreamParser, StreamRenderer};
+use super::{Frame, StreamParser, StreamRenderer, args_string};
 use crate::ir::*;
 use crate::sse::SseEvent;
 
@@ -40,11 +40,9 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     if tc.is_object() {
         let budget = g(tc, "thinkingBudget", "thinking_budget").as_i64();
         let level = g(tc, "thinkingLevel", "thinking_level").as_str().map(|s| s.to_ascii_lowercase());
-        req.reasoning = Some(Reasoning {
-            effort: level,
-            budget: budget.filter(|b| *b > 0).map(|b| b as u64),
-            disabled: budget == Some(0),
-        });
+        let disabled = budget == Some(0) || level.as_deref() == Some("none");
+        req.reasoning =
+            Some(Reasoning { effort: level, budget: budget.filter(|b| *b > 0).map(|b| b as u64), disabled });
     }
     if g(gc, "responseMimeType", "response_mime_type").as_str() == Some("application/json") {
         let json_schema = g(gc, "responseJsonSchema", "response_json_schema");
@@ -82,6 +80,9 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     parts.push(Part::Reasoning { text: t.to_string(), sig });
                 } else {
                     parts.push(Part::Text(t.to_string()));
+                    if let Some(s) = sig {
+                        parts.push(Part::Reasoning { text: String::new(), sig: Some(s) });
+                    }
                 }
                 continue;
             }
@@ -91,11 +92,17 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     mime: g(inline, "mimeType", "mime_type").as_str().unwrap_or("image/png").to_string(),
                     data: inline["data"].as_str().unwrap_or_default().to_string(),
                 }));
+                if let Some(s) = sig {
+                    parts.push(Part::Reasoning { text: String::new(), sig: Some(s) });
+                }
                 continue;
             }
             let file = g(p, "fileData", "file_data");
             if let Some(uri) = g(file, "fileUri", "file_uri").as_str() {
                 parts.push(Part::Image(Image::Url(uri.to_string())));
+                if let Some(s) = sig {
+                    parts.push(Part::Reasoning { text: String::new(), sig: Some(s) });
+                }
                 continue;
             }
             let fc = g(p, "functionCall", "function_call");
@@ -106,7 +113,7 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     format!("call_{name}_{counter}")
                 });
                 pending.entry(name.clone()).or_default().push_back(id.clone());
-                parts.push(Part::ToolCall { id, name, args: fc["args"].to_string(), sig });
+                parts.push(Part::ToolCall { id, name, args: args_string(&fc["args"]), sig });
                 continue;
             }
             let fr = g(p, "functionResponse", "function_response");
@@ -122,12 +129,31 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     Some(Value::String(s)) => s.clone(),
                     _ => resp.to_string(),
                 };
+                let mut content = vec![Part::Text(text)];
+                for mp in fr["parts"].as_array().into_iter().flatten() {
+                    let inline = g(mp, "inlineData", "inline_data");
+                    if inline.is_object() {
+                        content.push(Part::Image(Image::Base64 {
+                            mime: g(inline, "mimeType", "mime_type").as_str().unwrap_or("image/png").to_string(),
+                            data: inline["data"].as_str().unwrap_or_default().to_string(),
+                        }));
+                        continue;
+                    }
+                    let file = g(mp, "fileData", "file_data");
+                    if let Some(uri) = g(file, "fileUri", "file_uri").as_str() {
+                        content.push(Part::Image(Image::Url(uri.to_string())));
+                    }
+                }
                 parts.push(Part::ToolResult {
                     id,
                     name: Some(name),
-                    content: vec![Part::Text(text)],
-                    is_error: resp.get("error").is_some(),
+                    content,
+                    is_error: resp.get("error").is_some_and(|e| !e.is_null() && *e != Value::Bool(false)),
                 });
+                continue;
+            }
+            if let Some(s) = sig {
+                parts.push(Part::Reasoning { text: String::new(), sig: Some(s) });
             }
         }
         req.messages.push(Message { role, parts });
@@ -215,8 +241,10 @@ pub fn thinking_config(reasoning: Option<&Reasoning>, model: &str) -> Value {
     let uses_levels = model.starts_with("gemini-3") || model.starts_with("gemini-4");
     // Only Neon and Hydrogen go above `high` (Antigravity calls it "Extra").
     let has_xhigh = model.starts_with("gemini-4-neon") || model.starts_with("gemini-4-hydrogen");
+    let disabled =
+        reasoning.is_some_and(|r| r.disabled || r.effort_level().is_some_and(|e| e.eq_ignore_ascii_case("none")));
     match reasoning {
-        Some(r) if r.disabled => {
+        Some(_) if disabled => {
             if uses_levels {
                 json!({ "thinkingLevel": "low" })
             } else {
@@ -287,7 +315,7 @@ pub fn apply_native_reasoning(body: &mut Value, reasoning: &Reasoning, model: &s
 
 pub fn build_request(req: &Request, model: &str) -> Value {
     let mut names: HashMap<String, String> = HashMap::new();
-    let mut contents = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
     for m in super::alternating_messages(&req.messages).iter() {
         let mut parts = Vec::new();
         for p in &m.parts {
@@ -316,7 +344,23 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                     let name = name.clone().or_else(|| names.get(id).cloned()).unwrap_or_else(|| id.clone());
                     let text = parts_text(content);
                     let response = if *is_error { json!({ "error": text }) } else { json!({ "result": text }) };
-                    parts.push(json!({ "functionResponse": { "name": name, "response": response } }));
+                    let mut fr = json!({ "name": name, "response": response });
+                    let media: Vec<Value> = content
+                        .iter()
+                        .filter_map(|p| match p {
+                            Part::Image(Image::Base64 { mime, data }) => {
+                                Some(json!({ "inlineData": { "mimeType": mime, "data": data } }))
+                            }
+                            Part::Image(Image::Url(u)) => {
+                                Some(json!({ "fileData": { "mimeType": "image/*", "fileUri": u } }))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !media.is_empty() {
+                        fr["parts"] = media.into();
+                    }
+                    parts.push(json!({ "functionResponse": fr }));
                 }
                 _ => {}
             }
@@ -325,7 +369,13 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             continue;
         }
         let role = if m.role == Role::Assistant { "model" } else { "user" };
-        contents.push(json!({ "role": role, "parts": parts }));
+        if let Some(prev) = contents.last_mut().filter(|prev| prev["role"].as_str() == Some(role))
+            && let Some(prev_parts) = prev["parts"].as_array_mut()
+        {
+            prev_parts.extend(parts);
+        } else {
+            contents.push(json!({ "role": role, "parts": parts }));
+        }
     }
 
     let mut out = json!({ "contents": contents });
@@ -417,11 +467,9 @@ fn usage_of(u: &Value) -> Option<Usage> {
 
 impl Parser {
     fn chunk(&mut self, v: &Value, out: &mut Vec<Event>) {
-        if let Some(e) = v.get("error") {
-            out.push(Event::Error {
-                status: e["code"].as_u64().unwrap_or(500) as u16,
-                message: e["message"].as_str().unwrap_or("upstream error").to_string(),
-            });
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            let status = e["code"].as_u64().filter(|s| (400..=599).contains(s)).unwrap_or(500) as u16;
+            out.push(Event::Error { status, message: e["message"].as_str().unwrap_or("upstream error").to_string() });
             return;
         }
         if !self.started {
@@ -442,7 +490,7 @@ impl Parser {
                     id: fc["id"].as_str().map(String::from).unwrap_or_else(|| new_id("call_")),
                     name: fc["name"].as_str().unwrap_or_default().to_string(),
                 });
-                out.push(Event::ToolArgs { key, delta: fc["args"].to_string() });
+                out.push(Event::ToolArgs { key, delta: args_string(&fc["args"]) });
                 if let Some(s) = sig {
                     out.push(Event::ToolSig { key, sig: s });
                 }
@@ -450,6 +498,9 @@ impl Parser {
                 if let Some(data) = img["data"].as_str() {
                     let mime = g(img, "mimeType", "mime_type").as_str().unwrap_or("image/png").to_string();
                     out.push(Event::Image { mime, data: data.to_string() });
+                }
+                if let Some(s) = sig {
+                    out.push(Event::ReasoningSig(s));
                 }
             } else if let Some(t) = p["text"].as_str() {
                 if p["thought"].as_bool() == Some(true) {
@@ -459,9 +510,16 @@ impl Parser {
                     if let Some(s) = sig {
                         out.push(Event::ReasoningSig(s));
                     }
-                } else if !t.is_empty() {
-                    out.push(Event::Text(t.to_string()));
+                } else {
+                    if !t.is_empty() {
+                        out.push(Event::Text(t.to_string()));
+                    }
+                    if let Some(s) = sig {
+                        out.push(Event::ReasoningSig(s));
+                    }
                 }
+            } else if let Some(s) = sig {
+                out.push(Event::ReasoningSig(s));
             }
         }
         if let Some(u) = usage_of(&v["usageMetadata"]) {
@@ -487,7 +545,14 @@ impl StreamParser for Parser {
             Value::Object(o) if o.get("response").is_some_and(Value::is_object) && !o.contains_key("candidates") => {
                 self.chunk(&o["response"], out)
             }
-            Value::Array(_) => self.chunk(&crate::antigravity::unwrap(v.clone()), out),
+            Value::Array(_) => match crate::antigravity::unwrap(v.clone()) {
+                Value::Array(chunks) => {
+                    for chunk in &chunks {
+                        self.chunk(chunk, out);
+                    }
+                }
+                other => self.chunk(&other, out),
+            },
             _ => self.chunk(v, out),
         }
     }
@@ -509,7 +574,7 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
 pub struct Renderer {
     id: String,
     model: String,
-    tool: Option<(usize, String, String, String, Option<String>)>,
+    tools: Vec<(usize, String, String, String, Option<String>)>,
     usage: Usage,
     finish: Option<Finish>,
     errored: bool,
@@ -520,7 +585,7 @@ impl Renderer {
         Self {
             id: new_id(""),
             model: model.to_string(),
-            tool: None,
+            tools: Vec::new(),
             usage: Usage::default(),
             finish: None,
             errored: false,
@@ -537,8 +602,8 @@ impl Renderer {
         )
     }
 
-    fn flush_tool(&mut self, out: &mut Vec<Frame>) {
-        if let Some((_, id, name, args, sig)) = self.tool.take() {
+    fn flush_tools(&mut self, out: &mut Vec<Frame>) {
+        for (_, id, name, args, sig) in std::mem::take(&mut self.tools) {
             let mut part = json!({ "functionCall": { "id": id, "name": name, "args": parse_args(&args) } });
             if let Some(s) = sig {
                 part["thoughtSignature"] = s.into();
@@ -569,18 +634,18 @@ fn usage_json(u: &Usage) -> Value {
 impl StreamRenderer for Renderer {
     fn push(&mut self, ev: &Event, out: &mut Vec<Frame>) {
         match ev {
+            Event::ToolStart { key, id, name } => {
+                self.tools.push((*key, id.clone(), name.clone(), String::new(), None));
+                return;
+            }
             Event::ToolArgs { key, delta } => {
-                if let Some((k, _, _, args, _)) = &mut self.tool
-                    && k == key
-                {
+                if let Some((_, _, _, args, _)) = self.tools.iter_mut().rev().find(|(k, ..)| k == key) {
                     args.push_str(delta);
                 }
                 return;
             }
             Event::ToolSig { key, sig: Sig::Gemini(s) } => {
-                if let Some((k, _, _, _, sig)) = &mut self.tool
-                    && k == key
-                {
+                if let Some((_, _, _, _, sig)) = self.tools.iter_mut().rev().find(|(k, ..)| k == key) {
                     *sig = Some(s.clone());
                 }
                 return;
@@ -589,14 +654,14 @@ impl StreamRenderer for Renderer {
             Event::Finish(f) => return self.finish = Some(*f),
             Event::ReasoningStart => return,
             Event::Error { status, message } => {
-                self.tool = None;
+                self.tools.clear();
                 self.errored = true;
                 out.push(Frame::data(super::error_body(Format::Gemini, *status, message).to_string()));
                 return;
             }
             _ => {}
         }
-        self.flush_tool(out);
+        self.flush_tools(out);
         match ev {
             Event::Text(t) => out.push(self.chunk(vec![json!({ "text": t })])),
             Event::Reasoning(t) => out.push(self.chunk(vec![json!({ "text": t, "thought": true })])),
@@ -606,9 +671,6 @@ impl StreamRenderer for Renderer {
             Event::ReasoningSig(Sig::Gemini(s)) => {
                 out.push(self.chunk(vec![json!({ "text": "", "thought": true, "thoughtSignature": s })]))
             }
-            Event::ToolStart { key, id, name } => {
-                self.tool = Some((*key, id.clone(), name.clone(), String::new(), None))
-            }
             _ => {}
         }
     }
@@ -617,7 +679,7 @@ impl StreamRenderer for Renderer {
         if self.errored {
             return;
         }
-        self.flush_tool(out);
+        self.flush_tools(out);
         out.push(Frame::data(
             json!({
                 "candidates": [{
