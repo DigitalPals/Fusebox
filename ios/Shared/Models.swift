@@ -333,9 +333,11 @@ public struct Account: Codable, Sendable, Equatable, Identifiable, Hashable {
     public var bankedResets: BankedResets?
     public var bankedResetPlan: BankedResetPlan?
     public var models: [String]?
+    /// Only on a watch-only Antigravity account: the collector that reads its quota.
+    public var watch: AccountWatch?
 
     enum CodingKeys: String, CodingKey {
-        case id, provider, label, email, kind, group, file, disabled, cooldowns, counters, priority, quota, models
+        case id, provider, label, email, kind, group, file, disabled, cooldowns, counters, priority, quota, models, watch
         case cooldownKinds = "cooldown_kinds", quotaResetUnknown = "quota_reset_unknown"
         case lastError = "last_error", lastErrorID = "last_error_id", lastUsed = "last_used", expiresAt = "expires_at"
         case bankedResets = "banked_resets", bankedResetPlan = "banked_reset_plan"
@@ -353,8 +355,45 @@ public struct Account: Codable, Sendable, Equatable, Identifiable, Hashable {
         a.id == b.id && a.disabled == b.disabled && a.cooldowns == b.cooldowns && a.quota == b.quota
             && a.lastError == b.lastError && a.counters == b.counters && a.priority == b.priority
             && a.bankedResets == b.bankedResets && a.lastUsed == b.lastUsed && a.label == b.label
+            && a.watch == b.watch
     }
     public func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+/// A watch-only Antigravity account's quota source (src/watch.rs `snapshot`): a usage
+/// collector reads the quota with Google's own agy CLI, only when someone presses Refresh.
+/// Fusebox has no sign-in for the account and never sends requests to it.
+public struct AccountWatch: Codable, Sendable, Equatable {
+    public var collectorID: String?
+    /// Nil until the collector's first reading.
+    public var collectorLabel: String?
+    public var revoked: Bool?
+    /// How the last read went: `ok`, `signed_out`, `unavailable`; nil before the first one.
+    public var state: String?
+    public var readAt: Date?
+    public var receivedAt: Date?
+    /// When the numbers shown were read: the last good reading, older than `readAt` when
+    /// agy has lost its sign-in since.
+    public var numbersReadAt: Date?
+    /// The collector is online and reads on request.
+    public var canRead: Bool?
+    /// A read asked of the collector and not answered yet (the server drops it after 5 minutes).
+    public var requestedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case revoked, state
+        case collectorID = "collector_id", collectorLabel = "collector_label", readAt = "read_at"
+        case receivedAt = "received_at", numbersReadAt = "numbers_read_at", canRead = "can_read"
+        case requestedAt = "requested_at"
+    }
+
+    public init(collectorID: String? = nil, collectorLabel: String? = nil, revoked: Bool? = false, state: String? = nil,
+                readAt: Date? = nil, receivedAt: Date? = nil, numbersReadAt: Date? = nil, canRead: Bool? = true,
+                requestedAt: Date? = nil) {
+        self.collectorID = collectorID; self.collectorLabel = collectorLabel; self.revoked = revoked; self.state = state
+        self.readAt = readAt; self.receivedAt = receivedAt; self.numbersReadAt = numbersReadAt; self.canRead = canRead
+        self.requestedAt = requestedAt
+    }
 }
 
 /// One account's last hour, and the coding sessions pinned to it.
