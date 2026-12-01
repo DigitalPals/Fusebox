@@ -107,7 +107,7 @@ class SubscriptionWidgetConfigActivity : ComponentActivity() {
                                         ProviderLogo(acct.logo, size = 20.dp)
                                         Column(Modifier.weight(1f)) {
                                             Text(acct.label, style = Typeface.rowMedium, color = colors.fg, maxLines = 1)
-                                            Text(acct.subtitle, style = Typeface.small, color = colors.fg3, maxLines = 1)
+                                            Text(acct.subtitle(), style = Typeface.small, color = colors.fg3, maxLines = 1)
                                         }
                                     }
                                 }

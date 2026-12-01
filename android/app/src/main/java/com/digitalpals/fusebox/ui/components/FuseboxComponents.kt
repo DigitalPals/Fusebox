@@ -336,6 +336,7 @@ fun FuseButton(
     compact: Boolean = false,
     fill: Boolean = false,
     enabled: Boolean = true,
+    contentDescription: String? = null,
 ) {
     val colors = LocalFuseboxColors.current
     val shape = RoundedCornerShape(if (compact) 6.dp else 8.dp)
@@ -366,6 +367,7 @@ fun FuseButton(
             .background(bgColor, shape)
             .border(1.dp, borderColor, shape)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .then(if (contentDescription != null) Modifier.semantics { this.contentDescription = contentDescription } else Modifier)
             .padding(horizontal = if (compact) 12.dp else 16.dp, vertical = if (compact) 6.dp else 10.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -600,13 +602,14 @@ fun StatusLabel(
         AccountState.Kind.COOLING -> colors.warn
         AccountState.Kind.ERROR -> colors.err
         AccountState.Kind.DISABLED -> colors.fg3
+        AccountState.Kind.WATCH -> if (st.dot == AccountState.Dot.WARN) colors.warn else colors.fg2
     }
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        StatusDot(colors.accountState(st.kind), size = 7.dp)
+        StatusDot(colors.accountState(st), size = 7.dp)
         Text(
             text = account.statusWord(inFlight, now),
             style = Typeface.meta,

@@ -138,7 +138,7 @@ class QuotaAndMeterTest {
 
         val meta = Account(id = "m", provider = "meta", label = "u", quota = Quota(windows = emptyList()))
         assertTrue(meta.metered)
-        assertEquals("Meta · Device code", meta.subtitle)
+        assertEquals("Meta · Device code", meta.subtitle(now))
         assertFalse(Account(id = "mk", provider = "meta", label = "k", kind = "api-key", quota = Quota(windows = emptyList())).metered)
 
         val zone = ZoneId.of("UTC")
@@ -166,7 +166,7 @@ class QuotaAndMeterTest {
         """.trimIndent()
         val a = FuseboxJson.decodeFromString(Account.serializer(), json).normalized()
         assertEquals("Ultra", a.planName)
-        assertEquals("Antigravity · Ultra", a.subtitle)
+        assertEquals("Antigravity · Ultra", a.subtitle(now))
         val mainWeek = a.window(short = false, now = now)!!
         assertEquals(21.0, mainWeek.used!!, 1e-9)
         assertTrue(mainWeek.coversModel("gemini-4-neon-high"))
