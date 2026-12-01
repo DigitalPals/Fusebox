@@ -391,6 +391,24 @@ final class AppStore {
         }
     }
 
+    /// Refresh on a watch-only account: asks its collector for one agy read. The reply is the
+    /// account, whose `watch.requested_at` shows "Reading…" at once; the reading itself arrives
+    /// later with the accounts updates. Returns what the toast says.
+    func watchRead(_ id: String) async throws -> String {
+        guard let api else { throw APIError(status: 0, message: "Not connected") }
+        let gen = generation
+        let data = try await api.send("POST", "/accounts/\(FuseboxAPI.encode(id))/watch/read")
+        let reply = try? JSONDecoder.fusebox.decode(Account.self, from: data)
+        applyIfCurrent(gen) {
+            if let reply, let i = accounts.firstIndex(where: { $0.id == id }) {
+                accounts[i] = reply
+            } else {
+                refreshAccounts()
+            }
+        }
+        return reply?.watchReadReply ?? "Asked \(account(id)?.watchWhere ?? "its collector") to read the quota"
+    }
+
     func setDisabled(_ id: String, _ disabled: Bool) async throws {
         let gen = generation
         struct Body: Encodable { var disabled: Bool }

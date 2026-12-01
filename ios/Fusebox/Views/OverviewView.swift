@@ -52,11 +52,11 @@ struct OverviewView: View {
         }
     }
 
+    /// "2 serving · 5 of 6 ready · …": watch-only accounts show their meters but aren't counted.
     private var subsMeta: String {
-        let subs = store.subscriptions
-        let ready = subs.filter { $0.state().kind == .ready }
+        let (ready, total) = store.subscriptions.readiness()
         let serving = store.live == .live ? "\(ready.filter { store.inFlight($0.id) > 0 }.count) serving · " : ""
-        return "\(serving)\(ready.count) of \(subs.count) ready · \(Routing.sentence(store.overview, short: true))"
+        return "\(serving)\(ready.count) of \(total) ready · \(Routing.sentence(store.overview, short: true))"
     }
 
     private var header: some View {
@@ -161,6 +161,8 @@ struct AccountRowContent: View {
     /// Adds the windows limited to one model ("Fable") under WK.
     var scoped = false
     var labelWidth = MeterLabel.narrow
+    /// The Accounts list's line under a watch-only account's name says who read it, and when.
+    var watchLine = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -169,7 +171,14 @@ struct AccountRowContent: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(account.label).font(Typeface.rowMedium).foregroundStyle(Palette.fg).lineLimit(1)
                         .truncationMode(.middle)
-                    Text(account.subtitle).font(Typeface.small).foregroundStyle(Palette.fg3).lineLimit(1)
+                    if watchLine, account.watch != nil {
+                        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                            Text(account.watchSubtitle(now: ctx.date) ?? account.subtitle)
+                                .font(Typeface.small).foregroundStyle(Palette.fg3).lineLimit(1)
+                        }
+                    } else {
+                        Text(account.subtitle).font(Typeface.small).foregroundStyle(Palette.fg3).lineLimit(1)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 StatusLabel(account: account, inFlight: store.inFlight(account.id), font: Typeface.meta)
