@@ -23,6 +23,7 @@ import com.digitalpals.fusebox.data.watchNotes
 import com.digitalpals.fusebox.data.watchReadToast
 import com.digitalpals.fusebox.data.watchRefreshOff
 import com.digitalpals.fusebox.data.watchRows
+import com.digitalpals.fusebox.data.watchSubtitle
 import com.digitalpals.fusebox.data.window
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -105,7 +106,7 @@ class WatchAccountTest {
         assertNull(unread.watch!!.state)
         assertNull(unread.watch!!.readAt)
         assertFalse(unread.watch!!.canRead)
-        assertEquals("Antigravity · Watch only · not read yet", unread.subtitle(now))
+        assertEquals("Antigravity · Watch only · not read yet", unread.watchSubtitle(now))
 
         // Every other account has no `watch`.
         val plain = FuseboxJson.decodeFromString(Account.serializer(), """{"id":"g","provider":"antigravity","label":"g","kind":"oauth"}""")
@@ -150,13 +151,15 @@ class WatchAccountTest {
 
     @Test
     fun subLineSaysWhoReadItAndWhen() {
-        assertEquals("Antigravity · Watch only · read by The Dragon 3m ago", watched().subtitle(now))
-        assertEquals("Antigravity · Watch only · asking The Dragon to read", watched(requestedAt = ago(30)).subtitle(now))
-        assertEquals("Antigravity · Watch only · not read yet", watched(state = null, readAt = null).subtitle(now))
-        assertEquals("Antigravity · Watch only · read by its collector 3m ago", watched(label = null).subtitle(now))
-        assertEquals("Antigravity · Watch only · read by its collector 3m ago", watched(label = "").subtitle(now))
+        assertEquals("Antigravity · Watch only · read by The Dragon 3m ago", watched().watchSubtitle(now))
+        assertEquals("Antigravity · Watch only · asking The Dragon to read", watched(requestedAt = ago(30)).watchSubtitle(now))
+        assertEquals("Antigravity · Watch only · not read yet", watched(state = null, readAt = null).watchSubtitle(now))
+        assertEquals("Antigravity · Watch only · read by its collector 3m ago", watched(label = null).watchSubtitle(now))
+        assertEquals("Antigravity · Watch only · read by its collector 3m ago", watched(label = "").watchSubtitle(now))
         // A lapsed request reads as the last reading again.
-        assertEquals("Antigravity · Watch only · read by The Dragon 3m ago", watched(requestedAt = ago(5 * 60)).subtitle(now))
+        assertEquals("Antigravity · Watch only · read by The Dragon 3m ago", watched(requestedAt = ago(5 * 60)).watchSubtitle(now))
+        // List rows keep the short line, as the web's overview does: it fits a phone's width.
+        assertEquals("Antigravity · Watch only", watched().subtitle(now))
     }
 
     @Test

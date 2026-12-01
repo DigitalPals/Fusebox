@@ -321,11 +321,12 @@ fun Account.window(short: Boolean, now: Instant = Instant.now()): QuotaWindow? =
 fun Account.noShortLimit(now: Instant = Instant.now()): Boolean =
     (quota?.noFiveHourLimit == true) && window(short = true, now = now) == null
 
-/** "Claude · Max", or for a watch-only account "Antigravity · Watch only · read by The Dragon 3m ago". */
-fun Account.subtitle(now: Instant = Instant.now()): String {
-    val head = if (watch != null) "$providerName · $authName · ${watchReadText(now)}" else "$providerName · ${planName ?: authName}"
-    return head + if (noShortLimit(now)) " · no 5h limit" else ""
-}
+/** "Claude · Max": the line under an account's name in lists (a watch-only account's too, as on the web's overview). */
+fun Account.subtitle(now: Instant = Instant.now()): String =
+    "$providerName · ${planName ?: authName}" + if (noShortLimit(now)) " · no 5h limit" else ""
+
+/** The account page's line: "Antigravity · Watch only · read by The Dragon 3m ago" for a watch-only account. */
+fun Account.watchSubtitle(now: Instant = Instant.now()): String = "$providerName · $authName · ${watchReadText(now)}"
 
 fun Account.scopedWindows(now: Instant = Instant.now()): List<QuotaWindow> =
     quota?.windows.orEmpty()

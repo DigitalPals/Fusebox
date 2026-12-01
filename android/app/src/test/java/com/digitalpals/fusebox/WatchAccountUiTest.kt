@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
@@ -112,7 +113,8 @@ class WatchAccountUiTest {
         show(DeepLink.Overview)
         composeRule.onNodeWithText("studio@watch.example").assertIsDisplayed()
         composeRule.onNodeWithText("Watching").assertIsDisplayed()
-        composeRule.onNodeWithText("Antigravity · Watch only · read by The Dragon 3m ago").assertIsDisplayed()
+        // Rows keep the short line, as the web's overview does; the page has the full one.
+        composeRule.onAllNodesWithText("Antigravity · Ultra")[0].assertIsDisplayed()
         composeRule.onNodeWithText("agy signed out").assertIsDisplayed()
         maybeSaveScreenshot("watch-01-folded-overview-dark")
     }
@@ -123,6 +125,7 @@ class WatchAccountUiTest {
         composeRule.onNodeWithText("Watching").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Ask The Dragon to read the quota with agy").assertIsDisplayed().assertIsEnabled()
         composeRule.onNodeWithText("Enabled").assertDoesNotExist()
+        composeRule.onNodeWithText("Antigravity · Watch only · read by The Dragon 3m ago").assertIsDisplayed()
         composeRule.onNodeWithText("NEW SESSIONS").assertDoesNotExist()
         maybeSaveScreenshot("watch-02-folded-account-dark")
 

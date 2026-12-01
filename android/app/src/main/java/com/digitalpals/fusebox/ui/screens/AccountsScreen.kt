@@ -72,12 +72,12 @@ import com.digitalpals.fusebox.data.refreshDescription
 import com.digitalpals.fusebox.data.refreshLabel
 import com.digitalpals.fusebox.data.renewalRow
 import com.digitalpals.fusebox.data.state
-import com.digitalpals.fusebox.data.subtitle
 import com.digitalpals.fusebox.data.watchIntro
 import com.digitalpals.fusebox.data.watchNotes
 import com.digitalpals.fusebox.data.watchReadToast
 import com.digitalpals.fusebox.data.watchRefreshOff
 import com.digitalpals.fusebox.data.watchRows
+import com.digitalpals.fusebox.data.watchSubtitle
 import com.digitalpals.fusebox.data.windowSpent
 import com.digitalpals.fusebox.ui.adaptive.FoldableListDetail
 import com.digitalpals.fusebox.ui.adaptive.LocalFoldableState
@@ -358,7 +358,7 @@ private fun AccountDetailPane(
                             Text(account.label, style = Typeface.title, color = colors.fg, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text(
                                 text = if (account.isWatch) {
-                                    account.subtitle(now)
+                                    account.watchSubtitle(now)
                                 } else {
                                     listOfNotNull(account.providerName, account.planName, account.authName).joinToString(" · ")
                                 },
