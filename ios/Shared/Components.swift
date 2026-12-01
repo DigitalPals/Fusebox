@@ -87,8 +87,26 @@ public struct StatusDot: View {
 }
 
 extension AccountState {
+    /// The dot's colour.
     public var color: Color {
-        switch kind { case .ready: Palette.ok; case .cooling: Palette.warn; case .error: Palette.err; case .disabled: Palette.idle }
+        switch kind {
+        case .ready: Palette.ok
+        case .cooling: Palette.warn
+        case .error: Palette.err
+        case .disabled: Palette.idle
+        case .watch: tone == .ok ? Palette.ok : tone == .warn ? Palette.warn : Palette.idle
+        }
+    }
+
+    /// The word's colour (DESIGN.md "Status"): `fg-2` for Ready and a watch-only account's
+    /// calm states, `fg-3` for Disabled, otherwise the state colour.
+    public var wordColor: Color {
+        switch kind {
+        case .ready: Palette.fg2
+        case .disabled: Palette.fg3
+        case .watch: tone == .warn ? Palette.warn : Palette.fg2
+        default: color
+        }
     }
 }
 
