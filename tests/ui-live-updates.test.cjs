@@ -145,4 +145,17 @@ test('an idle account refreshes when its temporary error expires', () => {
   account.last_error_until = null;
   context.tickTimers();
   assert.equal(refreshes, 1, 'a permanent error does not cause polling');
+  // Locked/booting state with null accounts must not throw.
+  context.S.accounts = null;
+  context.tickTimers();
+  assert.equal(refreshes, 1);
+});
+
+test('request and model filter clear buttons exist hidden when empty and toggle cleanly', () => {
+  const appSource = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
+  assert.match(appSource, /id="req-filter"[^>]*>\$\{!mob\(\) \? `<button class="clear" type="button" data-act="clear-filter" aria-label="Clear filter"\$\{S\.filter \? '' : ' hidden'\}>×<\/button>` : ''\}/);
+  assert.match(appSource, /id="model-filter"[^>]*>\$\{!mob\(\) \? `<button class="clear" type="button" data-act="clear-model-filter" aria-label="Clear"\$\{S\.modelFilter \? '' : ' hidden'\}>×<\/button>` : ''\}/);
+  assert.match(appSource, /case 'clear-filter': \{[\s\S]*?if \(f\) f\.value = '';[\s\S]*?toggleAttribute\('hidden', true\)/);
+  assert.match(appSource, /e\.target\.id === 'req-filter'[\s\S]*?toggleAttribute\('hidden', !S\.filter\)/);
+  assert.match(appSource, /e\.target\.id === 'model-filter'[\s\S]*?toggleAttribute\('hidden', !S\.modelFilter\)/);
 });

@@ -1307,14 +1307,14 @@ function configValidate() {
   if (Object.keys(c.errors).length) {
     const id = Object.keys(c.errors)[0];
     const path = invalidPaths[0];
-    if (path[0].startsWith('oauth-')) { c.section = 'models'; c.oauthProvider = path[1]; }
+    if (path[0].startsWith('oauth-') || path[0] === 'extra-models') { c.section = 'models'; c.oauthProvider = path[1]; }
     else {
       const provider = CONFIG_PROVIDERS.find(([, , field]) => path[0] === field);
       if (provider) { c.section = 'providers'; c.provider = provider[0];
         for (let i = 0; i < v[provider[2]].length; i++) { c.opens[`${provider[2]}:${i}`] = true; c.opens[`${provider[2]}:${i}:advanced`] = true; }
-      } else if (['request-retry', 'session-affinity-idle-seconds', 'five-hour-reserve-percent', 'first-token-timeout-seconds', 'model-groups', 'background-model', 'window-starter'].includes(path[0])) c.section = 'routing';
-      else if (path[0] === 'proxy-url') c.section = 'connections';
-      else c.section = 'server';
+      } else {
+        c.section = CONFIG_KEY_SECTION[path[0]] || 'server';
+      }
     }
     render(); document.getElementById(id)?.focus(); return false;
   }

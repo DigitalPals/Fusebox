@@ -452,7 +452,7 @@ const usageFirst = (t) => (t.timed > 0 ? t.ttft_ms / t.timed / 1000 : null);
 const usageRateText = (v) => (v == null ? '—' : v < 10 ? v.toFixed(1) : numbersText(Math.round(v)));
 const usageSecondsText = (v) => (v == null ? '—' : `${v < 10 ? v.toFixed(1) : Math.round(v)} s`);
 const numbersText = (n) => n.toLocaleString('en-US');
-const usageSpeedKey = (r) => `${r.provider ?? ''}\u0000${r.model ?? ''}`;
+const usageSpeedKey = (r) => `${encodeURIComponent(r.provider ?? '')}|${encodeURIComponent(r.model ?? '')}`;
 const usageSpeedChange = (now, before) => {
   if (now == null || before == null || before <= 0) return ['—', 'dim'];
   const d = Math.round((now / before - 1) * 100);
@@ -480,9 +480,13 @@ function usageSpeedData() {
       fast: m.tiers.filter((r) => r.speed !== 'standard').reduce((n, r) => n + Number(r.calls || 0), 0) };
   });
   // Charted models keep their colour while they stay charted; the busiest four start.
+  // An explicitly cleared selection ({}) stays empty; a non-empty selection whose models
+  // all disappeared after a filter or range change falls back to the busiest four.
   const keys = new Set(list.map((m) => m.key));
-  let picked = Usage.speedPicked && Object.fromEntries(Object.entries(Usage.speedPicked).filter(([k]) => keys.has(k)));
-  if (!picked || !Object.keys(picked).length) {
+  const hadPicked = Usage.speedPicked != null;
+  const hadAny = hadPicked && Object.keys(Usage.speedPicked).length > 0;
+  let picked = hadPicked ? Object.fromEntries(Object.entries(Usage.speedPicked).filter(([k]) => keys.has(k))) : null;
+  if (!picked || (hadAny && !Object.keys(picked).length)) {
     picked = {};
     [...list].filter((m) => m.timed > 0).sort((a, b) => b.timed - a.timed).slice(0, 4).forEach((m, i) => { picked[m.key] = i; });
   }
@@ -671,8 +675,10 @@ function usageEntrypointRows() {
   const rest = (total, f) => (total == null ? null : Math.max(0, Number(total) - sum(f)));
   const observations = rest(t.observations ?? 0, (r) => r.observations);
   if (!observations) return rows;
-  return rows.concat([{ id: null, observations, estimated_cost_nanos: rest(t.estimated_cost_nanos, (r) => r.estimated_cost_nanos),
-    unpriced: rest(t.unpriced ?? 0, (r) => r.unpriced), partial: rest(t.partial ?? 0, (r) => r.partial), missing_usage: rest(t.missing_usage ?? 0, (r) => r.missing_usage),
+  const unpriced = rest(t.unpriced ?? 0, (r) => r.unpriced);
+  const estimated_cost_nanos = unpriced >= observations ? null : rest(t.estimated_cost_nanos, (r) => r.estimated_cost_nanos);
+  return rows.concat([{ id: null, observations, estimated_cost_nanos,
+    unpriced, partial: rest(t.partial ?? 0, (r) => r.partial), missing_usage: rest(t.missing_usage ?? 0, (r) => r.missing_usage),
     tokens: { input: rest(t.tokens?.input, (r) => r.tokens?.input), output: rest(t.tokens?.output, (r) => r.tokens?.output) } }]);
 }
 const usageBreakdowns = () => ({ ...(usageCombined().breakdowns || {}), entrypoint: usageEntrypointRows() });
@@ -861,12 +867,14 @@ function usageCredentialHTML() {
   return `<div class="u-credential" role="status"><span class="u-strong">One-time credential${Usage.credentialFor ? ` for ${usageSensitive(Usage.credentialFor)}` : ''}</span><span class="meta">Copy it into the collector now. It disappears when you dismiss this.</span><span class="mono usage-secret">${S.private ? '••••••••••••' : ux(Usage.credential)}</span><div class="u-actions">${usageButton('copy-credential', 'Copy', '', false, 'btn sm')}${usageButton('dismiss-credential', 'I saved it', '', false, 'btn sm')}</div></div>`;
 }
 
+const usageCssStr = (s) => String(s).replace(/[\\"\n\r\f]/g, (c) => ({ '\\': '\\\\', '"': '\\"', '\n': '\\a ', '\r': '\\d ', '\f': '\\c ' })[c]);
+const usageCssId = (s) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(String(s)) : usageCssStr(s));
 function usageFocusSelector(el) {
   if (!el || !el.closest('.usage-page')) return null;
-  if (el.dataset.usageDay) return `[data-usage-day="${el.dataset.usageDay}"]`;
-  if (el.dataset.usageAct) return `[data-usage-act="${el.dataset.usageAct}"]${el.dataset.value ? `[data-value="${el.dataset.value}"]` : ''}${el.dataset.source ? `[data-source="${el.dataset.source}"]` : ''}${el.dataset.index ? `[data-index="${el.dataset.index}"]` : ''}`;
+  if (el.dataset.usageDay) return `[data-usage-day="${usageCssStr(el.dataset.usageDay)}"]`;
+  if (el.dataset.usageAct) return `[data-usage-act="${usageCssStr(el.dataset.usageAct)}"]${el.dataset.value ? `[data-value="${usageCssStr(el.dataset.value)}"]` : ''}${el.dataset.source ? `[data-source="${usageCssStr(el.dataset.source)}"]` : ''}${el.dataset.index ? `[data-index="${usageCssStr(el.dataset.index)}"]` : ''}`;
   const form = el.closest('form');
-  if (form && el.name) return `${form.id ? `#${form.id}` : `[data-usage-import="${form.dataset.usageImport}"]`} [name="${el.name}"]`;
+  if (form && el.name) return `${form.id ? `#${usageCssId(form.id)}` : `[data-usage-import="${usageCssStr(form.dataset.usageImport)}"]`} [name="${usageCssStr(el.name)}"]`;
   return null;
 }
 // The markup each section last received; a section whose markup is unchanged is left alone.
@@ -1131,7 +1139,7 @@ if (typeof document !== 'undefined') {
         picked[key] = slot;
       }
       Usage.speedPicked = picked;
-      return usageRender(`[data-usage-act="speed-pick"][data-value="${CSS.escape(key)}"]`, ['speed']);
+      return usageRender(`[data-usage-act="speed-pick"][data-value="${usageCssStr(key)}"]`, ['speed']);
     }
     if (act === 'speed-provider') { Usage.speedProvider = el.dataset.value; Usage.speedAll = false; return usageRender(undefined, ['speed']); }
     if (act === 'speed-sort') { Usage.speedSort = el.dataset.value; return usageRender(undefined, ['speed']); }

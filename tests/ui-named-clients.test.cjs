@@ -21,7 +21,7 @@ function clients(values, { private: hidden = false, usage = null } = {}) {
       overview: { client_keys: values['api-keys'] || [], named_clients: (values['named-clients'] || []).length },
       config: { values, saved: JSON.parse(JSON.stringify(values)), busy: false, errors: {}, section: 'clients', clientUsage: usage },
     },
-    ICON: { copy: '' }, document: { addEventListener() {}, activeElement: null }, crypto: globalThis.crypto, CSS: { escape: (v) => v },
+    ICON: { copy: '' }, document: { addEventListener() {}, activeElement: null, querySelector: () => null, querySelectorAll: () => [], getElementById: () => null }, crypto: globalThis.crypto, CSS: { escape: (v) => v },
     fmt: String, render() {}, patch() {}, refreshAccounts() {}, $: () => null, $$: () => [],
     endpointItemHTML: () => '',
     setupHTML: (key, uid) => `<div class="stub-setup" data-key="${key}" data-uid="${uid}">setup</div>`,
@@ -296,4 +296,26 @@ test('learned identity inspection escapes values and respects privacy mode', () 
   assert.ok(!html.includes('<script>'));
   page.run('S.private = true');
   assert.ok(!page.run('clientIdentitiesHTML()').includes('private-client'));
+});
+
+test('configValidate jumps to models for extra-models and routing for provider-session-idle-seconds, and auth-dir marks restart', () => {
+  const base = {
+    'extra-models': { claude: ['claude-ok'] },
+    'provider-session-idle-seconds': 1800,
+    'auth-dir': '/tmp/auth',
+  };
+  const page = clients(base);
+  // Invalid extra-model should open Models section with claude provider tab selected.
+  page.run('S.config.section = "server"; S.config.values["extra-models"] = { claude: ["bad model!"] };');
+  assert.equal(page.run('configValidate()'), false);
+  assert.equal(page.run('S.config.section'), 'models');
+  assert.equal(page.run('S.config.oauthProvider'), 'claude');
+
+  // Invalid provider-session-idle-seconds should open Routing section, not Server.
+  page.run('S.config.section = "server"; S.config.values["extra-models"] = { claude: ["claude-ok"] }; S.config.values["provider-session-idle-seconds"] = -5;');
+  assert.equal(page.run('configValidate()'), false);
+  assert.equal(page.run('S.config.section'), 'routing');
+
+  // Credentials directory field carries restart: true hint.
+  assert.match(source, /configField\(\['auth-dir'\], 'Credentials directory', \{[^}]*restart: true/);
 });
