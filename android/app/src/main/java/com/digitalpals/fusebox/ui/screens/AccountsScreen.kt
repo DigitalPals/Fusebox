@@ -53,20 +53,31 @@ import com.digitalpals.fusebox.data.QuotaLimit
 import com.digitalpals.fusebox.data.QuotaReading
 import com.digitalpals.fusebox.data.QuotaWindow
 import com.digitalpals.fusebox.data.Quotas
+import com.digitalpals.fusebox.data.WatchNote
 import com.digitalpals.fusebox.data.authName
 import com.digitalpals.fusebox.data.bankedCount
 import com.digitalpals.fusebox.data.bankedLabel
 import com.digitalpals.fusebox.data.bankedNeedsReview
 import com.digitalpals.fusebox.data.bankedPolicyText
+import com.digitalpals.fusebox.data.canRefreshQuota
 import com.digitalpals.fusebox.data.cooldownReason
 import com.digitalpals.fusebox.data.hasBankedResets
+import com.digitalpals.fusebox.data.isWatch
 import com.digitalpals.fusebox.data.logo
 import com.digitalpals.fusebox.data.metered
 import com.digitalpals.fusebox.data.noShortLimit
 import com.digitalpals.fusebox.data.planName
 import com.digitalpals.fusebox.data.providerName
+import com.digitalpals.fusebox.data.refreshDescription
+import com.digitalpals.fusebox.data.refreshLabel
 import com.digitalpals.fusebox.data.renewalRow
 import com.digitalpals.fusebox.data.state
+import com.digitalpals.fusebox.data.subtitle
+import com.digitalpals.fusebox.data.watchIntro
+import com.digitalpals.fusebox.data.watchNotes
+import com.digitalpals.fusebox.data.watchReadToast
+import com.digitalpals.fusebox.data.watchRefreshOff
+import com.digitalpals.fusebox.data.watchRows
 import com.digitalpals.fusebox.data.windowSpent
 import com.digitalpals.fusebox.ui.adaptive.FoldableListDetail
 import com.digitalpals.fusebox.ui.adaptive.LocalFoldableState
@@ -272,19 +283,24 @@ private fun AccountDetailPane(
         store.loadActivity(account.id)
     }
 
-    fun runAction(successMsg: String, block: suspend () -> Unit) {
+    /** Runs an account action and shows the message it returns, or the server's error. */
+    fun runActionWith(block: suspend () -> String) {
         scope.launch {
             busy = true
             errorText = null
             try {
-                block()
-                toastText = successMsg
+                toastText = block()
             } catch (e: Exception) {
                 errorText = e.message ?: "Action failed"
             } finally {
                 busy = false
             }
         }
+    }
+
+    fun runAction(successMsg: String, block: suspend () -> Unit) = runActionWith {
+        block()
+        successMsg
     }
 
     Box(modifier = Modifier.fillMaxSize().background(colors.bg)) {
@@ -341,21 +357,34 @@ private fun AccountDetailPane(
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(account.label, style = Typeface.title, color = colors.fg, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text(
-                                text = listOfNotNull(account.providerName, account.planName, account.authName).joinToString(" · "),
+                                text = if (account.isWatch) {
+                                    account.subtitle(now)
+                                } else {
+                                    listOfNotNull(account.providerName, account.planName, account.authName).joinToString(" · ")
+                                },
                                 style = Typeface.meta,
                                 color = colors.fg3,
                             )
                         }
                     }
 
-                    // Status + Refresh + Breaker switch
+                    // Status + Refresh + Breaker switch (a watch-only account is never in rotation: no switch)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         StatusLabel(account = account, inFlight = state.inFlight(account.id), now = now, modifier = Modifier.weight(1f))
-                        if (account.kind == "oauth" && account.provider in setOf("claude", "codex", "meta")) {
+                        if (account.isWatch) {
+                            // Refresh asks the collector for one agy read; the reading arrives on its own.
+                            FuseButton(
+                                text = account.refreshLabel(now),
+                                compact = true,
+                                enabled = !busy && !account.watchRefreshOff(now),
+                                contentDescription = account.refreshDescription(now),
+                                onClick = { runActionWith { account.watchReadToast(store.watchRead(account.id)) } },
+                            )
+                        } else if (account.canRefreshQuota) {
                             FuseButton(
                                 text = "Refresh",
                                 compact = true,
@@ -363,24 +392,26 @@ private fun AccountDetailPane(
                                 onClick = { runAction("Quota refreshed") { store.refreshQuota(account.id) } },
                             )
                         }
-                        Row(
-                            modifier = Modifier
-                                .border(1.dp, colors.lineStrong, RoundedCornerShape(8.dp))
-                                .padding(start = 6.dp, end = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            BreakerSwitch(
-                                checked = !account.disabled,
-                                enabled = !busy,
-                                contentDesc = if (account.disabled) "Enable account" else "Disable account",
-                                onCheckedChange = { on -> pending = if (on) PendingAccountAction.Enable else PendingAccountAction.Disable },
-                            )
-                            Text(
-                                text = if (account.disabled) "Disabled" else "Enabled",
-                                style = Typeface.meta,
-                                color = colors.fg,
-                            )
+                        if (!account.isWatch) {
+                            Row(
+                                modifier = Modifier
+                                    .border(1.dp, colors.lineStrong, RoundedCornerShape(8.dp))
+                                    .padding(start = 6.dp, end = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                BreakerSwitch(
+                                    checked = !account.disabled,
+                                    enabled = !busy,
+                                    contentDesc = if (account.disabled) "Enable account" else "Disable account",
+                                    onCheckedChange = { on -> pending = if (on) PendingAccountAction.Enable else PendingAccountAction.Disable },
+                                )
+                                Text(
+                                    text = if (account.disabled) "Disabled" else "Enabled",
+                                    style = Typeface.meta,
+                                    color = colors.fg,
+                                )
+                            }
                         }
                     }
 
@@ -467,19 +498,23 @@ private fun AccountDetailPane(
                     // Activity
                     ActivityCard(account = account, state = state, now = now)
 
-                    // Priority (New sessions)
-                    PriorityCard(
-                        account = account,
-                        busy = busy,
-                        onSetPriority = { p ->
-                            val msg = when {
-                                p > 0 -> "Takes new sessions first"
-                                p < 0 -> "Takes new sessions last"
-                                else -> "Back to normal priority"
-                            }
-                            runAction(msg) { store.setPriority(account.id, p) }
-                        },
-                    )
+                    // Quota source (watch-only), or Priority (New sessions): a watch-only account takes none.
+                    if (account.isWatch) {
+                        WatchSourceCard(account = account, now = now)
+                    } else {
+                        PriorityCard(
+                            account = account,
+                            busy = busy,
+                            onSetPriority = { p ->
+                                val msg = when {
+                                    p > 0 -> "Takes new sessions first"
+                                    p < 0 -> "Takes new sessions last"
+                                    else -> "Back to normal priority"
+                                }
+                                runAction(msg) { store.setPriority(account.id, p) }
+                            },
+                        )
+                    }
 
                     // Sign-in card
                     SignInCard(account = account, now = now)
@@ -911,6 +946,40 @@ private fun PriorityCard(
             )
         }
         Text(help, style = Typeface.meta, color = colors.fg2)
+    }
+}
+
+/**
+ * Where a watch-only account's quota comes from (the web's Quota source card, read-only here:
+ * linking a collector and stopping watching stay on the web dashboard).
+ */
+@Composable
+private fun WatchSourceCard(account: Account, now: Instant) {
+    val colors = LocalFuseboxColors.current
+    CardPanel(spacing = 0.dp) {
+        PanelHead("Quota source")
+        Text(
+            text = account.watchIntro,
+            style = Typeface.meta,
+            color = colors.fg2,
+            modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
+        )
+        account.watchRows(now).forEach { (k, v) ->
+            Hairline()
+            KeyValueRow(k, v)
+        }
+        account.watchNotes(now).forEach { note ->
+            Text(
+                text = note.text,
+                style = Typeface.meta,
+                color = when (note.level) {
+                    WatchNote.Level.ERR -> colors.err
+                    WatchNote.Level.WARN -> colors.warn
+                    WatchNote.Level.PLAIN -> colors.fg2
+                },
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
     }
 }
 
