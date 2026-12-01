@@ -33,7 +33,8 @@ A watch-only account:
    to `agy`), `--quota-every <seconds>` (default 300, at least 60). Each read has 45 seconds;
    a signed-out `agy` waits for a sign-in, so it is stopped and reported as signed out. `agy`
    runs in `<state-dir>/agy` with automatic updates off and writes its log to
-   `<state-dir>/agy.log`. `collector status` shows the last read.
+   `<state-dir>/agy.log`. `collector status` shows the last read. A Fusebox server older
+   than this feature refuses the reading; the collector then sends its usage without it.
 3. Show the reading on an account, either way:
    - **Usage → Collection**, under the collector: **Show as a new account** makes a new watch-only account
      (`antigravity-watch-<id>.json` in the auth folder), or

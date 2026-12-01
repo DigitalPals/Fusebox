@@ -57,6 +57,14 @@ async fn body(response: Response) -> Value {
 async fn endpoint(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
     ingest(&store, headers, body).await
 }
+// A server from before quota readings: its batch refuses the unknown `quota` field.
+async fn older_endpoint(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
+    let batch: Value = serde_json::from_slice(&body).unwrap();
+    if batch.get("quota").is_some() {
+        return (axum::http::StatusCode::BAD_REQUEST, "invalid metadata batch").into_response();
+    }
+    ingest(&store, headers, body).await
+}
 async fn server(store: Store) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/api/usage-ingest", listener.local_addr().unwrap());
@@ -801,6 +809,31 @@ fn good_reading(read_at_ms: i64) -> QuotaReport {
         groups: quota_groups(&agy_quota_answer()["command"]["data"]),
         credits: Some(0.0),
     }
+}
+
+#[tokio::test]
+async fn an_older_server_still_gets_the_usage_without_the_reading() {
+    let d = TestDir::new();
+    let store = d.store();
+    let enrolled = enroll(&store, "fake".into()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/usage-ingest", listener.local_addr().unwrap());
+    let app = Router::new().route("/api/usage-ingest", post(older_endpoint)).with_state(store.clone());
+    let _server = AbortOnDrop(tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }));
+    let local = local_store(d.0.join("collector")).await.unwrap();
+    let state = LocalState {
+        version: 1,
+        id: Uuid::new_v4().to_string(),
+        destination: url,
+        credential: enrolled["credential"].as_str().unwrap().into(),
+    };
+    let slot = QuotaSlot::default();
+    *slot.lock() = Some(good_reading(chrono::Utc::now().timestamp_millis()));
+    synchronize(&local, &state, Some(&slot)).await.expect("the usage still syncs");
+    let status = local_status(&local, &state).await.unwrap();
+    assert_eq!(status["collector"]["state"], "ready", "{status}");
+    assert!(quota_reports(&store, None).await.unwrap().is_empty());
+    assert!(slot.lock().is_some(), "kept for a server that takes it");
 }
 
 #[test]

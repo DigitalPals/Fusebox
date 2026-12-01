@@ -870,6 +870,15 @@ async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot
         };
         // Keep contact distinct from durable acknowledgement.
         store.call(|conn|{conn.execute("INSERT INTO usage_collector_local_meta(key,value) VALUES('last_contact_at_ms',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[chrono::Utc::now().timestamp_millis().to_string()])?;Ok(())}).await?;
+        // A server older than quota readings refuses the unknown field, and would refuse
+        // every batch: the usage goes again without the reading.
+        if reply.status() == reqwest::StatusCode::BAD_REQUEST && quota_count > 0 {
+            tracing::warn!(
+                "the server refused the Antigravity quota reading (is it older than this collector?); sending usage without it"
+            );
+            reading = None;
+            continue;
+        }
         if !reply.status().is_success() {
             record_failure(store, "destination rejected batch").await?;
             bail!("collector destination rejected batch; outbox retained")
