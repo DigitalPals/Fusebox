@@ -726,8 +726,12 @@ async fn accounts(State(app): State<Arc<App>>) -> Json<Value> {
                 let shared = enabled.get(&a.provider).copied().unwrap_or(0) > 1;
                 snapshot["banked_reset_plan"] =
                     serde_json::to_value(crate::banked_resets::plan(a, &cfg, shared)).unwrap_or_default();
-                snapshot["quota_attribution"] = attribution_json(&a.state.lock().attribution, &cfg);
-                snapshot["window_starter_supported"] = json!(crate::window_starter::supported(a));
+                // No request goes to a watch-only account: its quota has no one to split by.
+                snapshot["quota_attribution"] = match a.watch {
+                    Some(_) => Value::Null,
+                    None => attribution_json(&a.state.lock().attribution, &cfg),
+                };
+                snapshot["window_starter_supported"] = json!(a.watch.is_none() && crate::window_starter::supported(a));
                 snapshot["window_starter_selected"] = json!(cfg.window_starter.selected(a));
                 snapshot
             })
@@ -1951,6 +1955,10 @@ pub(crate) mod tests_support {
 
     pub async fn test(app: Arc<App>, id: &str) -> Response {
         test_account(State(app), Path(id.into()), axum::http::HeaderMap::new()).await
+    }
+
+    pub async fn accounts(app: Arc<App>) -> Value {
+        super::accounts(State(app)).await.0
     }
 }
 

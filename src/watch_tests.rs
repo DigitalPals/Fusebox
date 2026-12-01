@@ -237,6 +237,10 @@ async fn linking_removes_the_sign_in_and_blocks_everything_that_would_use_it() {
     assert!(conflict(api::refresh(app.clone(), "file:ag.json").await));
     assert!(conflict(api::refresh_quota(app.clone(), "file:ag.json").await));
     assert!(conflict(api::test(app.clone(), "file:ag.json").await));
+    let listed = api::accounts(app.clone()).await;
+    let listed = listed.as_array().unwrap().iter().find(|a| a["id"] == "file:ag.json").unwrap();
+    assert!(listed["quota_attribution"].is_null(), "no requests, so no Used by split");
+    assert_eq!(listed["window_starter_supported"], false);
     assert!(acct.state.lock().disabled, "still out of rotation");
 
     // Ending it leaves the account off, with no sign-in, until someone signs in again.
