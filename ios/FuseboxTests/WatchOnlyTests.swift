@@ -110,7 +110,7 @@ struct WatchOnlyTests {
         #expect(st.word == "Watching")
     }
 
-    // MARK: The line under the name
+    // MARK: The line under the name (account page header)
 
     @Test func subLine() {
         var a = watched(AccountWatch(collectorLabel: "The Dragon", state: "ok", readAt: ago(3)))
@@ -122,6 +122,15 @@ struct WatchOnlyTests {
         a.watch?.requestedAt = ago(1)
         #expect(a.watchSubtitle(now: now) == "Antigravity · Watch only · asking its collector to read")
         #expect(Account(id: "c", provider: "claude", label: "u").watchSubtitle(now: now) == nil)
+    }
+
+    @Test func rowsKeepTheShortLine() {
+        // Overview and Accounts rows: provider · plan, else the auth name; the long line is
+        // only in the account page's header.
+        var a = watched(AccountWatch(collectorLabel: "The Dragon", state: "ok", readAt: ago(3)))
+        #expect(a.subtitle == "Antigravity · Watch only")
+        a.quota = Quota(planName: "Google AI Ultra")
+        #expect(a.subtitle == "Antigravity · Ultra")
     }
 
     // MARK: Refresh

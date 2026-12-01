@@ -161,8 +161,6 @@ struct AccountRowContent: View {
     /// Adds the windows limited to one model ("Fable") under WK.
     var scoped = false
     var labelWidth = MeterLabel.narrow
-    /// The Accounts list's line under a watch-only account's name says who read it, and when.
-    var watchLine = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -171,14 +169,7 @@ struct AccountRowContent: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(account.label).font(Typeface.rowMedium).foregroundStyle(Palette.fg).lineLimit(1)
                         .truncationMode(.middle)
-                    if watchLine, account.watch != nil {
-                        TimelineView(.periodic(from: .now, by: 30)) { ctx in
-                            Text(account.watchSubtitle(now: ctx.date) ?? account.subtitle)
-                                .font(Typeface.small).foregroundStyle(Palette.fg3).lineLimit(1)
-                        }
-                    } else {
-                        Text(account.subtitle).font(Typeface.small).foregroundStyle(Palette.fg3).lineLimit(1)
-                    }
+                    Text(account.subtitle).font(Typeface.small).foregroundStyle(Palette.fg3).lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 StatusLabel(account: account, inFlight: store.inFlight(account.id), font: Typeface.meta)

@@ -377,8 +377,9 @@ extension Account {
         return "read by \(watchWhere) \(Fmt.ago(read, now: now))"
     }
 
-    /// The Accounts list's line under a watch-only account's name, as the dashboard's
-    /// ("Antigravity · Watch only · read by The Dragon 3m ago"); nil for other accounts.
+    /// The account page's line under a watch-only account's name, as the dashboard's
+    /// ("Antigravity · Watch only · read by The Dragon 3m ago"); nil for other accounts. List
+    /// rows keep the short `subtitle` ("Antigravity · Ultra"), which fits a phone's width.
     public func watchSubtitle(now: Date = .now) -> String? {
         watch == nil ? nil : "\(providerName) · \(authName) · \(watchReadText(now: now))"
     }

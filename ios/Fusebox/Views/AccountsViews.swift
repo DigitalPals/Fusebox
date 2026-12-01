@@ -46,7 +46,7 @@ struct AccountsList: View {
     }
 
     private func row(_ a: Account) -> some View {
-        NavigationLink(value: a.id) { AccountRowContent(account: a, watchLine: true) }
+        NavigationLink(value: a.id) { AccountRowContent(account: a) }
             .buttonStyle(RowButtonStyle())
             .accessibilityIdentifier("account-row-\(a.id)")
     }
@@ -162,8 +162,16 @@ struct AccountDetail: View {
                         .lineLimit(2).minimumScaleFactor(0.75)
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("account-detail")
-                    Text([account.providerName, account.planName, account.authName].compactMap { $0 }.joined(separator: " · "))
-                        .font(Typeface.meta).foregroundStyle(Palette.fg3)
+                    if account.watch != nil {
+                        // Who read a watch-only account's quota, and when.
+                        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                            Text(account.watchSubtitle(now: ctx.date) ?? account.subtitle)
+                                .font(Typeface.meta).foregroundStyle(Palette.fg3)
+                        }
+                    } else {
+                        Text([account.providerName, account.planName, account.authName].compactMap { $0 }.joined(separator: " · "))
+                            .font(Typeface.meta).foregroundStyle(Palette.fg3)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
