@@ -25,6 +25,10 @@ until it is signed in again. Run one proxy per auth directory.
    - `.disabled-api-keys.state` — the Enabled switches of API-key accounts
      (no keys in it). **Not relearned:** an API-key account you switched off,
      say because its key leaked, serves again.
+   - `.api-key-accounts.state` — only when an API key is listed more than once:
+     each copy's own switch, and which copy keeps the key's original ID (no keys
+     in it). **Not relearned exactly:** every copy of a key one of them was
+     switched off for is off, and copies may swap IDs and history.
    - `.web-push.state` — the web-push signing key and device subscriptions.
      **Not relearned:** installed apps and browsers stop receiving
      notifications until they subscribe again.
