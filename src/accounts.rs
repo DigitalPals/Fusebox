@@ -2291,12 +2291,12 @@ impl Pool {
                 }
             }
         }
-        if !disabled_keys.migrated || disabled_keys.saved_holders() != saved_before || ids != disabled_keys.ids {
-            if let Err(e) = disabled_keys.save(ids.clone()) {
-                tracing::warn!("could not save the API-key accounts' state: {e}");
-                // Still applies now; the files are written at the next change.
-                disabled_keys.ids = ids;
-            }
+        if (!disabled_keys.migrated || disabled_keys.saved_holders() != saved_before || ids != disabled_keys.ids)
+            && let Err(e) = disabled_keys.save(ids.clone())
+        {
+            tracing::warn!("could not save the API-key accounts' state: {e}");
+            // Still applies now; the files are written at the next change.
+            disabled_keys.ids = ids;
         }
         // An unreadable directory says nothing about its files: keep their accounts, with
         // their sessions, cooldowns and quota, until it can be read again.
