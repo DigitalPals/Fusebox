@@ -129,6 +129,14 @@ pub struct Config {
     /// CLIProxyAPI settings found in the file that have no effect here.
     #[serde(skip)]
     pub ignored: Vec<String>,
+    /// Non-fatal warnings found while parsing the config (e.g. skipped invalid named clients).
+    #[serde(skip)]
+    pub warnings: Vec<String>,
+    /// `named-clients` entries skipped while parsing (duplicate or space-padded keys), with
+    /// where each stands in the file. An otherwise empty client list with skipped entries
+    /// never falls back to open access, and the dashboard editor keeps them in place.
+    #[serde(skip)]
+    pub skipped_clients: Vec<SkippedClient>,
     /// The file names no auth-dir and only the pre-Fusebox directory exists, so it is used.
     #[serde(skip)]
     pub legacy_auth_dir: bool,
@@ -235,6 +243,15 @@ fn percentage<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
         return Err(serde::de::Error::custom("5-hour reserve must be a whole percentage between 0 and 100"));
     }
     Ok(n)
+}
+
+/// A `named-clients` entry left out because its key can't be used; see `Config::skipped_clients`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkippedClient {
+    /// Its place in the file's `named-clients` list.
+    pub index: usize,
+    pub client: NamedClient,
+    pub warning: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -503,6 +520,8 @@ impl Default for Config {
             model_capabilities: BTreeMap::new(),
             background_model: None,
             ignored: vec![],
+            warnings: vec![],
+            skipped_clients: vec![],
             legacy_auth_dir: false,
             claude_api_key: vec![],
             codex_api_key: vec![],
@@ -873,23 +892,25 @@ impl Config {
             "usage.totals-retention-days must be 0 (keep totals for good) or from retention-days to 36500"
         );
         let mut ids = std::collections::HashSet::new();
-        for client in &cfg.named_clients {
+        let mut keys = std::collections::HashSet::new();
+        let mut kept_clients = Vec::with_capacity(cfg.named_clients.len());
+        for (index, client) in std::mem::take(&mut cfg.named_clients).into_iter().enumerate() {
             let id = &client.id;
             anyhow::ensure!(!id.trim().is_empty(), "named-clients: every client needs an id");
             anyhow::ensure!(!client.key.trim().is_empty(), "named-clients: {id} needs a key");
             // fbxc_ keys belong to usage collectors, which may only send usage.
             anyhow::ensure!(
-                !client.key.starts_with("fbxc_"),
+                !client.key.trim().starts_with("fbxc_"),
                 "named-clients: {id} has a collector key (fbxc_); give it another key"
             );
-            anyhow::ensure!(ids.insert(id), "named-clients: the id {id} is used twice");
+            anyhow::ensure!(ids.insert(id.clone()), "named-clients: the id {id} is used twice");
             crate::usage::types::valid_label(&client.id).map_err(anyhow::Error::msg)?;
             crate::usage::types::valid_label(&client.label).map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
                 client.models.iter().chain(&client.user_agents).all(|p| !p.trim().is_empty()),
                 "named-clients: {id} has an empty model or user-agent pattern"
             );
-            crate::policy::validate_model_map(client).map_err(|e| anyhow::anyhow!("named-clients: {id}: {e}"))?;
+            crate::policy::validate_model_map(&client).map_err(|e| anyhow::anyhow!("named-clients: {id}: {e}"))?;
             for address in &client.addresses {
                 anyhow::ensure!(
                     crate::source::Cidr::parse(address).is_some(),
@@ -904,7 +925,27 @@ impl Config {
                 client.usd_per_month.is_none_or(|usd| usd.is_finite() && usd > 0.0),
                 "named-clients: {id}: usd-per-month must be more than 0"
             );
+            if client.key != client.key.trim() {
+                let msg = format!(
+                    "named-clients: skipped {id} because its key has leading or trailing whitespace; remove the extra spaces so it can authenticate"
+                );
+                tracing::warn!("{msg}");
+                cfg.warnings.push(msg.clone());
+                cfg.skipped_clients.push(SkippedClient { index, client, warning: msg });
+                continue;
+            }
+            if !keys.insert(client.key.clone()) {
+                let msg = format!(
+                    "named-clients: skipped {id} because its key is already used by another client; give each client a unique key"
+                );
+                tracing::warn!("{msg}");
+                cfg.warnings.push(msg.clone());
+                cfg.skipped_clients.push(SkippedClient { index, client, warning: msg });
+                continue;
+            }
+            kept_clients.push(client);
         }
+        cfg.named_clients = kept_clients;
         let proxies = std::iter::once(("proxy-url", Some(cfg.proxy_url.as_str())))
             .chain(
                 [
@@ -980,6 +1021,25 @@ impl Config {
 
     pub fn auth_dir(&self) -> PathBuf {
         expand_home(&self.auth_dir)
+    }
+
+    /// Whether the proxy allows requests without any client key.
+    /// Skipping bad `named-clients` entries never silently opens a key-protected proxy.
+    pub fn is_open(&self) -> bool {
+        self.api_keys.is_empty() && self.named_clients.is_empty() && self.skipped_clients.is_empty()
+    }
+
+    /// What the startup log says about who may send requests, when it is worth a warning.
+    pub fn access_warning(&self) -> Option<String> {
+        if self.api_keys.is_empty() && self.named_clients.is_empty() && !self.skipped_clients.is_empty() {
+            return Some(
+                "every named client was skipped (see the warnings above): Fusebox refuses every request until a client has a key of its own"
+                    .into(),
+            );
+        }
+        (self.is_open() && !self.is_loopback()).then(|| {
+            format!("listening on {} without api-keys: anyone who can reach this port can use your accounts", self.host)
+        })
     }
 
     pub fn is_loopback(&self) -> bool {
@@ -1205,5 +1265,48 @@ mod tests {
         // Unset, they stay out of the settings the dashboard reads.
         let values = serde_json::to_value(&defaults).unwrap();
         assert!(values.get("trusted-proxies").is_none() && values.get("proxy-protocol-port").is_none());
+    }
+
+    #[test]
+    fn the_startup_warning_says_who_can_send_requests() {
+        let open = Config::parse("host: 0.0.0.0\n").unwrap();
+        assert!(open.access_warning().unwrap().contains("anyone who can reach this port"));
+        assert_eq!(Config::parse("host: 127.0.0.1\n").unwrap().access_warning(), None);
+        let keyed = "host: 0.0.0.0\nnamed-clients:\n  - id: a\n    label: A\n    key: fbx_a\n  - id: b\n    label: B\n    key: fbx_a\n";
+        assert_eq!(Config::parse(keyed).unwrap().access_warning(), None, "a working client keeps the proxy keyed");
+        // Every client skipped: requests without a valid key are refused, here or not.
+        for host in ["0.0.0.0", "127.0.0.1"] {
+            let skipped = format!("host: {host}\nnamed-clients:\n  - id: a\n    label: A\n    key: \" fbx_a \"\n");
+            let cfg = Config::parse(&skipped).unwrap();
+            assert!(!cfg.is_open());
+            let warning = cfg.access_warning().unwrap();
+            assert!(warning.contains("every named client was skipped") && warning.contains("refuses every request"));
+            assert!(!warning.contains("anyone"), "{warning}");
+        }
+    }
+
+    #[test]
+    fn named_client_keys_warn_and_skip_duplicates_and_surrounding_whitespace() {
+        let dup =
+            "named-clients:\n  - id: a\n    label: A\n    key: fbx_same\n  - id: b\n    label: B\n    key: fbx_same\n";
+        let cfg = Config::parse(dup).expect("duplicate client key must warn and skip instead of failing startup");
+        assert_eq!(cfg.named_clients.len(), 1);
+        assert_eq!(cfg.named_clients[0].id, "a");
+        assert!(cfg.warnings.iter().any(|w| w.contains("skipped b") && w.contains("already used")));
+        assert!(!cfg.is_open());
+
+        let padded = "named-clients:\n  - id: a\n    label: A\n    key: \" fbx_padded \"\n";
+        let cfg = Config::parse(padded).expect("padded client key must warn and skip instead of failing startup");
+        assert!(cfg.named_clients.is_empty());
+        assert!(cfg.warnings.iter().any(|w| w.contains("skipped a") && w.contains("whitespace")));
+        assert!(!cfg.is_open(), "skipping the only named client must not fall back to open access");
+        let warning = cfg.access_warning().unwrap();
+        assert!(warning.contains("refuses every request") && !warning.contains("anyone"), "{warning}");
+
+        // Overlap with legacy shared api-keys remains valid (named client wins).
+        let overlap = "api-keys: [fbx_shared]\nnamed-clients:\n  - id: a\n    label: A\n    key: fbx_shared\n";
+        let cfg = Config::parse(overlap).unwrap();
+        assert_eq!(cfg.named_clients.len(), 1);
+        assert!(cfg.warnings.is_empty());
     }
 }

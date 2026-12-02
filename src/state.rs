@@ -18,6 +18,8 @@ pub struct App {
     cfg: ArcSwap<Config>,
     pub cfg_path: PathBuf,
     pub config_write: Mutex<()>,
+    /// Serializes config/account reloads so `cfg` and `pool` never diverge.
+    reload_lock: Mutex<()>,
     /// Startup settings remain separate from hot-reloaded settings.
     pub startup_config: Config,
     pub pool: Pool,
@@ -108,6 +110,7 @@ impl App {
             cfg: ArcSwap::from_pointee(cfg),
             cfg_path,
             config_write: Mutex::new(()),
+            reload_lock: Mutex::new(()),
             pool,
             sessions,
             refresh_tasks: Default::default(),
@@ -140,23 +143,40 @@ impl App {
     }
 
     pub fn set_config(&self, cfg: Config) {
-        let reset_embedding_cache = self.cfg().embeddings != cfg.embeddings;
+        let _guard = self.reload_lock.lock();
+        let previous = self.cfg();
+        let reset_embedding_cache = previous.embeddings != cfg.embeddings;
+        let added_first_client = previous.named_clients.is_empty() && !cfg.named_clients.is_empty();
         crate::clients::configure(&cfg.client_identities);
         self.http.set_default_proxy(&cfg.proxy_url);
+        let cfg = Arc::new(cfg);
+        self.cfg.store(cfg.clone());
         self.pool.reload(&cfg);
         self.models.apply(&self.pool);
         self.retain_account_pools();
-        self.cfg.store(Arc::new(cfg));
         if reset_embedding_cache {
             self.embedding_cache.lock().clear();
+        }
+        drop(_guard);
+        if added_first_client
+            && let Some(store) = self.usage.as_ref().filter(|s| s.accounting_available()).cloned()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let clients = self.clients.clone();
+            handle.spawn(async move {
+                crate::policy::refresh_clients(&clients, Some(&store)).await;
+            });
         }
         self.broadcast("accounts", serde_json::Value::Null);
     }
 
     pub fn reload_accounts(&self) {
-        self.pool.reload(&self.cfg());
+        let _guard = self.reload_lock.lock();
+        let cfg = self.cfg();
+        self.pool.reload(&cfg);
         self.models.apply(&self.pool);
         self.retain_account_pools();
+        drop(_guard);
         self.broadcast("accounts", serde_json::Value::Null);
     }
 

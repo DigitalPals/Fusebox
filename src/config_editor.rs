@@ -110,6 +110,17 @@ pub fn values(text: &str) -> Result<Value> {
     obj.insert("oauth-model-alias".into(), json!(cfg.oauth_model_alias));
     obj.insert("oauth-excluded-models".into(), json!(cfg.oauth_excluded_models));
     obj.insert("extra-models".into(), json!(cfg.extra_models));
+    // Skipped clients stay in the list, where the file has them and marked with why, so a
+    // save lines every row up with its own entry and never drops one it can't see.
+    if !cfg.skipped_clients.is_empty() {
+        let mut clients = cfg.named_clients.iter().map(serde_json::to_value).collect::<Result<Vec<_>, _>>()?;
+        for skipped in &cfg.skipped_clients {
+            let mut client = serde_json::to_value(&skipped.client)?;
+            client.as_object_mut().context("Invalid client")?.insert("_skipped".into(), json!(skipped.warning));
+            clients.insert(skipped.index.min(clients.len()), client);
+        }
+        obj.insert("named-clients".into(), Value::Array(clients));
+    }
     for (field, group) in PROVIDERS {
         let sources = provider_sources(&doc, field, group);
         for (entry, source) in obj.get_mut(*field).and_then(Value::as_array_mut).into_iter().flatten().zip(sources) {
@@ -135,13 +146,15 @@ fn mark_rows(value: &mut Value) {
     }
 }
 
+/// What `values` adds to list entries for the editor; it is never written to the file.
+fn is_metadata(key: &str, value: &Value) -> bool {
+    key == "_id" && value.is_array() || key == "_row" && value.is_number() || key == "_skipped" && value.is_string()
+}
+
 fn without_metadata(value: &Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(k, v)| !(k.as_str() == "_id" && v.is_array() || k.as_str() == "_row" && v.is_number()))
-                .map(|(k, v)| (k.clone(), without_metadata(v)))
-                .collect(),
+            map.iter().filter(|(k, v)| !is_metadata(k, v)).map(|(k, v)| (k.clone(), without_metadata(v))).collect(),
         ),
         Value::Array(list) => Value::Array(list.iter().map(without_metadata).collect()),
         _ => value.clone(),
@@ -224,7 +237,7 @@ fn delta(raw: &mut Yaml, before: &Value, after: &Value) -> Result<()> {
     }
     if let (Some(old), Some(new), Some(target)) = (before.as_object(), after.as_object(), raw.as_object_mut()) {
         for (k, val) in new {
-            if k == "_row" && val.is_number() {
+            if is_metadata(k, val) {
                 continue;
             }
             let old = old.get(k).unwrap_or(&Value::Null);
@@ -234,7 +247,7 @@ fn delta(raw: &mut Yaml, before: &Value, after: &Value) -> Result<()> {
             let target = target.entry(k.clone()).or_insert(Yaml::Null);
             delta(target, old, val)?;
         }
-        for k in old.keys().filter(|k| k.as_str() != "_row" && !new.contains_key(*k)) {
+        for k in old.iter().filter(|(k, v)| !is_metadata(k, v) && !new.contains_key(*k)).map(|(k, _)| k) {
             target.remove(k);
         }
     } else if let (Some(old), Some(new), Some(target)) = (before.as_array(), after.as_array(), raw.as_array_mut()) {
@@ -273,7 +286,7 @@ fn append_provider(doc: &mut Yaml, field: &str, group: &str, entry: &Value) -> R
     let mut entry = without_metadata(entry);
     entry.as_object_mut().context("Invalid provider entry")?.remove("_id");
     let mut entry = serde_json::to_value(entry)?;
-    let nested = v8(doc) && group != "kimi";
+    let nested = v8(doc) && (group != "kimi" || doc["api-keys"]["kimi"].is_array());
     if nested {
         if group == "openai-compatibility" {
             let keys = entry.as_object_mut().unwrap().remove("api-keys").unwrap_or(Yaml::Array(vec![]));
@@ -575,6 +588,7 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
     for (k, v) in changes {
         merged[k] = v.clone();
     }
+    let merged = without_metadata(&merged);
     let cfg = Config::parse(&crate::yaml::to_string(&merged)?)?;
     if changes.contains_key("proxy-url") {
         crate::config::check_proxy_url(&cfg.proxy_url).map_err(|e| anyhow::anyhow!("Upstream proxy: {e}"))?;
@@ -821,6 +835,9 @@ pub fn restart_fields(startup: &Config, current: &Config) -> Vec<&'static str> {
     }
     if startup.port != current.port {
         fields.push("port");
+    }
+    if startup.auth_dir() != current.auth_dir() {
+        fields.push("credentials directory");
     }
     if startup.proxy_protocol_port != current.proxy_protocol_port {
         fields.push("PROXY protocol port");
@@ -1279,6 +1296,84 @@ mod tests {
         assert!(!out.contains("# my laptop"));
     }
 
+    // a and c work; b repeats a's key and p's key is padded, so both are skipped.
+    const WITH_SKIPPED: &str = "named-clients:\n  - id: a\n    label: A\n    key: fbx_a\n  - id: b # same key as a\n    label: B\n    key: fbx_a\n  - id: c\n    label: C\n    key: fbx_c\n  - id: p\n    label: P\n    key: \" fbx_p \"\n";
+
+    fn file_clients(text: &str) -> Vec<(String, String)> {
+        yaml(text).unwrap()["named-clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["id"].as_str().unwrap().to_string(), c["key"].as_str().unwrap().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn skipped_named_clients_are_listed_in_place_with_their_warning() {
+        let list = values(WITH_SKIPPED).unwrap()["named-clients"].clone();
+        let ids: Vec<_> = list.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["a", "b", "c", "p"]);
+        assert!(list[0].get("_skipped").is_none() && list[2].get("_skipped").is_none());
+        assert!(list[1]["_skipped"].as_str().unwrap().contains("already used"));
+        assert!(list[3]["_skipped"].as_str().unwrap().contains("whitespace"));
+    }
+
+    #[test]
+    fn editing_a_client_with_skipped_entries_changes_only_that_client() {
+        let mut list = values(WITH_SKIPPED).unwrap()["named-clients"].clone();
+        list[2]["requests-per-minute"] = json!(30);
+        let (out, cfg) = edit(WITH_SKIPPED, json!({"named-clients": list}));
+        assert_eq!(cfg.named_clients.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(cfg.named_clients[1].key, "fbx_c");
+        assert_eq!(cfg.named_clients[1].requests_per_minute, Some(30));
+        assert_eq!(cfg.named_clients[0].requests_per_minute, None);
+        let all = file_clients(&out);
+        assert_eq!(all.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "p"]);
+        assert_eq!(all[3].1, " fbx_p ", "a skipped entry is kept as the file has it");
+        assert!(out.contains("# same key as a"));
+        assert!(!out.contains("_skipped"));
+        assert_eq!(cfg.skipped_clients.len(), 2);
+    }
+
+    #[test]
+    fn deleting_or_adding_a_client_keeps_skipped_entries_and_the_others() {
+        let mut list = values(WITH_SKIPPED).unwrap()["named-clients"].clone();
+        list.as_array_mut().unwrap().remove(2);
+        let (out, cfg) = edit(WITH_SKIPPED, json!({"named-clients": list}));
+        assert_eq!(file_clients(&out).iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a", "b", "p"]);
+        assert_eq!(cfg.named_clients.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a"]);
+
+        let mut list = values(WITH_SKIPPED).unwrap()["named-clients"].clone();
+        list.as_array_mut().unwrap().push(json!({"id": "d", "label": "D", "key": "fbx_d"}));
+        let (out, cfg) = edit(WITH_SKIPPED, json!({"named-clients": list}));
+        assert_eq!(file_clients(&out).iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "p", "d"]);
+        assert_eq!(cfg.named_clients.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "c", "d"]);
+
+        // A skipped entry can be removed on its own, or given a key of its own.
+        let mut list = values(WITH_SKIPPED).unwrap()["named-clients"].clone();
+        list.as_array_mut().unwrap().remove(3);
+        list[1]["key"] = json!("fbx_b");
+        let (out, cfg) = edit(WITH_SKIPPED, json!({"named-clients": list}));
+        assert_eq!(
+            file_clients(&out),
+            [("a", "fbx_a"), ("b", "fbx_b"), ("c", "fbx_c")].map(|(i, k)| (i.into(), k.into()))
+        );
+        assert_eq!(cfg.named_clients.len(), 3);
+        assert!(cfg.skipped_clients.is_empty() && cfg.warnings.is_empty());
+    }
+
+    #[test]
+    fn removing_the_last_working_client_never_opens_access_while_skipped_entries_remain() {
+        let source =
+            "named-clients:\n  - id: a\n    label: A\n    key: fbx_a\n  - id: p\n    label: P\n    key: \" fbx_p \"\n";
+        let mut list = values(source).unwrap()["named-clients"].clone();
+        list.as_array_mut().unwrap().remove(0);
+        let (out, cfg) = edit(source, json!({"named-clients": list}));
+        assert_eq!(file_clients(&out), [("p".to_string(), " fbx_p ".to_string())]);
+        assert!(cfg.named_clients.is_empty());
+        assert!(!cfg.is_open(), "the skipped entry stays, so requests without a key are still refused");
+    }
+
     #[test]
     fn invalid_named_clients_are_rejected() {
         let source = "named-clients:\n  - id: laptop\n    label: Laptop\n    key: fbx_one\n";
@@ -1308,5 +1403,18 @@ mod tests {
         assert_eq!(doc["claude-api-key"][0]["models"][0]["vendor-option"].as_str(), Some("two"));
         assert!(doc["claude-api-key"][0]["models"][1]["vendor-option"].is_null());
         assert!(!out.contains("_row"));
+    }
+
+    #[test]
+    fn changing_auth_dir_requires_restart_and_existing_v8_kimi_group_appends_nested() {
+        let startup = Config::parse("auth-dir: /dir-a\n").unwrap();
+        let current = Config::parse("auth-dir: /dir-b\n").unwrap();
+        assert!(restart_fields(&startup, &current).contains(&"credentials directory"));
+
+        let source = "config-version: 8\napi-keys:\n  kimi:\n    - keys:\n        - api-key: km-1\n";
+        let mut list = values(source).unwrap()["kimi-api-key"].clone();
+        list.as_array_mut().unwrap().push(json!({"api-key": "km-2"}));
+        let (_out, cfg) = edit(source, json!({"kimi-api-key": list}));
+        assert_eq!(cfg.kimi_api_key.len(), 2);
     }
 }

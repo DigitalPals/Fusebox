@@ -969,3 +969,63 @@ async fn antigravity_transcripts_import_prune_deduplicate_and_price() {
     }
     store.shutdown().await.unwrap();
 }
+
+#[test]
+fn imports_accept_bracket_and_slash_models_and_evict_codex_turns_fifo() {
+    let mut claude_ctx = Context::default();
+    let row = json!({
+        "type": "assistant",
+        "uuid": "row-1m",
+        "sessionId": "session-1m",
+        "requestId": "req-1m",
+        "timestamp": now(),
+        "message": {
+            "id": "msg-1m",
+            "model": "anthropic/claude-opus-4-6[1m]",
+            "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        }
+    });
+    let parsed = parse_record("claude_code", &row, &mut claude_ctx).unwrap().unwrap();
+    assert_eq!(parsed.actual_model.as_deref(), Some("anthropic/claude-opus-4-6[1m]"));
+
+    let mut codex_ctx = Context::default();
+    parse_record("codex", &meta("openai"), &mut codex_ctx).unwrap();
+    for i in 0..66 {
+        let turn = json!({
+            "timestamp": now(),
+            "type": "turn_context",
+            "payload": {"turn_id": format!("turn-{i:03}"), "model": format!("gpt-model-{i}")}
+        });
+        parse_record("codex", &turn, &mut codex_ctx).unwrap();
+    }
+    assert_eq!(codex_ctx.turns.len(), 64);
+    assert!(!codex_ctx.turns.contains_key("turn-000"), "oldest turn evicted");
+    assert!(!codex_ctx.turns.contains_key("turn-001"), "second oldest turn evicted");
+    assert_eq!(codex_ctx.turns.get("turn-064").map(String::as_str), Some("gpt-model-64"), "recent turns survive");
+    assert_eq!(codex_ctx.turns.get("turn-065").map(String::as_str), Some("gpt-model-65"));
+
+    // Legacy checkpoint written by main (64 turns in `turns`, empty `turn_order`):
+    // adding 3 new turns must evict legacy turns first and keep all 3 new turns intact.
+    let mut legacy_ctx = Context::default();
+    parse_record("codex", &meta("openai"), &mut legacy_ctx).unwrap();
+    for i in 0..64 {
+        legacy_ctx.turns.insert(format!("old-{i:02}"), format!("old-model-{i}"));
+    }
+    assert!(legacy_ctx.turn_order.is_empty());
+    for i in 0..3 {
+        let turn = json!({
+            "timestamp": now(),
+            "type": "turn_context",
+            "payload": {"turn_id": format!("new-{i}"), "model": format!("gpt-new-{i}")}
+        });
+        parse_record("codex", &turn, &mut legacy_ctx).unwrap();
+    }
+    assert_eq!(legacy_ctx.turns.len(), 64);
+    for i in 0..3 {
+        assert_eq!(
+            legacy_ctx.turns.get(&format!("new-{i}")).map(String::as_str),
+            Some(format!("gpt-new-{i}").as_str()),
+            "new turn {i} must not be evicted before legacy turns"
+        );
+    }
+}

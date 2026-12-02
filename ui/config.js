@@ -19,7 +19,7 @@ const CONFIG_DESCRIPTIONS = {
 // Which section shows each setting, for the unsaved-changes dots.
 const CONFIG_KEY_SECTION = {
   host: 'server', port: 'server', 'auth-dir': 'server', tls: 'server',
-  'api-keys': 'clients', 'management-key': 'access', 'management-allow-remote': 'access',
+  'api-keys': 'clients', 'named-clients': 'clients', 'management-key': 'access', 'management-allow-remote': 'access',
   routing: 'routing', 'five-hour-reserve-percent': 'routing', 'banked-reset-policy': 'routing', 'window-starter': 'routing', 'request-retry': 'routing', 'session-affinity': 'routing',
   'session-affinity-idle-seconds': 'routing', 'provider-session-idle-seconds': 'routing', 'force-model-prefix': 'routing', 'first-token-timeout-seconds': 'routing',
   'model-groups': 'routing', 'background-model': 'routing', 'prompt-cache': 'routing', 'latency-routing': 'routing', 'translation': 'routing', 'embeddings': 'connections', 'stream-limits': 'connections', 'request-limits': 'connections', 'log-format': 'diagnostics',
@@ -155,11 +155,16 @@ function configHeaders(path) {
 // listed until each is named; none are made here. Changes here are saved at once.
 function configClientsHTML() {
   loadClientUsage();
-  const open = !sharedKeys().length && !(configGet(['named-clients']) || []).length;
+  const list = configGet(['named-clients']) || [];
+  const open = !sharedKeys().length && !list.length;
+  // Clients that are all skipped leave no key that works: every request is refused, never let in.
+  const refused = !sharedKeys().length && list.length > 0 && list.every((client) => client._skipped);
   const help = open
     ? 'Fusebox takes requests without a key until you add a client. Give each machine or tool its own, and the Usage page shows each by name.'
-    : 'Each client sends its own key. Give each machine or tool its own, and the Usage page shows each by name.';
-  return `<div class="cfg-clients">${endpointItemHTML()}<p class="cfg-description">${help}</p></div>
+    : refused
+      ? 'Every client in config.yaml is skipped, so Fusebox refuses every request. Give a skipped client a key of its own, or add a client.'
+      : 'Each client sends its own key. Give each machine or tool its own, and the Usage page shows each by name.';
+  return `<div class="cfg-clients">${endpointItemHTML()}<p class="cfg-description"${refused ? ' role="alert"' : ''}>${help}</p></div>
     ${open ? `<div class="setup" data-setup="">${setupHTML()}</div>` : ''}
     ${sharedKeys().length ? `<div class="cfg-divider"></div><div class="cfg-list" id="shared-keys">${sharedKeysHTML()}</div>` : ''}
     <div class="cfg-divider"></div>
@@ -169,6 +174,12 @@ function configClientsHTML() {
 }
 
 const sharedKeys = () => configGet(['api-keys']) || [];
+
+// What removing the last working key does: with skipped clients left in config.yaml no key
+// works, so every request is refused; without them, Fusebox is open again.
+const lastKeyText = (clients) => (clients.some((client) => client._skipped)
+  ? ' No key will work then: Fusebox refuses every request until a skipped client gets a key of its own.'
+  : ' Fusebox will accept requests without a key again.');
 
 // Named clients: a key per machine or tool. Other tools (Whombat, for one) add their own
 // through the same settings API. A row has one thing open at a time.
@@ -186,6 +197,9 @@ function namedClientId(label, taken) {
 }
 
 const namedName = (client) => (S.private ? '••••••' : client.label || client.id);
+
+// Why the server skipped a client, from its warning: "…skipped laptop because its key is …; give …" → "its key is …".
+const namedSkipReason = (client) => String(client._skipped).replace(/^.*? because /, '').replace(/;.*$/, '');
 
 // A client's name must be given, and differ from the others' so the Usage page can tell them apart.
 function namedLabelProblem(label, list, except = null) {
@@ -207,6 +221,7 @@ function namedClientsHTML() {
   const c = S.config;
   const n = c.named;
   const list = configGet(['named-clients']) || [];
+  const active = list.filter((client) => !client._skipped);
   const shared = sharedKeys().length > 0;
   const off = c.busy ? ' disabled' : '';
   const used = c.clientUsage?.last_used || {};
@@ -221,9 +236,18 @@ function namedClientsHTML() {
     const sub = [used[client.id] ? `Last used ${liveAgo(used[client.id])}${from ? ` from <span class="mono">${esc(addrText(from.ip))}</span>` : ''}` : '', S.private ? '' : `<span class="mono">${id}</span>`].filter(Boolean).join(' · ');
     const limits = namedLimitsText(client);
     const asking = [n.confirm, n.replace, n.rename, n.limits].includes(client.id);
-    const last = list.length === 1 && !shared; // removing it turns client keys off
+    const last = !client._skipped && active.length === 1 && !shared; // removing it turns client keys off
     const confirm = (text, keep, act, doing, done, cls = '') => `<div class="named-confirm${cls}" role="alert"><span>${text}</span>
         <div class="named-actions">${btn(keep, 'Keep', 'Keep', ' ghost')}${btn(act, c.busy ? doing : done, c.busy ? doing : done, ' danger')}</div></div>`;
+    // Its key can't be used (it repeats another client's, or has spaces around it), so it
+    // only offers a new key or removal; it stays in the list so saves never drop it.
+    if (client._skipped) {
+      return `<div class="named-row named-skipped"><span class="cell2"><span>${name}</span><span class="meta named-skip">Skipped: ${esc(namedSkipReason(client))}</span>${S.private ? '' : `<span class="meta named-sub"><span class="mono">${id}</span></span>`}</span>
+      <span class="named-key"><span class="mono">${esc(S.private ? secret(client.key) : configMask(client.key.trim()))}</span></span>
+      ${asking ? '<span></span>' : `<span class="named-btns">${btn('named-replace', 'Replace key', `Give ${name} a key of its own`)}${btn('named-remove', 'Remove', `Remove ${name}`, ' danger')}</span>`}</div>
+      ${n.replace === client.id ? confirm(`Give ${name} a new key of its own? It starts working with the new key.`, 'named-replace-keep', 'named-replace-confirm', 'Replacing…', 'Replace key') : ''}
+      ${n.confirm === client.id ? confirm(`Remove ${name} from config.yaml?`, 'named-keep', 'named-confirm', 'Removing…', 'Remove') : ''}`;
+    }
     return `<div class="named-row"><span class="cell2"><span>${name}</span>${sub ? `<span class="meta named-sub">${sub}</span>` : ''}${limits ? `<span class="meta named-limits">${esc(limits)}</span>` : ''}</span>
       <span class="named-key"><span class="mono">${esc(key)}</span>${copyBtn(client.key, `Copy the key for ${name}`, 'Key copied')}</span>
       ${asking ? '<span></span>' : `<span class="named-btns">${btn('named-setup', 'Set up', `Set up a tool with the key for ${name}`, '', ` aria-expanded="${n.setup === client.id}"`)}${btn('limits-edit', 'Limits', `Limits for ${name}`)}${btn('named-more', 'More', `More for ${name}`, ' ghost', ` aria-expanded="${n.open === client.id}"`)}</span>`}</div>
@@ -233,14 +257,17 @@ function namedClientsHTML() {
       ${n.rename === client.id ? namedRenameForm(client) : ''}
       ${n.limits === client.id ? namedLimitsForm(client) : ''}
       ${n.replace === client.id ? confirm(`Replace the key for ${name}? Tools using the current key stop working until you give them the new one.`, 'named-replace-keep', 'named-replace-confirm', 'Replacing…', 'Replace key') : ''}
-      ${n.confirm === client.id ? confirm(`Remove ${name}? Tools using its key stop working.${last ? ' Fusebox will accept requests without a key again.' : ''}`, 'named-keep', 'named-confirm', 'Removing…', 'Remove', last ? ' keyless' : '') : ''}`;
+      ${n.confirm === client.id ? confirm(`Remove ${name}? Tools using its key stop working.${last ? lastKeyText(list) : ''}`, 'named-keep', 'named-confirm', 'Removing…', 'Remove', last ? ' keyless' : '') : ''}`;
   };
   const created = list.find((client) => client.id === n.created);
   const createdName = created && esc(namedName(created));
   const form = `<form class="named-add" id="named-add" novalidate>
-      ${namedLabelField('named-label', n.label, n.error, `Shown on the Usage page.${list.length || shared ? '' : '<br>After this, Fusebox only accepts requests with a key.'}`, 'Build server', list.map((client) => client.id))}
+      ${namedLabelField('named-label', n.label, n.error, `Shown on the Usage page.${active.length || shared ? '' : '<br>After this, Fusebox only accepts requests with a key.'}`, 'Build server', list.map((client) => client.id))}
       <div class="named-actions"><button type="submit" class="btn primary"${off}>${c.busy ? 'Adding…' : 'Add client'}</button><button type="button" class="btn ghost" data-config-act="named-cancel"${off}>Cancel</button></div></form>`;
+  // A skipped client's warning shows on its own row; anything else, above the list.
+  const warnings = (c.warnings || []).filter((w) => !list.some((client) => client._skipped === w));
   return `${configListHead('Clients', 'A key for each machine or tool, so the Usage page shows each by name and limits can apply. Some tools, such as Whombat, add their own.', 'Add client', `data-config-act="named-add" aria-expanded="${n.adding}"${off}`, true)}
+    ${warnings.length ? `<div class="named-confirm keyless" role="alert"><span>Skipped client entries in config.yaml</span><ul class="cfg-notices">${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
     ${created ? `<div class="named-new" role="status"><span>${n.replaced ? `New key for ${createdName}` : `${createdName} is ready`}</span>
       <span class="meta">${n.replaced ? 'The old key no longer works. Give this one to the tools that used it.' : 'The key works right away. Copy it, or the setup for your tool.'}</span>
       <span class="named-key"><span class="mono">${esc(S.private ? secret(created.key) : created.key)}</span>${copyBtn(created.key, `Copy the key for ${createdName}`, 'Key copied')}</span>
@@ -267,7 +294,7 @@ function sharedKeysHTML() {
   const keys = sharedKeys();
   const off = c.busy ? ' disabled' : '';
   const used = c.clientUsage?.shared_last_used || [];
-  const last = keys.length === 1 && !(configGet(['named-clients']) || []).length; // removing it turns keys off
+  const last = keys.length === 1 && !(configGet(['named-clients']) || []).some((client) => !client._skipped); // removing it turns keys off
   const row = (key, i) => {
     const mask = esc(configMask(key));
     const label = `shared key ${i + 1}`;
@@ -278,7 +305,7 @@ function sharedKeysHTML() {
       ${s.naming === key ? `<form class="named-add named-inline" id="shared-name-form" novalidate>
         ${namedLabelField('shared-label', s.label, s.error, 'The machine or tool that uses this key. Shown on the Usage page.', 'MacBook Pro', (configGet(['named-clients']) || []).map((x) => x.id))}
         <div class="named-actions"><button type="submit" class="btn primary"${off}>${c.busy ? 'Saving…' : 'Save name'}</button>${btn('shared-cancel', 'Cancel', '', ' ghost')}</div></form>` : ''}
-      ${s.confirm === key ? `<div class="named-confirm${last ? ' keyless' : ''}" role="alert"><span>Remove ${mask}? Tools using it stop working.${last ? ' Fusebox will accept requests without a key again.' : ''}</span>
+      ${s.confirm === key ? `<div class="named-confirm${last ? ' keyless' : ''}" role="alert"><span>Remove ${mask}? Tools using it stop working.${last ? lastKeyText(configGet(['named-clients']) || []) : ''}</span>
         <div class="named-actions">${btn('shared-keep', 'Keep', '', ' ghost')}${btn('shared-confirm', c.busy ? 'Removing…' : 'Remove', '', ' danger')}</div></div>` : ''}`;
   };
   return `${configListHead('Shared keys', 'Keys without a name, from before each client had its own. The Usage page shows them as “Shared key …”, and limits don’t apply to them. Name each one to make it a client. It keeps its value, so whatever uses it keeps working.')}
@@ -611,7 +638,7 @@ function configServerHTML() {
   return `<div class="cfg-grid">
     ${configField(['host'], 'Bind address', { restart: true, placeholder: '127.0.0.1' })}
     ${configField(['port'], 'Port', { type: 'number', min: 1, max: 65535, required: true, restart: true })}
-    ${configField(['auth-dir'], 'Credentials directory', { required: true, wide: true, help: 'OAuth credential files are read from this directory.' })}
+    ${configField(['auth-dir'], 'Credentials directory', { required: true, wide: true, restart: true, help: 'OAuth credential files are read from this directory.' })}
     <div class="cfg-divider wide"></div>
     ${configSwitch(['tls', 'enable'], 'HTTPS', 'Serve the endpoint and the dashboard over TLS.', true)}
     ${configField(['tls', 'cert'], 'Certificate path', { required: tls, disabled: !tls, placeholder: '/etc/fusebox/cert.pem' })}
@@ -1110,7 +1137,8 @@ async function writeRawConfig() {
     c.raw.saved = c.raw.text;
     c.raw.revision = res.revision;
     acceptConfig(await api('/config/settings'));
-    c.msg = { kind: 'ok', text: res.restart_required ? 'Saved. Some changes need a server restart.' : 'Saved and applied.' };
+    const warn = res.warnings?.length ? ` Warning: ${res.warnings.join(' ')}` : '';
+    c.msg = { kind: warn ? 'err' : 'ok', text: `${res.restart_required ? 'Saved. Some changes need a server restart.' : 'Saved and applied.'}${warn}` };
     refreshAccounts();
   } catch (e) { c.msg = { kind: 'err', text: e.message }; }
   c.busy = false; render();
@@ -1192,7 +1220,7 @@ function configHTML() {
 function acceptConfig(result) {
   const c = S.config;
   Object.assign(c, { values: result.values, saved: configClone(result.values), defaults: result.defaults, revision: result.revision,
-    path: result.path, ignored: result.ignored || [], restart_fields: result.restart_fields || [], errors: {}, secrets: {}, reloadConfirm: false,
+    path: result.path, ignored: result.ignored || [], warnings: result.warnings || [], restart_fields: result.restart_fields || [], errors: {}, secrets: {}, reloadConfirm: false,
     raw: { text: null, saved: null, revision: '', loading: false } });
   // In place: a save's follow-up holds on to this object.
   Object.assign(c.named, { confirm: null, replace: null });
@@ -1304,17 +1332,30 @@ function configValidate() {
   if ('extra-models' in changed) for (const [provider, models] of Object.entries(v['extra-models'] || {})) models.forEach((model, i) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(model.trim())) invalid(['extra-models', provider, i], 'Enter a model id like claude-opus-6, or remove this row.');
   });
+  if ('named-clients' in changed) {
+    const seenKeys = new Set();
+    (v['named-clients'] || []).forEach((client, i) => {
+      if (typeof client?.key !== 'string' || client._skipped) return;
+      if (client.key !== client.key.trim()) {
+        invalid(['named-clients', i, 'key'], `${namedName(client)}'s key cannot start or end with a space.`);
+      } else if (seenKeys.has(client.key)) {
+        invalid(['named-clients', i, 'key'], `${namedName(client)}'s key is already used by another client.`);
+      } else if (client.key) {
+        seenKeys.add(client.key);
+      }
+    });
+  }
   if (Object.keys(c.errors).length) {
     const id = Object.keys(c.errors)[0];
     const path = invalidPaths[0];
-    if (path[0].startsWith('oauth-')) { c.section = 'models'; c.oauthProvider = path[1]; }
+    if (path[0].startsWith('oauth-') || path[0] === 'extra-models') { c.section = 'models'; c.oauthProvider = path[1]; }
     else {
       const provider = CONFIG_PROVIDERS.find(([, , field]) => path[0] === field);
       if (provider) { c.section = 'providers'; c.provider = provider[0];
         for (let i = 0; i < v[provider[2]].length; i++) { c.opens[`${provider[2]}:${i}`] = true; c.opens[`${provider[2]}:${i}:advanced`] = true; }
-      } else if (['request-retry', 'session-affinity-idle-seconds', 'five-hour-reserve-percent', 'first-token-timeout-seconds', 'model-groups', 'background-model', 'window-starter'].includes(path[0])) c.section = 'routing';
-      else if (path[0] === 'proxy-url') c.section = 'connections';
-      else c.section = 'server';
+      } else {
+        c.section = CONFIG_KEY_SECTION[path[0]] || 'server';
+      }
     }
     render(); document.getElementById(id)?.focus(); return false;
   }
@@ -1326,7 +1367,9 @@ async function configPatch(changes) {
   const result = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: S.config.revision, changes }) });
   acceptConfig(result);
   // The main line and setup snippets read the keys from the overview; keep them current until it refreshes.
-  Object.assign(S.overview, { client_keys: result.values['api-keys'] || [], named_clients: (result.values['named-clients'] || []).length });
+  const clients = result.values['named-clients'] || [];
+  Object.assign(S.overview, { client_keys: result.values['api-keys'] || [], named_clients: clients.filter((x) => !x._skipped).length,
+    skipped_clients: clients.filter((x) => x._skipped).length });
   return result;
 }
 

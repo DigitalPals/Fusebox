@@ -111,7 +111,7 @@ impl ClientAuth {
 
     pub(crate) fn valid(&self, cfg: &crate::config::Config) -> bool {
         match self {
-            Self::Open => cfg.api_keys.is_empty() && cfg.named_clients.is_empty(),
+            Self::Open => cfg.is_open(),
             Self::Shared(key) => cfg.api_keys.iter().any(|k| crate::mgmt::constant_eq(k, key)),
             Self::Named { id, key } => {
                 cfg.named_clients.iter().any(|c| &c.id == id && crate::mgmt::constant_eq(&c.key, key))
@@ -174,7 +174,7 @@ async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) 
     // Collector credentials are ingestion-only even on an otherwise open proxy.
     let collector_key = provided.as_deref().is_some_and(|k| k.starts_with("fbxc_"));
     let named = provided.as_ref().and_then(|k| cfg.named_clients.iter().find(|c| crate::mgmt::constant_eq(&c.key, k)));
-    let open = cfg.api_keys.is_empty() && cfg.named_clients.is_empty();
+    let open = cfg.is_open();
     if !collector_key
         && (open
             || named.is_some()
@@ -202,23 +202,30 @@ async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) 
         } else {
             false
         };
+        let listing = req.method() == Method::GET
+            && matches!(req.uri().path(), "/v1/models" | "/v1beta/models" | "/v1/codex/models.json");
         let source = req.extensions().get::<crate::source::Source>().cloned();
-        if let Some(client) = named
-            && let Err(denied) = app.clients.admit(client, req.headers(), !websocket)
-        {
-            if let Some(source) = &source
-                && !crate::policy::address_allowed(client, req.headers())
-            {
-                address_refused(&app, client, source);
+        if let Some(client) = named {
+            let decision = if listing {
+                app.clients.admit_listing(client, req.headers())
+            } else {
+                app.clients.admit(client, req.headers(), !websocket)
+            };
+            if let Err(denied) = decision {
+                if let Some(source) = &source
+                    && !crate::policy::address_allowed(client, req.headers())
+                {
+                    address_refused(&app, client, source);
+                }
+                let format = format_for_path(req.uri().path());
+                let status = StatusCode::from_u16(denied.status).unwrap_or(StatusCode::FORBIDDEN);
+                let mut resp =
+                    (status, axum::Json(formats::error_body(format, denied.status, &denied.message))).into_response();
+                if let Some(wait) = denied.retry_after {
+                    resp.headers_mut().insert(header::RETRY_AFTER, wait.into());
+                }
+                return resp;
             }
-            let format = format_for_path(req.uri().path());
-            let status = StatusCode::from_u16(denied.status).unwrap_or(StatusCode::FORBIDDEN);
-            let mut resp =
-                (status, axum::Json(formats::error_body(format, denied.status, &denied.message))).into_response();
-            if let Some(wait) = denied.retry_after {
-                resp.headers_mut().insert(header::RETRY_AFTER, wait.into());
-            }
-            return resp;
         }
         // Never trust an incoming internal scope header. Query-string credentials
         // and header credentials get the same namespace without forwarding keys.
@@ -273,7 +280,7 @@ async fn status_auth(State(app): State<Arc<App>>, req: Request, next: Next) -> R
         return refused(401, "invalid or missing API key");
     }
     let named = provided.as_ref().and_then(|k| cfg.named_clients.iter().find(|c| crate::mgmt::constant_eq(&c.key, k)));
-    let open = cfg.api_keys.is_empty() && cfg.named_clients.is_empty();
+    let open = cfg.is_open();
     let shared = provided.as_ref().is_some_and(|k| cfg.api_keys.iter().any(|a| crate::mgmt::constant_eq(a, k)));
     if !open && named.is_none() && !shared {
         return refused(401, "invalid or missing API key");
@@ -301,7 +308,8 @@ async fn fusebox_status(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let now = chrono::Utc::now();
-    let accounts = app.pool.all();
+    // Watch-only accounts never route inference and do not count toward pool availability.
+    let accounts: Vec<_> = app.pool.all().into_iter().filter(|a| a.watch.is_none()).collect();
     let (mut ready, mut cooling, mut held, mut disabled) = (0usize, 0usize, 0usize, 0usize);
     let mut by_provider: std::collections::BTreeMap<&str, (usize, usize, Option<chrono::DateTime<chrono::Utc>>)> =
         std::collections::BTreeMap::new();
@@ -818,12 +826,21 @@ fn listed_models(app: &App) -> Vec<(String, &'static str)> {
     list
 }
 
+/// Whether a model is usable by `client` after applying its `model-map` and `models` allowlist,
+/// matching [`crate::policy::admit_model`].
+fn model_visible(client: &crate::config::NamedClient, id: &str) -> bool {
+    let mapped = crate::policy::mapped_model(client, id);
+    let effective = mapped.as_deref().unwrap_or(id);
+    let (base, _) = crate::ir::split_model_suffix(effective);
+    crate::policy::model_allowed(client, &base)
+}
+
 async fn models(State(app): State<Arc<App>>, Extension(auth): Extension<ClientAuth>) -> Response {
     let created = app.started.timestamp();
     let cfg = app.cfg();
     let data: Vec<Value> = listed_models(&app)
         .into_iter()
-        .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| crate::policy::model_allowed(client, id)))
+        .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| model_visible(client, id)))
         .map(|(id, provider)| {
             let caps = crate::model_catalog::capabilities(&app, &id);
             let mut model = json!({
@@ -852,7 +869,7 @@ async fn gemini_models(State(app): State<Arc<App>>, Extension(auth): Extension<C
     let cfg = app.cfg();
     let models: Vec<Value> = listed_models(&app)
         .into_iter()
-        .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| crate::policy::model_allowed(client, id)))
+        .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| model_visible(client, id)))
         .map(|(id, _)| {
             let caps = crate::model_catalog::capabilities(&app, &id);
             let mut model = json!({
@@ -885,7 +902,7 @@ async fn codex_models(
     let models: Vec<Value> = listed_models(&app)
         .into_iter()
         .filter(|(id, _)| query.get("model").is_none_or(|selected| selected == id))
-        .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| crate::policy::model_allowed(client, id)))
+        .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| model_visible(client, id)))
         .filter_map(|(id, _)| crate::model_catalog::codex_template(&app, &id))
         .filter(|m| {
             requested_version.as_ref().is_none_or(|requested| {
@@ -1260,5 +1277,111 @@ mod tests {
             let cors = resp.headers().keys().filter(|k| k.as_str().starts_with("access-control-")).count();
             assert_eq!(cors, 0, "{path}: {:?}", resp.headers());
         }
+    }
+
+    #[tokio::test]
+    async fn model_listings_skip_rate_and_budget_limits_enforce_ua_and_apply_model_map() {
+        let mut model_map = std::collections::BTreeMap::new();
+        model_map.insert("claude-opus-*".into(), "claude-sonnet-5-5".into());
+        model_map.insert("gpt-*".into(), "claude-haiku-4-5".into());
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            claude_api_key: vec![crate::config::KeyEntry { api_key: "sk-ant".into(), ..Default::default() }],
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "sk-oai".into(), ..Default::default() }],
+            named_clients: vec![crate::config::NamedClient {
+                id: "budgeted".into(),
+                label: "Budgeted".into(),
+                key: "fbx_budgeted".into(),
+                requests_per_minute: Some(1),
+                tokens_per_day: Some(10),
+                usd_per_month: Some(1.0),
+                user_agents: vec!["allowed-cli/*".into()],
+                models: vec!["claude-sonnet-*".into()],
+                model_map,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        // Usage accounting is unavailable and RPM is 1: model listing must still succeed
+        // repeatedly when User-Agent matches, and still enforce User-Agent restrictions.
+        let bad_ua = Request::get("/v1/models")
+            .header("authorization", "Bearer fbx_budgeted")
+            .header("user-agent", "curl/8.0")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(router(app.clone()).oneshot(bad_ua).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        for path in ["/v1/models", "/v1/models", "/v1beta/models"] {
+            let req = Request::get(path)
+                .header("authorization", "Bearer fbx_budgeted")
+                .header("user-agent", "allowed-cli/1.0")
+                .body(Body::empty())
+                .unwrap();
+            let resp = router(app.clone()).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path} must not hit 503 or 429");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let ids: Vec<String> = if path == "/v1/models" {
+                body["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect()
+            } else {
+                body["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["displayName"].as_str().unwrap().to_string())
+                    .collect()
+            };
+            // `claude-opus-*` maps to `claude-sonnet-5-5` (allowed) -> visible;
+            // `gpt-*` maps to `claude-haiku-4-5` (not allowed) -> hidden.
+            assert!(
+                ids.iter().any(|id| id.starts_with("claude-opus-")),
+                "mapped-to-allowed missing in {path}: {ids:?}"
+            );
+            assert!(!ids.iter().any(|id| id.starts_with("gpt-")), "mapped-to-disallowed leaked in {path}: {ids:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn status_and_readyz_exclude_watch_only_accounts() {
+        let dir = std::env::temp_dir().join(format!("fusebox-watch-status-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let collector_id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            dir.join("antigravity-watch.json"),
+            json!({"type":"antigravity","email":"watch@example.com","quota_collector":collector_id}).to_string(),
+        )
+        .unwrap();
+        let cfg = crate::config::Config {
+            auth_dir: dir.to_string_lossy().into(),
+            api_keys: vec!["k".into()],
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "sk-oai".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, dir.join("config.yaml"));
+        assert_eq!(app.pool.all().len(), 2);
+
+        let ready = router(app.clone()).oneshot(Request::get("/readyz").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        let ready_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(ready.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(ready_json["accounts"], json!({"ready": 1, "total": 1}));
+
+        let status = router(app.clone())
+            .oneshot(
+                Request::get("/v1/fusebox/status").header("authorization", "Bearer k").body(Body::empty()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let status_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(status.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(status_json["accounts"]["total"], 1);
+        assert_eq!(status_json["accounts"]["ready"], 1);
+        assert_eq!(status_json["accounts"]["disabled"], 0);
+        assert_eq!(status_json["providers"].as_array().unwrap().len(), 1);
+        assert_eq!(status_json["providers"][0]["provider"], "codex");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

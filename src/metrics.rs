@@ -21,7 +21,8 @@ pub const VERSION: &str = env!("FUSEBOX_VERSION");
 /// enabled account isn't sitting out or held out until a sign-in. Liveness stays `/healthz`.
 pub async fn readyz(State(app): State<Arc<App>>) -> Response {
     let now = Utc::now();
-    let accounts = app.pool.all();
+    // Watch-only accounts never serve requests and do not count toward pool totals.
+    let accounts: Vec<_> = app.pool.all().into_iter().filter(|a| a.watch.is_none()).collect();
     let ready = accounts
         .iter()
         .filter(|a| {

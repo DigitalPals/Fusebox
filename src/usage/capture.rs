@@ -429,11 +429,16 @@ pub fn observe(o: &mut Observation, v: &Value) {
                 || u.get("cache_creation_input_tokens").is_some()
                 || u.get("cache_read_input_tokens").is_some())
         {
+            let prior_fast = prior_tier.as_deref().is_some_and(|t| t == "fast" || t.ends_with("+fast"));
+            let same_base_as_prior_fast = prior_tier
+                .as_deref()
+                .and_then(|t| t.strip_suffix("+fast"))
+                .is_some_and(|base| o.service_tier.as_deref() == Some(base));
             let tier = if u.get("speed").is_none()
-                && prior_tier.as_deref() == Some("fast")
-                && matches!(o.service_tier.as_deref(), Some("standard" | "default" | "auto"))
+                && ((prior_fast && matches!(o.service_tier.as_deref(), Some("standard" | "default" | "auto")))
+                    || same_base_as_prior_fast)
             {
-                // A delta can repeat the ordinary tier while omitting speed;
+                // A delta can repeat the base tier while omitting speed;
                 // the fast mode already reported for this response still applies.
                 prior_tier
             } else {
@@ -447,6 +452,12 @@ pub fn observe(o: &mut Observation, v: &Value) {
             t.cache_write = u.get("cache_creation_input_tokens").map(number).unwrap_or_else(|| t.input.map(|_| 0));
             t.write_5m = number(&u["cache_creation"]["ephemeral_5m_input_tokens"]);
             t.write_1h = number(&u["cache_creation"]["ephemeral_1h_input_tokens"]);
+            // A supplied breakdown replaces the previous one atomically, and a new
+            // total cannot inherit stale 5m/1h counts from an earlier snapshot.
+            if u.get("cache_creation").is_some() || (t.cache_write.is_some() && t.cache_write != o.tokens.cache_write) {
+                o.tokens.write_5m = None;
+                o.tokens.write_1h = None;
+            }
             t.reasoning = number(&u["output_tokens_details"]["thinking_tokens"])
                 .or_else(|| number(&u["output_tokens_details"]["reasoning_tokens"]));
             if t.cache_write == Some(0) {
@@ -816,5 +827,25 @@ mod tests {
         observe(&mut o, &json!({"id":"resp_1","output":[{"text":"PRIVATE_MARKER"}]}));
         assert_eq!(o.tokens.total(), None);
         assert!(!serde_json::to_string(&o).unwrap().contains("PRIVATE_MARKER"));
+    }
+    #[test]
+    fn claude_priority_fast_persists_across_deltas_and_changed_cache_write_clears_stale_ttl_breakdown() {
+        let mut o = Observation::new("proxy", "id".into(), "anthropic", chrono::Utc::now().timestamp_millis());
+        observe(
+            &mut o,
+            &json!({"message":{"model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":10,"speed":"fast","service_tier":"priority","cache_creation_input_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":30,"ephemeral_1h_input_tokens":20}}}}),
+        );
+        assert_eq!(o.service_tier.as_deref(), Some("priority+fast"));
+        assert_eq!((o.tokens.write_5m, o.tokens.write_1h), (Some(30), Some(20)));
+        // Delta repeats priority (or standard) without speed, and updates cache_write without breakdown.
+        observe(
+            &mut o,
+            &json!({"usage":{"output_tokens":40,"service_tier":"priority","cache_creation_input_tokens":80}}),
+        );
+        assert_eq!(o.service_tier.as_deref(), Some("priority+fast"));
+        assert_eq!(o.tokens.cache_write, Some(80));
+        assert_eq!((o.tokens.write_5m, o.tokens.write_1h), (None, None));
+        observe(&mut o, &json!({"usage":{"output_tokens":50,"service_tier":"standard"}}));
+        assert_eq!(o.service_tier.as_deref(), Some("priority+fast"));
     }
 }

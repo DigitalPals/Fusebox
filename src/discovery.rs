@@ -180,8 +180,9 @@ impl Store {
         if !eligible(account) {
             return None;
         }
+        let id = identity(account);
         let stored = self.stored.lock();
-        let entry = stored.accounts.get(&account.id)?;
+        let entry = stored.accounts.get(&account.id).filter(|e| e.belongs(&id))?;
         if entry.provider.as_deref().is_some_and(|p| Provider::parse(p) != Some(account.provider)) {
             return None;
         }
@@ -278,8 +279,10 @@ impl Store {
         if !eligible(acct) {
             return false;
         }
+        let id = identity(acct);
         let mut stored = self.stored.lock();
         match stored.accounts.get_mut(&acct.id) {
+            Some(e) if !e.belongs(&id) => true,
             Some(e) if e.checked_at.is_some_and(|t| (now - t).num_seconds() < MIN_GAP) => false,
             Some(e) => {
                 e.next_at = Some(now);
@@ -1054,5 +1057,35 @@ mod tests {
         for bad in ["", "team/claude", "-x", "has space", "émoji", &"a".repeat(129)] {
             assert!(!valid_model_id(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn listed_and_bring_forward_ignore_entries_from_a_different_identity() {
+        let dir = std::env::temp_dir().join(format!("fusebox-disc-id-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claude.json");
+        std::fs::write(&path, json!({"type":"claude","email":"first@example.com","access_token":"t1"}).to_string())
+            .unwrap();
+        let cfg = crate::config::Config { auth_dir: dir.display().to_string(), ..Default::default() };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let first = pool.all().remove(0);
+        let store = Store::load(&dir);
+        let now = Utc::now();
+        store.record(&first, now, Ok((vec![Listed { id: "claude-old".into(), ..Default::default() }], None))).unwrap();
+        assert!(store.listed(&first, "claude-old").is_some());
+        assert!(!store.bring_forward(&first, now + chrono::Duration::seconds(10)));
+
+        // Different account signs in to the same filename.
+        std::fs::write(&path, json!({"type":"claude","email":"second@example.com","access_token":"t2"}).to_string())
+            .unwrap();
+        pool.reload(&cfg);
+        let second = pool.all().remove(0);
+        assert!(store.listed(&second, "claude-old").is_none(), "stale identity metadata must not leak");
+        assert!(
+            store.bring_forward(&second, now + chrono::Duration::seconds(10)),
+            "new identity must not be throttled"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

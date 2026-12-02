@@ -238,18 +238,26 @@ fn fields(b: &[u8]) -> Vec<(u32, Field<'_>)> {
                 None => break,
             },
             1 => {
-                let Some(chunk) = b.get(pos..pos + 8) else { break };
+                let Some(end) = pos.checked_add(8) else { break };
+                let Some(chunk) = b.get(pos..end) else { break };
                 let _ = chunk;
                 out.push((num, Field::Fixed64));
-                pos += 8;
+                pos = end;
             }
             2 => {
                 let Some(len) = read_varint(b, &mut pos) else { break };
-                let Some(chunk) = b.get(pos..pos + len as usize) else { break };
+                let Some(end) = usize::try_from(len).ok().and_then(|n| pos.checked_add(n)) else { break };
+                let Some(chunk) = b.get(pos..end) else { break };
                 out.push((num, Field::Bytes(chunk)));
-                pos += len as usize;
+                pos = end;
             }
-            5 => pos += 4,
+            5 => {
+                let Some(end) = pos.checked_add(4) else { break };
+                if end > b.len() {
+                    break;
+                }
+                pos = end;
+            }
             _ => break,
         }
     }
@@ -518,7 +526,7 @@ pub fn prepare(t: &Target, body: Value) -> Prepared {
 /// Connect end-of-stream trailer: `{"error": {"code": "...", "message": "..."}}`.
 pub fn trailer_error(payload: &[u8]) -> Option<(u16, String)> {
     let v: Value = serde_json::from_slice(payload).ok()?;
-    let e = v.get("error")?;
+    let e = v.get("error").filter(|e| !e.is_null())?;
     let code = e["code"].as_str().unwrap_or_default().to_ascii_lowercase();
     let msg = e["message"].as_str().unwrap_or("upstream error").to_string();
     let lower = msg.to_ascii_lowercase();
@@ -679,12 +687,33 @@ pub fn event_stream(
             while buf.len() >= 5 {
                 let flag = buf[0];
                 let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                if len > 64 << 20 {
+                    out.push(Event::Error { status: 502, message: "Devin stream frame exceeded size limit".into() });
+                    ended = true;
+                    for ev in out.drain(..) { yield ev; }
+                    break 'read;
+                }
                 if buf.len() < 5 + len {
                     break;
                 }
                 buf.advance(5);
                 let raw = buf.split_to(len);
-                let payload = if flag & 1 != 0 { gunzip(&raw).unwrap_or_default() } else { raw.to_vec() };
+                let payload = if flag & 1 != 0 {
+                    match gunzip(&raw) {
+                        Some(p) => p,
+                        None => {
+                            out.push(Event::Error {
+                                status: 502,
+                                message: "Devin stream sent an invalid compressed frame".into(),
+                            });
+                            ended = true;
+                            for ev in out.drain(..) { yield ev; }
+                            break 'read;
+                        }
+                    }
+                } else {
+                    raw.to_vec()
+                };
                 if flag & 2 != 0 {
                     match trailer_error(&payload) {
                         Some((status, message)) => out.push(Event::Error { status, message }),
@@ -983,5 +1012,39 @@ mod tests {
         assert_eq!(agg.finish_reason(), Finish::ToolCalls);
         assert_eq!(trailer_error(br#"{"error":{"code":"resource_exhausted","message":"slow down"}}"#).unwrap().0, 429);
         assert!(trailer_error(b"{}").is_none());
+        assert!(trailer_error(br#"{"error":null}"#).is_none());
+        // Oversized protobuf varint length must not overflow/panic.
+        let malformed = [0x12u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
+        assert!(fields(&malformed).is_empty());
+    }
+
+    #[tokio::test]
+    async fn corrupted_compressed_trailer_returns_error_not_success() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            // Connect-RPC frame: flag=3 (compressed + end-of-stream trailer), 8 invalid gzip bytes.
+            let mut frame = vec![3u8, 0, 0, 0, 8];
+            frame.extend_from_slice(b"not-gzip");
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/connect+proto\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                frame.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&frame).await.unwrap();
+        });
+        let resp = reqwest::Client::new().post(format!("http://{addr}/")).send().await.unwrap();
+        let mut stream = event_stream(resp, HashMap::new());
+        let mut evs = Vec::new();
+        while let Some(ev) = stream.next().await {
+            evs.push(ev);
+        }
+        server.await.unwrap();
+        assert!(evs.iter().any(|e| matches!(e, Event::Error { status: 502, .. })), "{evs:?}");
+        assert!(!evs.iter().any(|e| matches!(e, Event::Finish(_))), "{evs:?}");
     }
 }

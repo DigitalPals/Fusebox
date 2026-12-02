@@ -594,6 +594,10 @@ impl AccountState {
         self.latency.clear();
         self.cooldowns.clear();
         self.quota_cooldowns.clear();
+        self.limit_pauses.clear();
+        self.stall_pauses.clear();
+        self.limit_claims.clear();
+        self.refusal = None;
         self.models_etag = None;
         self.banked_resets = None;
         self.reset_watch.clear();
@@ -724,6 +728,9 @@ impl AccountState {
     }
 
     fn pause_error(&mut self, message: &str, quota: bool, model: &str, until: DateTime<Utc>) {
+        if self.google_hold.is_some() {
+            return;
+        }
         let pause = Some(ErrorPause { quota, model: model.to_string() });
         self.last_error = Some(AccountError {
             id: uuid::Uuid::new_v4().to_string(),
@@ -737,10 +744,28 @@ impl AccountState {
     /// as when a usage reading or a banked reset shows the allowance is back.
     pub fn settle_quota_error(&mut self, now: DateTime<Utc>) {
         let Some(p) = self.last_error.as_ref().and_then(|e| e.pause.as_ref()).filter(|p| p.quota) else { return };
-        let paused = [p.model.as_str(), "*"].iter().any(|m| self.quota_cooldowns.get(*m).is_some_and(|t| *t > now));
-        let spent = self.quota.exhausted(if p.model == "*" { "" } else { &p.model });
+        let key = p.model.to_ascii_lowercase();
+        let paused = [key.as_str(), "*"].iter().any(|m| self.quota_cooldowns.get(*m).is_some_and(|t| *t > now));
+        let spent = self.quota.exhausted(if key == "*" { "" } else { &key });
         if !paused && !spent {
-            self.last_error = None;
+            self.clear_error();
+        }
+    }
+
+    /// Clears routing-only pauses, holds, and inference errors when an account becomes watch-only.
+    fn clear_for_watch(&mut self, has_problem: bool) {
+        self.cooldowns.clear();
+        self.quota_cooldowns.clear();
+        self.limit_pauses.clear();
+        self.stall_pauses.clear();
+        self.limit_claims.clear();
+        self.refresh_hold = None;
+        self.refresh_backoff = None;
+        self.end_google_hold();
+        self.refusal = None;
+        self.strikes = 0;
+        if !has_problem {
+            self.clear_error();
         }
     }
 
@@ -768,7 +793,8 @@ impl AccountState {
             .quota
             .exhausted_until("")
             .or_else(|| self.quota.exhausted("").then(|| now + chrono::Duration::minutes(5)))
-            && !pauses.contains_key("*")
+            && !self.quota_refreshing
+            && pauses.get("*").is_none_or(|(existing, _)| t > *existing)
         {
             pauses.insert("*".into(), (t, "quota"));
         }
@@ -1034,6 +1060,8 @@ impl Account {
 
     pub fn cooling_until(&self, model: &str) -> Option<DateTime<Utc>> {
         let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
+        let key = model.to_ascii_lowercase();
+        let up_key = quota_model.to_ascii_lowercase();
         let st = self.state.lock();
         let now = Utc::now();
         if st.quota_refreshing {
@@ -1046,9 +1074,11 @@ impl Account {
             .or_else(|| st.quota.exhausted(&quota_model).then(|| Utc::now() + chrono::Duration::minutes(5)));
         [
             st.cooldowns.get("*"),
-            st.cooldowns.get(model),
+            st.cooldowns.get(&key),
+            st.cooldowns.get(&up_key),
             st.quota_cooldowns.get("*"),
-            st.quota_cooldowns.get(model),
+            st.quota_cooldowns.get(&key),
+            st.quota_cooldowns.get(&up_key),
             spent.as_ref(),
         ]
         .into_iter()
@@ -1060,12 +1090,14 @@ impl Account {
 
     pub fn exhausted_until(&self, model: &str) -> Option<DateTime<Utc>> {
         let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
+        let key = model.to_ascii_lowercase();
+        let up_key = quota_model.to_ascii_lowercase();
         let st = self.state.lock();
         let spent = st
             .quota
             .exhausted_until(&quota_model)
             .or_else(|| st.quota.exhausted(&quota_model).then(|| Utc::now() + chrono::Duration::minutes(5)));
-        [st.quota_cooldowns.get("*"), st.quota_cooldowns.get(model), spent.as_ref()]
+        [st.quota_cooldowns.get("*"), st.quota_cooldowns.get(&key), st.quota_cooldowns.get(&up_key), spent.as_ref()]
             .into_iter()
             .flatten()
             .filter(|t| **t > Utc::now())
@@ -1073,13 +1105,21 @@ impl Account {
             .copied()
     }
 
+    fn model_key(&self, model: &str) -> String {
+        if model == "*" {
+            return "*".into();
+        }
+        self.resolve(model).unwrap_or_else(|| model.to_string()).to_ascii_lowercase()
+    }
+
     /// Remembers the limit Anthropic named, and its reset, when it refused `model` and that
     /// paused it until `until`.
     pub fn name_limit(&self, model: &str, until: DateTime<Utc>, claim: &'static str, resets: DateTime<Utc>) {
         let mut st = self.state.lock();
         let now = Utc::now();
+        let key = self.model_key(model);
         st.limit_claims.retain(|_, named| named.until > now);
-        st.limit_claims.insert(model.to_string(), LimitClaim { until, claim, resets });
+        st.limit_claims.insert(key, LimitClaim { until, claim, resets });
     }
 
     /// Which of Anthropic's limits keeps `model` off this Claude subscription until
@@ -1092,12 +1132,21 @@ impl Account {
         if self.provider != Provider::Claude || !self.is_oauth() {
             return None;
         }
-        let named = self.state.lock().limit_claims.get(model).copied().filter(|named| named.until == until);
+        let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
+        let key = model.to_ascii_lowercase();
+        let up_key = quota_model.to_ascii_lowercase();
+        let named = {
+            let st = self.state.lock();
+            st.limit_claims
+                .get(&key)
+                .or_else(|| st.limit_claims.get(&up_key))
+                .copied()
+                .filter(|named| named.until == until)
+        };
         if let Some(named) = named {
             return Some((named.claim, named.resets.max(until)));
         }
         self.exhausted_until(model).filter(|spent| *spent >= until)?;
-        let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
         self.state.lock().quota.spent_window(&quota_model).filter(|(_, resets)| *resets >= until)
     }
 
@@ -1110,10 +1159,14 @@ impl Account {
     /// Pauses the account (or one model) for a problem that stays shown until a
     /// request succeeds, such as a sign-in or permission problem (stalls use `stall`).
     pub fn cool(&self, model: Option<&str>, until: DateTime<Utc>, reason: &str) {
+        let key = model.map_or_else(|| "*".to_string(), |m| self.model_key(m));
         let mut st = self.state.lock();
-        let key = model.unwrap_or("*");
-        st.cooldowns.insert(key.to_string(), until);
-        st.limit_pauses.remove(key);
+        let now = Utc::now();
+        if until <= now || st.cooldowns.get(&key).copied().filter(|t| *t > now).is_none_or(|e| until >= e) {
+            st.cooldowns.insert(key.clone(), until);
+            st.limit_pauses.remove(&key);
+            st.stall_pauses.remove(&key);
+        }
         st.set_error(reason);
     }
 
@@ -1138,24 +1191,35 @@ impl Account {
     /// Pauses a model whose upstream sent nothing before the first-token deadline, so its
     /// next requests go to another account. The error stays until a request succeeds.
     pub fn stall(&self, model: &str, until: DateTime<Utc>, reason: &str) {
+        let key = self.model_key(model);
         let mut st = self.state.lock();
         let now = Utc::now();
         st.stall_pauses.retain(|_, t| *t > now);
-        st.cooldowns.insert(model.to_string(), until);
-        st.limit_pauses.remove(model);
-        st.stall_pauses.insert(model.to_string(), until);
+        if until <= now || st.cooldowns.get(&key).copied().filter(|t| *t > now).is_none_or(|e| until >= e) {
+            st.cooldowns.insert(key.clone(), until);
+            st.limit_pauses.remove(&key);
+            st.stall_pauses.insert(key, until);
+        }
         st.set_error(reason);
     }
 
     /// Pauses a model for a rate limit; the error ends with the pause.
     pub fn rate_limit(&self, model: &str, until: DateTime<Utc>, reason: &str) {
+        let key = self.model_key(model);
         let mut st = self.state.lock();
         let now = Utc::now();
         st.limit_pauses.retain(|_, t| *t > now);
-        st.cooldowns.insert(model.to_string(), until);
-        st.limit_pauses.insert(model.to_string(), until);
-        st.limit_claims.remove(model);
-        st.pause_error(reason, false, model, until);
+        let existing = st.cooldowns.get(&key).copied().filter(|t| *t > now);
+        let effective = if until <= now || existing.is_none_or(|e| until >= e) {
+            st.cooldowns.insert(key.clone(), until);
+            st.limit_pauses.insert(key.clone(), until);
+            st.stall_pauses.remove(&key);
+            st.limit_claims.remove(&key);
+            until
+        } else {
+            existing.unwrap()
+        };
+        st.pause_error(reason, false, &key, effective);
     }
 
     /// Pauses the whole account for a refusal only its owner can fix, such as a used-up
@@ -1163,10 +1227,18 @@ impl Account {
     /// error ends with the pause.
     pub fn refuse(&self, until: DateTime<Utc>, reason: &str, status: u16, message: &str) {
         let mut st = self.state.lock();
-        st.cooldowns.insert("*".into(), until);
-        st.limit_pauses.remove("*");
-        st.refusal = Some(Refusal { until, status, message: message.to_string(), reason: reason.to_string() });
-        st.pause_error(reason, false, "*", until);
+        let now = Utc::now();
+        let existing = st.cooldowns.get("*").copied().filter(|t| *t > now);
+        let effective = if until <= now || existing.is_none_or(|e| until >= e) {
+            st.cooldowns.insert("*".into(), until);
+            st.limit_pauses.remove("*");
+            st.stall_pauses.remove("*");
+            st.refusal = Some(Refusal { until, status, message: message.to_string(), reason: reason.to_string() });
+            until
+        } else {
+            existing.unwrap()
+        };
+        st.pause_error(reason, false, "*", effective);
     }
 
     /// The refusal pausing the whole account, while it does: status and message. It is kept
@@ -1181,23 +1253,29 @@ impl Account {
     /// is not one, nor is a refusal or a stalled upstream (`stall`). All share `cooldowns` with rate limits:
     /// a rate limit is the deadline `rate_limit` recorded in `limit_pauses`.
     pub fn paused_by_limit(&self, model: &str) -> bool {
+        let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
+        let key = model.to_ascii_lowercase();
+        let up_key = quota_model.to_ascii_lowercase();
         let st = self.state.lock();
         let now = Utc::now();
-        ["*", model]
+        ["*", key.as_str(), up_key.as_str()]
             .into_iter()
-            .all(|key| st.cooldowns.get(key).is_none_or(|t| *t <= now || st.limit_pauses.get(key) == Some(t)))
+            .all(|k| st.cooldowns.get(k).is_none_or(|t| *t <= now || st.limit_pauses.get(k) == Some(t)))
     }
 
     /// Whether a stalled upstream (`stall`) keeps `model` off this account, with nothing
     /// but rate limits or spent quota besides: a short wait that is no rate limit.
     pub fn paused_by_stall(&self, model: &str) -> bool {
+        let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
+        let key = model.to_ascii_lowercase();
+        let up_key = quota_model.to_ascii_lowercase();
         let st = self.state.lock();
         let now = Utc::now();
-        let live = |key: &str| st.cooldowns.get(key).filter(|t| **t > now);
-        let stalled = |key: &str| live(key).is_some_and(|t| st.stall_pauses.get(key) == Some(t));
-        let limited = |key: &str| live(key).is_some_and(|t| st.limit_pauses.get(key) == Some(t));
-        ["*", model].iter().any(|key| stalled(key))
-            && ["*", model].iter().all(|key| live(key).is_none() || stalled(key) || limited(key))
+        let live = |k: &str| st.cooldowns.get(k).filter(|t| **t > now);
+        let stalled = |k: &str| live(k).is_some_and(|t| st.stall_pauses.get(k) == Some(t));
+        let limited = |k: &str| live(k).is_some_and(|t| st.limit_pauses.get(k) == Some(t));
+        let keys = ["*", key.as_str(), up_key.as_str()];
+        keys.iter().any(|k| stalled(k)) && keys.iter().all(|k| live(k).is_none() || stalled(k) || limited(k))
     }
 
     pub fn quota_epoch(&self) -> u64 {
@@ -1205,10 +1283,18 @@ impl Account {
     }
 
     pub fn cool_quota(&self, model: &str, until: DateTime<Utc>, reason: &str, epoch: u64) {
+        let key = self.model_key(model);
         let mut st = self.state.lock();
+        let now = Utc::now();
         if st.quota_epoch == epoch && !st.quota_refreshing {
-            st.quota_cooldowns.insert(model.to_string(), until);
-            st.pause_error(reason, true, model, until);
+            let existing = st.quota_cooldowns.get(&key).copied().filter(|t| *t > now);
+            let effective = if until <= now || existing.is_none_or(|e| until >= e) {
+                st.quota_cooldowns.insert(key.clone(), until);
+                until
+            } else {
+                existing.unwrap()
+            };
+            st.pause_error(reason, true, &key, effective);
         }
     }
 
@@ -1485,12 +1571,69 @@ pub fn create_watch_file(path: &Path, collector: &str, name: &str) -> std::io::R
 
 /// Writes refreshed tokens back into the credential file, keeping unknown fields.
 pub fn write_oauth_file(path: &Path, provider: Provider, o: &OAuth, extra: &[(&str, Value)]) -> std::io::Result<()> {
+    write_oauth_file_inner(path, provider, o, extra, false)
+}
+
+/// Why a sign-in to a watch-only Antigravity account is refused.
+pub const WATCH_ONLY_SIGN_IN: &str = "This Antigravity account is watch-only, so Fusebox keeps no Google sign-in for it. Use Stop watching on the account first if Fusebox should use it.";
+
+/// Whether a watch-only Antigravity account in `dir` is the Google account `o` signs in
+/// to: the same email in any case, or the same identity. A file can differ from a fresh
+/// sign-in (an email's case, a base URL, an account id) and still be that account.
+pub fn watches_google_account(dir: &Path, o: &OAuth) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let exact = Credential::OAuth(o.clone()).identity(Provider::Antigravity);
+    let email = o.email.as_deref().map(str::trim).filter(|e| !e.is_empty());
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+        .filter_map(|path| read_oauth_file(&path))
+        .any(|(provider, file, _, map)| {
+            provider == Provider::Antigravity
+                && map.contains_key(WATCH_FIELD)
+                && (file.email.as_deref().zip(email).is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b))
+                    || Credential::OAuth(file).identity(provider) == exact)
+        })
+}
+
+/// Writes an interactive sign-in to a credential file in one atomic write.
+/// Refuses a watch-only Antigravity file ([`WATCH_ONLY_SIGN_IN`]): it stays watch-only
+/// and keeps no sign-in. On any other file it removes a stray `quota_collector` marker,
+/// and removes `"disabled"` only when the file had that marker or no sign-in tokens
+/// (after **Stop watching**), preserving an operator's disable switch on an ordinary
+/// credentialed account.
+pub fn write_sign_in_file(path: &Path, provider: Provider, o: &OAuth, extra: &[(&str, Value)]) -> std::io::Result<()> {
+    write_oauth_file_inner(path, provider, o, extra, true)
+}
+
+fn write_oauth_file_inner(
+    path: &Path,
+    provider: Provider,
+    o: &OAuth,
+    extra: &[(&str, Value)],
+    sign_in: bool,
+) -> std::io::Result<()> {
     // The file owns operator settings, including their removal. Overlaying it on
     // stale raw metadata would resurrect fields such as `disabled` or `priority`.
     let mut map = std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<Map<String, Value>>(&t).ok())
         .unwrap_or_else(|| o.raw.clone());
+    if sign_in {
+        // Google bans proxied Antigravity use: a watch-only account never gets a sign-in
+        // here, and a sign-in never makes it serve requests.
+        if provider == Provider::Antigravity && map.contains_key(WATCH_FIELD) {
+            return Err(std::io::Error::other(WATCH_ONLY_SIGN_IN));
+        }
+        // On other providers the marker is a mistake that only keeps the account off.
+        let was_watch = map.remove(WATCH_FIELD).is_some();
+        let lacked_tokens =
+            !TOKEN_FIELDS.iter().any(|k| map.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
+        if was_watch || lacked_tokens {
+            map.remove("disabled");
+        }
+    }
     map.insert("type".into(), provider.as_str().into());
     map.insert("access_token".into(), o.access_token.clone().into());
     map.insert("refresh_token".into(), o.refresh_token.clone().into());
@@ -1561,8 +1704,78 @@ fn mask(key: &str) -> String {
 }
 
 /// The account id an API key gets (`claude:1a2b3c4d5e`), for finding it again.
+#[cfg(test)]
 pub fn key_account_id(prefix: &str, key: &str) -> String {
     key_id(prefix, key)
+}
+
+/// Descriptor of a configured API-key entry (or keyless compat endpoint) used to assign
+/// stable, order-independent account IDs.
+pub struct KeyEntryId<'a> {
+    pub provider_prefix: &'a str,
+    pub api_key: Option<&'a str>,
+    pub base_url: Option<&'a str>,
+    pub model_prefix: Option<&'a str>,
+}
+
+/// Where an API-key entry sends its key: a short hash of its base URL and model prefix.
+fn key_scope(e: &KeyEntryId<'_>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(e.base_url.unwrap_or_default().trim().as_bytes());
+    h.update(b"\0");
+    h.update(e.model_prefix.unwrap_or_default().trim().trim_matches('/').as_bytes());
+    hex::encode(h.finalize())[..6].to_string()
+}
+
+/// Assigns `(assigned_id, legacy_id)` for every entry in `entries`, and returns which scope
+/// ([`key_scope`]) holds each legacy ID now, to be kept and passed in next time as `holders`.
+///
+/// Entries sharing a key share the legacy ID (`provider:hash`, or `compat-name:nokey`) that
+/// earlier versions gave them all. One scope holds it: the one in `holders`, or, the first
+/// time a key is seen, the entry with neither base URL nor prefix, else the smallest
+/// `(base_url, prefix)`. Other scopes get `legacy-<scope>`. So an entry's ID depends on its
+/// own key, base URL and prefix only: reordering, adding or deleting other entries never
+/// moves an ID (with its history and its on/off switch) to another entry, and a scope whose
+/// entry was deleted keeps its claim, so a later copy doesn't take its place. Copies with
+/// the same scope too (the same key sent to the same place) are told apart by their order
+/// in the file: `#2`, `#3`, ...
+pub fn assign_key_ids(
+    entries: &[KeyEntryId<'_>],
+    holders: &BTreeMap<String, String>,
+) -> (Vec<(String, String)>, BTreeMap<String, String>) {
+    let mut out = vec![(String::new(), String::new()); entries.len()];
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, e) in entries.iter().enumerate() {
+        let legacy = match e.api_key {
+            Some(k) => key_id(e.provider_prefix, k),
+            None => format!("{}:nokey", e.provider_prefix),
+        };
+        groups.entry(legacy).or_default().push(idx);
+    }
+    let mut kept = BTreeMap::new();
+    for (legacy, indices) in groups {
+        let holder = holders.get(&legacy).cloned().unwrap_or_else(|| {
+            let norm = |idx: usize| {
+                let e = &entries[idx];
+                let base = e.base_url.unwrap_or_default().trim();
+                let pfx = e.model_prefix.unwrap_or_default().trim().trim_matches('/');
+                (!(base.is_empty() && pfx.is_empty()), base, pfx)
+            };
+            let first = indices.iter().copied().min_by(|&a, &b| norm(a).cmp(&norm(b))).unwrap();
+            key_scope(&entries[first])
+        });
+        let mut copies: HashMap<String, usize> = HashMap::new();
+        for idx in indices {
+            let scope = key_scope(&entries[idx]);
+            let n = copies.entry(scope.clone()).or_insert(0);
+            *n += 1;
+            let id = if scope == holder { legacy.clone() } else { format!("{legacy}-{scope}") };
+            out[idx] = (if *n == 1 { id } else { format!("{id}#{n}") }, legacy.clone());
+        }
+        kept.insert(legacy, holder);
+    }
+    (out, kept)
 }
 
 fn key_id(prefix: &str, key: &str) -> String {
@@ -1578,6 +1791,7 @@ fn random_hex(n: usize) -> String {
 
 struct Spec {
     id: String,
+    legacy_id: Option<String>,
     provider: Provider,
     label: String,
     path: Option<PathBuf>,
@@ -1612,10 +1826,81 @@ fn nonempty(s: &Option<String>) -> Option<String> {
     s.as_ref().map(|s| s.trim().trim_matches('/').to_string()).filter(|s| !s.is_empty())
 }
 
+fn oauth_spec(
+    cfg: &Config,
+    path: PathBuf,
+    provider: Provider,
+    oauth: OAuth,
+    disabled: bool,
+    map: &Map<String, Value>,
+) -> Spec {
+    let name = path.file_name().unwrap().to_string_lossy().to_string();
+    let device_id = map
+        .get("claude_device_ids")
+        .and_then(|v| v.get(0))
+        .and_then(Value::as_str)
+        .filter(|s| s.len() == 64)
+        .map(String::from);
+    let mut aliases = for_provider(&cfg.oauth_model_alias, provider);
+    let file_aliases = map.get("model_aliases").or_else(|| map.get("model-aliases"));
+    if let Some(list) = file_aliases.and_then(|v| serde_json::from_value::<Vec<OAuthAlias>>(v.clone()).ok()) {
+        // Per-account aliases take precedence over global ones.
+        aliases.retain(|a| !list.iter().any(|l| l.alias.eq_ignore_ascii_case(&a.alias)));
+        aliases.splice(0..0, list);
+    }
+    aliases.retain(|a| !a.name.is_empty() && !a.alias.is_empty());
+    let mut excluded = for_provider(&cfg.oauth_excluded_models, provider);
+    if let Some(list) = map.get("excluded_models").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()) {
+        excluded.extend(list);
+    }
+    let prefix = nonempty(&map.get("prefix").and_then(Value::as_str).map(String::from));
+    let proxy_url = map.get("proxy_url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+    let problem = proxy_url.as_deref().and_then(|p| crate::config::check_proxy_url(p).err()).map(|e| {
+        tracing::error!("{name}: invalid proxy_url, so the account is off until it is fixed: {e}");
+        format!("proxy_url in {name} is invalid: {e}")
+    });
+    let (watch, watch_problem) = file_watch(provider, map, &name);
+    if let Some(problem) = &watch_problem {
+        tracing::error!("{problem}, so the account is off until it is fixed");
+    }
+    let problem = problem.or(watch_problem);
+    let priority =
+        map.get("priority").and_then(Value::as_i64).map(|p| p.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+    Spec {
+        prefix,
+        excluded,
+        aliases,
+        priority: priority.unwrap_or(0),
+        billing: map.get("billing").and_then(|v| serde_json::from_value(v.clone()).ok()),
+        problem,
+        watch,
+        extra: for_provider(&cfg.extra_models, provider),
+        id: format!("file:{name}"),
+        legacy_id: None,
+        provider,
+        label: oauth
+            .email
+            .clone()
+            .or_else(|| oauth.field("user_name").map(String::from))
+            .unwrap_or_else(|| name.trim_end_matches(".json").to_string()),
+        path: Some(path),
+        group: None,
+        models: vec![],
+        headers: BTreeMap::new(),
+        proxy_url,
+        cred: Credential::OAuth(oauth),
+        disabled,
+        device_id,
+    }
+}
+
 /// The accounts the config and the auth directory describe, and the error when that
 /// directory exists but can't be read (no files are collected then). A missing directory
 /// simply has no files.
-fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
+fn collect(
+    cfg: &Config,
+    holders: &BTreeMap<String, String>,
+) -> (Vec<Spec>, Option<std::io::Error>, BTreeMap<String, String>) {
     let mut specs = Vec::new();
     let dir = cfg.auth_dir();
     // Only a missing directory has no accounts. An error part-way through the listing is
@@ -1634,65 +1919,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             continue;
         }
         let Some((provider, oauth, disabled, map)) = read_oauth_file(&path) else { continue };
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let device_id = map
-            .get("claude_device_ids")
-            .and_then(|v| v.get(0))
-            .and_then(Value::as_str)
-            .filter(|s| s.len() == 64)
-            .map(String::from);
-        let mut aliases = for_provider(&cfg.oauth_model_alias, provider);
-        let file_aliases = map.get("model_aliases").or_else(|| map.get("model-aliases"));
-        if let Some(list) = file_aliases.and_then(|v| serde_json::from_value::<Vec<OAuthAlias>>(v.clone()).ok()) {
-            // Per-account aliases take precedence over global ones.
-            aliases.retain(|a| !list.iter().any(|l| l.alias.eq_ignore_ascii_case(&a.alias)));
-            aliases.splice(0..0, list);
-        }
-        aliases.retain(|a| !a.name.is_empty() && !a.alias.is_empty());
-        let mut excluded = for_provider(&cfg.oauth_excluded_models, provider);
-        if let Some(list) =
-            map.get("excluded_models").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-        {
-            excluded.extend(list);
-        }
-        let prefix = nonempty(&map.get("prefix").and_then(Value::as_str).map(String::from));
-        let proxy_url = map.get("proxy_url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
-        let problem = proxy_url.as_deref().and_then(|p| crate::config::check_proxy_url(p).err()).map(|e| {
-            tracing::error!("{name}: invalid proxy_url, so the account is off until it is fixed: {e}");
-            format!("proxy_url in {name} is invalid: {e}")
-        });
-        let (watch, watch_problem) = file_watch(provider, &map, &name);
-        if let Some(problem) = &watch_problem {
-            tracing::error!("{problem}, so the account is off until it is fixed");
-        }
-        let problem = problem.or(watch_problem);
-        let priority =
-            map.get("priority").and_then(Value::as_i64).map(|p| p.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
-        specs.push(Spec {
-            prefix,
-            excluded,
-            aliases,
-            priority: priority.unwrap_or(0),
-            billing: map.get("billing").and_then(|v| serde_json::from_value(v.clone()).ok()),
-            problem,
-            watch,
-            extra: for_provider(&cfg.extra_models, provider),
-            id: format!("file:{name}"),
-            provider,
-            label: oauth
-                .email
-                .clone()
-                .or_else(|| oauth.field("user_name").map(String::from))
-                .unwrap_or_else(|| name.trim_end_matches(".json").to_string()),
-            path: Some(path),
-            group: None,
-            models: vec![],
-            headers: BTreeMap::new(),
-            proxy_url,
-            cred: Credential::OAuth(oauth),
-            disabled,
-            device_id,
-        });
+        specs.push(oauth_spec(cfg, path, provider, oauth, disabled, &map));
     }
     let keys = [
         (Provider::Claude, &cfg.claude_api_key),
@@ -1703,10 +1930,48 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
         (Provider::Xai, &cfg.xai_api_key),
         (Provider::Meta, &cfg.meta_api_key),
     ];
+    let mut compat_prefixes: Vec<String> = Vec::new();
+    for c in cfg.openai_compatibility.iter().filter(|c| !c.disabled) {
+        compat_prefixes.push(format!("compat-{}", c.name));
+    }
+    let mut key_descriptors: Vec<KeyEntryId<'_>> = Vec::new();
     for (provider, entries) in keys {
         for e in entries.iter().filter(|e| !e.api_key.trim().is_empty()) {
+            key_descriptors.push(KeyEntryId {
+                provider_prefix: provider.as_str(),
+                api_key: Some(&e.api_key),
+                base_url: e.base_url.as_deref(),
+                model_prefix: e.prefix.as_deref(),
+            });
+        }
+    }
+    let active_compat: Vec<_> = cfg.openai_compatibility.iter().filter(|c| !c.disabled).collect();
+    for (c, compat_prefix) in active_compat.iter().zip(compat_prefixes.iter()) {
+        for k in c.api_keys.iter().filter(|k| !k.trim().is_empty()) {
+            key_descriptors.push(KeyEntryId {
+                provider_prefix: compat_prefix.as_str(),
+                api_key: Some(k.as_str()),
+                base_url: Some(c.base_url.as_str()),
+                model_prefix: c.prefix.as_deref(),
+            });
+        }
+        if c.api_keys.iter().all(|k| k.trim().is_empty()) && !c.base_url.is_empty() {
+            key_descriptors.push(KeyEntryId {
+                provider_prefix: compat_prefix.as_str(),
+                api_key: None,
+                base_url: Some(c.base_url.as_str()),
+                model_prefix: c.prefix.as_deref(),
+            });
+        }
+    }
+    let (assigned_ids, holders) = assign_key_ids(&key_descriptors, holders);
+    let mut assigned_ids = assigned_ids.into_iter();
+    for (provider, entries) in keys {
+        for e in entries.iter().filter(|e| !e.api_key.trim().is_empty()) {
+            let (id, legacy) = assigned_ids.next().unwrap();
             specs.push(Spec {
-                id: key_id(provider.as_str(), &e.api_key),
+                id,
+                legacy_id: Some(legacy),
                 provider,
                 label: e.label.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| mask(&e.api_key)),
                 path: None,
@@ -1728,10 +1993,12 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             });
         }
     }
-    for c in cfg.openai_compatibility.iter().filter(|c| !c.disabled) {
+    for c in active_compat {
         for k in c.api_keys.iter().filter(|k| !k.trim().is_empty()) {
+            let (id, legacy) = assigned_ids.next().unwrap();
             specs.push(Spec {
-                id: key_id(&format!("compat-{}", c.name), k),
+                id,
+                legacy_id: Some(legacy),
                 provider: Provider::Compat,
                 label: format!("{} {}", c.name, mask(k)),
                 path: None,
@@ -1754,8 +2021,10 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
         }
         // Keyless local endpoints (Ollama, LM Studio, ...)
         if c.api_keys.iter().all(|k| k.trim().is_empty()) && !c.base_url.is_empty() {
+            let (id, legacy) = assigned_ids.next().unwrap();
             specs.push(Spec {
-                id: format!("compat-{}:nokey", c.name),
+                id,
+                legacy_id: Some(legacy),
                 provider: Provider::Compat,
                 label: c.name.clone(),
                 path: None,
@@ -1777,7 +2046,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             });
         }
     }
-    (specs, unreadable)
+    (specs, unreadable, holders)
 }
 
 // ------------------------------------------------------------------------ pool
@@ -1795,27 +2064,103 @@ pub struct Pool {
     auth_unreadable: std::sync::atomic::AtomicBool,
 }
 
+/// The switched-off API-key accounts, as a JSON array of account IDs: the format every
+/// version reads, so a rollback keeps them off. Each copy of a duplicated key is listed
+/// with its key's legacy ID too, which versions before per-copy IDs gave all copies.
 const DISABLED_KEYS_FILE: &str = ".disabled-api-keys.state";
+/// What older versions don't know, beside it ([`KeyState`]).
+const KEY_STATE_FILE: &str = ".api-key-accounts.state";
 
 struct DisabledKeys {
     path: PathBuf,
+    ids: BTreeSet<String>,
+    /// False while `ids` is an array from a version without per-copy IDs (or one it changed
+    /// since): a legacy ID there switches every copy of its key off, so a disabled key never
+    /// comes back into rotation.
+    migrated: bool,
+    /// Which scope of each key holds its legacy ID ([`assign_key_ids`]). Only keys listed
+    /// more than once (`duplicated`) are saved: a key listed once holds it anyway, and
+    /// installs without copies never get the side file.
+    holders: BTreeMap<String, String>,
+    duplicated: BTreeSet<String>,
+    /// Each API-key account's legacy ID, from the last reload.
+    legacy_of: HashMap<String, String>,
+}
+
+/// The per-copy state, in [`KEY_STATE_FILE`]. `written` is the array this version last
+/// wrote to [`DISABLED_KEYS_FILE`]: when that file says something else, an older version
+/// changed it, and it wins.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeyState {
+    version: u8,
+    disabled: BTreeSet<String>,
+    written: BTreeSet<String>,
+    #[serde(default)]
+    holders: BTreeMap<String, String>,
+}
+
+/// The object an unreleased build wrote in place of the array; read, never written.
+#[derive(serde::Deserialize)]
+struct DisabledKeysV2 {
     ids: BTreeSet<String>,
 }
 
 impl DisabledKeys {
     fn load(path: PathBuf) -> Self {
-        let ids = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                tracing::warn!("could not read disabled API-key accounts: {e}");
-                BTreeSet::new()
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        let state_path = path.with_file_name(KEY_STATE_FILE);
+        let state = std::fs::read(&state_path).ok().and_then(|b| serde_json::from_slice::<KeyState>(&b).ok());
+        let (array, exact) = match std::fs::read(&path) {
+            Ok(bytes) => {
+                if let Ok(array) = serde_json::from_slice::<BTreeSet<String>>(&bytes) {
+                    (array, None)
+                } else if let Ok(v2) = serde_json::from_slice::<DisabledKeysV2>(&bytes) {
+                    (BTreeSet::new(), Some(v2.ids))
+                } else {
+                    tracing::warn!("could not read disabled API-key accounts: invalid JSON");
+                    (BTreeSet::new(), None)
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (BTreeSet::new(), None),
             Err(e) => {
                 tracing::warn!("could not read disabled API-key accounts: {e}");
-                BTreeSet::new()
+                (BTreeSet::new(), None)
             }
         };
-        Self { path, ids }
+        let holders = state.as_ref().map(|s| s.holders.clone()).unwrap_or_default();
+        let (ids, migrated) = match (state, exact) {
+            (_, Some(ids)) => (ids, true),
+            (Some(state), None) if state.written == array => (state.disabled, true),
+            (_, None) => {
+                let migrated = array.is_empty();
+                (array, migrated)
+            }
+        };
+        let duplicated = holders.keys().cloned().collect();
+        Self { path, ids, migrated, holders, duplicated, legacy_of: HashMap::new() }
+    }
+
+    /// The holders worth saving: those of keys listed more than once.
+    fn saved_holders(&self) -> BTreeMap<String, String> {
+        self.holders.iter().filter(|(k, _)| self.duplicated.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Saves `ids` in both files: the side file first, so when the array can't be written
+    /// the two disagree and the array, still as it was, is read as before.
+    fn save(&mut self, ids: BTreeSet<String>) -> std::io::Result<()> {
+        let written = self.old_format(&ids);
+        let state =
+            KeyState { version: 2, disabled: ids.clone(), written: written.clone(), holders: self.saved_holders() };
+        let state_path = self.path.with_file_name(KEY_STATE_FILE);
+        crate::files::write_private(&state_path, &serde_json::to_vec(&state)?).map_err(std::io::Error::other)?;
+        crate::files::write_private(&self.path, &serde_json::to_vec(&written)?).map_err(std::io::Error::other)?;
+        self.ids = ids;
+        self.migrated = true;
+        Ok(())
+    }
+
+    /// The array older versions read: every disabled ID, with its key's legacy ID.
+    fn old_format(&self, ids: &BTreeSet<String>) -> BTreeSet<String> {
+        ids.iter().flat_map(|id| [Some(id.clone()), self.legacy_of.get(id).cloned()]).flatten().collect()
     }
 }
 
@@ -1864,10 +2209,33 @@ impl Pool {
         } else {
             ids.remove(id);
         }
-        crate::files::write_private(&saved.path, &serde_json::to_vec(&ids)?).map_err(std::io::Error::other)?;
-        saved.ids = ids;
+        saved.save(ids)?;
         account.state.lock().disabled = disabled;
         Ok(())
+    }
+
+    /// Which scope holds each duplicated key's legacy ID, for [`assign_key_ids`].
+    pub fn key_holders(&self) -> BTreeMap<String, String> {
+        self.disabled_keys.lock().as_ref().map(|saved| saved.holders.clone()).unwrap_or_default()
+    }
+
+    /// After an API-key entry was deleted from the config: its own on/off switch goes, and
+    /// the copies whose IDs moved (`old`, `new`) take theirs along. Call before the reload.
+    pub fn key_deleted(&self, deleted: &str, moved: &[(String, String)]) -> std::io::Result<()> {
+        let mut saved = self.disabled_keys.lock();
+        let Some(saved) = saved.as_mut() else { return Ok(()) };
+        let mut ids = saved.ids.clone();
+        ids.remove(deleted);
+        let off: Vec<bool> = moved.iter().map(|(old, _)| ids.remove(old)).collect();
+        for ((_, new), off) in moved.iter().zip(off) {
+            if off {
+                ids.insert(new.clone());
+            }
+        }
+        if ids == saved.ids {
+            return Ok(());
+        }
+        saved.save(ids)
     }
 
     /// Resolve a pinned account without replacing it with a different provider.
@@ -1902,9 +2270,34 @@ impl Pool {
         if disabled_keys.as_ref().is_none_or(|saved| saved.path != path) {
             *disabled_keys = Some(DisabledKeys::load(path));
         }
-        let disabled_keys = disabled_keys.as_ref().unwrap();
+        let disabled_keys = disabled_keys.as_mut().unwrap();
         self.force_prefix.store(cfg.force_model_prefix, std::sync::atomic::Ordering::Relaxed);
-        let (specs, unreadable) = collect(cfg);
+        let (specs, unreadable, holders) = collect(cfg, &disabled_keys.holders);
+        disabled_keys.legacy_of = specs.iter().filter_map(|s| Some((s.id.clone(), s.legacy_id.clone()?))).collect();
+        let saved_before = disabled_keys.saved_holders();
+        let mut copies: HashMap<&str, usize> = HashMap::new();
+        for legacy in specs.iter().filter_map(|s| s.legacy_id.as_deref()) {
+            *copies.entry(legacy).or_default() += 1;
+        }
+        disabled_keys.duplicated = copies.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k.to_string()).collect();
+        disabled_keys.holders = holders;
+        let mut ids = disabled_keys.ids.clone();
+        if !disabled_keys.migrated {
+            for s in &specs {
+                if let Some(legacy) = &s.legacy_id
+                    && disabled_keys.ids.contains(legacy)
+                {
+                    ids.insert(s.id.clone());
+                }
+            }
+        }
+        if (!disabled_keys.migrated || disabled_keys.saved_holders() != saved_before || ids != disabled_keys.ids)
+            && let Err(e) = disabled_keys.save(ids.clone())
+        {
+            tracing::warn!("could not save the API-key accounts' state: {e}");
+            // Still applies now; the files are written at the next change.
+            disabled_keys.ids = ids;
+        }
         // An unreadable directory says nothing about its files: keep their accounts, with
         // their sessions, cooldowns and quota, until it can be read again.
         let kept: Vec<Arc<Account>> = match &unreadable {
@@ -1950,15 +2343,7 @@ impl Pool {
                     // deleted: `exists()` is also false when the directory can't be read,
                     // and Windows reports NotFound when the directory is gone or isn't one.
                     if let Some((provider, oauth, disabled, map)) = read_oauth_file(path) {
-                        s.cred = Credential::OAuth(oauth);
-                        s.disabled = disabled;
-                        // The file may have become watch-only (or stopped being) since it was collected.
-                        let name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                        let (watch, watch_problem) = file_watch(provider, &map, &name);
-                        s.watch = watch;
-                        if watch_problem.is_some() {
-                            s.problem = watch_problem;
-                        }
+                        s = oauth_spec(cfg, path.clone(), provider, oauth, disabled, &map);
                     } else if std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                         && path.parent().is_some_and(|dir| std::fs::metadata(dir).is_ok_and(|m| m.is_dir()))
                     {
@@ -1973,12 +2358,30 @@ impl Pool {
                 // A watch-only file's credential is the blank one it loads as: tokens rotated in
                 // memory must not outlive the sign-in the file gave up.
                 if (guard.is_err() || pending.is_some()) && older_copy && s.watch.is_none() {
-                    s.cred = current;
+                    s.cred = current.clone();
                 }
                 let identity = s.cred.identity(s.provider);
                 identity_changed = current_identity != identity || prev.state.lock().credential_identity != identity;
-                if !identity_changed && ((guard.is_ok() && pending.is_none()) || s.watch.is_some()) {
+                let cred_updated = !identity_changed && ((guard.is_ok() && pending.is_none()) || s.watch.is_some());
+                if cred_updated {
                     *prev.cred.write() = s.cred.clone();
+                    if s.watch.is_none()
+                        && let (Credential::OAuth(old_o), Credential::OAuth(new_o)) = (&current, &s.cred)
+                        && (old_o.access_token != new_o.access_token || old_o.refresh_token != new_o.refresh_token)
+                    {
+                        // External token update for the same account lifts holds/errors tied to the old grant.
+                        let mut st = prev.state.lock();
+                        if st.refresh_hold.as_ref().is_some_and(|h| !h.applies(new_o)) {
+                            st.refresh_hold = None;
+                        }
+                        st.refresh_backoff = None;
+                        if st
+                            .last_error(Utc::now())
+                            .is_some_and(|e| crate::push::signin_error(e) || crate::oauth::refresh_failure(e))
+                        {
+                            st.clear_error();
+                        }
+                    }
                 }
                 if identity_changed {
                     prev.state.lock().update_identity(identity);
@@ -2003,6 +2406,9 @@ impl Pool {
                     let mut st = prev.state.lock();
                     // Watch-only accounts never route: out of rotation like a disabled one.
                     st.disabled = s.disabled || s.problem.is_some() || s.watch.is_some();
+                    if s.watch.is_some() {
+                        st.clear_for_watch(s.problem.is_some());
+                    }
                     if let Some(problem) = &s.problem {
                         st.set_error(problem.clone());
                     }
@@ -2022,6 +2428,12 @@ impl Pool {
                         active_requests: st.active_requests.clone(),
                         cooldowns: st.cooldowns.clone(),
                         quota_cooldowns: st.quota_cooldowns.clone(),
+                        limit_pauses: st.limit_pauses.clone(),
+                        stall_pauses: st.stall_pauses.clone(),
+                        limit_claims: st.limit_claims.clone(),
+                        refusal: st.refusal.clone(),
+                        refresh_hold: st.refresh_hold.clone(),
+                        google_hold: st.google_hold.clone(),
                         quota_epoch: st.quota_epoch,
                         identity_epoch: st.identity_epoch,
                         models_etag: st.models_etag.clone(),
@@ -2037,13 +2449,16 @@ impl Pool {
                         window_starter: st.window_starter.clone(),
                         window_starter_cancel: st.window_starter_cancel.clone(),
                         attribution: st.attribution.clone(),
-                        watch: st.watch.clone(),
+                        watch: if s.watch.is_some() { st.watch.clone() } else { None },
                         ..Default::default()
                     }
                 })
                 .unwrap_or_default();
             state.disabled = s.disabled || s.problem.is_some() || s.watch.is_some();
             state.credential_identity = s.cred.identity(s.provider);
+            if s.watch.is_some() {
+                state.clear_for_watch(s.problem.is_some());
+            }
             if let Some(problem) = &s.problem {
                 state.set_error(problem.clone());
             }
@@ -2052,6 +2467,11 @@ impl Pool {
             if let Some(prev) = previous_identity {
                 let mut shared = prev.state.lock();
                 shared.disabled = state.disabled;
+                if s.watch.is_some() {
+                    shared.clear_for_watch(s.problem.is_some());
+                } else {
+                    shared.watch = None;
+                }
                 if let Some(problem) = &s.problem {
                     shared.set_error(problem.clone());
                 }
@@ -2180,7 +2600,7 @@ impl Pool {
             |m: &str| m.eq_ignore_ascii_case(model) || dot_versions(m).eq_ignore_ascii_case(&dot_versions(model));
         let builtin = provider.builtin_models().iter().any(|m| same(m));
         let accounts = self.accounts.read();
-        let mut mine = accounts.iter().filter(|a| a.provider == provider).peekable();
+        let mut mine = accounts.iter().filter(|a| a.provider == provider && a.watch.is_none()).peekable();
         // Each Antigravity account serves its own list once it has one (see
         // `Account::lists_own_models`): a model is known only when every account serves
         // it without `extra-models`, so one added for an account that lacks it stays.
@@ -2381,7 +2801,7 @@ impl Pool {
             }
             Routing::LeastUsed => {
                 // Most headroom in its tightest usage window; near-ties take turns.
-                let scores: Vec<f64> = candidates.iter().map(|(a, _)| least_used_score(a, model)).collect();
+                let scores: Vec<f64> = candidates.iter().map(|(a, up)| least_used_score(a, up)).collect();
                 let best = scores.iter().copied().fold(f64::INFINITY, f64::min);
                 let tied: Vec<usize> = (0..candidates.len()).filter(|i| scores[*i] <= best + 2.0).collect();
                 tied[take_turn(tied.len())]
@@ -2445,9 +2865,9 @@ impl Pool {
                 });
             } else {
                 let rank = |i: usize| -> f64 {
-                    let (a, _) = &first[i];
+                    let (a, up) = &first[i];
                     match cfg.routing {
-                        Routing::LeastUsed => -least_used_score(a, model),
+                        Routing::LeastUsed => -least_used_score(a, up),
                         // Turns continue from the next account, wrapping around.
                         Routing::RoundRobin => -(((i + first.len() - next) % first.len()) as f64),
                         Routing::FillFirst | Routing::SmartQuota => -(i as f64),
@@ -2580,7 +3000,7 @@ impl Pool {
         let now = Utc::now();
         let merge = |into: &mut HashMap<String, DateTime<Utc>>, from: &BTreeMap<String, DateTime<Utc>>| {
             for (model, until) in from.iter().filter(|(_, t)| **t > now) {
-                let slot = into.entry(model.clone()).or_insert(*until);
+                let slot = into.entry(model.to_ascii_lowercase()).or_insert(*until);
                 *slot = (*slot).max(*until);
             }
         };
@@ -2591,8 +3011,9 @@ impl Pool {
                 merge(&mut st.quota_cooldowns, &c.quota);
                 // Their kinds, while the merged deadline is still theirs.
                 for (model, until) in &c.limits {
-                    if *until > now && st.cooldowns.get(model) == Some(until) {
-                        st.limit_pauses.insert(model.clone(), *until);
+                    let key = model.to_ascii_lowercase();
+                    if *until > now && st.cooldowns.get(&key) == Some(until) {
+                        st.limit_pauses.insert(key, *until);
                     }
                 }
                 // A sign-in since then brought another refresh token, which lifts it.
@@ -3672,5 +4093,367 @@ claude-api-key:
         assert!(renamed.public_models().contains(&"opus".to_string()));
         let forked = acct(vec![a(true)]);
         assert_eq!(forked.resolve("claude-opus-5-5").as_deref(), Some("claude-opus-5-5"));
+    }
+
+    fn test_google_hold() -> crate::antigravity::Hold {
+        crate::antigravity::Hold {
+            kind: crate::antigravity::HoldKind::Verify,
+            message: "verify your account".into(),
+            link: None,
+            link_text: None,
+            since: Utc::now(),
+            error_id: None,
+        }
+    }
+
+    #[test]
+    fn duplicate_api_keys_get_order_independent_ids_and_carry_over_legacy_disabled_state() {
+        use crate::config::KeyEntry;
+        let dir = std::env::temp_dir().join(format!("fusebox-dup-keys-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = key_account_id("claude", "sk-dup");
+        // Simulate a legacy `.disabled-api-keys.state` JSON array written by main.
+        std::fs::write(dir.join(DISABLED_KEYS_FILE), serde_json::to_vec(&[&legacy]).unwrap()).unwrap();
+
+        let plain = KeyEntry { api_key: "sk-dup".into(), label: Some("plain".into()), ..Default::default() };
+        let url_a = KeyEntry {
+            api_key: "sk-dup".into(),
+            base_url: Some("https://a.example".into()),
+            label: Some("url-a".into()),
+            ..Default::default()
+        };
+        let url_b = KeyEntry {
+            api_key: "sk-dup".into(),
+            base_url: Some("https://b.example".into()),
+            label: Some("url-b".into()),
+            ..Default::default()
+        };
+        let cfg1 = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![url_b.clone(), url_a.clone(), plain.clone()],
+            ..Default::default()
+        };
+        let pool = Pool::default();
+        pool.reload(&cfg1);
+        let id_of = |p: &Pool, label: &str| p.all().into_iter().find(|a| a.label == label).unwrap().id.clone();
+        let plain_id = id_of(&pool, "plain");
+        let a_id = id_of(&pool, "url-a");
+        let b_id = id_of(&pool, "url-b");
+        // Plain entry always holds the legacy ID regardless of config order.
+        assert_eq!(plain_id, legacy);
+        assert_ne!(a_id, legacy);
+        assert_ne!(b_id, legacy);
+        assert_ne!(a_id, b_id);
+        // Every split duplicate stayed disabled across the upgrade from the legacy state file.
+        for id in [&plain_id, &a_id, &b_id] {
+            assert!(pool.get(id).unwrap().state.lock().disabled, "{id} must stay disabled after legacy upgrade");
+        }
+        // Re-enabling one copy leaves the other two disabled across a restart and config reorder.
+        pool.set_key_disabled(&a_id, false).unwrap();
+        let cfg_reordered = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![plain, url_b, url_a],
+            ..Default::default()
+        };
+        let restarted = Pool::default();
+        restarted.reload(&cfg_reordered);
+        assert_eq!(id_of(&restarted, "plain"), plain_id);
+        assert_eq!(id_of(&restarted, "url-a"), a_id);
+        assert_eq!(id_of(&restarted, "url-b"), b_id);
+        assert!(restarted.get(&plain_id).unwrap().state.lock().disabled);
+        assert!(!restarted.get(&a_id).unwrap().state.lock().disabled);
+        assert!(restarted.get(&b_id).unwrap().state.lock().disabled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// How the version on main read `.disabled-api-keys.state` (before per-copy IDs): a JSON
+    /// array of IDs, anything else read as empty. Every copy of a key had the legacy ID.
+    fn read_like_main(dir: &Path) -> BTreeSet<String> {
+        let bytes = std::fs::read(dir.join(DISABLED_KEYS_FILE)).unwrap();
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| BTreeSet::new())
+    }
+
+    fn key_cfg(dir: &Path, keys: Vec<crate::config::KeyEntry>) -> Config {
+        Config { auth_dir: dir.to_string_lossy().into(), claude_api_key: keys, ..Default::default() }
+    }
+
+    fn key_entry(key: &str, base: Option<&str>, label: &str) -> crate::config::KeyEntry {
+        crate::config::KeyEntry {
+            api_key: key.into(),
+            base_url: base.map(String::from),
+            label: Some(label.into()),
+            ..Default::default()
+        }
+    }
+
+    fn label_id(pool: &Pool, label: &str) -> String {
+        pool.all().into_iter().find(|a| a.label == label).unwrap().id.clone()
+    }
+
+    fn is_off(pool: &Pool, label: &str) -> bool {
+        pool.all().into_iter().find(|a| a.label == label).unwrap().state.lock().disabled
+    }
+
+    #[test]
+    fn switched_off_keys_stay_off_for_the_version_before_after_a_rollback() {
+        let dir = std::env::temp_dir().join(format!("fusebox-keys-rollback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let solo = key_account_id("claude", "sk-solo");
+        let dup = key_account_id("claude", "sk-dup");
+        let cfg = key_cfg(
+            &dir,
+            vec![
+                key_entry("sk-solo", None, "solo"),
+                key_entry("sk-dup", None, "plain"),
+                key_entry("sk-dup", Some("https://a.example"), "url-a"),
+            ],
+        );
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        pool.set_key_disabled(&solo, true).unwrap();
+        pool.set_key_disabled(&label_id(&pool, "url-a"), true).unwrap();
+        // The file stays a plain array that main reads: the solo key, and the copy under the
+        // legacy ID main gave both copies, so neither serves after a rollback.
+        let old = read_like_main(&dir);
+        assert!(old.contains(&solo), "{old:?}");
+        assert!(old.contains(&dup), "a disabled copy must stay off on main: {old:?}");
+        // This version still reads each copy's own switch.
+        let restarted = Pool::default();
+        restarted.reload(&cfg);
+        assert!(is_off(&restarted, "solo") && is_off(&restarted, "url-a"));
+        assert!(!is_off(&restarted, "plain"), "only the copy that was switched off is off");
+
+        // Back on main, someone switches the duplicated key on again: main wins.
+        std::fs::write(dir.join(DISABLED_KEYS_FILE), serde_json::to_vec(&[&solo]).unwrap()).unwrap();
+        let after_main = Pool::default();
+        after_main.reload(&cfg);
+        assert!(is_off(&after_main, "solo"));
+        assert!(!is_off(&after_main, "plain") && !is_off(&after_main, "url-a"));
+        // ... or switches it off: every copy is off, as it was on main.
+        std::fs::write(dir.join(DISABLED_KEYS_FILE), serde_json::to_vec(&[&dup]).unwrap()).unwrap();
+        let off_on_main = Pool::default();
+        off_on_main.reload(&cfg);
+        assert!(is_off(&off_on_main, "plain") && is_off(&off_on_main, "url-a"));
+        assert!(!is_off(&off_on_main, "solo"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_key_copies_keep_their_ids_and_switches_when_copies_come_and_go() {
+        let dir = std::env::temp_dir().join(format!("fusebox-keys-stable-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = key_account_id("claude", "sk-dup");
+        let url_a = key_entry("sk-dup", Some("https://a.example"), "url-a");
+        let plain = key_entry("sk-dup", None, "plain");
+        let url_b = key_entry("sk-dup", Some("https://b.example"), "url-b");
+        let pool = Pool::default();
+        pool.reload(&key_cfg(&dir, vec![url_a.clone()]));
+        assert_eq!(label_id(&pool, "url-a"), legacy, "a key listed once keeps the ID it always had");
+        pool.set_key_disabled(&legacy, true).unwrap();
+
+        // Adding a plain copy takes neither the ID nor the switch of the one already there.
+        pool.reload(&key_cfg(&dir, vec![url_a.clone(), plain.clone()]));
+        assert_eq!(label_id(&pool, "url-a"), legacy);
+        assert!(is_off(&pool, "url-a"));
+        assert!(!is_off(&pool, "plain"));
+        let plain_id = label_id(&pool, "plain");
+
+        // Nor after a restart, with the copies the other way round and a third one added.
+        let restarted = Pool::default();
+        restarted.reload(&key_cfg(&dir, vec![url_b.clone(), plain.clone(), url_a.clone()]));
+        assert_eq!(label_id(&restarted, "url-a"), legacy);
+        assert_eq!(label_id(&restarted, "plain"), plain_id);
+        assert!(is_off(&restarted, "url-a") && !is_off(&restarted, "plain") && !is_off(&restarted, "url-b"));
+        let b_id = label_id(&restarted, "url-b");
+
+        // Deleting the copy that held the legacy ID moves no other copy's ID.
+        restarted.reload(&key_cfg(&dir, vec![url_b.clone(), plain.clone()]));
+        assert_eq!(label_id(&restarted, "plain"), plain_id);
+        assert_eq!(label_id(&restarted, "url-b"), b_id);
+        assert!(!is_off(&restarted, "plain") && !is_off(&restarted, "url-b"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cooldowns_keep_longest_deadline_update_error_and_resolve_aliases() {
+        use crate::config::{KeyEntry, ModelAlias};
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![KeyEntry {
+                api_key: "sk-1".into(),
+                models: vec![ModelAlias { name: "gpt-6.1-sol".into(), alias: Some("fast-sol".into()) }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().remove(0);
+        let now = Utc::now();
+        let long = now + chrono::Duration::minutes(30);
+        let short = now + chrono::Duration::minutes(2);
+
+        // Refusal at 30m must not be shortened by a 2m cool, while the newer error is still recorded.
+        acct.refuse(long, "low credit", 400, "empty");
+        acct.cool(None, short, "401: token refresh failed");
+        assert_eq!(acct.cooling_until("gpt-6.1-sol"), Some(long));
+        assert_eq!(acct.refusal(), Some((400, "empty".into())));
+        assert_eq!(acct.state.lock().last_error(now), Some("401: token refresh failed"));
+
+        // Case-insensitive and alias-resolved model cooldowns keep the longer deadline and update the error.
+        acct.state.lock().cooldowns.clear();
+        acct.rate_limit("fast-sol", long, "429 initial");
+        assert_eq!(acct.cooling_until("gpt-6.1-sol"), Some(long), "alias 429 must pause the resolved model");
+        assert_eq!(acct.cooling_until("GPT-6.1-SOL"), Some(long));
+        acct.rate_limit("gpt-6.1-sol", short, "429 newer detail");
+        assert_eq!(acct.cooling_until("gpt-6.1-sol"), Some(long));
+        assert_eq!(acct.state.lock().last_error(now), Some("429 newer detail"));
+
+        // Shorter stall keeps the longer pause and still updates the account error.
+        acct.stall("fast-sol", short, "stalled after 120s");
+        assert_eq!(acct.cooling_until("gpt-6.1-sol"), Some(long));
+        assert_eq!(acct.state.lock().last_error(now), Some("stalled after 120s"));
+
+        // Shorter cool_quota keeps the longer quota pause and still records the newer message.
+        let epoch = acct.quota_epoch();
+        acct.cool_quota("fast-sol", long, "quota old", epoch);
+        acct.cool_quota("gpt-6.1-sol", short, "quota newer", epoch);
+        assert_eq!(acct.exhausted_until("gpt-6.1-sol"), Some(long));
+        assert_eq!(acct.state.lock().last_error(now), Some("quota newer"));
+
+        // Exhausted quota window longer than a short "*" cooldown wins in pauses().
+        acct.state.lock().cooldowns.clear();
+        acct.state.lock().quota_cooldowns.clear();
+        acct.cool(None, short, "brief");
+        acct.state.lock().quota.set(
+            vec![crate::quota::Window { name: "5h".into(), used: 100.0, resets_at: Some(long), model: None }],
+            None,
+        );
+        let pauses = acct.state.lock().pauses(now);
+        assert_eq!(pauses.get("*"), Some(&(long, "quota")));
+
+        // Google hold banner must not be overwritten by pause_error and returns on settle_quota_error.
+        acct.hold_for_google(test_google_hold());
+        let hold_err = acct.state.lock().last_error(now).unwrap().to_string();
+        acct.rate_limit("gpt-6.1-sol", long, "429");
+        assert_eq!(acct.state.lock().last_error(now), Some(hold_err.as_str()));
+    }
+
+    #[test]
+    fn least_used_resolves_alias_and_knows_ignores_watch_only_accounts() {
+        use crate::config::KeyEntry;
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("fusebox-acct-lu-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cid = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            dir.join("watch.json"),
+            json!({"type":"antigravity","email":"w@example.com","quota_collector":cid}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("real.json"),
+            json!({"type":"antigravity","email":"r@example.com","access_token":"tok"}).to_string(),
+        )
+        .unwrap();
+        let cfg = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            routing: Routing::LeastUsed,
+            claude_api_key: vec![
+                KeyEntry {
+                    api_key: "sk-a".into(),
+                    label: Some("a".into()),
+                    models: vec![crate::config::ModelAlias {
+                        name: "claude-opus-5-5".into(),
+                        alias: Some("coding".into()),
+                    }],
+                    ..Default::default()
+                },
+                KeyEntry {
+                    api_key: "sk-b".into(),
+                    label: Some("b".into()),
+                    models: vec![crate::config::ModelAlias {
+                        name: "claude-opus-5-5".into(),
+                        alias: Some("coding".into()),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let a = pool.all().into_iter().find(|x| x.label == "a").unwrap();
+        let b = pool.all().into_iter().find(|x| x.label == "b").unwrap();
+        let future = Utc::now() + chrono::Duration::hours(2);
+        a.state.lock().quota.set(
+            vec![crate::quota::Window {
+                name: "week opus".into(),
+                used: 90.0,
+                resets_at: Some(future),
+                model: Some("opus".into()),
+            }],
+            None,
+        );
+        b.state.lock().quota.set(
+            vec![crate::quota::Window {
+                name: "week opus".into(),
+                used: 10.0,
+                resets_at: Some(future),
+                model: Some("opus".into()),
+            }],
+            None,
+        );
+        let Pick::Ok(picked, _) = pool.pick("coding", &[], &cfg, None, None, &HashMap::new()) else { panic!() };
+        assert_eq!(picked.id, b.id, "LeastUsed must check resolved upstream model's scoped window");
+        let order = pool.route_order("coding", &cfg, None, &HashMap::new());
+        assert_eq!(order[0].account, b.id);
+
+        // Watch-only Antigravity account must not block Pool::knows when all real accounts discovered the model.
+        let real = pool.all().into_iter().find(|x| x.provider == Provider::Antigravity && x.watch.is_none()).unwrap();
+        *real.discovered.write() = vec!["gemini-9-pro".into()];
+        assert!(pool.knows(Provider::Antigravity, "gemini-9-pro"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_clears_holds_on_external_token_update_and_clears_routing_state_on_watch_transition() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("fusebox-reload-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ag.json");
+        std::fs::write(
+            &path,
+            json!({"type":"antigravity","email":"u@example.com","access_token":"t1","refresh_token":"r1"}).to_string(),
+        )
+        .unwrap();
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().remove(0);
+        acct.state.lock().refresh_hold = Some(RefreshHold::new("r1", "invalid_grant".into()));
+        acct.state.lock().set_error("refresh token revoked; sign in again");
+        // External CLI writes a fresh refresh token for the same account.
+        std::fs::write(
+            &path,
+            json!({"type":"antigravity","email":"u@example.com","access_token":"t2","refresh_token":"r2"}).to_string(),
+        )
+        .unwrap();
+        pool.reload(&cfg);
+        let acct = pool.all().remove(0);
+        assert!(acct.state.lock().refresh_hold.is_none());
+        assert!(acct.state.lock().last_error(Utc::now()).is_none());
+
+        // Switching to watch-only clears cooldowns and google_hold.
+        acct.rate_limit("gemini-3-pro", Utc::now() + chrono::Duration::minutes(10), "429");
+        acct.hold_for_google(test_google_hold());
+        let cid = uuid::Uuid::new_v4().to_string();
+        set_file_watch(&path, Some(&cid)).unwrap();
+        pool.reload(&cfg);
+        let watched = pool.all().remove(0);
+        assert!(watched.watch.is_some());
+        assert!(watched.state.lock().cooldowns.is_empty());
+        assert!(watched.google_hold().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

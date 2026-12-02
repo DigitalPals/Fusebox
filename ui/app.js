@@ -1221,7 +1221,7 @@ function noShortBlockHTML(size) {
 function quotaWindowsHTML(a, size = 'xl') {
   const windows = (a.quota?.windows || []).filter((w) => quotaOf(w));
   if (!windows.length) return a.quota?.limits?.length ? '' : `${windowHTML(a, true, size)}${windowHTML(a, false, size)}`;
-  return (noShortLimit(a) ? noShortBlockHTML(size) : '') + windows.map((w) => windowBlockHTML(a, w, esc(w.model ? scopedTitle(w) : windowTitle(w)), size)).join('');
+  return (noShortLimit(a) ? noShortBlockHTML(size) : '') + windows.map((w) => windowBlockHTML(a, w, w.model ? scopedTitle(w) : windowTitle(w), size)).join('');
 }
 
 function quotaLimitsHTML(a, compact = false) {
@@ -1255,7 +1255,7 @@ function windowBlockHTML(a, w, title, size) {
   if (w && w.resets_at) note = `${q && (q.exhausted || spent) ? 'Back' : 'Resets'} ${esc(when(w.resets_at))} · in ${liveLeft(w.resets_at)}`;
   else if (q) note = 'No reset time reported';
   const big = size === 'xl';
-  return `<div class="window"><div class="window-top"><span>${title}${big ? ' window' : ''}</span>${q ? `<span class="pct ${q.cls}${big ? ' big' : ''}" style="width:auto">${quotaPercent(q[S.quotaDisplay])}</span>` : '<span class="dim">–</span>'}</div>
+  return `<div class="window"><div class="window-top"><span>${esc(title)}${big ? ' window' : ''}</span>${q ? `<span class="pct ${q.cls}${big ? ' big' : ''}" style="width:auto">${quotaPercent(q[S.quotaDisplay])}</span>` : '<span class="dim">–</span>'}</div>
     ${segsHTML(w, `${title} window`, size === 'xl' ? 'xl' : 'lg')}<span class="note">${note}</span>${usedByHTML(a, w)}</div>`;
 }
 
@@ -1558,7 +1558,7 @@ function ovSubsHTML() {
       const st = acctState(a);
       return `<div class="item click" data-open="${esc(a.id)}">
         <div class="item-top">${acctLogo(a, 18)}<div class="cell2"><button class="name-btn" type="button" data-act="open-acc" data-id="${esc(a.id)}">${esc(acctLabel(a))}</button><span>${esc(provName(a))} · ${esc(planName(a) || authName(a))}${esc(noShortNote(a))}</span></div>${statusHTML(a, 7)}</div>
-        <div class="meters indent">${meterRowsHTML(a)}${scopedRowsHTML(a, false)}</div>
+        <div class="meters indent">${!a.quota?.windows?.length && a.quota?.limits?.length ? quotaLimitsHTML(a, true) : `${meterRowsHTML(a)}${scopedRowsHTML(a, false)}`}</div>
         <div class="metaline indent">${st.cls === 'cooling' ? `<span class="fg2">${esc(modelScope(st.model))} · ${st.resetUnknown ? 'Reset time unknown' : `back ${esc(when(st.until))}`}</span>` : ''}${bankedLineHTML(a)}${renewalLineHTML(a)}<span>${fmt(a.counters.requests)} requests · <span data-now="${esc(a.id)}" data-inline>${nowHTML(a, true)}</span></span></div>
       </div>`;
     }).join('');
@@ -1633,7 +1633,7 @@ const GATEWAY_KEY = 'eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjbGF1ZGUtZ2F
 // provider metadata is kept; unknown limits are omitted rather than guessed.
 function snippet(kind, key = null, modelId = null) {
   const origin = location.origin;
-  const keyed = !!key || S.overview.client_keys.length > 0 || S.overview.named_clients > 0;
+  const keyed = !!key || S.overview.client_keys.length > 0 || S.overview.named_clients > 0 || S.overview.skipped_clients > 0;
   const token = key || (keyed ? 'your-client-key' : 'fbx_local');
   const model = setupModel(kind, key, modelId);
   const id = model?.id || (kind === 'codex' ? 'gpt-6-astra' : 'claude-sonnet-5-5');
@@ -1710,9 +1710,12 @@ const endpointItemHTML = () => `<div class="ml-item"><span class="k">Endpoint</s
 // The main line's endpoint and key: each client has its own, made in Config, Clients.
 function connectItemsHTML() {
   const keyed = S.overview.client_keys.length > 0 || S.overview.named_clients > 0;
+  // Every client skipped: no key works, so nothing gets in (it is not open).
+  const refused = !keyed && S.overview.skipped_clients > 0;
   return `${endpointItemHTML()}
       <div class="ml-item"><span class="k">Key</span><span class="v" style="font-family:var(--sans);font-size:13px;color:var(--fg-2)">${keyed
-        ? 'Each client\u2019s own, from <a class="linkbtn" href="#/config/clients">Config, Clients</a>' : 'None required'}</span></div>`;
+        ? 'Each client\u2019s own, from <a class="linkbtn" href="#/config/clients">Config, Clients</a>'
+        : refused ? 'None works: every client is skipped, so requests are refused. See <a class="linkbtn" href="#/config/clients">Config, Clients</a>' : 'None required'}</span></div>`;
 }
 
 function mainlineHTML() {
@@ -3171,7 +3174,7 @@ function reqToolsHTML(base = visibleRequests()) {
 }
 
 function requestsHTML() {
-  const search = `<div class="searchbox"${mob() ? ' style="flex:1;height:44px;padding:0 12px"' : ''}>${ICON.search}<label class="sr-only" for="req-filter">Filter requests</label><input id="req-filter" type="text" placeholder="${mob() ? 'Session, account, address…' : 'Filter by session, account, model, address…'}" value="${esc(S.filter)}" autocomplete="off" spellcheck="false"${mob() ? ' style="font-size:14px"' : ''}>${S.filter && !mob() ? '<button class="clear" type="button" data-act="clear-filter" aria-label="Clear filter">×</button>' : ''}</div>`;
+  const search = `<div class="searchbox"${mob() ? ' style="flex:1;height:44px;padding:0 12px"' : ''}>${ICON.search}<label class="sr-only" for="req-filter">Filter requests</label><input id="req-filter" type="text" placeholder="${mob() ? 'Session, account, address…' : 'Filter by session, account, model, address…'}" value="${esc(S.filter)}" autocomplete="off" spellcheck="false"${mob() ? ' style="font-size:14px"' : ''}>${!mob() ? `<button class="clear" type="button" data-act="clear-filter" aria-label="Clear filter"${S.filter ? '' : ' hidden'}>×</button>` : ''}</div>`;
   const head = mob()
     ? `<div style="display:flex;gap:8px">${search}<span id="req-pause" style="display:contents">${pauseHTML()}</span></div>`
     : `<div class="page-head"><div><h1 class="h-page">Requests</h1><p class="meta">The last 300 since the server started, newest first. Click a row to see why it went where it did.</p></div>
@@ -3424,7 +3427,7 @@ function routeStepText(step, a) {
 }
 
 function modelsHTML() {
-  const search = `<div class="searchbox"${mob() ? ' style="flex:none;height:44px;padding:0 12px"' : ' style="flex:0 1 280px"'}>${ICON.search}<label class="sr-only" for="model-filter">Find a model</label><input id="model-filter" type="text" placeholder="Find a model" value="${esc(S.modelFilter)}" autocomplete="off" spellcheck="false"${mob() ? ' style="font-size:14px"' : ''}>${S.modelFilter && !mob() ? '<button class="clear" type="button" data-act="clear-model-filter" aria-label="Clear">×</button>' : ''}</div>`;
+  const search = `<div class="searchbox"${mob() ? ' style="flex:none;height:44px;padding:0 12px"' : ' style="flex:0 1 280px"'}>${ICON.search}<label class="sr-only" for="model-filter">Find a model</label><input id="model-filter" type="text" placeholder="Find a model" value="${esc(S.modelFilter)}" autocomplete="off" spellcheck="false"${mob() ? ' style="font-size:14px"' : ''}>${!mob() ? `<button class="clear" type="button" data-act="clear-model-filter" aria-label="Clear"${S.modelFilter ? '' : ' hidden'}>×</button>` : ''}</div>`;
   const play = `<button class="btn" type="button" data-act="open-play" aria-expanded="${!!S.play}">Try a model</button>`;
   const panels = `<div id="models-panel" style="display:contents">${modelsPanelHTML()}</div><div id="models-play" style="display:contents">${playHTML()}</div>`;
   if (mob()) return `${search}<div id="models-head">${modelsHeadHTML()}</div>${panels}<div id="models-root" style="display:contents">${modelsBodyHTML()}</div><div id="models-groups" style="display:contents">${groupsCardHTML()}</div><div class="acct-actions">${play}</div>`;
@@ -4150,14 +4153,21 @@ document.addEventListener('click', (e) => {
       if (item && r) item.outerHTML = mob() ? reqMobileHTML(r) : reqItemHTML(r);
       return $(`#req-body [data-req="${rid}"] .req-toggle`)?.focus({ preventScroll: true });
     }
-    case 'clear-filter':
+    case 'clear-filter': {
       S.filter = '';
-      return refreshRequests() || $('#req-filter')?.focus();
-    case 'clear-model-filter':
+      const f = $('#req-filter');
+      if (f) f.value = '';
+      $('[data-act="clear-filter"]')?.toggleAttribute('hidden', true);
+      return refreshRequests() || f?.focus();
+    }
+    case 'clear-model-filter': {
       S.modelFilter = '';
-      $('#model-filter').value = '';
+      const f = $('#model-filter');
+      if (f) f.value = '';
+      $('[data-act="clear-model-filter"]')?.toggleAttribute('hidden', true);
       patch('models-root', modelsBodyHTML);
-      return $('#model-filter')?.focus();
+      return f?.focus();
+    }
     case 'view-model':
       S.filter = id;
       S.reqAcc = null;
@@ -4237,6 +4247,7 @@ document.addEventListener('input', (e) => {
   } else if (e.target.id === 'req-filter') {
     S.filter = e.target.value;
     S.openReq = null;
+    $('[data-act="clear-filter"]')?.toggleAttribute('hidden', !S.filter);
     const base = visibleRequests();
     patch('req-tools', reqToolsHTML, base);
     patch('req-list', reqListHTML, base);
@@ -4271,6 +4282,7 @@ document.addEventListener('input', (e) => {
     document.getElementById(select)?.focus();
   } else if (e.target.id === 'model-filter') {
     S.modelFilter = e.target.value;
+    $('[data-act="clear-model-filter"]')?.toggleAttribute('hidden', !S.modelFilter);
     patch('models-root', modelsBodyHTML);
   } else if (e.target.id === 'pal-q' && S.palette) {
     S.palette.q = e.target.value;
@@ -4530,7 +4542,7 @@ function setTimerText(el, text) {
 function tickTimers() {
   syncLocalTime();
   const now = Date.now();
-  let expired = S.accounts.some((a) => a.last_error_until && Date.parse(a.last_error_until) <= now);
+  let expired = (S.accounts || []).some((a) => a.last_error_until && Date.parse(a.last_error_until) <= now);
   let quota = false;
   for (const el of document.querySelectorAll(TIMED)) {
     const d = el.dataset;

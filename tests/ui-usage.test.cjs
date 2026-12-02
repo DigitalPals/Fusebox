@@ -803,7 +803,7 @@ test('output speed lists models first, splits Codex into Fast and Standard, and 
 
 test('output speed charts the busiest models by day, Fast dashed, and starts empty with a hint', () => {
   const d = speedPage();
-  const picked = JSON.parse(d.run('JSON.stringify(Object.keys(usageSpeedData().picked).map((k) => k.split("\\u0000")[1]))'));
+  const picked = JSON.parse(d.run('JSON.stringify(Object.keys(usageSpeedData().picked).map((k) => decodeURIComponent(k.split("|")[1])))'));
   assert.deepEqual(picked, ['gpt-6.1-sol', 'claude-opus-5-5'], 'timed models only, busiest first');
   const plot = d.run('usageSpeedPlotHTML(usageSpeedData())');
   assert.equal((plot.match(/<polyline/g) || []).length, 3, 'opus, sol and sol Fast');
@@ -874,4 +874,34 @@ test('Collection drawer includes Antigravity history import and collector source
   d.run('S.private = true');
   html = d.run('usageHTML()');
   assert.ok(!html.includes('/path/to/antigravity/brain'));
+});
+
+test('speed keys avoid NUL bytes, clearing all picks stays empty, unpriced entrypoint rest is null, and focus selectors escape', () => {
+  const d = speedPage();
+  const k1 = d.run('usageSpeedKey({ provider: "a|b", model: "c" })');
+  const k2 = d.run('usageSpeedKey({ provider: "a", model: "b|c" })');
+  assert.notEqual(k1, k2, 'encoded keys remain injective');
+  assert.ok(!k1.includes('\u0000') && !k2.includes('\u0000'), 'keys contain no NUL bytes');
+
+  // Explicitly unchecking every model keeps speedPicked empty instead of auto-picking 4 again.
+  d.run('Usage.speedPicked = {}');
+  assert.deepEqual(JSON.parse(d.run('JSON.stringify(usageSpeedData().picked)')), {});
+  assert.ok(d.run('usageSpeedPlotHTML(usageSpeedData())').includes('Click a model above to chart it.'));
+  // A non-empty selection whose models disappeared after a filter change falls back to top models.
+  d.run('Usage.speedPicked = { "openai|gone-model": 0 }');
+  assert.ok(Object.keys(JSON.parse(d.run('JSON.stringify(usageSpeedData().picked)'))).length > 0);
+
+  // When every remaining "No entrypoint" observation is unpriced, cost must be null (Unpriced), not 0.
+  d.seed({
+    summary: { combined: { totals: { observations: 10, unpriced: 4, estimated_cost_nanos: 5e9 }, trend: [], breakdowns: { model: [] } } },
+    entrypoints: { breakdown: [{ id: 'sdk-ts', observations: 6, unpriced: 0, estimated_cost_nanos: 5e9 }], trend: [] },
+  });
+  const rest = d.run('usageEntrypointRows()').find((r) => r.id === null);
+  assert.equal(rest.observations, 4);
+  assert.equal(rest.unpriced, 4);
+  assert.equal(rest.estimated_cost_nanos, null);
+
+  // Focus selector escapes quotes and backslashes safely.
+  const sel = d.run('usageFocusSelector({ closest: (s) => (s === ".usage-page" ? {} : null), dataset: { usageAct: "speed-pick", value: `bad"val\\\\x` } })');
+  assert.equal(sel, '[data-usage-act="speed-pick"][data-value="bad\\"val\\\\x"]');
 });

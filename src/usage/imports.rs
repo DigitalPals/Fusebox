@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -340,6 +340,8 @@ pub(crate) struct Context {
     turns: BTreeMap<String, String>,
     #[serde(default)]
     turn_tiers: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    turn_order: VecDeque<String>,
     cumulative: Option<NativeTokens>,
     #[serde(default)]
     modern_totals: Vec<String>,
@@ -450,6 +452,18 @@ fn label(value: Option<&Value>) -> Option<String> {
         })
         .map(str::to_string)
 }
+/// Model labels also permit `[1m]` context tags (stripped by `pricing::normalize_model`)
+/// and `provider/model` prefixes kept as labels.
+fn model_label(value: Option<&Value>) -> Option<String> {
+    value?
+        .as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 200
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '[' | ']' | '/'))
+        })
+        .map(str::to_string)
+}
 fn number(value: Option<&Value>) -> Option<u64> {
     value?.as_u64().filter(|v| *v <= MAX_TOKENS)
 }
@@ -547,7 +561,7 @@ fn parse_record_inner(source: &str, v: &Value, context: &mut Context) -> Result<
             message_id.clone().or_else(|| label(v.get("uuid"))).ok_or_else(|| anyhow!("missing event identity"))?;
         let mut o = Observation::new(source, format!("message:{identity}"), "anthropic", at);
         o.parser_version = PARSER.into();
-        o.actual_model = label(message.get("model"));
+        o.actual_model = model_label(message.get("model"));
         if let Some(cost) = v.get("costUSD").and_then(Value::as_f64) {
             let nanos = (cost * 1_000_000_000.0).round();
             if cost >= 0.0 && nanos.is_finite() && nanos < i64::MAX as f64 {
@@ -622,7 +636,7 @@ fn parse_record_inner(source: &str, v: &Value, context: &mut Context) -> Result<
         }
         let mut o = Observation::new(source, format!("step:{conv}:{step}"), "antigravity", at);
         o.parser_version = PARSER.into();
-        o.actual_model = label(v.get("model"));
+        o.actual_model = model_label(v.get("model"));
         o.session_id = context.session.clone();
         o.service_tier = Some("standard".into());
         o.set_requested_speed(Some("standard"));
@@ -649,14 +663,29 @@ fn parse_record_inner(source: &str, v: &Value, context: &mut Context) -> Result<
             Ok(None)
         }
         Some("turn_context") => {
-            context.model = label(payload.get("model"));
+            context.model = model_label(payload.get("model"));
             if payload.get("service_tier").is_some() {
                 context.service_tier = label(payload.get("service_tier"));
             }
             if let (Some(turn), Some(model)) = (label(payload.get("turn_id")), context.model.clone()) {
-                if context.turns.len() >= 64 {
-                    context.turns.clear();
-                    context.turn_tiers.clear();
+                if !context.turns.contains_key(&turn) {
+                    while context.turns.len() >= 64 {
+                        // Evict legacy checkpoint turns missing from `turn_order` first so new
+                        // turns are not evicted while old untracked entries remain.
+                        let Some(oldest) = context
+                            .turns
+                            .keys()
+                            .find(|k| !context.turn_order.contains(k))
+                            .cloned()
+                            .or_else(|| context.turn_order.pop_front())
+                            .or_else(|| context.turns.keys().next().cloned())
+                        else {
+                            break;
+                        };
+                        context.turns.remove(&oldest);
+                        context.turn_tiers.remove(&oldest);
+                    }
+                    context.turn_order.push_back(turn.clone());
                 }
                 context.turn_tiers.insert(turn.clone(), context.service_tier.clone());
                 context.turns.insert(turn, model);

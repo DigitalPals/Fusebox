@@ -17,7 +17,7 @@
 //! that `agy -p /quota` not be polled unattended, as each run refreshes the quota from its
 //! servers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use axum::{
@@ -68,16 +68,17 @@ pub fn snapshot(collector: &str, view: Option<&View>) -> Value {
             reader.and_then(|r| r.pending(now)).and_then(DateTime::from_timestamp_millis),
         )
     };
+    let revoked = view.is_some_and(|v| v.revoked) || REVOKED.lock().contains(collector);
     json!({
         "collector_id": collector,
         "collector_label": view.map(|v| v.collector_label.clone()),
-        "revoked": view.is_some_and(|v| v.revoked),
+        "revoked": revoked,
         "state": view.map(|v| v.state),
         "read_at": view.map(|v| v.read_at),
         "received_at": view.map(|v| v.received_at),
         "numbers_read_at": view.and_then(|v| v.numbers_read_at),
-        "can_read": can_read,
-        "requested_at": requested_at,
+        "can_read": can_read && !revoked,
+        "requested_at": if revoked { None } else { requested_at },
     })
 }
 
@@ -110,6 +111,28 @@ impl Reader {
 }
 
 static READERS: LazyLock<parking_lot::Mutex<HashMap<String, Reader>>> = LazyLock::new(Default::default);
+static REVOKED: LazyLock<parking_lot::Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Called immediately when a collector is revoked: drops it from live readers, marks every
+/// watching account revoked (even those that never received a reading), and notifies dashboards.
+pub fn revoke(app: &App, collector_id: &str) {
+    let had_reader = READERS.lock().remove(collector_id).is_some();
+    REVOKED.lock().insert(collector_id.to_string());
+    let mut affected = had_reader;
+    for acct in app.pool.all() {
+        if acct.watch.as_deref() == Some(collector_id) {
+            affected = true;
+            if let Some(view) = acct.state.lock().watch.as_mut()
+                && view.collector_id == collector_id
+            {
+                view.revoked = true;
+            }
+        }
+    }
+    if affected {
+        app.broadcast("accounts", Value::Null);
+    }
+}
 
 /// Whether a collector reads quota on request now.
 pub fn reads_now(collector: &str) -> bool {
@@ -198,6 +221,19 @@ pub fn show(pool: &Pool, stored: &StoredQuota) -> usize {
 /// how many accounts changed.
 pub async fn refresh(app: &App, collector: Option<String>) -> anyhow::Result<usize> {
     let Some(store) = app.usage.clone() else { return Ok(0) };
+    // Rebuild persistent revoked-collector state from storage so collectors revoked
+    // before ever uploading a quota reading still show `revoked: true` after a restart.
+    match &collector {
+        None => {
+            let revoked = collector::revoked_ids(&store).await?;
+            REVOKED.lock().extend(revoked);
+        }
+        Some(id) => {
+            if let Ok(Some((_, true))) = collector::collector_label(&store, id.clone()).await {
+                REVOKED.lock().insert(id.clone());
+            }
+        }
+    }
     let reports = collector::quota_reports(&store, collector).await?;
     let shown: usize = reports.iter().map(|stored| show(&app.pool, stored)).sum();
     if shown > 0 {

@@ -208,9 +208,14 @@ pub(super) fn record(tx: &Connection, id: i64, o: &Observation) -> Result<()> {
 }
 
 fn write(tx: &Connection, id: i64, timing: Option<(i64, Option<i64>, i64)>) -> Result<()> {
-    if let Some((speed, ttft, total)) = timing {
-        tx.prepare_cached("INSERT OR REPLACE INTO usage_timings(id,speed,ttft_ms,total_ms) VALUES(?1,?2,?3,?4)")?
-            .execute(params![id, speed, ttft, total])?;
+    match timing {
+        Some((speed, ttft, total)) => {
+            tx.prepare_cached("INSERT OR REPLACE INTO usage_timings(id,speed,ttft_ms,total_ms) VALUES(?1,?2,?3,?4)")?
+                .execute(params![id, speed, ttft, total])?;
+        }
+        None => {
+            tx.prepare_cached("DELETE FROM usage_timings WHERE id=?1")?.execute(params![id])?;
+        }
     }
     Ok(())
 }

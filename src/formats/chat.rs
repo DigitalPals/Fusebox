@@ -1,6 +1,6 @@
 //! OpenAI Chat Completions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -27,8 +27,11 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         _ => {}
     }
     if let Some(effort) = v["reasoning_effort"].as_str() {
-        req.reasoning =
-            Some(Reasoning { effort: Some(effort.to_string()), disabled: effort == "none", ..Default::default() });
+        req.reasoning = Some(Reasoning {
+            effort: Some(effort.to_string()),
+            disabled: effort.eq_ignore_ascii_case("none"),
+            ..Default::default()
+        });
     }
     req.response_format = match v["response_format"]["type"].as_str() {
         Some("json_object") => Some(ResponseFormat::JsonObject),
@@ -412,10 +415,29 @@ impl StreamParser for Parser {
             return;
         }
         let Some(v) = v else { return };
-        if let Some(err) = v.get("error") {
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             self.errored = true;
+            let status =
+                err["code"].as_u64().filter(|s| (400..=599).contains(s)).map(|s| s as u16).unwrap_or_else(|| {
+                    let code = err["code"].as_str().or(err["type"].as_str()).unwrap_or_default();
+                    match code {
+                        "rate_limit_exceeded"
+                        | "rate_limit_error"
+                        | "usage_limit_reached"
+                        | "insufficient_quota"
+                        | "quota_exhausted"
+                        | "turn_rate_limit_exceeded" => 429,
+                        "overloaded_error" => 529,
+                        "server_is_overloaded" | "slow_down" => 503,
+                        "invalid_request_error" | "invalid_prompt" | "context_length_exceeded" => 400,
+                        "authentication_error" | "invalid_api_key" => 401,
+                        "permission_error" => 403,
+                        "not_found_error" => 404,
+                        _ => 500,
+                    }
+                });
             out.push(Event::Error {
-                status: err["code"].as_u64().unwrap_or(500) as u16,
+                status,
                 message: err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string()),
             });
             return;
@@ -490,6 +512,7 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
             name: tc["function"]["name"].as_str().unwrap_or_default().to_string(),
         });
         out.push(Event::ToolArgs { key: i, delta: args_string(&tc["function"]["arguments"]) });
+        out.push(Event::ToolEnd { key: i });
     }
     if let Some(u) = usage_of(&v["usage"]) {
         out.push(Event::Usage(u));
@@ -507,6 +530,7 @@ pub struct Renderer {
     include_usage: bool,
     sent_role: bool,
     tools: HashMap<usize, usize>,
+    tools_with_args: HashSet<usize>,
     usage: Usage,
     finish: Option<Finish>,
     any_tool: bool,
@@ -522,6 +546,7 @@ impl Renderer {
             include_usage,
             sent_role: false,
             tools: HashMap::new(),
+            tools_with_args: HashSet::new(),
             usage: Usage::default(),
             finish: None,
             any_tool: false,
@@ -597,6 +622,9 @@ impl StreamRenderer for Renderer {
             }
             Event::ToolArgs { key, delta: d } => {
                 if let Some(idx) = self.tools.get(key).copied() {
+                    if !d.is_empty() {
+                        self.tools_with_args.insert(idx);
+                    }
                     let f = self
                         .chunk(delta("tool_calls", json!([{ "index": idx, "function": { "arguments": d } }])), None);
                     out.push(f);
@@ -616,7 +644,11 @@ impl StreamRenderer for Renderer {
                 out.push(Frame::data(super::error_body(crate::ir::Format::Chat, *status, message).to_string()));
             }
             Event::Start { model: Some(_), .. } | Event::Start { .. } => {}
-            Event::ReasoningStart | Event::ReasoningSig(_) | Event::RedactedReasoning(_) | Event::ToolSig { .. } => {}
+            Event::ReasoningStart
+            | Event::ReasoningSig(_)
+            | Event::RedactedReasoning(_)
+            | Event::ToolSig { .. }
+            | Event::ToolEnd { .. } => {}
         }
     }
 
@@ -624,6 +656,15 @@ impl StreamRenderer for Renderer {
         if self.errored {
             out.push(Frame::data("[DONE]"));
             return;
+        }
+        // Zero-argument tool calls (e.g. Claude `input: {}`) stream no argument deltas.
+        // Emit `{}` so OpenAI Chat clients receive valid JSON in `function.arguments`.
+        for idx in 0..self.tools.len() {
+            if !self.tools_with_args.contains(&idx) {
+                let f =
+                    self.chunk(delta("tool_calls", json!([{ "index": idx, "function": { "arguments": "{}" } }])), None);
+                out.push(f);
+            }
         }
         let mut f = self.finish.unwrap_or(Finish::Stop);
         if self.any_tool && f == Finish::Stop {

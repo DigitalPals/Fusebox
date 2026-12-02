@@ -620,22 +620,40 @@ pub fn envelope(mut req: Value, model: &str, project: Option<&str>) -> Value {
         }
         if !claude {
             gc.remove("maxOutputTokens");
+            gc.remove("max_output_tokens");
         }
         // gpt-oss on Antigravity has no thinking controls.
         if model.starts_with("gpt-oss") {
             gc.remove("thinkingConfig");
+            gc.remove("thinking_config");
         }
     }
     if claude && req["tools"].as_array().is_some_and(|t| !t.is_empty()) {
+        // Normalize snake_case `tool_config` so protobuf JSON never sees duplicate fields.
+        if let Some(ro) = req.as_object_mut()
+            && let Some(mut legacy) = ro.remove("tool_config")
+            && !ro.contains_key("toolConfig")
+        {
+            if let Some(lo) = legacy.as_object_mut()
+                && let Some(fcc) = lo.remove("function_calling_config")
+                && !lo.contains_key("functionCallingConfig")
+            {
+                lo.insert("functionCallingConfig".into(), fcc);
+            }
+            ro.insert("toolConfig".into(), legacy);
+        }
         let calling = &mut req["toolConfig"]["functionCallingConfig"];
+        let is_none = calling["mode"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("NONE"));
         if schema_in_instruction {
             // Forced modes are rejected too; AUTO takes no allowed-function list.
-            calling["mode"] = "AUTO".into();
+            if !is_none {
+                calling["mode"] = "AUTO".into();
+            }
             if let Some(c) = calling.as_object_mut() {
                 c.remove("allowedFunctionNames");
                 c.remove("allowed_function_names");
             }
-        } else {
+        } else if !is_none {
             calling["mode"] = "VALIDATED".into();
         }
     }
@@ -909,5 +927,31 @@ pub(crate) mod tests {
         assert_eq!(unwrap(v), json!({ "candidates": [] }));
         let plain = json!({ "candidates": [], "response": { "x": 1 } });
         assert_eq!(unwrap(plain.clone()), plain);
+    }
+
+    #[test]
+    fn envelope_preserves_none_tool_mode_and_cleans_snake_case_fields() {
+        let req = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+            "tools": [{ "functionDeclarations": [{ "name": "f", "parameters": { "type": "OBJECT", "properties": {} } }] }],
+            "tool_config": { "function_calling_config": { "mode": "NONE" } },
+            "generation_config": { "max_output_tokens": 128, "thinking_config": { "thinkingBudget": 1024 } }
+        });
+        let r = &envelope(req.clone(), "claude-sonnet-4-6", None)["request"];
+        assert!(r.get("tool_config").is_none());
+        assert_eq!(r["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+
+        let g = &envelope(req.clone(), "gpt-oss-120b", None)["request"];
+        assert!(g["generation_config"].get("max_output_tokens").is_none());
+        assert!(g["generation_config"].get("thinking_config").is_none());
+
+        // Moving response schema into systemInstruction must still preserve mode NONE.
+        let mut with_schema = req;
+        with_schema["generationConfig"] = json!({
+            "responseMimeType": "application/json",
+            "responseJsonSchema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+        });
+        let s = &envelope(with_schema, "claude-sonnet-4-6", None)["request"];
+        assert_eq!(s["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
     }
 }

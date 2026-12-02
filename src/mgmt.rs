@@ -17,7 +17,9 @@ use axum::routing::{delete, get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::accounts::{Credential, Only, Provider, set_file_disabled, write_oauth_file};
+#[cfg(test)]
+use crate::accounts::write_oauth_file;
+use crate::accounts::{Credential, Only, Provider, set_file_disabled, write_sign_in_file};
 use crate::config::{Config, ModelAlias};
 use crate::oauth;
 use crate::state::App;
@@ -36,6 +38,8 @@ pub struct Login {
     pub verifier: String,
     #[serde(skip)]
     pub created: Instant,
+    #[serde(skip)]
+    pub exchanging: bool,
 }
 
 static CLAUDE_CB: AtomicBool = AtomicBool::new(false);
@@ -50,15 +54,17 @@ fn remember(app: &Arc<App>, state: &str, login: &Login) {
 
 fn settle(app: &Arc<App>, state: &str, result: &Result<String>) {
     if let Some(l) = app.logins.lock().get_mut(state) {
+        l.exchanging = false;
         match result {
             Ok(label) => {
                 l.status = "done";
                 l.message = Some(label.clone());
             }
-            Err(e) => {
+            Err(e) if l.status != "done" => {
                 l.status = "error";
                 l.message = Some(format!("{e:#}"));
             }
+            Err(_) => {}
         }
     }
     app.broadcast("login", json!({ "state": state }));
@@ -81,6 +87,7 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: None,
                 verifier: pkce.verifier,
                 created: Instant::now(),
+                exchanging: false,
             };
             remember(app, &state, &login);
             Ok((state, login))
@@ -97,6 +104,7 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: Some(dev.user_code.clone()),
                 verifier: String::new(),
                 created: Instant::now(),
+                exchanging: false,
             };
             remember(app, &state, &login);
             let (app2, state2) = (app.clone(), state.clone());
@@ -131,6 +139,7 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: None,
                 verifier: pkce.verifier,
                 created: Instant::now(),
+                exchanging: false,
             };
             remember(app, &state, &login);
             Ok((state, login))
@@ -206,6 +215,12 @@ async fn save_sign_in(
     extra: &[(&str, Value)],
 ) -> Result<std::path::PathBuf> {
     let _one_at_a_time = SIGN_IN_SAVES.lock().await;
+    // Google bans proxied Antigravity use: a sign-in to the Google account of a watch-only
+    // account is refused even when it would land in another file, which would make a second
+    // copy that serves requests.
+    if provider == Provider::Antigravity && crate::accounts::watches_google_account(&app.cfg().auth_dir(), cred) {
+        return Err(std::io::Error::other(crate::accounts::WATCH_ONLY_SIGN_IN).into());
+    }
     let path = sign_in_path(app, provider, cred, name);
     let existing = app.pool.all().into_iter().find(|a| a.path.as_deref() == Some(path.as_path()));
     let guard = match &existing {
@@ -215,7 +230,7 @@ async fn save_sign_in(
     // Deferred saves can retry without the refresh lock. Keep one writer from
     // replacing the new grant with the old grant's tokens, or sharing its temp file.
     let mut pending = existing.as_ref().map(|a| a.pending_oauth_save.lock());
-    write_oauth_file(&path, provider, cred, extra)?;
+    write_sign_in_file(&path, provider, cred, extra)?;
     if let Some(a) = &existing
         && let Some((_, saved, _, _)) = crate::accounts::read_oauth_file(&path)
         && Credential::OAuth(saved.clone()).identity(provider) == a.cred.read().identity(provider)
@@ -226,7 +241,8 @@ async fn save_sign_in(
         }
         *a.cred.write() = Credential::OAuth(saved);
         let mut st = a.state.lock();
-        // Signing in again is the owner's answer to Google's hold too.
+        // Signing in again is the owner's answer to Google's hold too. (A watch-only
+        // account never gets here: its sign-in is refused above.)
         st.end_google_hold();
         if st
             .last_error(chrono::Utc::now())
@@ -363,18 +379,40 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+struct ExchangeGuard {
+    app: Arc<App>,
+    state: String,
+    armed: bool,
+}
+
+impl Drop for ExchangeGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(l) = self.app.logins.lock().get_mut(&self.state)
+        {
+            l.exchanging = false;
+        }
+    }
+}
+
 pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<String> {
     let (provider, verifier) = {
-        let logins = app.logins.lock();
-        let l = logins.get(state).ok_or_else(|| anyhow!("unknown or expired login, start again"))?;
+        let mut logins = app.logins.lock();
+        let l = logins.get_mut(state).ok_or_else(|| anyhow!("unknown or expired login, start again"))?;
+        if l.exchanging {
+            return Err(anyhow!("this login is already being completed"));
+        }
         if l.status != "pending" {
             return Err(anyhow!("this login was already completed"));
         }
         if l.kind == "device" {
             return Err(anyhow!("approve the code in your browser; there is nothing to paste"));
         }
+        l.exchanging = true;
         (l.provider, l.verifier.clone())
     };
+    // Clear `exchanging` if the request is dropped or cancelled mid-exchange so the user can retry.
+    let mut guard = ExchangeGuard { app: app.clone(), state: state.to_string(), armed: true };
     let result = async {
         if provider == Provider::Devin {
             let signed = crate::devin::complete_login(app, code.trim(), &verifier).await?;
@@ -386,6 +424,7 @@ pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<S
         Ok::<_, anyhow::Error>(cred.email.unwrap_or(name))
     }
     .await;
+    guard.armed = false;
     settle(app, state, &result);
     result
 }
@@ -655,7 +694,8 @@ fn ok() -> Response {
 
 async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
     let cfg = app.cfg();
-    let accounts = app.pool.all();
+    // Watch-only accounts never route inference and do not count toward pool totals.
+    let accounts: Vec<_> = app.pool.all().into_iter().filter(|a| a.watch.is_none()).collect();
     let (mut active, mut cooling, mut disabled, mut signin) = (0, 0, 0, 0);
     let mut providers = std::collections::BTreeMap::<&str, usize>::new();
     for a in &accounts {
@@ -675,6 +715,7 @@ async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
             || st.cooldowns.get("*").is_some_and(|t| *t > chrono::Utc::now())
             || st.quota_cooldowns.get("*").is_some_and(|t| *t > chrono::Utc::now())
             || st.quota.exhausted_until("").is_some()
+            || st.quota.exhausted("")
         {
             cooling += 1;
         } else {
@@ -690,6 +731,9 @@ async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
         "client_keys": cfg.api_keys,
         // With named clients and no shared key, clients still need a key: their own.
         "named_clients": cfg.named_clients.len(),
+        // Clients config.yaml names but whose keys can't be used: with no other key, every
+        // request is refused (never open).
+        "skipped_clients": cfg.skipped_clients.len(),
         "routing": cfg.routing,
         "banked_resets": cfg.banked_resets,
         "banked_reset_policy": cfg.banked_reset_policy,
@@ -1359,12 +1403,7 @@ async fn delete_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
         app.reload_accounts();
         return ok();
     }
-    let key = match &*acct.cred.read() {
-        Credential::ApiKey { key, .. } => key.clone(),
-        _ => String::new(),
-    };
-    let group = if acct.provider == Provider::Compat { acct.group.clone() } else { None };
-    edit_config(&app, |doc| crate::compat::remove_key(doc, &key, group.as_deref()))
+    delete_key_entry(&app, &id)
 }
 
 #[derive(Deserialize)]
@@ -1514,9 +1553,10 @@ async fn put_config(State(app): State<Arc<App>>, Json(b): Json<ConfigBody>) -> R
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     let restart = !crate::config_editor::restart_fields(&app.startup_config, &cfg).is_empty();
+    let warnings = cfg.warnings.clone();
     app.set_config(cfg);
     let revision = crate::config_editor::revision(&b.text);
-    Json(json!({ "ok": true, "restart_required": restart, "revision": revision })).into_response()
+    Json(json!({ "ok": true, "restart_required": restart, "revision": revision, "warnings": warnings })).into_response()
 }
 
 fn settings_response(app: &Arc<App>, text: &str) -> anyhow::Result<Value> {
@@ -1528,6 +1568,7 @@ fn settings_response(app: &Arc<App>, text: &str) -> anyhow::Result<Value> {
         "revision": crate::config_editor::revision(text),
         "path": app.cfg_path.display().to_string(),
         "ignored": cfg.ignored,
+        "warnings": cfg.warnings,
         "restart_fields": restart,
         "restart_required": !restart.is_empty(),
     }))
@@ -1734,6 +1775,142 @@ async fn live(State(app): State<Arc<App>>, ws: WebSocketUpgrade) -> Response {
     })
 }
 
+/// An API-key entry (or one key of a compatible provider) as the settings API lists it:
+/// `values[field][idx]`, `["api-keys"][key_idx]` for a compatible provider's key.
+struct KeyPlace {
+    field: &'static str,
+    idx: usize,
+    key_idx: Option<usize>,
+    provider_prefix: String,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    prefix: Option<String>,
+}
+
+/// The config's API-key entries in the order the pool makes accounts of them, so
+/// [`key_place_ids`] gives each its account's ID.
+fn key_places(values: &Value) -> Vec<KeyPlace> {
+    let fields = [
+        ("claude-api-key", "claude"),
+        ("codex-api-key", "codex"),
+        ("gemini-api-key", "gemini"),
+        ("vertex-api-key", "vertex"),
+        ("kimi-api-key", "kimi"),
+        ("xai-api-key", "xai"),
+        ("meta-api-key", "meta"),
+    ];
+    let text = |v: &Value| v.as_str().map(String::from);
+    let mut places = Vec::new();
+    for (field, provider) in fields {
+        for (idx, entry) in values[field].as_array().into_iter().flatten().enumerate() {
+            let Some(k) = entry["api-key"].as_str().filter(|k| !k.trim().is_empty()) else { continue };
+            places.push(KeyPlace {
+                field,
+                idx,
+                key_idx: None,
+                provider_prefix: provider.into(),
+                api_key: Some(k.into()),
+                base_url: text(&entry["base-url"]),
+                prefix: text(&entry["prefix"]),
+            });
+        }
+    }
+    for (idx, entry) in values["openai-compatibility"].as_array().into_iter().flatten().enumerate() {
+        if entry["disabled"].as_bool() == Some(true) {
+            continue;
+        }
+        let provider_prefix = format!("compat-{}", entry["name"].as_str().unwrap_or_default());
+        let base_url = entry["base-url"].as_str().unwrap_or_default();
+        let keys: Vec<(usize, &str)> = entry["api-keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(i, k)| Some((i, k.as_str()?)))
+            .filter(|(_, k)| !k.trim().is_empty())
+            .collect();
+        let place = |key_idx, api_key| KeyPlace {
+            field: "openai-compatibility",
+            idx,
+            key_idx,
+            provider_prefix: provider_prefix.clone(),
+            api_key,
+            base_url: Some(base_url.into()),
+            prefix: text(&entry["prefix"]),
+        };
+        if !keys.is_empty() {
+            places.extend(keys.into_iter().map(|(i, k)| place(Some(i), Some(k.to_string()))));
+        } else if !base_url.is_empty() {
+            places.push(place(None, None));
+        }
+    }
+    places
+}
+
+fn key_place_ids(places: &[KeyPlace], holders: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let descriptors: Vec<_> = places
+        .iter()
+        .map(|p| crate::accounts::KeyEntryId {
+            provider_prefix: &p.provider_prefix,
+            api_key: p.api_key.as_deref(),
+            base_url: p.base_url.as_deref(),
+            model_prefix: p.prefix.as_deref(),
+        })
+        .collect();
+    crate::accounts::assign_key_ids(&descriptors, holders).0.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Deletes exactly the API-key entry behind account `id`, not the first entry with the same
+/// key. The copies left keep their own on/off switches, even those whose IDs move up.
+fn delete_key_entry(app: &Arc<App>, id: &str) -> Response {
+    let _guard = app.config_write.lock();
+    let text = match std::fs::read_to_string(&app.cfg_path) {
+        Ok(text) => text,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not read config: {e}")),
+    };
+    let values = match crate::config_editor::values(&text) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    let holders = app.pool.key_holders();
+    let mut places = key_places(&values);
+    let ids = key_place_ids(&places, &holders);
+    let Some(pos) = ids.iter().position(|assigned| assigned == id) else {
+        return err(StatusCode::NOT_FOUND, "that key isn't in config.yaml");
+    };
+    let place = places.remove(pos);
+    let mut list = values[place.field].as_array().cloned().unwrap_or_default();
+    let keys_left = place.key_idx.and_then(|k| {
+        let keys = list[place.idx]["api-keys"].as_array_mut()?;
+        keys.remove(k);
+        Some(keys.iter().any(|k| k.as_str().is_some_and(|k| !k.trim().is_empty())))
+    });
+    // A compatible provider without keys would take requests keyless: it goes with its last key.
+    if keys_left != Some(true) {
+        list.remove(place.idx);
+    }
+    let changes = serde_json::Map::from_iter([(place.field.to_string(), Value::Array(list))]);
+    let (out, cfg, rewritten) = match crate::config_editor::apply(&text, &changes) {
+        Ok(result) => result,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    if rewritten {
+        keep_original(app, &text);
+    }
+    if let Err(e) = std::fs::write(&app.cfg_path, &out) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save config: {e}"));
+    }
+    let mut before = ids;
+    before.remove(pos);
+    let moved: Vec<(String, String)> =
+        before.into_iter().zip(key_place_ids(&places, &holders)).filter(|(old, new)| old != new).collect();
+    if let Err(e) = app.pool.key_deleted(id, &moved) {
+        tracing::warn!("could not save which API keys are switched off: {e}");
+    }
+    app.set_config(cfg);
+    ok()
+}
+
 #[derive(Deserialize)]
 struct PriorityBody {
     priority: i32,
@@ -1763,43 +1940,13 @@ async fn set_priority(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
-    let fields = [
-        ("claude-api-key", "claude"),
-        ("codex-api-key", "codex"),
-        ("gemini-api-key", "gemini"),
-        ("vertex-api-key", "vertex"),
-        ("kimi-api-key", "kimi"),
-        ("xai-api-key", "xai"),
-        ("meta-api-key", "meta"),
-    ];
-    let mut change = None;
-    for (field, provider) in fields {
-        let mut list = values[field].as_array().cloned().unwrap_or_default();
-        if let Some(entry) = list
-            .iter_mut()
-            .find(|e| e["api-key"].as_str().is_some_and(|k| crate::accounts::key_account_id(provider, k) == id))
-        {
-            set_entry_priority(entry, b.priority);
-            change = Some((field, list));
-            break;
-        }
-    }
-    if change.is_none() {
-        let mut list = values["openai-compatibility"].as_array().cloned().unwrap_or_default();
-        if let Some(entry) = list.iter_mut().find(|e| {
-            let name = e["name"].as_str().unwrap_or_default();
-            id == format!("compat-{name}:nokey")
-                || e["api-keys"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .any(|k| crate::accounts::key_account_id(&format!("compat-{name}"), k) == id)
-        }) {
-            set_entry_priority(entry, b.priority);
-            change = Some(("openai-compatibility", list));
-        }
-    }
+    let places = key_places(&values);
+    let ids = key_place_ids(&places, &app.pool.key_holders());
+    let change = ids.iter().zip(&places).find(|(assigned, _)| **assigned == id).map(|(_, place)| {
+        let mut list = values[place.field].as_array().cloned().unwrap_or_default();
+        set_entry_priority(&mut list[place.idx], b.priority);
+        (place.field, list)
+    });
     let Some((field, list)) = change else { return err(StatusCode::NOT_FOUND, "that key isn't in config.yaml") };
     let changes = serde_json::Map::from_iter([(field.to_string(), Value::Array(list))]);
     let (out, cfg, rewritten) = match crate::config_editor::apply(&text, &changes) {
@@ -2929,5 +3076,287 @@ mod tests {
         assert_eq!(client_label(&cfg, &format!("key:{}", &hash[..12])), "MacBook Pro (before naming)");
         assert_eq!(client_label(&cfg, &other), format!("Shared key {}…", &other[..8]));
         assert_eq!(client_label(&cfg, "key:"), "Shared key …", "an empty prefix names nobody");
+    }
+
+    #[tokio::test]
+    async fn re_sign_in_keeps_antigravity_watch_only_clears_unlinked_disable_and_preserves_operator_disable() {
+        let dir = std::env::temp_dir().join(format!("fusebox-resignin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let app = App::new(cfg, dir.join("config.yaml"));
+
+        // 1. Watch-only Antigravity account: a sign-in is refused, and the file stays
+        //    watch-only without a Google sign-in.
+        let cid = uuid::Uuid::new_v4().to_string();
+        let watch_path = dir.join("antigravity-watch.json");
+        let watch_file = json!({"type":"antigravity","email":"watch@example.com","quota_collector":cid}).to_string();
+        std::fs::write(&watch_path, &watch_file).unwrap();
+        app.reload_accounts();
+        let fresh = crate::accounts::OAuth {
+            access_token: "fresh-tok".into(),
+            refresh_token: "fresh-ref".into(),
+            email: Some("watch@example.com".into()),
+            ..Default::default()
+        };
+        let err = save_sign_in(&app, Provider::Antigravity, &fresh, "antigravity-watch.json", &[]).await.unwrap_err();
+        assert!(err.to_string().contains(crate::accounts::WATCH_ONLY_SIGN_IN), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&watch_path).unwrap(), watch_file, "the watch-only file is untouched");
+        let acct = app.pool.get("file:antigravity-watch.json").unwrap();
+        assert_eq!(acct.watch.as_deref(), Some(cid.as_str()));
+        assert!(
+            matches!(&*acct.cred.read(), Credential::OAuth(o) if o.access_token.is_empty() && o.refresh_token.is_empty()),
+            "no Google sign-in is loaded"
+        );
+
+        // 2. After Stop watching (marker gone, disabled: true, no tokens) a sign-in turns it on.
+        crate::accounts::set_file_watch(&watch_path, None).unwrap();
+        app.reload_accounts();
+        assert!(app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
+        let saved_path =
+            save_sign_in(&app, Provider::Antigravity, &fresh, "antigravity-watch.json", &[]).await.unwrap();
+        assert_eq!(saved_path, watch_path);
+        let acct = app.pool.get("file:antigravity-watch.json").unwrap();
+        assert!(acct.watch.is_none());
+        assert!(!acct.state.lock().disabled);
+
+        // 3. Ordinary credentialed account with operator's disabled: true keeps disabled: true.
+        set_file_disabled(&watch_path, true).unwrap();
+        app.reload_accounts();
+        assert!(app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
+        save_sign_in(&app, Provider::Antigravity, &fresh, "antigravity-watch.json", &[]).await.unwrap();
+        assert!(app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
+
+        // 4. Only Antigravity can be watch-only: on another provider's file the marker is a
+        //    mistake that keeps the account off, and a sign-in removes it.
+        let claude_path = dir.join("claude-stray.json");
+        std::fs::write(
+            &claude_path,
+            json!({"type":"claude","email":"c@example.com","quota_collector":cid}).to_string(),
+        )
+        .unwrap();
+        write_sign_in_file(&claude_path, Provider::Claude, &fresh, &[]).unwrap();
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap()).unwrap();
+        assert!(raw.get(crate::accounts::WATCH_FIELD).is_none() && raw.get("disabled").is_none());
+        assert_eq!(raw["access_token"], "fresh-tok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_never_makes_a_routing_copy_of_a_watch_only_antigravity_account() {
+        // Watch-only files that differ from the sign-in in ways an identity match misses:
+        // the email's case, a base URL, an account id.
+        let cid = uuid::Uuid::new_v4().to_string();
+        for watch in [
+            json!({"type":"antigravity","email":"Watch@Example.com","quota_collector":cid}),
+            json!({"type":"antigravity","email":"watch@example.com","base_url":"https://gw.example","quota_collector":cid}),
+            json!({"type":"antigravity","email":"watch@example.com","account_id":"g-123","quota_collector":cid}),
+        ] {
+            let dir = std::env::temp_dir().join(format!("fusebox-watch-copy-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let app = App::new(
+                Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() },
+                dir.join("config.yaml"),
+            );
+            let watch_path = dir.join(format!("antigravity-watch-{}.json", &cid[..8]));
+            std::fs::write(&watch_path, watch.to_string()).unwrap();
+            app.reload_accounts();
+            let fresh = crate::accounts::OAuth {
+                access_token: "fresh-tok".into(),
+                refresh_token: "fresh-ref".into(),
+                email: Some("watch@example.com".into()),
+                ..Default::default()
+            };
+            for name in ["antigravity-watch@example.com.json", &format!("antigravity-watch-{}.json", &cid[..8])] {
+                let err = save_sign_in(&app, Provider::Antigravity, &fresh, name, &[]).await.unwrap_err();
+                assert!(err.to_string().contains(crate::accounts::WATCH_ONLY_SIGN_IN), "{watch}: {err:#}");
+            }
+            let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(files.len(), 1, "{watch}: no second account file: {files:?}");
+            assert_eq!(std::fs::read_to_string(&watch_path).unwrap(), watch.to_string());
+            app.reload_accounts();
+            assert!(app.pool.all().iter().all(|a| a.watch.is_some()), "{watch}: nothing that routes");
+            // Another Google account still signs in.
+            let other = crate::accounts::OAuth { email: Some("other@example.com".into()), ..fresh.clone() };
+            save_sign_in(&app, Provider::Antigravity, &other, "antigravity-other@example.com.json", &[]).await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn overview_excludes_watch_only_and_counts_unknown_reset_exhaustion_as_cooling() {
+        let dir = std::env::temp_dir().join(format!("fusebox-overview-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cid = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            dir.join("watch.json"),
+            json!({"type":"antigravity","email":"w@example.com","quota_collector":cid}).to_string(),
+        )
+        .unwrap();
+        let cfg = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "sk-oai".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, dir.join("config.yaml"));
+        let codex = app.pool.all().into_iter().find(|a| a.provider == Provider::Codex).unwrap();
+        codex
+            .state
+            .lock()
+            .quota
+            .set(vec![crate::quota::Window { name: "5h".into(), used: 100.0, resets_at: None, model: None }], None);
+        let Json(ov) = overview(State(app)).await;
+        assert_eq!(ov["accounts"]["total"], 1);
+        assert_eq!(ov["accounts"]["disabled"], 0);
+        assert_eq!(ov["accounts"]["cooling"], 1);
+        assert_eq!(ov["accounts"]["active"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn overview_counts_skipped_clients_so_the_dashboard_never_calls_fusebox_open() {
+        let dir = std::env::temp_dir().join(format!("fusebox-overview-skipped-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::parse("named-clients:\n  - id: a\n    label: A\n    key: \" fbx_a \"\n").unwrap();
+        cfg.auth_dir = dir.to_string_lossy().into();
+        let app = App::new(cfg, dir.join("config.yaml"));
+        let Json(ov) = overview(State(app)).await;
+        assert_eq!(ov["named_clients"], 0);
+        assert_eq!(ov["skipped_clients"], 1);
+        assert_eq!(ov["client_keys"], json!([]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleting_api_key_only_removes_target_provider_and_priority_edits_colliding_keys() {
+        let dir = std::env::temp_dir().join(format!("fusebox-del-prio-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.yaml");
+        let yaml = r#"
+claude-api-key:
+  - api-key: sk-shared
+    base-url: https://one.example
+  - api-key: sk-shared
+    base-url: https://two.example
+codex-api-key:
+  - api-key: sk-shared
+"#;
+        std::fs::write(&cfg_path, yaml).unwrap();
+        let mut cfg = Config::parse(yaml).unwrap();
+        cfg.auth_dir = dir.to_string_lossy().into();
+        let app = App::new(cfg, cfg_path.clone());
+        let claude_ids: Vec<String> =
+            app.pool.all().into_iter().filter(|a| a.provider == Provider::Claude).map(|a| a.id.clone()).collect();
+        assert_eq!(claude_ids.len(), 2);
+        // Priority edit on the 2nd colliding Claude entry updates only that entry.
+        let resp =
+            set_priority(State(app.clone()), Path(claude_ids[1].clone()), Json(PriorityBody { priority: 7 })).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(app.pool.get(&claude_ids[0]).unwrap().priority, 0);
+        assert_eq!(app.pool.get(&claude_ids[1]).unwrap().priority, 7);
+
+        // Deleting a Codex account with the same key leaves Claude entries intact.
+        let codex_id = app.pool.all().into_iter().find(|a| a.provider == Provider::Codex).unwrap().id.clone();
+        let resp = delete_account(State(app.clone()), Path(codex_id)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(app.pool.all().iter().filter(|a| a.provider == Provider::Codex).count(), 0);
+        assert_eq!(app.pool.all().iter().filter(|a| a.provider == Provider::Claude).count(), 2);
+
+        // Deleting one duplicate Claude entry removes only that base-url entry and leaves its sibling.
+        let resp = delete_account(State(app.clone()), Path(claude_ids[1].clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let remaining: Vec<_> = app.pool.all().into_iter().filter(|a| a.provider == Provider::Claude).collect();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, claude_ids[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deletes the copy labelled `label` through the API and returns the labels left in
+    /// config.yaml, with whether each copy is switched off now.
+    async fn delete_copy(app: &Arc<App>, label: &str) -> Vec<(String, bool)> {
+        let id = app.pool.all().into_iter().find(|a| a.label == label).unwrap().id.clone();
+        let resp = delete_account(State(app.clone()), Path(id)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cfg = Config::parse(&std::fs::read_to_string(&app.cfg_path).unwrap()).unwrap();
+        cfg.claude_api_key
+            .iter()
+            .map(|e| {
+                let label = e.label.clone().unwrap();
+                let off = app.pool.all().into_iter().find(|a| a.label == label).unwrap().state.lock().disabled;
+                (label, off)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn deleting_one_of_identical_key_copies_removes_that_one_and_keeps_the_others_switches() {
+        let flat = "claude-api-key:\n  - api-key: sk-dup\n    label: one\n  - api-key: sk-dup\n    label: two\n  - api-key: sk-dup\n    label: three\n";
+        let v8 = "config-version: 8\napi-keys:\n  claude:\n    - keys:\n        - api-key: sk-dup\n          label: one\n        - api-key: sk-dup\n          label: two\n        - api-key: sk-dup\n          label: three\n";
+        for layout in [flat, v8] {
+            let dir = std::env::temp_dir().join(format!("fusebox-del-copy-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg_path = dir.join("config.yaml");
+            let yaml = format!("auth-dir: {}\n{layout}", dir.display());
+            std::fs::write(&cfg_path, &yaml).unwrap();
+            let app = App::new(Config::parse(&yaml).unwrap(), cfg_path.clone());
+            let id = |label: &str| app.pool.all().into_iter().find(|a| a.label == label).unwrap().id.clone();
+            app.pool.set_key_disabled(&id("two"), true).unwrap();
+
+            // The middle copy goes, not the first with the same key.
+            let left = delete_copy(&app, "three").await;
+            assert_eq!(left, [("one".to_string(), false), ("two".to_string(), true)], "{yaml}");
+            // Deleting the first moves "two" up a place: it stays off, and "one" is gone.
+            let left = delete_copy(&app, "one").await;
+            assert_eq!(left, [("two".to_string(), true)], "{yaml}");
+            // A copy added later starts switched on, whatever was deleted before it.
+            app.pool.set_key_disabled(&id("two"), false).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_login_prevents_concurrent_exchange_and_preserves_done() {
+        let cfg = Config { auth_dir: "/nonexistent".into(), ..Default::default() };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        let login = Login {
+            provider: Provider::Claude,
+            status: "pending",
+            message: None,
+            url: "https://example.com".into(),
+            callback: false,
+            kind: "redirect",
+            user_code: None,
+            verifier: "v".into(),
+            created: Instant::now(),
+            exchanging: true,
+        };
+        remember(&app, "st-1", &login);
+        let err = complete_login(&app, "st-1", "code").await.unwrap_err();
+        assert!(err.to_string().contains("already being completed"), "{err}");
+        // Once settled as done, a late error cannot overwrite it.
+        settle(&app, "st-1", &Ok("user@example.com".into()));
+        settle(&app, "st-1", &Err(anyhow!("late failure")));
+        let l = app.logins.lock().get("st-1").cloned().unwrap();
+        assert_eq!(l.status, "done");
+        assert_eq!(l.message.as_deref(), Some("user@example.com"));
+
+        // Dropping an in-flight complete_login future mid-exchange clears `exchanging` so a retry isn't stuck.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let app2 = App::new(
+            Config { auth_dir: "/nonexistent".into(), proxy_url: format!("http://{addr}"), ..Default::default() },
+            "/nonexistent/config.yaml".into(),
+        );
+        let pending_login = Login { exchanging: false, ..login };
+        remember(&app2, "st-drop", &pending_login);
+        let fut = complete_login(&app2, "st-drop", "code");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), fut).await;
+        let after_drop = app2.logins.lock().get("st-drop").cloned().unwrap();
+        assert!(!after_drop.exchanging, "cancelled exchange must clear exchanging flag");
+        assert_eq!(after_drop.status, "pending");
     }
 }

@@ -370,6 +370,9 @@ pub async fn handle(app: Arc<App>, headers: HeaderMap, auth: crate::server::Clie
         if let Some(o) = body.as_object_mut() {
             o.remove("type");
         }
+        // An interrupt meant for an earlier turn must not stop this one, while any
+        // interrupt sent once this turn starts (including during connect/upload) is kept.
+        while let Some(Ok(_)) = sess.interrupts.as_mut().map(|rx| rx.try_recv()) {}
         // Continue reading the client during setup, upload, generation and writes.
         // Dropping this future cancels the HTTP body or native socket immediately.
         let downstream = crate::diagnostics::Downstream::default();
@@ -621,13 +624,16 @@ async fn native_turn(
     tx: &mut ClientTx,
 ) -> Native {
     let cfg = app.cfg();
-    if let Err(message) = crate::upstream::residency_requirement(headers) {
-        return if send(tx, error_event(400, &json!({"error":{"message":message}}))).await.is_ok() {
-            Native::Done
-        } else {
-            Native::Gone
-        };
-    }
+    let residency = match crate::upstream::residency_requirement(headers) {
+        Ok(residency) => residency,
+        Err(message) => {
+            return if send(tx, error_event(400, &json!({"error":{"message":message}}))).await.is_ok() {
+                Native::Done
+            } else {
+                Native::Gone
+            };
+        }
+    };
     // Native websockets don't go through HTTP proxies.
     if !cfg.proxy_url.is_empty() {
         return Native::Fallback("global_proxy");
@@ -649,6 +655,17 @@ async fn native_turn(
     if only.as_ref().is_some_and(|o| *o != crate::accounts::Only::Provider(Provider::Codex)) {
         return Native::Fallback("provider_route");
     }
+    let excluded = match crate::proxy::ineligible_accounts(
+        app,
+        Format::Responses,
+        body,
+        &model,
+        only.as_ref(),
+        residency.is_some(),
+    ) {
+        Ok(ids) => ids,
+        Err(_) => return Native::Fallback("account_ineligible"),
+    };
 
     // Refresh the shared assignment every turn, including on an existing socket.
     let latency_context = cfg.latency_routing.then(|| crate::latency::Context::new(body, "ws"));
@@ -658,15 +675,12 @@ async fn native_turn(
         &model,
         sess.key.as_deref(),
         false,
-        &[],
+        &excluded,
         only.as_ref(),
         latency_context.as_ref(),
     ) {
         Ok(pair) => pair,
-        Err((status, message)) => {
-            let result = send(tx, error_event(status, &json!({"error":{"message":message}}))).await;
-            return if result.is_ok() { Native::Done } else { Native::Gone };
-        }
+        Err(_) => return Native::Fallback("pool_unavailable"),
     };
     app.sessions.persist_selection(&selected).await;
     sess.pending_selection = Some(selected.clone());
@@ -729,6 +743,12 @@ async fn native_turn(
     {
         payload["reasoning"]["effort"] = e.into();
     }
+    if let Some(effort) = payload["reasoning"]["effort"].as_str() {
+        let normalized = crate::formats::responses::normalize_reasoning_effort(effort, &upstream_model);
+        if normalized != effort {
+            payload["reasoning"]["effort"] = normalized.into();
+        }
+    }
     payload["type"] = "response.create".into();
     crate::upstream::order_codex_body(&mut payload);
 
@@ -780,8 +800,6 @@ async fn native_turn(
     let mut forwarded = false;
     let mut terminal = false;
     let drop_private = !proxy::reads_private_events(headers);
-    // An interrupt meant for an earlier response must not stop this one.
-    while let Some(Ok(_)) = sess.interrupts.as_mut().map(|rx| rx.try_recv()) {}
     loop {
         let next = tokio::select! {
             next = tokio::time::timeout(if !forwarded { pre_output_deadline.map(|d|d.saturating_duration_since(tokio::time::Instant::now())).unwrap_or(Duration::from_secs(600)) } else { Duration::from_secs(600) }, up.next()) => next,

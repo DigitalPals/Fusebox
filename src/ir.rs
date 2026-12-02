@@ -279,6 +279,9 @@ pub enum Event {
         key: usize,
         sig: Sig,
     },
+    ToolEnd {
+        key: usize,
+    },
     /// A generated image (Gemini image models).
     Image {
         mime: String,
@@ -348,7 +351,7 @@ impl Aggregate {
             Event::Usage(u) => self.usage.merge(u),
             Event::Finish(f) => self.finish = Some(*f),
             Event::Error { status, message } => self.error = Some((*status, message.clone())),
-            Event::ReasoningStart => {}
+            Event::ReasoningStart | Event::ToolEnd { .. } => {}
         }
     }
 
@@ -392,12 +395,18 @@ pub fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Parses tool arguments, falling back to an empty object for invalid JSON.
+/// Parses tool arguments, falling back to an empty object for empty or null input
+/// and wrapping non-object JSON so providers always receive an object.
 pub fn parse_args(args: &str) -> Value {
-    if args.trim().is_empty() {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
         return Value::Object(Default::default());
     }
-    serde_json::from_str(args).unwrap_or_else(|_| serde_json::json!({ "_raw": args }))
+    match serde_json::from_str(trimmed) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        Ok(Value::Null) => Value::Object(Default::default()),
+        _ => serde_json::json!({ "_raw": args }),
+    }
 }
 
 /// Flattens the text parts of tool result content.

@@ -39,7 +39,8 @@ const GROUPS: &[(&str, &str)] = &[
     ("meta", "meta-api-key"),
 ];
 
-const SHARED: &[&str] = &["base-url", "proxy-url", "headers", "models", "excluded-models", "prefix", "label"];
+const SHARED: &[&str] =
+    &["base-url", "proxy-url", "headers", "models", "excluded-models", "prefix", "label", "priority"];
 
 /// A v8 group (`{name, base-url, ..., keys: [{api-key, ...}]}`) as flat key entries.
 fn flatten_group(group: &Mapping) -> Vec<Yaml> {
@@ -226,8 +227,9 @@ pub fn add_key(doc: &mut Yaml, k: &NewKey) {
     if doc.is_null() {
         *doc = Yaml::Object(Mapping::new());
     }
-    // CLIProxyAPI's v8 groups have no `kimi`; keep those keys in the flat spelling.
-    let v8 = is_v8(doc) && k.group != "kimi";
+    // CLIProxyAPI's v8 groups have no `kimi`; keep those keys in the flat spelling
+    // unless the file already uses `api-keys.kimi`.
+    let v8 = is_v8(doc) && (k.group != "kimi" || doc["api-keys"]["kimi"].is_array());
     let root = doc.as_object_mut().unwrap();
     let compat = k.group == "openai-compatibility";
     let mut entry = Mapping::new();
@@ -290,65 +292,6 @@ pub fn add_key(doc: &mut Yaml, k: &NewKey) {
     }
 }
 
-/// Removes an upstream API key from every place it appears (both layouts).
-/// `group` limits compat removal to one openai-compatibility entry.
-pub fn remove_key(doc: &mut Yaml, api_key: &str, compat_group: Option<&str>) {
-    let Some(root) = doc.as_object_mut() else { return };
-    let is_it = |v: &Yaml| {
-        v.as_object().and_then(|m| m.get("api-key")).and_then(Yaml::as_str).map(str::trim) == Some(api_key)
-            || v.as_str().map(str::trim) == Some(api_key)
-    };
-    let prune_compat = |list: &mut Vec<Yaml>| {
-        list.retain_mut(|e| {
-            let Some(m) = e.as_object_mut() else { return true };
-            if compat_group.is_some_and(|g| m.get("name").and_then(Yaml::as_str) != Some(g)) {
-                return true;
-            }
-            let mut had = false;
-            for f in ["api-keys", "api-key-entries", "keys"] {
-                if let Some(Yaml::Array(keys)) = m.get_mut(f) {
-                    had |= !keys.is_empty();
-                    if api_key.is_empty() {
-                        keys.clear();
-                    } else {
-                        keys.retain(|k| !is_it(k));
-                    }
-                }
-            }
-            let left = ["api-keys", "api-key-entries", "keys"]
-                .iter()
-                .any(|f| m.get(*f).and_then(Yaml::as_array).is_some_and(|s| !s.is_empty()));
-            // Removing a group's last key removes the group (a keyless one would stay usable).
-            !(had || api_key.is_empty()) || left
-        });
-    };
-    for (_, flat) in GROUPS {
-        if let Some(Yaml::Array(list)) = root.get_mut(*flat) {
-            list.retain(|e| !is_it(e));
-        }
-    }
-    if let Some(Yaml::Array(list)) = root.get_mut("openai-compatibility") {
-        prune_compat(list);
-    }
-    if let Some(Yaml::Object(groups)) = root.get_mut("api-keys") {
-        for (name, list) in groups.iter_mut() {
-            let Some(list) = list.as_array_mut() else { continue };
-            if name == "openai-compatibility" {
-                prune_compat(list);
-                continue;
-            }
-            list.retain_mut(|g| {
-                let Some(Yaml::Array(keys)) = g.as_object_mut().and_then(|m| m.get_mut("keys")) else {
-                    return true;
-                };
-                let before = keys.len();
-                keys.retain(|k| !is_it(k));
-                before == keys.len() || !keys.is_empty()
-            });
-        }
-    }
-}
-
 // ------------------------------------------------------------------- flags
 
 /// Maps CLIProxyAPI's Go-style flags (`-config x`, `-claude-login`, ...) to
@@ -397,7 +340,7 @@ pub fn translate_args(args: Vec<String>) -> Vec<String> {
                 let _ = value(&mut it);
             }
             _ if a.starts_with("--") || name.len() == 1 => rest.push(a),
-            _ => rest.push(format!("--{name}")),
+            _ => rest.push(format!("--{flag}")),
         }
     }
     if let Some(p) = login {
@@ -526,10 +469,6 @@ disable-claude-cloak-mode: true
         add_key(&mut v8, &NewKey { group: "claude", api_key: "sk-new", base_url: None, models: vec![], name: None });
         assert_eq!(v8["api-keys"]["claude"][0]["keys"][0]["api-key"], key("sk-new"));
         assert!(v8.get("claude-api-key").is_none());
-        remove_key(&mut v8, "AIza-1", None);
-        assert_eq!(v8["api-keys"]["gemini"][0]["keys"].as_array().unwrap().len(), 1);
-        remove_key(&mut v8, "sk-or-1", Some("openrouter"));
-        assert!(v8["api-keys"]["openai-compatibility"].as_array().unwrap().is_empty());
         // Untouched sections survive.
         assert_eq!(v8["payload"], crate::yaml::from_str("{ default: [] }").unwrap());
 
@@ -548,11 +487,6 @@ disable-claude-cloak-mode: true
         let ollama = &legacy["openai-compatibility"][0];
         assert_eq!(ollama["api-key-entries"].as_array().unwrap().len(), 2);
         assert_eq!(ollama["models"].as_array().unwrap().len(), 2);
-        remove_key(&mut legacy, "sk-ant-1", None);
-        assert!(legacy["claude-api-key"].as_array().unwrap().is_empty());
-        // Client keys are never touched.
-        remove_key(&mut legacy, "client-1", None);
-        assert_eq!(legacy["api-keys"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -566,5 +500,32 @@ disable-claude-cloak-mode: true
         assert_eq!(a(&["x", "-vertex-import", "k.json"]), ["x", "login", "vertex", "--file", "k.json"]);
         assert_eq!(a(&["x", "login", "codex", "--no-browser"]), ["x", "login", "codex", "--no-browser"]);
         assert_eq!(a(&["x", "-c", "a.yaml"]), ["x", "-c", "a.yaml"]);
+        assert_eq!(a(&["x", "-custom=val"]), ["x", "--custom=val"]);
+    }
+
+    #[test]
+    fn v8_groups_preserve_priority_and_existing_kimi_group() {
+        let doc = r#"
+config-version: 8
+api-keys:
+  claude:
+    - priority: 5
+      keys:
+        - api-key: sk-a
+        - api-key: sk-b
+          priority: 9
+  kimi:
+    - keys:
+        - api-key: km-1
+"#;
+        let cfg = Config::parse(doc).unwrap();
+        assert_eq!(cfg.claude_api_key[0].priority, 5);
+        assert_eq!(cfg.claude_api_key[1].priority, 9);
+        assert_eq!(cfg.kimi_api_key.len(), 1);
+        let mut parsed: Yaml = crate::yaml::from_str(doc).unwrap();
+        add_key(&mut parsed, &NewKey { group: "kimi", api_key: "km-2", base_url: None, models: vec![], name: None });
+        let out = crate::yaml::to_string(&parsed).unwrap();
+        let cfg2 = Config::parse(&out).unwrap();
+        assert_eq!(cfg2.kimi_api_key.len(), 2);
     }
 }

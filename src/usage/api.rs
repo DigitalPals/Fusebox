@@ -223,7 +223,11 @@ async fn revoke(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response
         Ok(s) => s,
         Err(r) => return *r,
     };
-    result(collector::revoke(&s, id).await)
+    let out = collector::revoke(&s, id.clone()).await;
+    if out.is_ok() {
+        crate::watch::revoke(&app, &id);
+    }
+    result(out)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

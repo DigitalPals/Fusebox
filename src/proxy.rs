@@ -655,15 +655,19 @@ fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> Option<chron
     let v: Value = serde_json::from_str(body).ok()?;
     let e = &v["error"];
     if let Some(s) = e["resets_in_seconds"].as_i64() {
-        return Some(Utc::now() + Duration::seconds(s.max(1)));
+        return Some(Utc::now() + Duration::seconds(s.clamp(1, 365 * 86_400)));
     }
     if let Some(t) = e["resets_at"].as_i64() {
         return chrono::DateTime::from_timestamp(t, 0);
     }
     // Google: {"details": [{"@type": "...RetryInfo", "retryDelay": "3.5s"}]}
     for d in e["details"].as_array().into_iter().flatten() {
-        if let Some(delay) = d["retryDelay"].as_str().and_then(|s| s.trim_end_matches('s').parse::<f64>().ok()) {
-            return Some(Utc::now() + Duration::milliseconds((delay * 1000.0).max(1000.0) as i64));
+        if let Some(delay) = d["retryDelay"].as_str().and_then(|s| s.trim_end_matches('s').parse::<f64>().ok())
+            && delay.is_finite()
+            && delay >= 0.0
+        {
+            let ms = (delay * 1000.0).clamp(1000.0, (7 * 86_400_000) as f64) as i64;
+            return Some(Utc::now() + Duration::milliseconds(ms));
         }
         if let Some(ts) = d["metadata"]["quotaResetTimeStamp"].as_str()
             && let Ok(t) = chrono::DateTime::parse_from_rfc3339(ts)
@@ -2271,7 +2275,15 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
         if let Some(pending) = pending_selection.take()
             && selected.reason == "session_reused"
             && selected.account.id == pending.account.id
-            && matches!(pending.reason, "new_session" | "quota_exhausted")
+            && matches!(
+                pending.reason,
+                "new_session"
+                    | "expiring_reset"
+                    | "quota_exhausted"
+                    | "account_removed"
+                    | "account_disabled"
+                    | "model_unavailable"
+            )
         {
             selected.reason = pending.reason;
             selected.strategy = pending.strategy;
@@ -2392,7 +2404,8 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
             }
             let msg = stalled_message(first_token);
             tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_stalled"));
-            let benched = bench_stalled(&app, &acct, &model, only.as_ref(), &residency_excluded, &msg);
+            let unreachable: Vec<_> = residency_excluded.iter().chain(&budget.skipped).cloned().collect();
+            let benched = bench_stalled(&app, &acct, &model, only.as_ref(), &unreachable, &msg);
             tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                 benched, "upstream sent nothing before the first-token deadline; trying another account");
             app.broadcast("accounts", Value::Null);
@@ -2576,6 +2589,8 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                     budget.skipped.extend(meta.map(|a| a.id.clone()));
                     // Not the account's failure, so not in its failed-requests count.
                     tracker.log.account_id.clear();
+                    tracker.acct = None;
+                    tracker.load = None;
                 }
                 401 | 403 if acct.is_oauth() && !refreshed.contains(&acct.id) && !forbidden_for_good(&text) => {
                     if status == 401 && provider == Provider::Codex {
@@ -2744,7 +2759,8 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                     }
                     let msg = stalled_message(first_token);
                     tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_stalled"));
-                    let benched = bench_stalled(&app, &acct, &model, only.as_ref(), &residency_excluded, &msg);
+                    let unreachable: Vec<_> = residency_excluded.iter().chain(&budget.skipped).cloned().collect();
+                    let benched = bench_stalled(&app, &acct, &model, only.as_ref(), &unreachable, &msg);
                     tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                         benched, "upstream stream stayed silent past the first-token deadline; trying another account");
                     if let Some(c) = tracker.usage_tap() {
@@ -2900,8 +2916,18 @@ fn checked_full_events(format: Format, body: &Value) -> Vec<Event> {
     let response = if format == Format::Responses && body["response"].is_object() { &body["response"] } else { body };
     if response["error"].is_object() || (format == Format::Responses && response["status"] == "failed") {
         events.retain(|e| !matches!(e, Event::Finish(_) | Event::Error { .. }));
+        let status = response["error"]["code"]
+            .as_u64()
+            .filter(|s| (400..=599).contains(s))
+            .map(|s| s as u16)
+            .or_else(|| {
+                let code = response["error"]["code"].as_str().or_else(|| response["error"]["type"].as_str())?;
+                let s = formats::responses::status_of_code(code);
+                (s != 500).then_some(s)
+            })
+            .unwrap_or(502);
         events.push(Event::Error {
-            status: response["error"]["code"].as_u64().filter(|s| (400..=599).contains(s)).unwrap_or(502) as u16,
+            status,
             message: if response["error"].is_object() {
                 error_message(&response.to_string())
             } else {
@@ -2977,6 +3003,26 @@ async fn bootstrap(
     let ready = |held: Vec<bytes::Bytes>, rest: ByteStream, reasoning_at| -> Boot {
         Boot::Ready(Box::pin(futures::stream::iter(held.into_iter().map(Ok)).chain(rest)), reasoning_at)
     };
+    let mut feed_sse = |sse: crate::sse::SseEvent,
+                        events: &mut Vec<Event>,
+                        release_at: &mut Option<tokio::time::Instant>,
+                        reasoning_at: &mut Option<tokio::time::Instant>,
+                        first_error: &mut Option<FirstError>| {
+        release_at.get_or_insert_with(|| tokio::time::Instant::now() + BOOT_HOLD);
+        let parsed = serde_json::from_str::<Value>(&sse.data).ok();
+        let before = events.len();
+        parser.feed_value(&sse, parsed.as_ref(), events);
+        if reasoning_at.is_none() && events[before..].iter().any(|e| matches!(e, Event::ReasoningStart)) {
+            *reasoning_at = Some(tokio::time::Instant::now());
+        }
+        let opens = |e: &Event| is_content(e) || matches!(e, Event::Error { .. } | Event::Finish(_));
+        if first_error.is_none()
+            && !events[..before].iter().any(opens)
+            && events[before..].iter().any(|e| matches!(e, Event::Error { .. }))
+        {
+            *first_error = parsed.as_ref().and_then(FirstError::of);
+        }
+    };
     loop {
         let Some(deadline) = release_at.or(stall_at) else { return ready(held, body, reasoning_at) };
         let next = match tokio::time::timeout_at(deadline, body.next()).await {
@@ -2988,25 +3034,26 @@ async fn bootstrap(
             Some(Ok(chunk)) => chunk,
             // The connection failed or ended before any content: nothing reached the client.
             Some(Err(e)) => return Boot::Failed { status: 502, message: format!("upstream stream error: {e}"), held },
-            None => return Boot::Failed { status: 502, message: PREMATURE_END.into(), held },
+            None => {
+                for sse in dec.finish() {
+                    feed_sse(sse, &mut events, &mut release_at, &mut reasoning_at, first_error);
+                }
+                for ev in events.drain(..) {
+                    match ev {
+                        Event::Error { status, message } if matches!(status, 429 | 500 | 502 | 503 | 504 | 529) => {
+                            return Boot::Failed { status, message, held };
+                        }
+                        Event::Error { .. } | Event::Finish(_) => return ready(held, body, reasoning_at),
+                        _ => {}
+                    }
+                }
+                return Boot::Failed { status: 502, message: PREMATURE_END.into(), held };
+            }
         };
         held_bytes = held_bytes.saturating_add(chunk.len());
         held.push(chunk.clone());
         for sse in dec.push(&chunk) {
-            release_at.get_or_insert_with(|| tokio::time::Instant::now() + BOOT_HOLD);
-            let parsed = serde_json::from_str::<Value>(&sse.data).ok();
-            let before = events.len();
-            parser.feed_value(&sse, parsed.as_ref(), &mut events);
-            if reasoning_at.is_none() && events[before..].iter().any(|e| matches!(e, Event::ReasoningStart)) {
-                reasoning_at = Some(tokio::time::Instant::now());
-            }
-            let opens = |e: &Event| is_content(e) || matches!(e, Event::Error { .. } | Event::Finish(_));
-            if first_error.is_none()
-                && !events[..before].iter().any(opens)
-                && events[before..].iter().any(|e| matches!(e, Event::Error { .. }))
-            {
-                *first_error = parsed.as_ref().and_then(FirstError::of);
-            }
+            feed_sse(sse, &mut events, &mut release_at, &mut reasoning_at, first_error);
         }
         if dec.failed() {
             return ready(held, body, reasoning_at);
@@ -3917,5 +3964,83 @@ mod tests {
             assert!(quota_exhausted(&account, "gpt-6.1-sol", 429, &json!({"error":{"code":code}}).to_string()));
         }
         assert!(!quota_exhausted(&account, "gpt-6.1-sol", 400, "context length exceeded"));
+    }
+
+    #[test]
+    fn reset_after_handles_malformed_and_huge_retry_delays_without_panicking() {
+        let headers = reqwest::header::HeaderMap::new();
+        for bad in ["infs", "NaNs", "-5s"] {
+            let body = json!({"error": {"details": [{"retryDelay": bad}]}}).to_string();
+            assert_eq!(reset_after(&headers, &body), None, "bad retryDelay `{bad}` should be ignored");
+        }
+        let huge = json!({"error": {"details": [{"retryDelay": "1e20s"}]}}).to_string();
+        let clamped = reset_after(&headers, &huge).expect("huge retryDelay clamps safely");
+        assert!(clamped <= Utc::now() + Duration::days(7) + Duration::seconds(2));
+        let huge_resets = json!({"error": {"resets_in_seconds": i64::MAX}}).to_string();
+        let clamped_resets = reset_after(&headers, &huge_resets).expect("huge resets_in_seconds clamps safely");
+        assert!(clamped_resets <= Utc::now() + Duration::days(365) + Duration::seconds(2));
+    }
+
+    #[test]
+    fn checked_full_events_maps_responses_string_error_codes() {
+        let rate_limited = json!({
+            "id": "resp-1",
+            "status": "failed",
+            "output": [],
+            "error": {"code": "rate_limit_exceeded", "message": "slow down"}
+        });
+        let events = checked_full_events(Format::Responses, &rate_limited);
+        assert!(events.iter().any(|e| matches!(e, Event::Error { status: 429, .. })), "{events:?}");
+        let overloaded = json!({
+            "id": "resp-2",
+            "status": "failed",
+            "output": [],
+            "error": {"code": "server_is_overloaded", "message": "busy"}
+        });
+        let events = checked_full_events(Format::Responses, &overloaded);
+        assert!(events.iter().any(|e| matches!(e, Event::Error { status: 503, .. })), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_flushes_final_sse_event_without_blank_line_on_eof() {
+        let limits = crate::stream_limits::Limits::default();
+        // A rate-limit error event cut off right after its line without a trailing blank line
+        // must still surface as 429 with `first_error` populated, not 502 premature end.
+        let err_payload = bytes::Bytes::from(
+            "event: error\ndata: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}",
+        );
+        let body: ByteStream = Box::pin(futures::stream::once(async move { Ok(err_payload) }));
+        let mut first_error = None;
+        let boot = bootstrap(body, Format::Responses, None, &limits, "gpt-6.1-sol", &mut first_error).await;
+        match boot {
+            Boot::Failed { status, message, .. } => {
+                assert_eq!(status, 429);
+                assert_eq!(message, "slow down");
+            }
+            _ => panic!("expected 429 Boot::Failed"),
+        }
+        assert_eq!(first_error.as_ref().map(|e| e.code.as_str()), Some("rate_limit_exceeded"));
+
+        // A single-event complete Chat stream without trailing `\n\n` must pass bootstrap as Ready.
+        let ok_payload =
+            bytes::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}");
+        let body: ByteStream = Box::pin(futures::stream::once(async move { Ok(ok_payload) }));
+        let mut first_error = None;
+        let boot = bootstrap(body, Format::Chat, None, &limits, "gpt-6.1-sol", &mut first_error).await;
+        assert!(matches!(boot, Boot::Ready(_, _)));
+
+        // A truncated unterminated content chunk with no finish_reason must fail bootstrap
+        // with 502 PREMATURE_END so Fusebox fails over instead of forwarding a half-finished reply.
+        let truncated = bytes::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}");
+        let body: ByteStream = Box::pin(futures::stream::once(async move { Ok(truncated) }));
+        let mut first_error = None;
+        let boot = bootstrap(body, Format::Chat, None, &limits, "gpt-6.1-sol", &mut first_error).await;
+        match boot {
+            Boot::Failed { status, message, .. } => {
+                assert_eq!(status, 502);
+                assert_eq!(message, PREMATURE_END);
+            }
+            _ => panic!("expected 502 PREMATURE_END for truncated EOF content"),
+        }
     }
 }

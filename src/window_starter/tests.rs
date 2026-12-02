@@ -698,3 +698,25 @@ async fn a_rate_limited_usage_endpoint_makes_every_caller_wait_it_out() {
     assert!(acct.state.lock().quota.usage_wait(Utc::now()).is_none());
     task.abort();
 }
+
+#[tokio::test]
+async fn window_starter_refuses_when_auth_dir_was_hot_reloaded() {
+    let (_temp, app, mock, task) = fixture(1, false).await;
+    let acct = app.pool.all()[0].clone();
+    let other_dir = Temp::new();
+    // Copy credential so the same account stays loaded if reloaded, then hot-reload auth-dir.
+    std::fs::write(
+        other_dir.0.join("account-0.json"),
+        json!({"type":"claude","account_id":ACCOUNT,"access_token":"test-only","expired":"2099-01-01T00:00:00Z"})
+            .to_string(),
+    )
+    .unwrap();
+    let mut cfg = (*app.cfg()).clone();
+    cfg.auth_dir = other_dir.0.to_string_lossy().into();
+    app.set_config(cfg);
+    let current_acct = app.pool.all().into_iter().find(|a| a.id == acct.id).unwrap();
+    let err = start(app.clone(), current_acct, action(), false).await.unwrap_err();
+    assert!(err.to_string().contains("restart Fusebox"), "{err:#}");
+    assert_eq!(mock.posts.load(Ordering::SeqCst), 0);
+    task.abort();
+}

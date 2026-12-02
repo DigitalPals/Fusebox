@@ -743,3 +743,138 @@ async fn a_refused_token_after_output_puts_a_held_account_out_rather_than_coolin
     let refused = app.pool.all().into_iter().find(|a| a.held_out()).expect("the refusing account is out");
     assert!(refused.state.lock().cooldowns.is_empty(), "no cooldown hides the sign-in");
 }
+
+/// An interrupt sent while Fusebox is connecting or uploading the turn must still reach upstream.
+#[tokio::test]
+async fn interrupt_sent_during_connect_reaches_native_upstream() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (seen_tx, mut seen) = mpsc::unbounded_channel::<Value>();
+    let task = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        // Delay the upstream handshake so the client's interrupt arrives during `connect`.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let _create = socket.next().await.unwrap().unwrap();
+        let tungstenite::Message::Text(text) = socket.next().await.unwrap().unwrap() else { panic!() };
+        seen_tx.send(serde_json::from_str(&text).unwrap()).unwrap();
+        socket
+            .send(tungstenite::Message::Text(
+                json!({
+                    "type":"response.completed", "response":{"id":"resp-int-early","status":"completed","output":[],
+                        "usage":{"input_tokens":3,"output_tokens":0}}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        while socket.next().await.is_some() {}
+    });
+    let _upstream = Server { url: base.clone(), task };
+    let app = app(&base, true);
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let mut socket = client(&proxy).await;
+    create(&mut socket, true, "cancel during connect").await;
+    let interrupt = json!({"type":"response.interrupt","response_id":"resp-int-early","mode":"discard_partial_items"});
+    socket.send(tungstenite::Message::Text(interrupt.to_string().into())).await.unwrap();
+    until_event(&mut socket, "response.completed").await;
+    assert_eq!(seen.recv().await.unwrap(), interrupt);
+}
+
+/// Exhausted native WebSocket turns fall back through HTTP so clients get `usage_limit_reached`
+/// with `resets_at` and the failure is logged; residency headers skip non-OAuth accounts up front;
+/// reasoning effort is normalized before sending upstream.
+#[tokio::test]
+async fn native_websocket_handles_exhausted_pool_residency_and_reasoning_effort() {
+    let seen_payload = Arc::new(parking_lot::Mutex::new(None::<Value>));
+    let seen_for_ws = seen_payload.clone();
+    let router = axum::Router::new().route(
+        "/responses",
+        axum::routing::get(move |headers: axum::http::HeaderMap, upgrade: axum::extract::ws::WebSocketUpgrade| {
+            let seen = seen_for_ws.clone();
+            async move {
+                let who = bearer(&headers);
+                upgrade.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(axum::extract::ws::Message::Text(text))) = socket.next().await {
+                        let value: Value = serde_json::from_str(&text).unwrap();
+                        *seen.lock() = Some(json!({"account": who, "body": value}));
+                        let completed = json!({
+                            "type": "response.completed",
+                            "response": {"id": "resp-ok", "status": "completed", "output": [],
+                                "usage": {"input_tokens": 2, "output_tokens": 1}}
+                        });
+                        let _ = socket.send(axum::extract::ws::Message::Text(completed.to_string().into())).await;
+                    }
+                })
+            }
+        }),
+    );
+    let upstream = serve(router).await;
+
+    // 1. All accounts exhausted -> HTTP fallback returns `usage_limit_reached` with `resets_at`.
+    let app = codex_app(&upstream.url);
+    let reset = chrono::Utc::now() + chrono::Duration::minutes(30);
+    for account in app.pool.all() {
+        account.exhaust("gpt-6.1-sol", reset, "quota spent");
+    }
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let mut socket = client(&proxy).await;
+    create(&mut socket, true, "while exhausted").await;
+    let events = turn_events(&mut socket).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["status"], 429, "{events:?}");
+    assert_eq!(events[0]["error"]["code"], "usage_limit_reached", "{events:?}");
+    assert!(events[0]["error"]["resets_at"].as_i64().is_some(), "{events:?}");
+    assert_eq!(app.stats.recent.lock().len(), 1, "exhausted turn is recorded in request log");
+
+    // 2. Residency header skips higher-priority API-key account and goes straight to Codex OAuth,
+    //    normalizing reasoning.effort `max` -> `xhigh` on gpt-5.4.
+    let cfg = Config {
+        auth_dir: "/nonexistent".into(),
+        codex_api_key: vec![
+            KeyEntry {
+                api_key: "api-key-acct".into(),
+                base_url: Some(upstream.url.clone()),
+                label: Some("api".into()),
+                priority: 1,
+                ..Default::default()
+            },
+            KeyEntry {
+                api_key: "oauth-acct".into(),
+                base_url: Some(upstream.url.clone()),
+                label: Some("oauth".into()),
+                priority: 0,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let app2 = App::new(cfg, "/nonexistent/config.yaml".into());
+    let oauth_acct = app2.pool.all().into_iter().find(|a| a.label == "oauth").unwrap();
+    *oauth_acct.cred.write() = Credential::OAuth(OAuth {
+        access_token: "oauth-token".into(),
+        base_url: Some(upstream.url.clone()),
+        ..Default::default()
+    });
+    oauth_acct.state.lock().credential_identity = oauth_acct.cred.read().identity(oauth_acct.provider);
+    let proxy2 = serve(crate::server::router(app2.clone())).await;
+    let mut socket2 = client_with(&proxy2, &[("x-openai-internal-codex-residency", "us")]).await;
+    socket2
+        .send(tungstenite::Message::Text(
+            json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "input": "hello",
+                "reasoning": {"effort": "max"}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    until_event(&mut socket2, "response.completed").await;
+    let sent = seen_payload.lock().clone().expect("native WS should hit oauth account directly");
+    assert_eq!(sent["account"], "oauth-token");
+    assert_eq!(sent["body"]["reasoning"]["effort"], "xhigh");
+}
