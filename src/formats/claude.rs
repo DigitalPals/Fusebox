@@ -1,8 +1,10 @@
 //! Anthropic Messages API.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
-use super::{Frame, StreamParser, StreamRenderer, args_string, text_of};
+use super::{Frame, StreamParser, StreamRenderer, args_string, is_complete_json, text_of};
 use crate::ir::*;
 use crate::sse::SseEvent;
 
@@ -81,10 +83,11 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     if v["output_config"]["format"]["type"].as_str() == Some("json_schema")
         && v["output_config"]["format"]["schema"].is_object()
     {
+        // Anthropic schemas allow optional properties; OpenAI `strict: true` rejects them.
         req.response_format = Some(ResponseFormat::JsonSchema {
             name: "response".into(),
             schema: v["output_config"]["format"]["schema"].clone(),
-            strict: true,
+            strict: false,
         });
     }
 
@@ -569,6 +572,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
 pub struct Parser {
     started: bool,
     pending_sig: Option<(usize, String)>,
+    tool_blocks: HashSet<usize>,
 }
 
 impl Parser {
@@ -665,6 +669,7 @@ impl StreamParser for Parser {
                         out.push(Event::RedactedReasoning(b["data"].as_str().unwrap_or_default().to_string()))
                     }
                     Some("tool_use") => {
+                        self.tool_blocks.insert(key);
                         out.push(Event::ToolStart {
                             key,
                             id: b["id"].as_str().unwrap_or_default().to_string(),
@@ -696,10 +701,8 @@ impl StreamParser for Parser {
                             if self.pending_sig.as_ref().is_some_and(|(k, _)| *k != key) {
                                 self.flush_sig(out);
                             }
-                            match &mut self.pending_sig {
-                                Some((_, buf)) => buf.push_str(s),
-                                None => self.pending_sig = Some((key, s.to_string())),
-                            }
+                            // Match Anthropic's MessageStream: later signature_delta replaces rather than appends.
+                            self.pending_sig = Some((key, s.to_string()));
                         }
                     }
                     Some("input_json_delta") => {
@@ -715,6 +718,9 @@ impl StreamParser for Parser {
                 let key = v["index"].as_u64().unwrap_or(0) as usize;
                 if self.pending_sig.as_ref().is_some_and(|(k, _)| *k == key) {
                     self.flush_sig(out);
+                }
+                if self.tool_blocks.remove(&key) {
+                    out.push(Event::ToolEnd { key });
                 }
             }
             "message_delta" => {
@@ -761,6 +767,7 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
                     name: b["name"].as_str().unwrap_or_default().to_string(),
                 });
                 out.push(Event::ToolArgs { key: i, delta: args_string(&b["input"]) });
+                out.push(Event::ToolEnd { key: i });
             }
             _ => {}
         }
@@ -780,12 +787,21 @@ enum Block {
     Tool(usize),
 }
 
+struct QueuedTool {
+    key: usize,
+    id: String,
+    name: String,
+    args: String,
+    ended: bool,
+}
+
 pub struct Renderer {
     id: String,
     model: String,
     started: bool,
     block: Block,
-    queued_tools: Vec<(usize, String, String, String)>,
+    tool_args: String,
+    queued_tools: Vec<QueuedTool>,
     index: usize,
     usage: Usage,
     finish: Option<Finish>,
@@ -800,6 +816,7 @@ impl Renderer {
             model: model.to_string(),
             started: false,
             block: Block::None,
+            tool_args: String::new(),
             queued_tools: Vec::new(),
             index: 0,
             usage: Usage::default(),
@@ -832,32 +849,27 @@ impl Renderer {
         ));
     }
 
-    fn flush_queued_tools(&mut self, out: &mut Vec<Frame>) {
-        if self.queued_tools.is_empty() {
-            return;
+    fn emit_queued_tool(&mut self, q: QueuedTool, out: &mut Vec<Frame>) {
+        out.push(Frame::named(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": self.index,
+                "content_block": { "type": "tool_use", "id": sanitize_tool_id(&q.id), "name": q.name, "input": {} }
+            })
+            .to_string(),
+        ));
+        if !q.args.is_empty() {
+            self.delta(json!({ "type": "input_json_delta", "partial_json": q.args }), out);
         }
-        for (_, id, name, args) in std::mem::take(&mut self.queued_tools) {
-            out.push(Frame::named(
-                "content_block_start",
-                json!({
-                    "type": "content_block_start",
-                    "index": self.index,
-                    "content_block": { "type": "tool_use", "id": sanitize_tool_id(&id), "name": name, "input": {} }
-                })
-                .to_string(),
-            ));
-            if !args.is_empty() {
-                self.delta(json!({ "type": "input_json_delta", "partial_json": args }), out);
-            }
-            out.push(Frame::named(
-                "content_block_stop",
-                json!({ "type": "content_block_stop", "index": self.index }).to_string(),
-            ));
-            self.index += 1;
-        }
+        out.push(Frame::named(
+            "content_block_stop",
+            json!({ "type": "content_block_stop", "index": self.index }).to_string(),
+        ));
+        self.index += 1;
     }
 
-    fn close(&mut self, out: &mut Vec<Frame>) {
+    fn close_active(&mut self, out: &mut Vec<Frame>) {
         if self.block != Block::None {
             out.push(Frame::named(
                 "content_block_stop",
@@ -865,8 +877,40 @@ impl Renderer {
             ));
             self.index += 1;
             self.block = Block::None;
+            self.tool_args.clear();
         }
-        self.flush_queued_tools(out);
+    }
+
+    fn promote_queued(&mut self, out: &mut Vec<Frame>) {
+        while !self.queued_tools.is_empty() {
+            let next = self.queued_tools.remove(0);
+            if next.ended {
+                self.emit_queued_tool(next, out);
+            } else {
+                out.push(Frame::named(
+                    "content_block_start",
+                    json!({
+                        "type": "content_block_start",
+                        "index": self.index,
+                        "content_block": { "type": "tool_use", "id": sanitize_tool_id(&next.id), "name": next.name, "input": {} }
+                    })
+                    .to_string(),
+                ));
+                if !next.args.is_empty() {
+                    self.delta(json!({ "type": "input_json_delta", "partial_json": next.args }), out);
+                }
+                self.block = Block::Tool(next.key);
+                self.tool_args = next.args;
+                break;
+            }
+        }
+    }
+
+    fn close(&mut self, out: &mut Vec<Frame>) {
+        self.close_active(out);
+        for q in std::mem::take(&mut self.queued_tools) {
+            self.emit_queued_tool(q, out);
+        }
     }
 
     fn open(&mut self, block: Block, content: Value, out: &mut Vec<Frame>) {
@@ -932,8 +976,16 @@ impl StreamRenderer for Renderer {
             }
             Event::ToolStart { key, id, name } => {
                 self.any_tool = true;
-                if matches!(self.block, Block::Tool(_)) {
-                    self.queued_tools.push((*key, id.clone(), name.clone(), String::new()));
+                if matches!(self.block, Block::Tool(_))
+                    && (!self.queued_tools.is_empty() || !is_complete_json(&self.tool_args))
+                {
+                    self.queued_tools.push(QueuedTool {
+                        key: *key,
+                        id: id.clone(),
+                        name: name.clone(),
+                        args: String::new(),
+                        ended: false,
+                    });
                 } else {
                     self.open(
                         Block::Tool(*key),
@@ -944,9 +996,18 @@ impl StreamRenderer for Renderer {
             }
             Event::ToolArgs { key, delta } => {
                 if self.block == Block::Tool(*key) {
+                    self.tool_args.push_str(delta);
                     self.delta(json!({ "type": "input_json_delta", "partial_json": delta }), out);
-                } else if let Some((_, _, _, args)) = self.queued_tools.iter_mut().rev().find(|(k, _, _, _)| k == key) {
-                    args.push_str(delta);
+                } else if let Some(q) = self.queued_tools.iter_mut().rev().find(|q| q.key == *key) {
+                    q.args.push_str(delta);
+                }
+            }
+            Event::ToolEnd { key } => {
+                if self.block == Block::Tool(*key) {
+                    self.close_active(out);
+                    self.promote_queued(out);
+                } else if let Some(q) = self.queued_tools.iter_mut().rev().find(|q| q.key == *key) {
+                    q.ended = true;
                 }
             }
             Event::Image { mime, data } => {

@@ -643,14 +643,17 @@ pub fn envelope(mut req: Value, model: &str, project: Option<&str>) -> Value {
             ro.insert("toolConfig".into(), legacy);
         }
         let calling = &mut req["toolConfig"]["functionCallingConfig"];
+        let is_none = calling["mode"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("NONE"));
         if schema_in_instruction {
             // Forced modes are rejected too; AUTO takes no allowed-function list.
-            calling["mode"] = "AUTO".into();
+            if !is_none {
+                calling["mode"] = "AUTO".into();
+            }
             if let Some(c) = calling.as_object_mut() {
                 c.remove("allowedFunctionNames");
                 c.remove("allowed_function_names");
             }
-        } else if !calling["mode"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("NONE")) {
+        } else if !is_none {
             calling["mode"] = "VALIDATED".into();
         }
     }
@@ -938,8 +941,17 @@ pub(crate) mod tests {
         assert!(r.get("tool_config").is_none());
         assert_eq!(r["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
 
-        let g = &envelope(req, "gpt-oss-120b", None)["request"];
+        let g = &envelope(req.clone(), "gpt-oss-120b", None)["request"];
         assert!(g["generation_config"].get("max_output_tokens").is_none());
         assert!(g["generation_config"].get("thinking_config").is_none());
+
+        // Moving response schema into systemInstruction must still preserve mode NONE.
+        let mut with_schema = req;
+        with_schema["generationConfig"] = json!({
+            "responseMimeType": "application/json",
+            "responseJsonSchema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+        });
+        let s = &envelope(with_schema, "claude-sonnet-4-6", None)["request"];
+        assert_eq!(s["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
     }
 }

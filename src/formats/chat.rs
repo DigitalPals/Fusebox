@@ -512,6 +512,7 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
             name: tc["function"]["name"].as_str().unwrap_or_default().to_string(),
         });
         out.push(Event::ToolArgs { key: i, delta: args_string(&tc["function"]["arguments"]) });
+        out.push(Event::ToolEnd { key: i });
     }
     if let Some(u) = usage_of(&v["usage"]) {
         out.push(Event::Usage(u));
@@ -643,7 +644,11 @@ impl StreamRenderer for Renderer {
                 out.push(Frame::data(super::error_body(crate::ir::Format::Chat, *status, message).to_string()));
             }
             Event::Start { model: Some(_), .. } | Event::Start { .. } => {}
-            Event::ReasoningStart | Event::ReasoningSig(_) | Event::RedactedReasoning(_) | Event::ToolSig { .. } => {}
+            Event::ReasoningStart
+            | Event::ReasoningSig(_)
+            | Event::RedactedReasoning(_)
+            | Event::ToolSig { .. }
+            | Event::ToolEnd { .. } => {}
         }
     }
 

@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::{Value, json};
 
-use super::{Frame, StreamParser, StreamRenderer, args_string};
+use super::{Frame, StreamParser, StreamRenderer, args_string, is_complete_json};
 use crate::ir::*;
 use crate::sse::SseEvent;
 
@@ -345,20 +345,24 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                     let text = parts_text(content);
                     let response = if *is_error { json!({ "error": text }) } else { json!({ "result": text }) };
                     let mut fr = json!({ "name": name, "response": response });
-                    let media: Vec<Value> = content
-                        .iter()
-                        .filter_map(|p| match p {
-                            Part::Image(Image::Base64 { mime, data }) => {
-                                Some(json!({ "inlineData": { "mimeType": mime, "data": data } }))
-                            }
-                            Part::Image(Image::Url(u)) => {
-                                Some(json!({ "fileData": { "mimeType": "image/*", "fileUri": u } }))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    if !media.is_empty() {
-                        fr["parts"] = media.into();
+                    // Multimodal functionResponse.parts is supported on Gemini 3+ models only;
+                    // older Gemini 2.5 and Antigravity Claude models reject it.
+                    if model.starts_with("gemini-3") || model.starts_with("gemini-4") {
+                        let media: Vec<Value> = content
+                            .iter()
+                            .filter_map(|p| match p {
+                                Part::Image(Image::Base64 { mime, data }) => {
+                                    Some(json!({ "inlineData": { "mimeType": mime, "data": data } }))
+                                }
+                                Part::Image(Image::Url(u)) => {
+                                    Some(json!({ "fileData": { "mimeType": "image/*", "fileUri": u } }))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if !media.is_empty() {
+                            fr["parts"] = media.into();
+                        }
                     }
                     parts.push(json!({ "functionResponse": fr }));
                 }
@@ -494,6 +498,7 @@ impl Parser {
                 if let Some(s) = sig {
                     out.push(Event::ToolSig { key, sig: s });
                 }
+                out.push(Event::ToolEnd { key });
             } else if let Some(img) = p.get("inlineData").or_else(|| p.get("inline_data")) {
                 if let Some(data) = img["data"].as_str() {
                     let mime = g(img, "mimeType", "mime_type").as_str().unwrap_or("image/png").to_string();
@@ -571,10 +576,19 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
 
 // ------------------------------------------------------------- stream renderer
 
+struct PendingTool {
+    key: usize,
+    id: String,
+    name: String,
+    args: String,
+    sig: Option<String>,
+    ended: bool,
+}
+
 pub struct Renderer {
     id: String,
     model: String,
-    tools: Vec<(usize, String, String, String, Option<String>)>,
+    tools: Vec<PendingTool>,
     usage: Usage,
     finish: Option<Finish>,
     errored: bool,
@@ -602,13 +616,17 @@ impl Renderer {
         )
     }
 
+    fn emit_tool(&self, t: PendingTool, out: &mut Vec<Frame>) {
+        let mut part = json!({ "functionCall": { "id": t.id, "name": t.name, "args": parse_args(&t.args) } });
+        if let Some(s) = t.sig {
+            part["thoughtSignature"] = s.into();
+        }
+        out.push(self.chunk(vec![part]));
+    }
+
     fn flush_tools(&mut self, out: &mut Vec<Frame>) {
-        for (_, id, name, args, sig) in std::mem::take(&mut self.tools) {
-            let mut part = json!({ "functionCall": { "id": id, "name": name, "args": parse_args(&args) } });
-            if let Some(s) = sig {
-                part["thoughtSignature"] = s.into();
-            }
-            out.push(self.chunk(vec![part]));
+        for t in std::mem::take(&mut self.tools) {
+            self.emit_tool(t, out);
         }
     }
 }
@@ -635,18 +653,39 @@ impl StreamRenderer for Renderer {
     fn push(&mut self, ev: &Event, out: &mut Vec<Frame>) {
         match ev {
             Event::ToolStart { key, id, name } => {
-                self.tools.push((*key, id.clone(), name.clone(), String::new(), None));
+                if self.tools.len() == 1 && is_complete_json(&self.tools[0].args) {
+                    let prev = self.tools.remove(0);
+                    self.emit_tool(prev, out);
+                }
+                self.tools.push(PendingTool {
+                    key: *key,
+                    id: id.clone(),
+                    name: name.clone(),
+                    args: String::new(),
+                    sig: None,
+                    ended: false,
+                });
                 return;
             }
             Event::ToolArgs { key, delta } => {
-                if let Some((_, _, _, args, _)) = self.tools.iter_mut().rev().find(|(k, ..)| k == key) {
-                    args.push_str(delta);
+                if let Some(t) = self.tools.iter_mut().rev().find(|t| t.key == *key) {
+                    t.args.push_str(delta);
                 }
                 return;
             }
             Event::ToolSig { key, sig: Sig::Gemini(s) } => {
-                if let Some((_, _, _, _, sig)) = self.tools.iter_mut().rev().find(|(k, ..)| k == key) {
-                    *sig = Some(s.clone());
+                if let Some(t) = self.tools.iter_mut().rev().find(|t| t.key == *key) {
+                    t.sig = Some(s.clone());
+                }
+                return;
+            }
+            Event::ToolEnd { key } => {
+                if let Some(t) = self.tools.iter_mut().rev().find(|t| t.key == *key) {
+                    t.ended = true;
+                }
+                while self.tools.first().is_some_and(|t| t.ended) {
+                    let done = self.tools.remove(0);
+                    self.emit_tool(done, out);
                 }
                 return;
             }

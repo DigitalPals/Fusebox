@@ -279,6 +279,9 @@ pub enum Event {
         key: usize,
         sig: Sig,
     },
+    ToolEnd {
+        key: usize,
+    },
     /// A generated image (Gemini image models).
     Image {
         mime: String,
@@ -348,7 +351,7 @@ impl Aggregate {
             Event::Usage(u) => self.usage.merge(u),
             Event::Finish(f) => self.finish = Some(*f),
             Event::Error { status, message } => self.error = Some((*status, message.clone())),
-            Event::ReasoningStart => {}
+            Event::ReasoningStart | Event::ToolEnd { .. } => {}
         }
     }
 

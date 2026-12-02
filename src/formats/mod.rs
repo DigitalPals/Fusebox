@@ -604,6 +604,13 @@ pub(crate) fn args_string(v: &Value) -> String {
     }
 }
 
+/// True when `args` already forms a complete JSON value, so a newly starting tool
+/// call can close the current one and stream immediately instead of buffering.
+pub(crate) fn is_complete_json(args: &str) -> bool {
+    let trimmed = args.trim();
+    !trimmed.is_empty() && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1186,14 +1193,106 @@ mod tests {
     }
 
     #[test]
+    fn responses_render_full_preserves_multiple_tool_call_arguments() {
+        let mut agg = Aggregate::default();
+        agg.parts = vec![
+            Part::ToolCall { id: "call_1".into(), name: "first".into(), args: r#"{"x":1}"#.into(), sig: None },
+            Part::ToolCall { id: "call_2".into(), name: "second".into(), args: r#"{"y":2}"#.into(), sig: None },
+        ];
+        agg.finish = Some(crate::ir::Finish::ToolCalls);
+        let rendered = responses::render_full(&agg, "gpt-6-astra", &Request::default());
+        let output = rendered["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["name"], "first");
+        assert_eq!(output[0]["arguments"], r#"{"x":1}"#);
+        assert_eq!(output[1]["name"], "second");
+        assert_eq!(output[1]["arguments"], r#"{"y":2}"#);
+    }
+
+    #[test]
+    fn sequential_tool_calls_stream_incrementally_across_renderers() {
+        // Without finish(): tool 0 closes on tool 1 start (complete JSON or ToolEnd), and
+        // tool 1 streams its own argument deltas immediately before the stream ends.
+        for with_end in [false, true] {
+            let mut cr = claude::Renderer::new("claude-sonnet-5-5");
+            let mut cframes = Vec::new();
+            cr.push(&Event::ToolStart { key: 0, id: "call_0".into(), name: "first".into() }, &mut cframes);
+            cr.push(&Event::ToolArgs { key: 0, delta: r#"{"x":1}"#.into() }, &mut cframes);
+            if with_end {
+                cr.push(&Event::ToolEnd { key: 0 }, &mut cframes);
+            }
+            cr.push(&Event::ToolStart { key: 1, id: "call_1".into(), name: "second".into() }, &mut cframes);
+            cr.push(&Event::ToolArgs { key: 1, delta: r#"{"y":"#.into() }, &mut cframes);
+            let parsed: Vec<Value> = cframes.iter().filter_map(|f| serde_json::from_str(&f.data).ok()).collect();
+            assert!(
+                parsed.iter().any(|v| v["type"] == "content_block_stop" && v["index"] == 0),
+                "claude tool 0 must close before finish (with_end={with_end}): {parsed:?}"
+            );
+            assert!(
+                parsed.iter().any(|v| v["type"] == "content_block_delta" && v["index"] == 1 && v["delta"]["partial_json"] == r#"{"y":"#),
+                "claude tool 1 must stream args before finish (with_end={with_end}): {parsed:?}"
+            );
+
+            let mut rr = responses::Renderer::new("gpt-6-astra", &Request::default());
+            let mut rframes = Vec::new();
+            rr.push(&Event::ToolStart { key: 0, id: "call_0".into(), name: "first".into() }, &mut rframes);
+            rr.push(&Event::ToolArgs { key: 0, delta: r#"{"x":1}"#.into() }, &mut rframes);
+            if with_end {
+                rr.push(&Event::ToolEnd { key: 0 }, &mut rframes);
+            }
+            rr.push(&Event::ToolStart { key: 1, id: "call_1".into(), name: "second".into() }, &mut rframes);
+            rr.push(&Event::ToolArgs { key: 1, delta: r#"{"y":"#.into() }, &mut rframes);
+            let rparsed: Vec<Value> = rframes.iter().filter_map(|f| serde_json::from_str(&f.data).ok()).collect();
+            assert!(
+                rparsed.iter().any(|v| v["type"] == "response.output_item.done" && v["output_index"] == 0),
+                "responses tool 0 must finish before stream end (with_end={with_end}): {rparsed:?}"
+            );
+            assert!(
+                rparsed.iter().any(|v| v["type"] == "response.function_call_arguments.delta" && v["output_index"] == 1 && v["delta"] == r#"{"y":"#),
+                "responses tool 1 must stream args before stream end (with_end={with_end}): {rparsed:?}"
+            );
+
+            let mut gr = gemini::Renderer::new("gemini-4-neon");
+            let mut gframes = Vec::new();
+            gr.push(&Event::ToolStart { key: 0, id: "call_0".into(), name: "first".into() }, &mut gframes);
+            gr.push(&Event::ToolArgs { key: 0, delta: r#"{"x":1}"#.into() }, &mut gframes);
+            if with_end {
+                gr.push(&Event::ToolEnd { key: 0 }, &mut gframes);
+            }
+            gr.push(&Event::ToolStart { key: 1, id: "call_1".into(), name: "second".into() }, &mut gframes);
+            assert!(
+                gframes.iter().any(|f| f.data.contains(r#""name":"first""#)),
+                "gemini tool 0 must emit before stream end (with_end={with_end})"
+            );
+        }
+    }
+
+    #[test]
     fn claude_parse_request_preserves_output_config_format_and_skips_assistant_images() {
         let body = json!({
             "model": "gpt-6-astra",
-            "output_config": { "format": { "type": "json_schema", "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } } } },
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {
+                        "type": "object",
+                        "properties": { "ok": { "type": "boolean" }, "note": { "type": "string" } },
+                        "required": ["ok"]
+                    }
+                }
+            },
             "messages": [{"role": "user", "content": "hi"}]
         });
         let req = claude::parse_request(&body).unwrap();
-        assert!(matches!(req.response_format, Some(crate::ir::ResponseFormat::JsonSchema { .. })));
+        assert!(matches!(req.response_format, Some(crate::ir::ResponseFormat::JsonSchema { strict: false, .. })));
+        let chat_req = chat::build_request(&req, "gpt-6-astra");
+        assert_eq!(chat_req["response_format"]["json_schema"]["strict"], false);
+        let resp_req = responses::build_request(
+            &req,
+            "gpt-6-astra",
+            &responses::BuildOpts { chatgpt_backend: false, custom_tools: false, default_reasoning: false },
+        );
+        assert_eq!(resp_req["text"]["format"]["strict"], false);
 
         let with_assistant_img = Request {
             messages: vec![
@@ -1211,6 +1310,37 @@ mod tests {
         let built = claude::build_request(&with_assistant_img, "claude-sonnet-5-5");
         let assistant_blocks = built["messages"][1]["content"].as_array().unwrap();
         assert!(assistant_blocks.iter().all(|b| b["type"] != "image"));
+    }
+
+    #[test]
+    fn gemini_multimodal_tool_response_is_gated_to_gemini_3_and_up() {
+        let req = Request {
+            messages: vec![
+                Message {
+                    role: Role::Assistant,
+                    parts: vec![Part::ToolCall { id: "c1".into(), name: "snap".into(), args: "{}".into(), sig: None }],
+                },
+                Message {
+                    role: Role::User,
+                    parts: vec![Part::ToolResult {
+                        id: "c1".into(),
+                        name: Some("snap".into()),
+                        content: vec![
+                            Part::Text("done".into()),
+                            Part::Image(crate::ir::Image::Base64 { mime: "image/png".into(), data: "AA==".into() }),
+                        ],
+                        is_error: false,
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+        let g3 = gemini::build_request(&req, "gemini-3-pro");
+        assert!(g3["contents"][1]["parts"][0]["functionResponse"].get("parts").is_some());
+        let g25 = gemini::build_request(&req, "gemini-2.5-pro");
+        assert!(g25["contents"][1]["parts"][0]["functionResponse"].get("parts").is_none());
+        let claude_ag = gemini::build_request(&req, "claude-sonnet-4-6");
+        assert!(claude_ag["contents"][1]["parts"][0]["functionResponse"].get("parts").is_none());
     }
 
     #[test]
@@ -1274,22 +1404,22 @@ mod tests {
         assert!(matches!(&revs[1], Event::ReasoningSig(Sig::Codex { encrypted, .. }) if encrypted == "enc_1"));
         assert!(revs.iter().any(|e| matches!(e, Event::Text(t) if t == "cannot comply")));
 
-        // Claude: split signature_delta joins into a single ReasoningSig at content_block_stop, and empty deltas are ignored.
+        // Claude: later signature_delta replaces earlier one at content_block_stop, and empty deltas are ignored.
         let mut clp = claude::Parser::default();
         let mut clevs = Vec::new();
         for data in [
             json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}),
-            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_"}}),
-            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"part2"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_1"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_2"}}),
             json!({"type":"content_block_stop","index":0}),
         ] {
             clp.feed(&crate::sse::SseEvent { event: None, data: data.to_string() }, &mut clevs);
         }
         let sigs: Vec<_> = clevs.iter().filter(|e| matches!(e, Event::ReasoningSig(_))).collect();
         assert_eq!(sigs.len(), 1);
-        assert!(matches!(sigs[0], Event::ReasoningSig(Sig::Claude(s)) if s == "sig_part2"));
+        assert!(matches!(sigs[0], Event::ReasoningSig(Sig::Claude(s)) if s == "sig_2"));
         assert!(!clevs.iter().any(|e| matches!(e, Event::Reasoning(t) if t.is_empty())));
     }
 }

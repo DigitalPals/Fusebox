@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use super::{Frame, StreamParser, StreamRenderer, args_string};
+use super::{Frame, StreamParser, StreamRenderer, args_string, is_complete_json};
 use crate::ir::*;
 use crate::sse::SseEvent;
 
@@ -543,12 +543,16 @@ impl StreamParser for Parser {
                             )));
                         }
                     }
-                    Some("function_call") if !self.had_args.contains(&idx) => {
-                        out.push(Event::ToolArgs { key: idx, delta: args_string(&item["arguments"]) });
+                    Some("function_call") => {
+                        if !self.had_args.contains(&idx) {
+                            out.push(Event::ToolArgs { key: idx, delta: args_string(&item["arguments"]) });
+                        }
+                        out.push(Event::ToolEnd { key: idx });
                     }
                     Some("custom_tool_call") => {
                         let input = item["input"].as_str().unwrap_or_default();
                         out.push(Event::ToolArgs { key: idx, delta: json!({ "input": input }).to_string() });
+                        out.push(Event::ToolEnd { key: idx });
                     }
                     Some("message") if !self.text_seen.contains(&idx) => {
                         for c in item["content"].as_array().into_iter().flatten() {
@@ -624,6 +628,7 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
                     name: item["name"].as_str().unwrap_or_default().to_string(),
                 });
                 out.push(Event::ToolArgs { key: i, delta: args_string(&item["arguments"]) });
+                out.push(Event::ToolEnd { key: i });
             }
             Some("custom_tool_call") => {
                 out.push(Event::ToolStart {
@@ -632,6 +637,7 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
                     name: item["name"].as_str().unwrap_or_default().to_string(),
                 });
                 out.push(Event::ToolArgs { key: i, delta: json!({ "input": item["input"] }).to_string() });
+                out.push(Event::ToolEnd { key: i });
             }
             _ => {}
         }
@@ -655,6 +661,7 @@ struct QueuedTool {
     name: String,
     args: String,
     custom: bool,
+    ended: bool,
 }
 
 enum Item {
@@ -730,7 +737,7 @@ impl Renderer {
         self.output.len()
     }
 
-    fn close(&mut self, out: &mut Vec<Frame>) {
+    fn close_active(&mut self, out: &mut Vec<Frame>) {
         let idx = self.index();
         match std::mem::replace(&mut self.item, Item::None) {
             Item::None => {}
@@ -800,44 +807,86 @@ impl Renderer {
                 self.output.push(item);
             }
         }
+    }
+
+    fn emit_queued_tool(&mut self, queued: QueuedTool, out: &mut Vec<Frame>) {
+        let idx = self.index();
+        let id = new_id(if queued.custom { "ctc_" } else { "fc_" });
+        let args = if queued.args.is_empty() { "{}".to_string() } else { queued.args };
+        let added = if queued.custom {
+            json!({ "id": id, "type": "custom_tool_call", "status": "in_progress", "call_id": queued.call_id, "name": queued.name, "input": "" })
+        } else {
+            json!({ "id": id, "type": "function_call", "status": "in_progress", "call_id": queued.call_id, "name": queued.name, "arguments": "" })
+        };
+        self.emit("response.output_item.added", json!({ "output_index": idx, "item": added }), out);
+        let item = if queued.custom {
+            let input = parse_args(&args)["input"].as_str().map(String::from).unwrap_or(args);
+            self.emit(
+                "response.custom_tool_call_input.delta",
+                json!({ "item_id": id, "output_index": idx, "delta": input }),
+                out,
+            );
+            self.emit(
+                "response.custom_tool_call_input.done",
+                json!({ "item_id": id, "output_index": idx, "input": input }),
+                out,
+            );
+            json!({ "id": id, "type": "custom_tool_call", "status": "completed", "call_id": queued.call_id, "name": queued.name, "input": input })
+        } else {
+            self.emit(
+                "response.function_call_arguments.delta",
+                json!({ "item_id": id, "output_index": idx, "delta": args }),
+                out,
+            );
+            self.emit(
+                "response.function_call_arguments.done",
+                json!({ "item_id": id, "output_index": idx, "arguments": args }),
+                out,
+            );
+            json!({ "id": id, "type": "function_call", "status": "completed", "call_id": queued.call_id, "name": queued.name, "arguments": args })
+        };
+        self.emit("response.output_item.done", json!({ "output_index": idx, "item": item }), out);
+        self.output.push(item);
+    }
+
+    fn promote_queued(&mut self, out: &mut Vec<Frame>) {
+        while !self.queued_tools.is_empty() {
+            let queued = self.queued_tools.remove(0);
+            if queued.ended {
+                self.emit_queued_tool(queued, out);
+            } else {
+                let id = new_id(if queued.custom { "ctc_" } else { "fc_" });
+                let idx = self.index();
+                let item = if queued.custom {
+                    json!({ "id": id, "type": "custom_tool_call", "status": "in_progress", "call_id": queued.call_id, "name": queued.name, "input": "" })
+                } else {
+                    json!({ "id": id, "type": "function_call", "status": "in_progress", "call_id": queued.call_id, "name": queued.name, "arguments": "" })
+                };
+                self.emit("response.output_item.added", json!({ "output_index": idx, "item": item }), out);
+                if !queued.custom && !queued.args.is_empty() {
+                    self.emit(
+                        "response.function_call_arguments.delta",
+                        json!({ "item_id": id, "output_index": idx, "delta": queued.args }),
+                        out,
+                    );
+                }
+                self.item = Item::Tool {
+                    key: queued.key,
+                    id,
+                    call_id: queued.call_id,
+                    name: queued.name,
+                    args: queued.args,
+                    custom: queued.custom,
+                };
+                break;
+            }
+        }
+    }
+
+    fn close(&mut self, out: &mut Vec<Frame>) {
+        self.close_active(out);
         for queued in std::mem::take(&mut self.queued_tools) {
-            let idx = self.index();
-            let id = new_id(if queued.custom { "ctc_" } else { "fc_" });
-            let args = if queued.args.is_empty() { "{}".to_string() } else { queued.args };
-            let added = if queued.custom {
-                json!({ "id": id, "type": "custom_tool_call", "status": "in_progress", "call_id": queued.call_id, "name": queued.name, "input": "" })
-            } else {
-                json!({ "id": id, "type": "function_call", "status": "in_progress", "call_id": queued.call_id, "name": queued.name, "arguments": "" })
-            };
-            self.emit("response.output_item.added", json!({ "output_index": idx, "item": added }), out);
-            let item = if queued.custom {
-                let input = parse_args(&args)["input"].as_str().map(String::from).unwrap_or(args);
-                self.emit(
-                    "response.custom_tool_call_input.delta",
-                    json!({ "item_id": id, "output_index": idx, "delta": input }),
-                    out,
-                );
-                self.emit(
-                    "response.custom_tool_call_input.done",
-                    json!({ "item_id": id, "output_index": idx, "input": input }),
-                    out,
-                );
-                json!({ "id": id, "type": "custom_tool_call", "status": "completed", "call_id": queued.call_id, "name": queued.name, "input": input })
-            } else {
-                self.emit(
-                    "response.function_call_arguments.delta",
-                    json!({ "item_id": id, "output_index": idx, "delta": args }),
-                    out,
-                );
-                self.emit(
-                    "response.function_call_arguments.done",
-                    json!({ "item_id": id, "output_index": idx, "arguments": args }),
-                    out,
-                );
-                json!({ "id": id, "type": "function_call", "status": "completed", "call_id": queued.call_id, "name": queued.name, "arguments": args })
-            };
-            self.emit("response.output_item.done", json!({ "output_index": idx, "item": item }), out);
-            self.output.push(item);
+            self.emit_queued_tool(queued, out);
         }
     }
 
@@ -974,13 +1023,16 @@ impl StreamRenderer for Renderer {
             }
             Event::ToolStart { key, id: call_id, name } => {
                 let custom = self.custom.contains(name);
-                if matches!(self.item, Item::Tool { .. }) {
+                if let Item::Tool { args, .. } = &self.item
+                    && (!self.queued_tools.is_empty() || !is_complete_json(args))
+                {
                     self.queued_tools.push(QueuedTool {
                         key: *key,
                         call_id: call_id.clone(),
                         name: name.clone(),
                         args: String::new(),
                         custom,
+                        ended: false,
                     });
                     return;
                 }
@@ -1018,6 +1070,14 @@ impl StreamRenderer for Renderer {
                     }
                 } else if let Some(queued) = self.queued_tools.iter_mut().rev().find(|t| t.key == *key) {
                     queued.args.push_str(delta);
+                }
+            }
+            Event::ToolEnd { key } => {
+                if matches!(&self.item, Item::Tool { key: k, .. } if k == key) {
+                    self.close_active(out);
+                    self.promote_queued(out);
+                } else if let Some(queued) = self.queued_tools.iter_mut().rev().find(|t| t.key == *key) {
+                    queued.ended = true;
                 }
             }
             Event::Image { mime, data } => {
@@ -1072,7 +1132,7 @@ impl StreamRenderer for Renderer {
 pub fn render_full(agg: &Aggregate, model: &str, req: &Request) -> Value {
     let mut r = Renderer::new(model, req);
     let mut sink = Vec::new();
-    for p in &agg.parts {
+    for (idx, p) in agg.parts.iter().enumerate() {
         match p {
             Part::Text(t) => r.push(&Event::Text(t.clone()), &mut sink),
             Part::Image(Image::Base64 { mime, data }) => {
@@ -1087,8 +1147,9 @@ pub fn render_full(agg: &Aggregate, model: &str, req: &Request) -> Value {
                 }
             }
             Part::ToolCall { id, name, args, .. } => {
-                r.push(&Event::ToolStart { key: usize::MAX, id: id.clone(), name: name.clone() }, &mut sink);
-                r.push(&Event::ToolArgs { key: usize::MAX, delta: args.clone() }, &mut sink);
+                r.push(&Event::ToolStart { key: idx, id: id.clone(), name: name.clone() }, &mut sink);
+                r.push(&Event::ToolArgs { key: idx, delta: args.clone() }, &mut sink);
+                r.push(&Event::ToolEnd { key: idx }, &mut sink);
             }
             _ => {}
         }
