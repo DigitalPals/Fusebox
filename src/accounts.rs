@@ -2045,49 +2045,88 @@ pub struct Pool {
     auth_unreadable: std::sync::atomic::AtomicBool,
 }
 
+/// The switched-off API-key accounts, as a JSON array of account IDs: the format every
+/// version reads, so a rollback keeps them off. Each copy of a duplicated key is listed
+/// with its key's legacy ID too, which versions before per-copy IDs gave all copies.
 const DISABLED_KEYS_FILE: &str = ".disabled-api-keys.state";
+/// What older versions don't know, beside it ([`KeyState`]).
+const KEY_STATE_FILE: &str = ".api-key-accounts.state";
 
 struct DisabledKeys {
     path: PathBuf,
     ids: BTreeSet<String>,
-    /// True once stored in v2 format (`{"version":2,"ids":[...]}`) where duplicate
-    /// API-key IDs are tracked independently. Legacy JSON arrays expand any shared
-    /// legacy ID to all current duplicates on upgrade so a disabled key never comes
-    /// back into rotation.
+    /// False while `ids` is an array from a version without per-copy IDs (or one it changed
+    /// since): a legacy ID there switches every copy of its key off, so a disabled key never
+    /// comes back into rotation.
     migrated: bool,
+    /// Each API-key account's legacy ID, from the last reload.
+    legacy_of: HashMap<String, String>,
 }
 
+/// The per-copy state, in [`KEY_STATE_FILE`]. `written` is the array this version last
+/// wrote to [`DISABLED_KEYS_FILE`]: when that file says something else, an older version
+/// changed it, and it wins.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct DisabledKeysV2 {
+struct KeyState {
     version: u8,
+    disabled: BTreeSet<String>,
+    written: BTreeSet<String>,
+}
+
+/// The object an unreleased build wrote in place of the array; read, never written.
+#[derive(serde::Deserialize)]
+struct DisabledKeysV2 {
     ids: BTreeSet<String>,
 }
 
 impl DisabledKeys {
     fn load(path: PathBuf) -> Self {
-        let (ids, migrated) = match std::fs::read(&path) {
+        let state_path = path.with_file_name(KEY_STATE_FILE);
+        let state = std::fs::read(&state_path).ok().and_then(|b| serde_json::from_slice::<KeyState>(&b).ok());
+        let (array, exact) = match std::fs::read(&path) {
             Ok(bytes) => {
-                if let Ok(v2) = serde_json::from_slice::<DisabledKeysV2>(&bytes) {
-                    (v2.ids, true)
-                } else if let Ok(legacy) = serde_json::from_slice::<BTreeSet<String>>(&bytes) {
-                    (legacy, false)
+                if let Ok(array) = serde_json::from_slice::<BTreeSet<String>>(&bytes) {
+                    (array, None)
+                } else if let Ok(v2) = serde_json::from_slice::<DisabledKeysV2>(&bytes) {
+                    (BTreeSet::new(), Some(v2.ids))
                 } else {
                     tracing::warn!("could not read disabled API-key accounts: invalid JSON");
-                    (BTreeSet::new(), true)
+                    (BTreeSet::new(), None)
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (BTreeSet::new(), true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (BTreeSet::new(), None),
             Err(e) => {
                 tracing::warn!("could not read disabled API-key accounts: {e}");
-                (BTreeSet::new(), true)
+                (BTreeSet::new(), None)
             }
         };
-        Self { path, ids, migrated }
+        let (ids, migrated) = match (state, exact) {
+            (_, Some(ids)) => (ids, true),
+            (Some(state), None) if state.written == array => (state.disabled, true),
+            (_, None) => {
+                let migrated = array.is_empty();
+                (array, migrated)
+            }
+        };
+        Self { path, ids, migrated, legacy_of: HashMap::new() }
     }
 
-    fn save_ids(path: &Path, ids: &BTreeSet<String>) -> std::io::Result<()> {
-        let payload = serde_json::to_vec(&DisabledKeysV2 { version: 2, ids: ids.clone() })?;
-        crate::files::write_private(path, &payload).map_err(std::io::Error::other)
+    /// Saves `ids` in both files: the side file first, so when the array can't be written
+    /// the two disagree and the array, still as it was, is read as before.
+    fn save(&mut self, ids: BTreeSet<String>) -> std::io::Result<()> {
+        let written = self.old_format(&ids);
+        let state = KeyState { version: 2, disabled: ids.clone(), written: written.clone() };
+        let state_path = self.path.with_file_name(KEY_STATE_FILE);
+        crate::files::write_private(&state_path, &serde_json::to_vec(&state)?).map_err(std::io::Error::other)?;
+        crate::files::write_private(&self.path, &serde_json::to_vec(&written)?).map_err(std::io::Error::other)?;
+        self.ids = ids;
+        self.migrated = true;
+        Ok(())
+    }
+
+    /// The array older versions read: every disabled ID, with its key's legacy ID.
+    fn old_format(&self, ids: &BTreeSet<String>) -> BTreeSet<String> {
+        ids.iter().flat_map(|id| [Some(id.clone()), self.legacy_of.get(id).cloned()]).flatten().collect()
     }
 }
 
@@ -2136,9 +2175,7 @@ impl Pool {
         } else {
             ids.remove(id);
         }
-        DisabledKeys::save_ids(&saved.path, &ids)?;
-        saved.ids = ids;
-        saved.migrated = true;
+        saved.save(ids)?;
         account.state.lock().disabled = disabled;
         Ok(())
     }
@@ -2178,22 +2215,22 @@ impl Pool {
         let disabled_keys = disabled_keys.as_mut().unwrap();
         self.force_prefix.store(cfg.force_model_prefix, std::sync::atomic::Ordering::Relaxed);
         let (specs, unreadable) = collect(cfg);
+        disabled_keys.legacy_of = specs.iter().filter_map(|s| Some((s.id.clone(), s.legacy_id.clone()?))).collect();
+        let mut ids = disabled_keys.ids.clone();
         if !disabled_keys.migrated {
-            let mut expanded = Vec::new();
             for s in &specs {
-                if s.path.is_none()
-                    && let Some(legacy) = &s.legacy_id
-                    && s.id != *legacy
+                if let Some(legacy) = &s.legacy_id
                     && disabled_keys.ids.contains(legacy)
                 {
-                    expanded.push(s.id.clone());
+                    ids.insert(s.id.clone());
                 }
             }
-            for id in expanded {
-                disabled_keys.ids.insert(id);
-            }
-            if DisabledKeys::save_ids(&disabled_keys.path, &disabled_keys.ids).is_ok() {
-                disabled_keys.migrated = true;
+        }
+        if !disabled_keys.migrated || ids != disabled_keys.ids {
+            if let Err(e) = disabled_keys.save(ids.clone()) {
+                tracing::warn!("could not save the API-key accounts' state: {e}");
+                // Still applies now; the files are written at the next change.
+                disabled_keys.ids = ids;
             }
         }
         // An unreadable directory says nothing about its files: keep their accounts, with
@@ -4061,6 +4098,78 @@ claude-api-key:
         assert!(restarted.get(&plain_id).unwrap().state.lock().disabled);
         assert!(!restarted.get(&a_id).unwrap().state.lock().disabled);
         assert!(restarted.get(&b_id).unwrap().state.lock().disabled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// How the version on main read `.disabled-api-keys.state` (before per-copy IDs): a JSON
+    /// array of IDs, anything else read as empty. Every copy of a key had the legacy ID.
+    fn read_like_main(dir: &Path) -> BTreeSet<String> {
+        let bytes = std::fs::read(dir.join(DISABLED_KEYS_FILE)).unwrap();
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| BTreeSet::new())
+    }
+
+    fn key_cfg(dir: &Path, keys: Vec<crate::config::KeyEntry>) -> Config {
+        Config { auth_dir: dir.to_string_lossy().into(), claude_api_key: keys, ..Default::default() }
+    }
+
+    fn key_entry(key: &str, base: Option<&str>, label: &str) -> crate::config::KeyEntry {
+        crate::config::KeyEntry {
+            api_key: key.into(),
+            base_url: base.map(String::from),
+            label: Some(label.into()),
+            ..Default::default()
+        }
+    }
+
+    fn label_id(pool: &Pool, label: &str) -> String {
+        pool.all().into_iter().find(|a| a.label == label).unwrap().id.clone()
+    }
+
+    fn is_off(pool: &Pool, label: &str) -> bool {
+        pool.all().into_iter().find(|a| a.label == label).unwrap().state.lock().disabled
+    }
+
+    #[test]
+    fn switched_off_keys_stay_off_for_the_version_before_after_a_rollback() {
+        let dir = std::env::temp_dir().join(format!("fusebox-keys-rollback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let solo = key_account_id("claude", "sk-solo");
+        let dup = key_account_id("claude", "sk-dup");
+        let cfg = key_cfg(
+            &dir,
+            vec![
+                key_entry("sk-solo", None, "solo"),
+                key_entry("sk-dup", None, "plain"),
+                key_entry("sk-dup", Some("https://a.example"), "url-a"),
+            ],
+        );
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        pool.set_key_disabled(&solo, true).unwrap();
+        pool.set_key_disabled(&label_id(&pool, "url-a"), true).unwrap();
+        // The file stays a plain array that main reads: the solo key, and the copy under the
+        // legacy ID main gave both copies, so neither serves after a rollback.
+        let old = read_like_main(&dir);
+        assert!(old.contains(&solo), "{old:?}");
+        assert!(old.contains(&dup), "a disabled copy must stay off on main: {old:?}");
+        // This version still reads each copy's own switch.
+        let restarted = Pool::default();
+        restarted.reload(&cfg);
+        assert!(is_off(&restarted, "solo") && is_off(&restarted, "url-a"));
+        assert!(!is_off(&restarted, "plain"), "only the copy that was switched off is off");
+
+        // Back on main, someone switches the duplicated key on again: main wins.
+        std::fs::write(dir.join(DISABLED_KEYS_FILE), serde_json::to_vec(&[&solo]).unwrap()).unwrap();
+        let after_main = Pool::default();
+        after_main.reload(&cfg);
+        assert!(is_off(&after_main, "solo"));
+        assert!(!is_off(&after_main, "plain") && !is_off(&after_main, "url-a"));
+        // ... or switches it off: every copy is off, as it was on main.
+        std::fs::write(dir.join(DISABLED_KEYS_FILE), serde_json::to_vec(&[&dup]).unwrap()).unwrap();
+        let off_on_main = Pool::default();
+        off_on_main.reload(&cfg);
+        assert!(is_off(&off_on_main, "plain") && is_off(&off_on_main, "url-a"));
+        assert!(!is_off(&off_on_main, "solo"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
