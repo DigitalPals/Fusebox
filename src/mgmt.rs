@@ -215,6 +215,12 @@ async fn save_sign_in(
     extra: &[(&str, Value)],
 ) -> Result<std::path::PathBuf> {
     let _one_at_a_time = SIGN_IN_SAVES.lock().await;
+    // Google bans proxied Antigravity use: a sign-in to the Google account of a watch-only
+    // account is refused even when it would land in another file, which would make a second
+    // copy that serves requests.
+    if provider == Provider::Antigravity && crate::accounts::watches_google_account(&app.cfg().auth_dir(), cred) {
+        return Err(std::io::Error::other(crate::accounts::WATCH_ONLY_SIGN_IN).into());
+    }
     let path = sign_in_path(app, provider, cred, name);
     let existing = app.pool.all().into_iter().find(|a| a.path.as_deref() == Some(path.as_path()));
     let guard = match &existing {
@@ -3134,6 +3140,47 @@ mod tests {
         assert_eq!(raw["access_token"], "fresh-tok");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_never_makes_a_routing_copy_of_a_watch_only_antigravity_account() {
+        // Watch-only files that differ from the sign-in in ways an identity match misses:
+        // the email's case, a base URL, an account id.
+        let cid = uuid::Uuid::new_v4().to_string();
+        for watch in [
+            json!({"type":"antigravity","email":"Watch@Example.com","quota_collector":cid}),
+            json!({"type":"antigravity","email":"watch@example.com","base_url":"https://gw.example","quota_collector":cid}),
+            json!({"type":"antigravity","email":"watch@example.com","account_id":"g-123","quota_collector":cid}),
+        ] {
+            let dir = std::env::temp_dir().join(format!("fusebox-watch-copy-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let app = App::new(
+                Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() },
+                dir.join("config.yaml"),
+            );
+            let watch_path = dir.join(format!("antigravity-watch-{}.json", &cid[..8]));
+            std::fs::write(&watch_path, watch.to_string()).unwrap();
+            app.reload_accounts();
+            let fresh = crate::accounts::OAuth {
+                access_token: "fresh-tok".into(),
+                refresh_token: "fresh-ref".into(),
+                email: Some("watch@example.com".into()),
+                ..Default::default()
+            };
+            for name in ["antigravity-watch@example.com.json", &format!("antigravity-watch-{}.json", &cid[..8])] {
+                let err = save_sign_in(&app, Provider::Antigravity, &fresh, name, &[]).await.unwrap_err();
+                assert!(err.to_string().contains(crate::accounts::WATCH_ONLY_SIGN_IN), "{watch}: {err:#}");
+            }
+            let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(files.len(), 1, "{watch}: no second account file: {files:?}");
+            assert_eq!(std::fs::read_to_string(&watch_path).unwrap(), watch.to_string());
+            app.reload_accounts();
+            assert!(app.pool.all().iter().all(|a| a.watch.is_some()), "{watch}: nothing that routes");
+            // Another Google account still signs in.
+            let other = crate::accounts::OAuth { email: Some("other@example.com".into()), ..fresh.clone() };
+            save_sign_in(&app, Provider::Antigravity, &other, "antigravity-other@example.com.json", &[]).await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]

@@ -1577,6 +1577,26 @@ pub fn write_oauth_file(path: &Path, provider: Provider, o: &OAuth, extra: &[(&s
 /// Why a sign-in to a watch-only Antigravity account is refused.
 pub const WATCH_ONLY_SIGN_IN: &str = "This Antigravity account is watch-only, so Fusebox keeps no Google sign-in for it. Use Stop watching on the account first if Fusebox should use it.";
 
+/// Whether a watch-only Antigravity account in `dir` is the Google account `o` signs in
+/// to: the same email in any case, or the same identity. A file can differ from a fresh
+/// sign-in (an email's case, a base URL, an account id) and still be that account.
+pub fn watches_google_account(dir: &Path, o: &OAuth) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let exact = Credential::OAuth(o.clone()).identity(Provider::Antigravity);
+    let email = o.email.as_deref().map(str::trim).filter(|e| !e.is_empty());
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+        .filter_map(|path| read_oauth_file(&path))
+        .any(|(provider, file, _, map)| {
+            provider == Provider::Antigravity
+                && map.contains_key(WATCH_FIELD)
+                && (file.email.as_deref().zip(email).is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b))
+                    || Credential::OAuth(file).identity(provider) == exact)
+        })
+}
+
 /// Writes an interactive sign-in to a credential file in one atomic write.
 /// Refuses a watch-only Antigravity file ([`WATCH_ONLY_SIGN_IN`]): it stays watch-only
 /// and keeps no sign-in. On any other file it removes a stray `quota_collector` marker,
