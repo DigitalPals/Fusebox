@@ -19,7 +19,9 @@ A watch-only account:
 - has no sign-in in Fusebox. Any tokens in its file are never loaded, and linking an account
   removes them from its file;
 - never serves requests, is left out of routing, pools and pace warnings, and doesn't count
-  as **ready**;
+  as **ready** (nor in `/readyz`, `/v1/fusebox/status` or the overview's account counts);
+- refuses a new sign-in, which Google would ban when used through Fusebox. To let Fusebox use
+  the account again, press **Stop watching** first, then sign in;
 - refuses everything that would reach Google (token refresh, quota and plan reads, tests,
   window starts, banked resets) with a 409;
 - keeps its last good numbers when `agy` loses its sign-in or doesn't answer, also after a
