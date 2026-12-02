@@ -298,11 +298,13 @@ test('learned identity inspection escapes values and respects privacy mode', () 
   assert.ok(!page.run('clientIdentitiesHTML()').includes('private-client'));
 });
 
-test('configValidate jumps to models for extra-models and routing for provider-session-idle-seconds, and auth-dir marks restart', () => {
+test('configValidate jumps to models, routing, and clients on bad values, renders auth-dir restart badge, and shows skipped client warnings', () => {
   const base = {
     'extra-models': { claude: ['claude-ok'] },
     'provider-session-idle-seconds': 1800,
     'auth-dir': '/tmp/auth',
+    'named-clients': [laptop],
+    tls: { enable: false },
   };
   const page = clients(base);
   // Invalid extra-model should open Models section with claude provider tab selected.
@@ -316,6 +318,24 @@ test('configValidate jumps to models for extra-models and routing for provider-s
   assert.equal(page.run('configValidate()'), false);
   assert.equal(page.run('S.config.section'), 'routing');
 
-  // Credentials directory field carries restart: true hint.
-  assert.match(source, /configField\(\['auth-dir'\], 'Credentials directory', \{[^}]*restart: true/);
+  // Duplicate or space-padded named-client keys fail dashboard validation and focus Clients.
+  page.run('S.config.section = "server"; S.config.values["provider-session-idle-seconds"] = 1800; S.config.values["named-clients"] = [{ id: "a", label: "Alpha", key: " fbx_padded " }];');
+  assert.equal(page.run('configValidate()'), false);
+  assert.equal(page.run('S.config.section'), 'clients');
+  assert.match(Object.values(page.run('S.config.errors'))[0], /space/);
+
+  page.run('S.config.section = "server"; S.config.values["named-clients"] = [{ id: "a", label: "Alpha", key: "fbx_same" }, { id: "b", label: "Beta", key: "fbx_same" }];');
+  assert.equal(page.run('configValidate()'), false);
+  assert.equal(page.run('S.config.section'), 'clients');
+  assert.match(Object.values(page.run('S.config.errors'))[0], /already used/);
+
+  // Rendered Clients section surfaces skipped-entry warnings returned by the server.
+  page.run('S.config.warnings = ["named-clients: skipped dup because its key is already used by another client"];');
+  const clientsHtml = page.run('namedClientsHTML()');
+  assert.match(clientsHtml, /role="alert"[^>]*>.*skipped dup/s);
+
+  // Rendered Server section shows the Needs restart badge on the Credentials directory field.
+  page.run('S.config.secrets = {};');
+  const serverHtml = page.run('configServerHTML()');
+  assert.match(serverHtml, /<label for="setting-auth-dir">Credentials directory<span class="cfg-badge">Needs restart<\/span><\/label>/);
 });

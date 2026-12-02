@@ -221,6 +221,19 @@ pub fn show(pool: &Pool, stored: &StoredQuota) -> usize {
 /// how many accounts changed.
 pub async fn refresh(app: &App, collector: Option<String>) -> anyhow::Result<usize> {
     let Some(store) = app.usage.clone() else { return Ok(0) };
+    // Rebuild persistent revoked-collector state from storage so collectors revoked
+    // before ever uploading a quota reading still show `revoked: true` after a restart.
+    match &collector {
+        None => {
+            let revoked = collector::revoked_ids(&store).await?;
+            REVOKED.lock().extend(revoked);
+        }
+        Some(id) => {
+            if let Ok(Some((_, true))) = collector::collector_label(&store, id.clone()).await {
+                REVOKED.lock().insert(id.clone());
+            }
+        }
+    }
     let reports = collector::quota_reports(&store, collector).await?;
     let shown: usize = reports.iter().map(|stored| show(&app.pool, stored)).sum();
     if shown > 0 {

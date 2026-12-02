@@ -1229,7 +1229,9 @@ mod tests {
                 "claude tool 0 must close before finish (with_end={with_end}): {parsed:?}"
             );
             assert!(
-                parsed.iter().any(|v| v["type"] == "content_block_delta" && v["index"] == 1 && v["delta"]["partial_json"] == r#"{"y":"#),
+                parsed.iter().any(|v| v["type"] == "content_block_delta"
+                    && v["index"] == 1
+                    && v["delta"]["partial_json"] == r#"{"y":"#),
                 "claude tool 1 must stream args before finish (with_end={with_end}): {parsed:?}"
             );
 
@@ -1248,7 +1250,9 @@ mod tests {
                 "responses tool 0 must finish before stream end (with_end={with_end}): {rparsed:?}"
             );
             assert!(
-                rparsed.iter().any(|v| v["type"] == "response.function_call_arguments.delta" && v["output_index"] == 1 && v["delta"] == r#"{"y":"#),
+                rparsed.iter().any(|v| v["type"] == "response.function_call_arguments.delta"
+                    && v["output_index"] == 1
+                    && v["delta"] == r#"{"y":"#),
                 "responses tool 1 must stream args before stream end (with_end={with_end}): {rparsed:?}"
             );
 

@@ -452,8 +452,8 @@ fn label(value: Option<&Value>) -> Option<String> {
         })
         .map(str::to_string)
 }
-/// Model labels also permit `[1m]` context tags and `provider/model` prefixes that
-/// `pricing::normalize_model` handles downstream.
+/// Model labels also permit `[1m]` context tags (stripped by `pricing::normalize_model`)
+/// and `provider/model` prefixes kept as labels.
 fn model_label(value: Option<&Value>) -> Option<String> {
     value?
         .as_str()
@@ -670,8 +670,15 @@ fn parse_record_inner(source: &str, v: &Value, context: &mut Context) -> Result<
             if let (Some(turn), Some(model)) = (label(payload.get("turn_id")), context.model.clone()) {
                 if !context.turns.contains_key(&turn) {
                     while context.turns.len() >= 64 {
-                        let Some(oldest) =
-                            context.turn_order.pop_front().or_else(|| context.turns.keys().next().cloned())
+                        // Evict legacy checkpoint turns missing from `turn_order` first so new
+                        // turns are not evicted while old untracked entries remain.
+                        let Some(oldest) = context
+                            .turns
+                            .keys()
+                            .find(|k| !context.turn_order.contains(k))
+                            .cloned()
+                            .or_else(|| context.turn_order.pop_front())
+                            .or_else(|| context.turns.keys().next().cloned())
                         else {
                             break;
                         };

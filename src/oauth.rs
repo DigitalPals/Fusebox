@@ -936,56 +936,68 @@ pub(crate) fn publish_refreshed(acct: &Account, mut credential: OAuth, extra: Ve
 }
 
 fn retry_pending_save(acct: &Account, force: bool) {
-    let mut pending = acct.pending_oauth_save.lock();
-    let (Some(saved), Some(path)) = (pending.as_ref(), acct.path.as_ref()) else { return };
-    if !force && saved.retry_at > std::time::Instant::now() {
-        return;
-    }
-    if let Some((provider, disk, _, map)) = crate::accounts::read_oauth_file(path) {
-        if map.contains_key(crate::accounts::WATCH_FIELD) {
-            // The file was switched to watch-only externally; never write old tokens back.
-            *pending = None;
+    let mut rechecked_missing = false;
+    loop {
+        let mut pending = acct.pending_oauth_save.lock();
+        let (Some(saved), Some(path)) = (pending.as_ref(), acct.path.as_ref()) else { return };
+        if !force && saved.retry_at > std::time::Instant::now() {
             return;
         }
-        let disk_identity = Credential::OAuth(disk).identity(provider);
-        if disk_identity != saved.expected_identity
-            && disk_identity != Credential::OAuth(saved.credential.clone()).identity(acct.provider)
-        {
-            // An external replacement can happen before the directory watcher
-            // runs. Discard the old save and invalidate its in-memory allocation.
-            *pending = None;
-            let mut state = acct.state.lock();
-            state.update_identity(disk_identity);
-            state.set_error("account identity changed; refresh result discarded");
-            return;
-        }
-    } else if std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        && path.parent().is_some_and(|dir| std::fs::metadata(dir).is_ok_and(|m| m.is_dir()))
-    {
-        // The credential file was externally deleted; never recreate it from a deferred save.
-        *pending = None;
-        let mut state = acct.state.lock();
-        state.disabled = true;
-        state.update_identity(String::new());
-        return;
-    }
-    let extra: Vec<_> = saved.extra.iter().map(|(key, value)| (key.as_str(), value.clone())).collect();
-    match write_oauth_file(path, acct.provider, &saved.credential, &extra) {
-        Ok(()) => {
-            *pending = None;
-            let mut state = acct.state.lock();
-            if state
-                .last_error(Utc::now())
-                .is_some_and(|message| message.starts_with("saving refreshed credentials failed:"))
+        if let Some((provider, disk, _, map)) = crate::accounts::read_oauth_file(path) {
+            if map.contains_key(crate::accounts::WATCH_FIELD) {
+                // The file was switched to watch-only externally; never write old tokens back.
+                *pending = None;
+                return;
+            }
+            let disk_identity = Credential::OAuth(disk).identity(provider);
+            if disk_identity != saved.expected_identity
+                && disk_identity != Credential::OAuth(saved.credential.clone()).identity(acct.provider)
             {
-                state.clear_error();
+                // An external replacement can happen before the directory watcher
+                // runs. Discard the old save and invalidate its in-memory allocation.
+                *pending = None;
+                let mut state = acct.state.lock();
+                state.update_identity(disk_identity);
+                state.set_error("account identity changed; refresh result discarded");
+                return;
+            }
+        } else if std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && path.parent().is_some_and(|dir| std::fs::metadata(dir).is_ok_and(|m| m.is_dir()))
+        {
+            if !rechecked_missing {
+                // Another tool may replace a credential file by delete-then-create;
+                // release the lock and re-check once briefly before discarding rotated tokens.
+                rechecked_missing = true;
+                drop(pending);
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            // The credential file was externally deleted; never recreate it from a deferred save.
+            *pending = None;
+            let mut state = acct.state.lock();
+            state.disabled = true;
+            state.update_identity(String::new());
+            return;
+        }
+        let extra: Vec<_> = saved.extra.iter().map(|(key, value)| (key.as_str(), value.clone())).collect();
+        match write_oauth_file(path, acct.provider, &saved.credential, &extra) {
+            Ok(()) => {
+                *pending = None;
+                let mut state = acct.state.lock();
+                if state
+                    .last_error(Utc::now())
+                    .is_some_and(|message| message.starts_with("saving refreshed credentials failed:"))
+                {
+                    state.clear_error();
+                }
+            }
+            Err(error) => {
+                tracing::warn!(account = %acct.label, "refreshed credentials remain in memory; saving will be retried: {error}");
+                acct.state.lock().set_error(format!("saving refreshed credentials failed: {error}"));
+                pending.as_mut().unwrap().retry_at = std::time::Instant::now() + Duration::from_secs(30);
             }
         }
-        Err(error) => {
-            tracing::warn!(account = %acct.label, "refreshed credentials remain in memory; saving will be retried: {error}");
-            acct.state.lock().set_error(format!("saving refreshed credentials failed: {error}"));
-            pending.as_mut().unwrap().retry_at = std::time::Instant::now() + Duration::from_secs(30);
-        }
+        return;
     }
 }
 
@@ -1994,7 +2006,31 @@ mod tests {
         assert_eq!(raw[crate::accounts::WATCH_FIELD], cid);
         assert!(raw.get("access_token").is_none());
 
-        // 2. Externally deleted -> deferred save drops without recreating file.
+        // 2. Briefly missing during an external delete-then-create rewrite -> re-check saves rotated tokens.
+        std::fs::remove_file(&path).unwrap();
+        let recreate_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            std::fs::write(
+                &recreate_path,
+                json!({"type":"antigravity","email":"a@example.com","access_token":"old","refresh_token":"r1"})
+                    .to_string(),
+            )
+            .unwrap();
+        });
+        *acct.pending_oauth_save.lock() = Some(crate::accounts::PendingOAuthSave {
+            credential: rotated.clone(),
+            expected_identity: expected_identity.clone(),
+            extra: vec![],
+            retry_at: std::time::Instant::now(),
+        });
+        retry_pending_save(&acct, true);
+        writer.join().unwrap();
+        assert!(acct.pending_oauth_save.lock().is_none());
+        let saved_after_recreate: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved_after_recreate["access_token"], "new-access");
+
+        // 3. Genuinely deleted -> deferred save drops without recreating file.
         std::fs::remove_file(&path).unwrap();
         *acct.pending_oauth_save.lock() = Some(crate::accounts::PendingOAuthSave {
             credential: rotated,

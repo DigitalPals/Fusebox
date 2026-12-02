@@ -78,6 +78,43 @@ test('quotaWindowsHTML escapes titles once without double-escaping aria-label, a
   assert.match(html, /aria-label="Claude &amp; GPT 5-hour window"/);
   assert.doesNotMatch(html, /&amp;amp;/, 'title must not be double-escaped in aria-label');
 
-  // Mobile overview delegates limits-only accounts to quotaLimitsHTML just like desktop metersHTML.
-  assert.match(source, /<div class="meters indent">\$\{!a\.quota\?\.windows\?\.length && a\.quota\?\.limits\?\.length \? quotaLimitsHTML\(a, true\) : `\$\{meterRowsHTML\(a\)\}\$\{scopedRowsHTML\(a, false\)\}`\}<\/div>/);
+  // Mobile overview renders quotaLimitsHTML(a, true) for limits-only accounts (no windows).
+  const limitsOnly = {
+    id: 'ag-1',
+    provider: 'antigravity',
+    counters: { requests: 3 },
+    quota: { windows: [], limits: [{ id: 'antigravity:gemini', name: 'Gemini', used_percent: 40 }] },
+  };
+  let limitsCompactCalled = false;
+  const mobCtx = {
+    S: { accounts: [limitsOnly], quotaDisplay: 'used' },
+    mob: () => true,
+    ovAccounts: () => [limitsOnly],
+    metered: () => true,
+    scopedWindows: () => [],
+    acctState: () => ({ cls: 'ok' }),
+    acctLogo: () => '',
+    acctLabel: () => 'Watch Acct',
+    provName: () => 'Antigravity',
+    planName: () => 'Free',
+    authName: () => 'Watch',
+    noShortNote: () => '',
+    statusHTML: () => '',
+    quotaLimitsHTML: (_a, compact) => { limitsCompactCalled = compact === true; return '<div class="rendered-limits">Gemini 40%</div>'; },
+    meterRowsHTML: () => '<div class="meter-rows-unused"></div>',
+    scopedRowsHTML: () => '',
+    bankedLineHTML: () => '',
+    renewalLineHTML: () => '',
+    fmt: String,
+    nowHTML: () => '',
+    subsMeta: () => '1 subscription',
+    quotaControlsHTML: () => '',
+    logo: () => '',
+  };
+  vm.createContext(mobCtx);
+  vm.runInContext(['const esc =', 'function ovSubsHTML('].map(piece).join('\n'), mobCtx);
+  const mobileHtml = vm.runInContext('ovSubsHTML()', mobCtx);
+  assert.equal(limitsCompactCalled, true, 'mobile overview must invoke quotaLimitsHTML(a, true) for limits-only accounts');
+  assert.ok(mobileHtml.includes('rendered-limits'));
+  assert.ok(!mobileHtml.includes('meter-rows-unused'));
 });

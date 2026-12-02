@@ -1003,4 +1003,29 @@ fn imports_accept_bracket_and_slash_models_and_evict_codex_turns_fifo() {
     assert!(!codex_ctx.turns.contains_key("turn-001"), "second oldest turn evicted");
     assert_eq!(codex_ctx.turns.get("turn-064").map(String::as_str), Some("gpt-model-64"), "recent turns survive");
     assert_eq!(codex_ctx.turns.get("turn-065").map(String::as_str), Some("gpt-model-65"));
+
+    // Legacy checkpoint written by main (64 turns in `turns`, empty `turn_order`):
+    // adding 3 new turns must evict legacy turns first and keep all 3 new turns intact.
+    let mut legacy_ctx = Context::default();
+    parse_record("codex", &meta("openai"), &mut legacy_ctx).unwrap();
+    for i in 0..64 {
+        legacy_ctx.turns.insert(format!("old-{i:02}"), format!("old-model-{i}"));
+    }
+    assert!(legacy_ctx.turn_order.is_empty());
+    for i in 0..3 {
+        let turn = json!({
+            "timestamp": now(),
+            "type": "turn_context",
+            "payload": {"turn_id": format!("new-{i}"), "model": format!("gpt-new-{i}")}
+        });
+        parse_record("codex", &turn, &mut legacy_ctx).unwrap();
+    }
+    assert_eq!(legacy_ctx.turns.len(), 64);
+    for i in 0..3 {
+        assert_eq!(
+            legacy_ctx.turns.get(&format!("new-{i}")).map(String::as_str),
+            Some(format!("gpt-new-{i}").as_str()),
+            "new turn {i} must not be evicted before legacy turns"
+        );
+    }
 }

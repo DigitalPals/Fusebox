@@ -399,4 +399,13 @@ async fn revoking_collector_immediately_marks_watching_accounts_revoked_and_clea
     assert!(after["watch"]["requested_at"].is_null());
     let msg = rx.try_recv().expect("revoking a collector broadcasts an accounts update");
     assert!(msg.contains("\"accounts\""), "{msg}");
+
+    // Persist revocation in the collector table and clear in-memory state to simulate a restart.
+    collector::revoke(app.usage.as_ref().unwrap(), collector.clone()).await.unwrap();
+    REVOKED.lock().remove(&collector);
+    assert_eq!(acct.snapshot()["watch"]["revoked"], false, "sanity check: cleared in-memory cache");
+    refresh(&app, None).await.unwrap();
+    let restarted = acct.snapshot();
+    assert_eq!(restarted["watch"]["revoked"], true, "revoked state must survive restart without readings");
+    assert_eq!(restarted["watch"]["can_read"], false);
 }

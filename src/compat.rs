@@ -329,10 +329,7 @@ pub fn remove_key(
             if compat_group.is_some_and(|g| m.get("name").and_then(Yaml::as_str) != Some(g)) {
                 return true;
             }
-            if !scope_matches(
-                m.get("base-url").and_then(Yaml::as_str),
-                m.get("prefix").and_then(Yaml::as_str),
-            ) {
+            if !scope_matches(m.get("base-url").and_then(Yaml::as_str), m.get("prefix").and_then(Yaml::as_str)) {
                 return true;
             }
             let mut had = false;
@@ -418,16 +415,10 @@ pub fn remove_key(
                     if target.is_some() && removed {
                         return true;
                     }
-                    let base = k
-                        .as_object()
-                        .and_then(|m| m.get("base-url"))
-                        .and_then(Yaml::as_str)
-                        .or(g_base.as_deref());
-                    let prefix = k
-                        .as_object()
-                        .and_then(|m| m.get("prefix"))
-                        .and_then(Yaml::as_str)
-                        .or(g_prefix.as_deref());
+                    let base =
+                        k.as_object().and_then(|m| m.get("base-url")).and_then(Yaml::as_str).or(g_base.as_deref());
+                    let prefix =
+                        k.as_object().and_then(|m| m.get("prefix")).and_then(Yaml::as_str).or(g_prefix.as_deref());
                     if is_it(k) && scope_matches(base, prefix) {
                         removed = true;
                         false

@@ -629,7 +629,9 @@ fn auth_signature(dir: &Path) -> std::io::Result<Vec<(String, Option<SystemTime>
 
 /// Decides whether the auth-dir watcher should reload now. During a quiet window,
 /// the previous signature is left untouched so external edits that arrive during
-/// suppression are still reloaded once the window expires.
+/// suppression are still reloaded once the window expires (Fusebox's own writes also
+/// reload once more after the window ends, which is harmless and avoids dropping
+/// concurrent external edits).
 fn should_reload_auth<T: PartialEq>(prev: &mut T, sig: T, suppressed: bool) -> bool {
     if sig == *prev || suppressed {
         return false;

@@ -649,7 +649,8 @@ pub fn observe(acct: &Account, headers: &reqwest::header::HeaderMap, epoch: u64)
                 };
                 let reset = num(&format!("x-codex-{which}-reset-at")).and_then(|t| ts(t as i64)).or_else(|| {
                     num(&format!("x-codex-{which}-reset-after-seconds"))
-                        .map(|s| Utc::now() + chrono::Duration::seconds(s as i64))
+                        .filter(|s| s.is_finite() && *s >= 0.0 && *s < 366.0 * 86_400.0)
+                        .and_then(|s| Utc::now().checked_add_signed(chrono::Duration::seconds(s as i64)))
                 });
                 windows.push(Window {
                     name: label(minutes * 60),
@@ -686,7 +687,8 @@ pub fn observe_codex_event(acct: &Account, v: &Value, epoch: u64) {
                 w["reset_after_seconds"]
                     .as_i64()
                     .or_else(|| w["resets_in_seconds"].as_i64())
-                    .map(|s| Utc::now() + chrono::Duration::seconds(s))
+                    .filter(|s| *s >= 0 && *s < 366 * 86_400)
+                    .and_then(|s| Utc::now().checked_add_signed(chrono::Duration::seconds(s)))
             });
             Some(Window {
                 name: label(minutes * 60),
@@ -2109,6 +2111,27 @@ mod tests {
         assert_eq!(st.quota.plan.as_deref(), Some("pro"));
         assert_eq!(st.quota.windows.len(), 1);
         assert!(st.quota.windows[0].resets_at.is_some());
+        drop(st);
+
+        // Huge or non-finite reset_after values must not panic in headers or websocket events.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+        headers.insert("x-codex-primary-used-percent", "50".parse().unwrap());
+        headers.insert("x-codex-primary-reset-after-seconds", "inf".parse().unwrap());
+        observe(&acct, &headers, epoch);
+        assert!(acct.state.lock().quota.windows[0].resets_at.is_none());
+
+        observe_codex_event(
+            &acct,
+            &json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "primary": {"window_minutes": 300, "used_percent": 50.0, "resets_in_seconds": i64::MAX}
+                }
+            }),
+            epoch,
+        );
+        assert!(acct.state.lock().quota.windows[0].resets_at.is_none());
     }
 
     #[test]

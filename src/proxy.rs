@@ -3044,7 +3044,6 @@ async fn bootstrap(
                             return Boot::Failed { status, message, held };
                         }
                         Event::Error { .. } | Event::Finish(_) => return ready(held, body, reasoning_at),
-                        ev if is_content(&ev) => return ready(held, body, reasoning_at),
                         _ => {}
                     }
                 }
@@ -4029,5 +4028,19 @@ mod tests {
         let mut first_error = None;
         let boot = bootstrap(body, Format::Chat, None, &limits, "gpt-6.1-sol", &mut first_error).await;
         assert!(matches!(boot, Boot::Ready(_, _)));
+
+        // A truncated unterminated content chunk with no finish_reason must fail bootstrap
+        // with 502 PREMATURE_END so Fusebox fails over instead of forwarding a half-finished reply.
+        let truncated = bytes::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}");
+        let body: ByteStream = Box::pin(futures::stream::once(async move { Ok(truncated) }));
+        let mut first_error = None;
+        let boot = bootstrap(body, Format::Chat, None, &limits, "gpt-6.1-sol", &mut first_error).await;
+        match boot {
+            Boot::Failed { status, message, .. } => {
+                assert_eq!(status, 502);
+                assert_eq!(message, PREMATURE_END);
+            }
+            _ => panic!("expected 502 PREMATURE_END for truncated EOF content"),
+        }
     }
 }

@@ -151,11 +151,87 @@ test('an idle account refreshes when its temporary error expires', () => {
   assert.equal(refreshes, 1);
 });
 
-test('request and model filter clear buttons exist hidden when empty and toggle cleanly', () => {
-  const appSource = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
-  assert.match(appSource, /id="req-filter"[^>]*>\$\{!mob\(\) \? `<button class="clear" type="button" data-act="clear-filter" aria-label="Clear filter"\$\{S\.filter \? '' : ' hidden'\}>×<\/button>` : ''\}/);
-  assert.match(appSource, /id="model-filter"[^>]*>\$\{!mob\(\) \? `<button class="clear" type="button" data-act="clear-model-filter" aria-label="Clear"\$\{S\.modelFilter \? '' : ' hidden'\}>×<\/button>` : ''\}/);
-  assert.match(appSource, /case 'clear-filter': \{[\s\S]*?if \(f\) f\.value = '';[\s\S]*?toggleAttribute\('hidden', true\)/);
-  assert.match(appSource, /e\.target\.id === 'req-filter'[\s\S]*?toggleAttribute\('hidden', !S\.filter\)/);
-  assert.match(appSource, /e\.target\.id === 'model-filter'[\s\S]*?toggleAttribute\('hidden', !S\.modelFilter\)/);
+test('request and model filter clear buttons render hidden when empty and toggle on input and click', () => {
+  const listeners = {};
+  const makeEl = (id, { hidden = false, act = null } = {}) => ({
+    id, value: '', hidden, focused: 0, dataset: act ? { act } : {},
+    classList: { contains: () => false },
+    closest(sel) { return sel === '[data-act]' && act ? this : null; },
+    toggleAttribute(attr, force) { if (attr === 'hidden') this.hidden = force !== undefined ? !!force : !this.hidden; return this.hidden; },
+    focus() { this.focused += 1; },
+  });
+  const reqInput = makeEl('req-filter');
+  const reqClear = makeEl('req-clear', { hidden: true, act: 'clear-filter' });
+  const modelInput = makeEl('model-filter');
+  const modelClear = makeEl('model-clear', { hidden: true, act: 'clear-model-filter' });
+  const elements = {
+    '#req-filter': reqInput,
+    '[data-act="clear-filter"]': reqClear,
+    '#model-filter': modelInput,
+    '[data-act="clear-model-filter"]': modelClear,
+  };
+  let refreshed = 0;
+  const patched = [];
+  const ctx = {
+    S: { filter: '', modelFilter: '', openReq: 'r1', play: false },
+    ICON: { search: '' },
+    mob: () => false,
+    esc: (v) => String(v ?? ''),
+    $: (sel) => elements[sel] || null,
+    $$: () => [],
+    document: { addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); } },
+    visibleRequests: () => [],
+    reqToolsHTML: () => '',
+    reqListHTML: () => '',
+    pauseHTML: () => '',
+    modelsPanelHTML: () => '',
+    playHTML: () => '',
+    modelsHeadHTML: () => '',
+    modelsCountText: () => '',
+    addModelProviders: () => [],
+    modelsBodyHTML: () => '',
+    groupsCardHTML: () => '',
+    refreshRequests: () => { refreshed += 1; },
+    patch: (id) => { patched.push(id); },
+  };
+  vm.createContext(ctx);
+  const fnBlock = (start) => {
+    const at = source.indexOf(start);
+    const to = source.indexOf('\n}\n', at);
+    assert.ok(at >= 0 && to > at, start);
+    return source.slice(at, to + 2);
+  };
+  const clickListener = section("document.addEventListener('click', (e) => {\n  const el = e.target.closest('[data-act]');", "document.addEventListener('input',");
+  const inputListener = section("document.addEventListener('input', (e) => {", "document.addEventListener('mousemove',");
+  vm.runInContext([fnBlock('function requestsHTML()'), fnBlock('function modelsHTML()'), clickListener, inputListener].join('\n'), ctx);
+
+  // Desktop renders both clear buttons hidden when the filters start empty.
+  const reqHtml = vm.runInContext('requestsHTML()', ctx);
+  assert.match(reqHtml, /data-act="clear-filter"[^>]*\bhidden\b/);
+  const modHtml = vm.runInContext('modelsHTML()', ctx);
+  assert.match(modHtml, /data-act="clear-model-filter"[^>]*\bhidden\b/);
+
+  // Typing in #req-filter unhides the clear button; clicking it empties S.filter and input, hides button, and refreshes.
+  reqInput.value = 'claude';
+  listeners.input.forEach((fn) => fn({ target: reqInput }));
+  assert.equal(ctx.S.filter, 'claude');
+  assert.equal(reqClear.hidden, false);
+  listeners.click.forEach((fn) => fn({ target: reqClear }));
+  assert.equal(ctx.S.filter, '');
+  assert.equal(reqInput.value, '');
+  assert.equal(reqClear.hidden, true);
+  assert.equal(refreshed, 1);
+  assert.equal(reqInput.focused, 1);
+
+  // Typing in #model-filter unhides the clear button; clicking it empties S.modelFilter and input, hides button, and patches.
+  modelInput.value = 'opus';
+  listeners.input.forEach((fn) => fn({ target: modelInput }));
+  assert.equal(ctx.S.modelFilter, 'opus');
+  assert.equal(modelClear.hidden, false);
+  listeners.click.forEach((fn) => fn({ target: modelClear }));
+  assert.equal(ctx.S.modelFilter, '');
+  assert.equal(modelInput.value, '');
+  assert.equal(modelClear.hidden, true);
+  assert.ok(patched.includes('models-root'));
+  assert.equal(modelInput.focused, 1);
 });

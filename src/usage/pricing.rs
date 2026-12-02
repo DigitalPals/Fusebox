@@ -924,9 +924,13 @@ mod tier_tests {
         let tokens_only = c.price(&o).cost_nanos;
         o.numeric_metadata.insert("web_search_requests".into(), 1);
         assert_eq!(c.price(&o).cost_nanos, tokens_only.map(|n| n + 10_000_000));
-        // An unpriced model must not claim server tool fees were included in its cost.
-        let mut unpriced = event("anthropic", "claude-unpriced-unknown-99");
-        unpriced.numeric_metadata.insert("web_search_requests".into(), 2);
+        // A priced model whose token cost is unknown (e.g. unsplit Claude cache_write)
+        // must stay cost_nanos=None and must not claim server_tool_fees_included.
+        let mut unpriced = event("anthropic", "claude-sonnet-4-6");
+        unpriced.tokens.cache_write = Some(1000);
+        unpriced.tokens.write_5m = None;
+        unpriced.tokens.write_1h = None;
+        unpriced.numeric_metadata.insert("web_search_requests".into(), 1);
         let snap = c.price(&unpriced);
         assert_eq!(snap.cost_nanos, None);
         assert!(!snap.assumptions.contains(&"server_tool_fees_included".into()));

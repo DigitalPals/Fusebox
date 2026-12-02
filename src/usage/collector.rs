@@ -475,6 +475,18 @@ pub async fn quota_reports(store: &Store, collector: Option<String>) -> Result<V
         .await
 }
 
+/// IDs of every revoked collector (including ones that never uploaded a quota reading).
+pub async fn revoked_ids(store: &Store) -> Result<Vec<String>> {
+    init(store).await?;
+    store
+        .call(|conn| {
+            let mut stmt = conn.prepare("SELECT id FROM usage_collectors WHERE revoked=1")?;
+            let ids = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ids)
+        })
+        .await
+}
+
 /// A collector's label, and whether it was revoked; `None` when there is no such collector.
 pub async fn collector_label(store: &Store, id: String) -> Result<Option<(String, bool)>> {
     id_ok(&id)?;

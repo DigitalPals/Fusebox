@@ -373,6 +373,22 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+struct ExchangeGuard {
+    app: Arc<App>,
+    state: String,
+    armed: bool,
+}
+
+impl Drop for ExchangeGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(l) = self.app.logins.lock().get_mut(&self.state)
+        {
+            l.exchanging = false;
+        }
+    }
+}
+
 pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<String> {
     let (provider, verifier) = {
         let mut logins = app.logins.lock();
@@ -389,6 +405,8 @@ pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<S
         l.exchanging = true;
         (l.provider, l.verifier.clone())
     };
+    // Clear `exchanging` if the request is dropped or cancelled mid-exchange so the user can retry.
+    let mut guard = ExchangeGuard { app: app.clone(), state: state.to_string(), armed: true };
     let result = async {
         if provider == Provider::Devin {
             let signed = crate::devin::complete_login(app, code.trim(), &verifier).await?;
@@ -400,6 +418,7 @@ pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<S
         Ok::<_, anyhow::Error>(cred.email.unwrap_or(name))
     }
     .await;
+    guard.armed = false;
     settle(app, state, &result);
     result
 }
@@ -1801,10 +1820,8 @@ async fn set_priority(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         ("meta-api-key", "meta"),
     ];
     let compat_list = values["openai-compatibility"].as_array().cloned().unwrap_or_default();
-    let compat_prefixes: Vec<String> = compat_list
-        .iter()
-        .map(|entry| format!("compat-{}", entry["name"].as_str().unwrap_or_default()))
-        .collect();
+    let compat_prefixes: Vec<String> =
+        compat_list.iter().map(|entry| format!("compat-{}", entry["name"].as_str().unwrap_or_default())).collect();
     let mut descriptors: Vec<crate::accounts::KeyEntryId<'_>> = Vec::new();
     let mut locations: Vec<(&'static str, usize)> = Vec::new();
     for (field, provider) in fields {
@@ -1854,17 +1871,16 @@ async fn set_priority(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
             locations.push(("openai-compatibility", idx));
         }
     }
-    let change = crate::accounts::assign_key_ids(&descriptors)
-        .into_iter()
-        .zip(locations)
-        .find_map(|((assigned, _), (field, idx))| {
+    let change = crate::accounts::assign_key_ids(&descriptors).into_iter().zip(locations).find_map(
+        |((assigned, _), (field, idx))| {
             if assigned != id {
                 return None;
             }
             let mut list = values[field].as_array().cloned().unwrap_or_default();
             set_entry_priority(&mut list[idx], b.priority);
             Some((field, list))
-        });
+        },
+    );
     let Some((field, list)) = change else { return err(StatusCode::NOT_FOUND, "that key isn't in config.yaml") };
     let changes = serde_json::Map::from_iter([(field.to_string(), Value::Array(list))]);
     let (out, cfg, rewritten) = match crate::config_editor::apply(&text, &changes) {
@@ -3159,5 +3175,24 @@ codex-api-key:
         let l = app.logins.lock().get("st-1").cloned().unwrap();
         assert_eq!(l.status, "done");
         assert_eq!(l.message.as_deref(), Some("user@example.com"));
+
+        // Dropping an in-flight complete_login future mid-exchange clears `exchanging` so a retry isn't stuck.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let app2 = App::new(
+            Config { auth_dir: "/nonexistent".into(), proxy_url: format!("http://{addr}"), ..Default::default() },
+            "/nonexistent/config.yaml".into(),
+        );
+        let pending_login = Login { exchanging: false, ..login };
+        remember(&app2, "st-drop", &pending_login);
+        let fut = complete_login(&app2, "st-drop", "code");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), fut).await;
+        let after_drop = app2.logins.lock().get("st-drop").cloned().unwrap();
+        assert!(!after_drop.exchanging, "cancelled exchange must clear exchanging flag");
+        assert_eq!(after_drop.status, "pending");
     }
 }
