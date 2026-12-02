@@ -235,8 +235,8 @@ async fn save_sign_in(
         }
         *a.cred.write() = Credential::OAuth(saved);
         let mut st = a.state.lock();
-        // Signing in again ends any watch-only state or Google hold too.
-        st.watch = None;
+        // Signing in again is the owner's answer to Google's hold too. (A watch-only
+        // account never gets here: its sign-in is refused above.)
         st.end_google_hold();
         if st
             .last_error(chrono::Utc::now())
@@ -3000,20 +3000,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn re_sign_in_clears_watch_only_and_unlinked_disable_while_preserving_operator_disable() {
+    async fn re_sign_in_keeps_antigravity_watch_only_clears_unlinked_disable_and_preserves_operator_disable() {
         let dir = std::env::temp_dir().join(format!("fusebox-resignin-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
         let app = App::new(cfg, dir.join("config.yaml"));
 
-        // 1. Watch-only account: re-sign-in removes quota_collector and enables the account.
+        // 1. Watch-only Antigravity account: a sign-in is refused, and the file stays
+        //    watch-only without a Google sign-in.
         let cid = uuid::Uuid::new_v4().to_string();
         let watch_path = dir.join("antigravity-watch.json");
-        std::fs::write(
-            &watch_path,
-            json!({"type":"antigravity","email":"watch@example.com","quota_collector":cid,"disabled":true}).to_string(),
-        )
-        .unwrap();
+        let watch_file = json!({"type":"antigravity","email":"watch@example.com","quota_collector":cid}).to_string();
+        std::fs::write(&watch_path, &watch_file).unwrap();
         app.reload_accounts();
         let fresh = crate::accounts::OAuth {
             access_token: "fresh-tok".into(),
@@ -3021,6 +3019,20 @@ mod tests {
             email: Some("watch@example.com".into()),
             ..Default::default()
         };
+        let err = save_sign_in(&app, Provider::Antigravity, &fresh, "antigravity-watch.json", &[]).await.unwrap_err();
+        assert!(err.to_string().contains(crate::accounts::WATCH_ONLY_SIGN_IN), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&watch_path).unwrap(), watch_file, "the watch-only file is untouched");
+        let acct = app.pool.get("file:antigravity-watch.json").unwrap();
+        assert_eq!(acct.watch.as_deref(), Some(cid.as_str()));
+        assert!(
+            matches!(&*acct.cred.read(), Credential::OAuth(o) if o.access_token.is_empty() && o.refresh_token.is_empty()),
+            "no Google sign-in is loaded"
+        );
+
+        // 2. After Stop watching (marker gone, disabled: true, no tokens) a sign-in turns it on.
+        crate::accounts::set_file_watch(&watch_path, None).unwrap();
+        app.reload_accounts();
+        assert!(app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
         let saved_path =
             save_sign_in(&app, Provider::Antigravity, &fresh, "antigravity-watch.json", &[]).await.unwrap();
         assert_eq!(saved_path, watch_path);
@@ -3028,20 +3040,25 @@ mod tests {
         assert!(acct.watch.is_none());
         assert!(!acct.state.lock().disabled);
 
-        // 2. Unlinked account (linked -> stripped tokens, then unlinked -> disabled: true): re-sign-in clears disabled.
-        crate::accounts::set_file_watch(&watch_path, Some(&cid)).unwrap();
-        crate::accounts::set_file_watch(&watch_path, None).unwrap();
-        app.reload_accounts();
-        assert!(app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
-        save_sign_in(&app, Provider::Antigravity, &fresh, "antigravity-watch.json", &[]).await.unwrap();
-        assert!(!app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
-
         // 3. Ordinary credentialed account with operator's disabled: true keeps disabled: true.
         set_file_disabled(&watch_path, true).unwrap();
         app.reload_accounts();
         assert!(app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
         save_sign_in(&app, Provider::Antigravity, &fresh, "antigravity-watch.json", &[]).await.unwrap();
         assert!(app.pool.get("file:antigravity-watch.json").unwrap().state.lock().disabled);
+
+        // 4. Only Antigravity can be watch-only: on another provider's file the marker is a
+        //    mistake that keeps the account off, and a sign-in removes it.
+        let claude_path = dir.join("claude-stray.json");
+        std::fs::write(
+            &claude_path,
+            json!({"type":"claude","email":"c@example.com","quota_collector":cid}).to_string(),
+        )
+        .unwrap();
+        write_sign_in_file(&claude_path, Provider::Claude, &fresh, &[]).unwrap();
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap()).unwrap();
+        assert!(raw.get(crate::accounts::WATCH_FIELD).is_none() && raw.get("disabled").is_none());
+        assert_eq!(raw["access_token"], "fresh-tok");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

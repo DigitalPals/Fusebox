@@ -1556,10 +1556,15 @@ pub fn write_oauth_file(path: &Path, provider: Provider, o: &OAuth, extra: &[(&s
     write_oauth_file_inner(path, provider, o, extra, false)
 }
 
+/// Why a sign-in to a watch-only Antigravity account is refused.
+pub const WATCH_ONLY_SIGN_IN: &str = "This Antigravity account is watch-only, so Fusebox keeps no Google sign-in for it. Use Stop watching on the account first if Fusebox should use it.";
+
 /// Writes an interactive sign-in to a credential file in one atomic write.
-/// Removes any `quota_collector` watch-only marker, and removes `"disabled"` only when the
-/// existing file was watch-only or had no sign-in tokens (preserving an operator's disable
-/// switch on an ordinary credentialed account).
+/// Refuses a watch-only Antigravity file ([`WATCH_ONLY_SIGN_IN`]): it stays watch-only
+/// and keeps no sign-in. On any other file it removes a stray `quota_collector` marker,
+/// and removes `"disabled"` only when the file had that marker or no sign-in tokens
+/// (after **Stop watching**), preserving an operator's disable switch on an ordinary
+/// credentialed account.
 pub fn write_sign_in_file(path: &Path, provider: Provider, o: &OAuth, extra: &[(&str, Value)]) -> std::io::Result<()> {
     write_oauth_file_inner(path, provider, o, extra, true)
 }
@@ -1578,6 +1583,12 @@ fn write_oauth_file_inner(
         .and_then(|t| serde_json::from_str::<Map<String, Value>>(&t).ok())
         .unwrap_or_else(|| o.raw.clone());
     if sign_in {
+        // Google bans proxied Antigravity use: a watch-only account never gets a sign-in
+        // here, and a sign-in never makes it serve requests.
+        if provider == Provider::Antigravity && map.contains_key(WATCH_FIELD) {
+            return Err(std::io::Error::other(WATCH_ONLY_SIGN_IN));
+        }
+        // On other providers the marker is a mistake that only keeps the account off.
         let was_watch = map.remove(WATCH_FIELD).is_some();
         let lacked_tokens =
             !TOKEN_FIELDS.iter().any(|k| map.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
