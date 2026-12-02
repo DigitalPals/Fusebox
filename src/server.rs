@@ -111,7 +111,7 @@ impl ClientAuth {
 
     pub(crate) fn valid(&self, cfg: &crate::config::Config) -> bool {
         match self {
-            Self::Open => cfg.api_keys.is_empty() && cfg.named_clients.is_empty(),
+            Self::Open => cfg.is_open(),
             Self::Shared(key) => cfg.api_keys.iter().any(|k| crate::mgmt::constant_eq(k, key)),
             Self::Named { id, key } => {
                 cfg.named_clients.iter().any(|c| &c.id == id && crate::mgmt::constant_eq(&c.key, key))
@@ -174,7 +174,7 @@ async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) 
     // Collector credentials are ingestion-only even on an otherwise open proxy.
     let collector_key = provided.as_deref().is_some_and(|k| k.starts_with("fbxc_"));
     let named = provided.as_ref().and_then(|k| cfg.named_clients.iter().find(|c| crate::mgmt::constant_eq(&c.key, k)));
-    let open = cfg.api_keys.is_empty() && cfg.named_clients.is_empty();
+    let open = cfg.is_open();
     if !collector_key
         && (open
             || named.is_some()
@@ -280,7 +280,7 @@ async fn status_auth(State(app): State<Arc<App>>, req: Request, next: Next) -> R
         return refused(401, "invalid or missing API key");
     }
     let named = provided.as_ref().and_then(|k| cfg.named_clients.iter().find(|c| crate::mgmt::constant_eq(&c.key, k)));
-    let open = cfg.api_keys.is_empty() && cfg.named_clients.is_empty();
+    let open = cfg.is_open();
     let shared = provided.as_ref().is_some_and(|k| cfg.api_keys.iter().any(|a| crate::mgmt::constant_eq(a, k)));
     if !open && named.is_none() && !shared {
         return refused(401, "invalid or missing API key");

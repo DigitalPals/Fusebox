@@ -19,7 +19,7 @@ const CONFIG_DESCRIPTIONS = {
 // Which section shows each setting, for the unsaved-changes dots.
 const CONFIG_KEY_SECTION = {
   host: 'server', port: 'server', 'auth-dir': 'server', tls: 'server',
-  'api-keys': 'clients', 'management-key': 'access', 'management-allow-remote': 'access',
+  'api-keys': 'clients', 'named-clients': 'clients', 'management-key': 'access', 'management-allow-remote': 'access',
   routing: 'routing', 'five-hour-reserve-percent': 'routing', 'banked-reset-policy': 'routing', 'window-starter': 'routing', 'request-retry': 'routing', 'session-affinity': 'routing',
   'session-affinity-idle-seconds': 'routing', 'provider-session-idle-seconds': 'routing', 'force-model-prefix': 'routing', 'first-token-timeout-seconds': 'routing',
   'model-groups': 'routing', 'background-model': 'routing', 'prompt-cache': 'routing', 'latency-routing': 'routing', 'translation': 'routing', 'embeddings': 'connections', 'stream-limits': 'connections', 'request-limits': 'connections', 'log-format': 'diagnostics',
@@ -240,7 +240,9 @@ function namedClientsHTML() {
   const form = `<form class="named-add" id="named-add" novalidate>
       ${namedLabelField('named-label', n.label, n.error, `Shown on the Usage page.${list.length || shared ? '' : '<br>After this, Fusebox only accepts requests with a key.'}`, 'Build server', list.map((client) => client.id))}
       <div class="named-actions"><button type="submit" class="btn primary"${off}>${c.busy ? 'Adding…' : 'Add client'}</button><button type="button" class="btn ghost" data-config-act="named-cancel"${off}>Cancel</button></div></form>`;
+  const warnings = c.warnings || [];
   return `${configListHead('Clients', 'A key for each machine or tool, so the Usage page shows each by name and limits can apply. Some tools, such as Whombat, add their own.', 'Add client', `data-config-act="named-add" aria-expanded="${n.adding}"${off}`, true)}
+    ${warnings.length ? `<div class="named-confirm keyless" role="alert"><span>Skipped client entries in config.yaml</span><ul class="cfg-notices">${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
     ${created ? `<div class="named-new" role="status"><span>${n.replaced ? `New key for ${createdName}` : `${createdName} is ready`}</span>
       <span class="meta">${n.replaced ? 'The old key no longer works. Give this one to the tools that used it.' : 'The key works right away. Copy it, or the setup for your tool.'}</span>
       <span class="named-key"><span class="mono">${esc(S.private ? secret(created.key) : created.key)}</span>${copyBtn(created.key, `Copy the key for ${createdName}`, 'Key copied')}</span>
@@ -1110,7 +1112,8 @@ async function writeRawConfig() {
     c.raw.saved = c.raw.text;
     c.raw.revision = res.revision;
     acceptConfig(await api('/config/settings'));
-    c.msg = { kind: 'ok', text: res.restart_required ? 'Saved. Some changes need a server restart.' : 'Saved and applied.' };
+    const warn = res.warnings?.length ? ` Warning: ${res.warnings.join(' ')}` : '';
+    c.msg = { kind: warn ? 'err' : 'ok', text: `${res.restart_required ? 'Saved. Some changes need a server restart.' : 'Saved and applied.'}${warn}` };
     refreshAccounts();
   } catch (e) { c.msg = { kind: 'err', text: e.message }; }
   c.busy = false; render();
@@ -1192,7 +1195,7 @@ function configHTML() {
 function acceptConfig(result) {
   const c = S.config;
   Object.assign(c, { values: result.values, saved: configClone(result.values), defaults: result.defaults, revision: result.revision,
-    path: result.path, ignored: result.ignored || [], restart_fields: result.restart_fields || [], errors: {}, secrets: {}, reloadConfirm: false,
+    path: result.path, ignored: result.ignored || [], warnings: result.warnings || [], restart_fields: result.restart_fields || [], errors: {}, secrets: {}, reloadConfirm: false,
     raw: { text: null, saved: null, revision: '', loading: false } });
   // In place: a save's follow-up holds on to this object.
   Object.assign(c.named, { confirm: null, replace: null });
@@ -1304,6 +1307,19 @@ function configValidate() {
   if ('extra-models' in changed) for (const [provider, models] of Object.entries(v['extra-models'] || {})) models.forEach((model, i) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(model.trim())) invalid(['extra-models', provider, i], 'Enter a model id like claude-opus-6, or remove this row.');
   });
+  if ('named-clients' in changed) {
+    const seenKeys = new Set();
+    (v['named-clients'] || []).forEach((client, i) => {
+      if (typeof client?.key !== 'string') return;
+      if (client.key !== client.key.trim()) {
+        invalid(['named-clients', i, 'key'], `${namedName(client)}'s key cannot start or end with a space.`);
+      } else if (seenKeys.has(client.key)) {
+        invalid(['named-clients', i, 'key'], `${namedName(client)}'s key is already used by another client.`);
+      } else if (client.key) {
+        seenKeys.add(client.key);
+      }
+    });
+  }
   if (Object.keys(c.errors).length) {
     const id = Object.keys(c.errors)[0];
     const path = invalidPaths[0];

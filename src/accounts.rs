@@ -1105,12 +1105,19 @@ impl Account {
             .copied()
     }
 
+    fn model_key(&self, model: &str) -> String {
+        if model == "*" {
+            return "*".into();
+        }
+        self.resolve(model).unwrap_or_else(|| model.to_string()).to_ascii_lowercase()
+    }
+
     /// Remembers the limit Anthropic named, and its reset, when it refused `model` and that
     /// paused it until `until`.
     pub fn name_limit(&self, model: &str, until: DateTime<Utc>, claim: &'static str, resets: DateTime<Utc>) {
         let mut st = self.state.lock();
         let now = Utc::now();
-        let key = model.to_ascii_lowercase();
+        let key = self.model_key(model);
         st.limit_claims.retain(|_, named| named.until > now);
         st.limit_claims.insert(key, LimitClaim { until, claim, resets });
     }
@@ -1152,15 +1159,15 @@ impl Account {
     /// Pauses the account (or one model) for a problem that stays shown until a
     /// request succeeds, such as a sign-in or permission problem (stalls use `stall`).
     pub fn cool(&self, model: Option<&str>, until: DateTime<Utc>, reason: &str) {
+        let key = model.map_or_else(|| "*".to_string(), |m| self.model_key(m));
         let mut st = self.state.lock();
         let now = Utc::now();
-        let key = model.map_or_else(|| "*".to_string(), str::to_ascii_lowercase);
         if until <= now || st.cooldowns.get(&key).copied().filter(|t| *t > now).is_none_or(|e| until >= e) {
             st.cooldowns.insert(key.clone(), until);
             st.limit_pauses.remove(&key);
             st.stall_pauses.remove(&key);
-            st.set_error(reason);
         }
+        st.set_error(reason);
     }
 
     /// Keeps `upstream` off an account its provider says doesn't offer it, until its
@@ -1184,31 +1191,35 @@ impl Account {
     /// Pauses a model whose upstream sent nothing before the first-token deadline, so its
     /// next requests go to another account. The error stays until a request succeeds.
     pub fn stall(&self, model: &str, until: DateTime<Utc>, reason: &str) {
+        let key = self.model_key(model);
         let mut st = self.state.lock();
         let now = Utc::now();
-        let key = model.to_ascii_lowercase();
         st.stall_pauses.retain(|_, t| *t > now);
         if until <= now || st.cooldowns.get(&key).copied().filter(|t| *t > now).is_none_or(|e| until >= e) {
             st.cooldowns.insert(key.clone(), until);
             st.limit_pauses.remove(&key);
             st.stall_pauses.insert(key, until);
-            st.set_error(reason);
         }
+        st.set_error(reason);
     }
 
     /// Pauses a model for a rate limit; the error ends with the pause.
     pub fn rate_limit(&self, model: &str, until: DateTime<Utc>, reason: &str) {
+        let key = self.model_key(model);
         let mut st = self.state.lock();
         let now = Utc::now();
-        let key = model.to_ascii_lowercase();
         st.limit_pauses.retain(|_, t| *t > now);
-        if until <= now || st.cooldowns.get(&key).copied().filter(|t| *t > now).is_none_or(|e| until >= e) {
+        let existing = st.cooldowns.get(&key).copied().filter(|t| *t > now);
+        let effective = if until <= now || existing.is_none_or(|e| until >= e) {
             st.cooldowns.insert(key.clone(), until);
             st.limit_pauses.insert(key.clone(), until);
             st.stall_pauses.remove(&key);
             st.limit_claims.remove(&key);
-            st.pause_error(reason, false, &key, until);
-        }
+            until
+        } else {
+            existing.unwrap()
+        };
+        st.pause_error(reason, false, &key, effective);
     }
 
     /// Pauses the whole account for a refusal only its owner can fix, such as a used-up
@@ -1217,13 +1228,17 @@ impl Account {
     pub fn refuse(&self, until: DateTime<Utc>, reason: &str, status: u16, message: &str) {
         let mut st = self.state.lock();
         let now = Utc::now();
-        if until <= now || st.cooldowns.get("*").copied().filter(|t| *t > now).is_none_or(|e| until >= e) {
+        let existing = st.cooldowns.get("*").copied().filter(|t| *t > now);
+        let effective = if until <= now || existing.is_none_or(|e| until >= e) {
             st.cooldowns.insert("*".into(), until);
             st.limit_pauses.remove("*");
             st.stall_pauses.remove("*");
             st.refusal = Some(Refusal { until, status, message: message.to_string(), reason: reason.to_string() });
-            st.pause_error(reason, false, "*", until);
-        }
+            until
+        } else {
+            existing.unwrap()
+        };
+        st.pause_error(reason, false, "*", effective);
     }
 
     /// The refusal pausing the whole account, while it does: status and message. It is kept
@@ -1268,15 +1283,18 @@ impl Account {
     }
 
     pub fn cool_quota(&self, model: &str, until: DateTime<Utc>, reason: &str, epoch: u64) {
+        let key = self.model_key(model);
         let mut st = self.state.lock();
         let now = Utc::now();
-        let key = model.to_ascii_lowercase();
-        if st.quota_epoch == epoch
-            && !st.quota_refreshing
-            && (until <= now || st.quota_cooldowns.get(&key).copied().filter(|t| *t > now).is_none_or(|e| until >= e))
-        {
-            st.quota_cooldowns.insert(key.clone(), until);
-            st.pause_error(reason, true, &key, until);
+        if st.quota_epoch == epoch && !st.quota_refreshing {
+            let existing = st.quota_cooldowns.get(&key).copied().filter(|t| *t > now);
+            let effective = if until <= now || existing.is_none_or(|e| until >= e) {
+                st.quota_cooldowns.insert(key.clone(), until);
+                until
+            } else {
+                existing.unwrap()
+            };
+            st.pause_error(reason, true, &key, effective);
         }
     }
 
@@ -1671,42 +1689,78 @@ pub fn key_account_id(prefix: &str, key: &str) -> String {
     key_id(prefix, key)
 }
 
-/// Assigns a unique account id for an API-key entry. The first occurrence of `(prefix, key)`
-/// keeps the exact raw `key_id(prefix, key)` so existing persisted ids never change; any
-/// colliding entry gets a deterministic suffix from `(base_url, model_prefix)`, falling back
-/// to `#2`, `#3`, ... if identical.
-pub fn disambiguated_key_id(
-    used: &mut std::collections::HashSet<String>,
-    prefix: &str,
-    key: &str,
-    base_url: Option<&str>,
-    model_prefix: Option<&str>,
-) -> String {
-    let base = key_id(prefix, key);
-    if used.insert(base.clone()) {
-        return base;
+/// Descriptor of a configured API-key entry (or keyless compat endpoint) used to assign
+/// stable, order-independent account IDs.
+pub struct KeyEntryId<'a> {
+    pub provider_prefix: &'a str,
+    pub api_key: Option<&'a str>,
+    pub base_url: Option<&'a str>,
+    pub model_prefix: Option<&'a str>,
+}
+
+/// Assigns `(assigned_id, legacy_id)` for every entry in `entries`.
+/// Within any group sharing the same legacy ID (`provider:hash` or `compat-name:nokey`),
+/// the legacy holder is chosen deterministically by content — an entry with neither
+/// `base_url` nor `prefix` first, else the smallest normalized `(base_url, prefix)` —
+/// so reordering entries in `config.yaml` never swaps IDs or history. Every other entry
+/// gets a deterministic suffix from `(base_url, prefix)`, falling back to `#2`, `#3`, ...
+/// only for identical `(base_url, prefix)` clones.
+pub fn assign_key_ids(entries: &[KeyEntryId<'_>]) -> Vec<(String, String)> {
+    let mut out = vec![(String::new(), String::new()); entries.len()];
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, e) in entries.iter().enumerate() {
+        let legacy = match e.api_key {
+            Some(k) => key_id(e.provider_prefix, k),
+            None => format!("{}:nokey", e.provider_prefix),
+        };
+        groups.entry(legacy).or_default().push(idx);
     }
-    let clean_base = base_url.unwrap_or_default().trim();
-    let clean_prefix = model_prefix.unwrap_or_default().trim().trim_matches('/');
-    if !clean_base.is_empty() || !clean_prefix.is_empty() {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(clean_base.as_bytes());
-        h.update(b"\0");
-        h.update(clean_prefix.as_bytes());
-        let candidate = format!("{base}-{}", &hex::encode(h.finalize())[..6]);
-        if used.insert(candidate.clone()) {
-            return candidate;
+    let mut used = std::collections::HashSet::with_capacity(entries.len());
+    for (legacy, mut indices) in groups {
+        indices.sort_by(|&a, &b| {
+            let norm = |idx: usize| {
+                let e = &entries[idx];
+                let base = e.base_url.unwrap_or_default().trim();
+                let pfx = e.model_prefix.unwrap_or_default().trim().trim_matches('/');
+                let plain = base.is_empty() && pfx.is_empty();
+                (!plain, base, pfx)
+            };
+            norm(a).cmp(&norm(b))
+        });
+        for idx in indices {
+            let e = &entries[idx];
+            let assigned = if used.insert(legacy.clone()) {
+                legacy.clone()
+            } else {
+                let clean_base = e.base_url.unwrap_or_default().trim();
+                let clean_prefix = e.model_prefix.unwrap_or_default().trim().trim_matches('/');
+                let mut chosen = None;
+                if !clean_base.is_empty() || !clean_prefix.is_empty() {
+                    use sha2::{Digest, Sha256};
+                    let mut h = Sha256::new();
+                    h.update(clean_base.as_bytes());
+                    h.update(b"\0");
+                    h.update(clean_prefix.as_bytes());
+                    let candidate = format!("{legacy}-{}", &hex::encode(h.finalize())[..6]);
+                    if used.insert(candidate.clone()) {
+                        chosen = Some(candidate);
+                    }
+                }
+                chosen.unwrap_or_else(|| {
+                    let mut n = 2usize;
+                    loop {
+                        let candidate = format!("{legacy}#{n}");
+                        if used.insert(candidate.clone()) {
+                            break candidate;
+                        }
+                        n += 1;
+                    }
+                })
+            };
+            out[idx] = (assigned, legacy.clone());
         }
     }
-    let mut n = 2usize;
-    loop {
-        let candidate = format!("{base}#{n}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        n += 1;
-    }
+    out
 }
 
 fn key_id(prefix: &str, key: &str) -> String {
@@ -1722,6 +1776,7 @@ fn random_hex(n: usize) -> String {
 
 struct Spec {
     id: String,
+    legacy_id: Option<String>,
     provider: Provider,
     label: String,
     path: Option<PathBuf>,
@@ -1806,6 +1861,7 @@ fn oauth_spec(
         watch,
         extra: for_provider(&cfg.extra_models, provider),
         id: format!("file:{name}"),
+        legacy_id: None,
         provider,
         label: oauth
             .email
@@ -1847,7 +1903,6 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
         let Some((provider, oauth, disabled, map)) = read_oauth_file(&path) else { continue };
         specs.push(oauth_spec(cfg, path, provider, oauth, disabled, &map));
     }
-    let mut used_ids = std::collections::HashSet::new();
     let keys = [
         (Provider::Claude, &cfg.claude_api_key),
         (Provider::Codex, &cfg.codex_api_key),
@@ -1857,16 +1912,47 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
         (Provider::Xai, &cfg.xai_api_key),
         (Provider::Meta, &cfg.meta_api_key),
     ];
+    let mut compat_prefixes: Vec<String> = Vec::new();
+    for c in cfg.openai_compatibility.iter().filter(|c| !c.disabled) {
+        compat_prefixes.push(format!("compat-{}", c.name));
+    }
+    let mut key_descriptors: Vec<KeyEntryId<'_>> = Vec::new();
     for (provider, entries) in keys {
         for e in entries.iter().filter(|e| !e.api_key.trim().is_empty()) {
+            key_descriptors.push(KeyEntryId {
+                provider_prefix: provider.as_str(),
+                api_key: Some(&e.api_key),
+                base_url: e.base_url.as_deref(),
+                model_prefix: e.prefix.as_deref(),
+            });
+        }
+    }
+    let active_compat: Vec<_> = cfg.openai_compatibility.iter().filter(|c| !c.disabled).collect();
+    for (c, compat_prefix) in active_compat.iter().zip(compat_prefixes.iter()) {
+        for k in c.api_keys.iter().filter(|k| !k.trim().is_empty()) {
+            key_descriptors.push(KeyEntryId {
+                provider_prefix: compat_prefix.as_str(),
+                api_key: Some(k.as_str()),
+                base_url: Some(c.base_url.as_str()),
+                model_prefix: c.prefix.as_deref(),
+            });
+        }
+        if c.api_keys.iter().all(|k| k.trim().is_empty()) && !c.base_url.is_empty() {
+            key_descriptors.push(KeyEntryId {
+                provider_prefix: compat_prefix.as_str(),
+                api_key: None,
+                base_url: Some(c.base_url.as_str()),
+                model_prefix: c.prefix.as_deref(),
+            });
+        }
+    }
+    let mut assigned_ids = assign_key_ids(&key_descriptors).into_iter();
+    for (provider, entries) in keys {
+        for e in entries.iter().filter(|e| !e.api_key.trim().is_empty()) {
+            let (id, legacy) = assigned_ids.next().unwrap();
             specs.push(Spec {
-                id: disambiguated_key_id(
-                    &mut used_ids,
-                    provider.as_str(),
-                    &e.api_key,
-                    e.base_url.as_deref(),
-                    e.prefix.as_deref(),
-                ),
+                id,
+                legacy_id: Some(legacy),
                 provider,
                 label: e.label.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| mask(&e.api_key)),
                 path: None,
@@ -1888,16 +1974,12 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             });
         }
     }
-    for c in cfg.openai_compatibility.iter().filter(|c| !c.disabled) {
+    for c in active_compat {
         for k in c.api_keys.iter().filter(|k| !k.trim().is_empty()) {
+            let (id, legacy) = assigned_ids.next().unwrap();
             specs.push(Spec {
-                id: disambiguated_key_id(
-                    &mut used_ids,
-                    &format!("compat-{}", c.name),
-                    k,
-                    Some(&c.base_url),
-                    c.prefix.as_deref(),
-                ),
+                id,
+                legacy_id: Some(legacy),
                 provider: Provider::Compat,
                 label: format!("{} {}", c.name, mask(k)),
                 path: None,
@@ -1920,20 +2002,10 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
         }
         // Keyless local endpoints (Ollama, LM Studio, ...)
         if c.api_keys.iter().all(|k| k.trim().is_empty()) && !c.base_url.is_empty() {
-            let mut id = format!("compat-{}:nokey", c.name);
-            if !used_ids.insert(id.clone()) {
-                let mut n = 2usize;
-                loop {
-                    let candidate = format!("compat-{}:nokey#{n}", c.name);
-                    if used_ids.insert(candidate.clone()) {
-                        id = candidate;
-                        break;
-                    }
-                    n += 1;
-                }
-            }
+            let (id, legacy) = assigned_ids.next().unwrap();
             specs.push(Spec {
                 id,
+                legacy_id: Some(legacy),
                 provider: Provider::Compat,
                 label: c.name.clone(),
                 path: None,
@@ -1978,22 +2050,44 @@ const DISABLED_KEYS_FILE: &str = ".disabled-api-keys.state";
 struct DisabledKeys {
     path: PathBuf,
     ids: BTreeSet<String>,
+    /// True once stored in v2 format (`{"version":2,"ids":[...]}`) where duplicate
+    /// API-key IDs are tracked independently. Legacy JSON arrays expand any shared
+    /// legacy ID to all current duplicates on upgrade so a disabled key never comes
+    /// back into rotation.
+    migrated: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DisabledKeysV2 {
+    version: u8,
+    ids: BTreeSet<String>,
 }
 
 impl DisabledKeys {
     fn load(path: PathBuf) -> Self {
-        let ids = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                tracing::warn!("could not read disabled API-key accounts: {e}");
-                BTreeSet::new()
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        let (ids, migrated) = match std::fs::read(&path) {
+            Ok(bytes) => {
+                if let Ok(v2) = serde_json::from_slice::<DisabledKeysV2>(&bytes) {
+                    (v2.ids, true)
+                } else if let Ok(legacy) = serde_json::from_slice::<BTreeSet<String>>(&bytes) {
+                    (legacy, false)
+                } else {
+                    tracing::warn!("could not read disabled API-key accounts: invalid JSON");
+                    (BTreeSet::new(), true)
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (BTreeSet::new(), true),
             Err(e) => {
                 tracing::warn!("could not read disabled API-key accounts: {e}");
-                BTreeSet::new()
+                (BTreeSet::new(), true)
             }
         };
-        Self { path, ids }
+        Self { path, ids, migrated }
+    }
+
+    fn save_ids(path: &Path, ids: &BTreeSet<String>) -> std::io::Result<()> {
+        let payload = serde_json::to_vec(&DisabledKeysV2 { version: 2, ids: ids.clone() })?;
+        crate::files::write_private(path, &payload).map_err(std::io::Error::other)
     }
 }
 
@@ -2042,8 +2136,9 @@ impl Pool {
         } else {
             ids.remove(id);
         }
-        crate::files::write_private(&saved.path, &serde_json::to_vec(&ids)?).map_err(std::io::Error::other)?;
+        DisabledKeys::save_ids(&saved.path, &ids)?;
         saved.ids = ids;
+        saved.migrated = true;
         account.state.lock().disabled = disabled;
         Ok(())
     }
@@ -2080,9 +2175,27 @@ impl Pool {
         if disabled_keys.as_ref().is_none_or(|saved| saved.path != path) {
             *disabled_keys = Some(DisabledKeys::load(path));
         }
-        let disabled_keys = disabled_keys.as_ref().unwrap();
+        let disabled_keys = disabled_keys.as_mut().unwrap();
         self.force_prefix.store(cfg.force_model_prefix, std::sync::atomic::Ordering::Relaxed);
         let (specs, unreadable) = collect(cfg);
+        if !disabled_keys.migrated {
+            let mut expanded = Vec::new();
+            for s in &specs {
+                if s.path.is_none()
+                    && let Some(legacy) = &s.legacy_id
+                    && s.id != *legacy
+                    && disabled_keys.ids.contains(legacy)
+                {
+                    expanded.push(s.id.clone());
+                }
+            }
+            for id in expanded {
+                disabled_keys.ids.insert(id);
+            }
+            if DisabledKeys::save_ids(&disabled_keys.path, &disabled_keys.ids).is_ok() {
+                disabled_keys.migrated = true;
+            }
+        }
         // An unreadable directory says nothing about its files: keep their accounts, with
         // their sessions, cooldowns and quota, until it can be read again.
         let kept: Vec<Arc<Account>> = match &unreadable {
@@ -3892,33 +4005,75 @@ claude-api-key:
     }
 
     #[test]
-    fn duplicate_api_keys_get_distinct_stable_ids() {
+    fn duplicate_api_keys_get_order_independent_ids_and_carry_over_legacy_disabled_state() {
         use crate::config::KeyEntry;
-        let cfg = Config {
-            auth_dir: "/nonexistent".into(),
-            claude_api_key: vec![
-                KeyEntry { api_key: "sk-dup".into(), base_url: Some("https://a.example".into()), ..Default::default() },
-                KeyEntry { api_key: "sk-dup".into(), base_url: Some("https://b.example".into()), ..Default::default() },
-                KeyEntry { api_key: "sk-dup".into(), base_url: Some("https://b.example".into()), ..Default::default() },
-            ],
+        let dir = std::env::temp_dir().join(format!("fusebox-dup-keys-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = key_account_id("claude", "sk-dup");
+        // Simulate a legacy `.disabled-api-keys.state` JSON array written by main.
+        std::fs::write(dir.join(DISABLED_KEYS_FILE), serde_json::to_vec(&[&legacy]).unwrap()).unwrap();
+
+        let plain = KeyEntry { api_key: "sk-dup".into(), label: Some("plain".into()), ..Default::default() };
+        let url_a = KeyEntry {
+            api_key: "sk-dup".into(),
+            base_url: Some("https://a.example".into()),
+            label: Some("url-a".into()),
+            ..Default::default()
+        };
+        let url_b = KeyEntry {
+            api_key: "sk-dup".into(),
+            base_url: Some("https://b.example".into()),
+            label: Some("url-b".into()),
+            ..Default::default()
+        };
+        let cfg1 = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![url_b.clone(), url_a.clone(), plain.clone()],
             ..Default::default()
         };
         let pool = Pool::default();
-        pool.reload(&cfg);
-        let ids: Vec<String> = pool.all().into_iter().map(|a| a.id.clone()).collect();
-        assert_eq!(ids.len(), 3);
-        assert_eq!(ids[0], key_account_id("claude", "sk-dup"), "first keeps raw legacy id");
-        assert_ne!(ids[0], ids[1]);
-        assert_ne!(ids[1], ids[2]);
-        assert_ne!(ids[0], ids[2]);
+        pool.reload(&cfg1);
+        let id_of = |p: &Pool, label: &str| p.all().into_iter().find(|a| a.label == label).unwrap().id.clone();
+        let plain_id = id_of(&pool, "plain");
+        let a_id = id_of(&pool, "url-a");
+        let b_id = id_of(&pool, "url-b");
+        // Plain entry always holds the legacy ID regardless of config order.
+        assert_eq!(plain_id, legacy);
+        assert_ne!(a_id, legacy);
+        assert_ne!(b_id, legacy);
+        assert_ne!(a_id, b_id);
+        // Every split duplicate stayed disabled across the upgrade from the legacy state file.
+        for id in [&plain_id, &a_id, &b_id] {
+            assert!(pool.get(id).unwrap().state.lock().disabled, "{id} must stay disabled after legacy upgrade");
+        }
+        // Re-enabling one copy leaves the other two disabled across a restart and config reorder.
+        pool.set_key_disabled(&a_id, false).unwrap();
+        let cfg_reordered = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![plain, url_b, url_a],
+            ..Default::default()
+        };
+        let restarted = Pool::default();
+        restarted.reload(&cfg_reordered);
+        assert_eq!(id_of(&restarted, "plain"), plain_id);
+        assert_eq!(id_of(&restarted, "url-a"), a_id);
+        assert_eq!(id_of(&restarted, "url-b"), b_id);
+        assert!(restarted.get(&plain_id).unwrap().state.lock().disabled);
+        assert!(!restarted.get(&a_id).unwrap().state.lock().disabled);
+        assert!(restarted.get(&b_id).unwrap().state.lock().disabled);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn cooldowns_do_not_shorten_normalize_case_preserve_google_hold_and_long_exhaustion() {
-        use crate::config::KeyEntry;
+    fn cooldowns_keep_longest_deadline_update_error_and_resolve_aliases() {
+        use crate::config::{KeyEntry, ModelAlias};
         let cfg = Config {
             auth_dir: "/nonexistent".into(),
-            codex_api_key: vec![KeyEntry { api_key: "sk-1".into(), ..Default::default() }],
+            codex_api_key: vec![KeyEntry {
+                api_key: "sk-1".into(),
+                models: vec![ModelAlias { name: "gpt-6.1-sol".into(), alias: Some("fast-sol".into()) }],
+                ..Default::default()
+            }],
             ..Default::default()
         };
         let pool = Pool::default();
@@ -3928,21 +4083,37 @@ claude-api-key:
         let long = now + chrono::Duration::minutes(30);
         let short = now + chrono::Duration::minutes(2);
 
-        // Refusal at 30m must not be shortened or clobbered by a 2m cool.
+        // Refusal at 30m must not be shortened by a 2m cool, while the newer error is still recorded.
         acct.refuse(long, "low credit", 400, "empty");
-        acct.cool(None, short, "transient");
+        acct.cool(None, short, "401: token refresh failed");
         assert_eq!(acct.cooling_until("gpt-6.1-sol"), Some(long));
         assert_eq!(acct.refusal(), Some((400, "empty".into())));
+        assert_eq!(acct.state.lock().last_error(now), Some("401: token refresh failed"));
 
-        // Case-insensitive model cooldown lookup.
+        // Case-insensitive and alias-resolved model cooldowns keep the longer deadline and update the error.
         acct.state.lock().cooldowns.clear();
-        acct.rate_limit("GPT-6.1-Sol", long, "429");
-        acct.rate_limit("gpt-6.1-sol", short, "429 short");
-        assert_eq!(acct.cooling_until("gpt-6.1-sol"), Some(long));
+        acct.rate_limit("fast-sol", long, "429 initial");
+        assert_eq!(acct.cooling_until("gpt-6.1-sol"), Some(long), "alias 429 must pause the resolved model");
         assert_eq!(acct.cooling_until("GPT-6.1-SOL"), Some(long));
+        acct.rate_limit("gpt-6.1-sol", short, "429 newer detail");
+        assert_eq!(acct.cooling_until("gpt-6.1-sol"), Some(long));
+        assert_eq!(acct.state.lock().last_error(now), Some("429 newer detail"));
+
+        // Shorter stall keeps the longer pause and still updates the account error.
+        acct.stall("fast-sol", short, "stalled after 120s");
+        assert_eq!(acct.cooling_until("gpt-6.1-sol"), Some(long));
+        assert_eq!(acct.state.lock().last_error(now), Some("stalled after 120s"));
+
+        // Shorter cool_quota keeps the longer quota pause and still records the newer message.
+        let epoch = acct.quota_epoch();
+        acct.cool_quota("fast-sol", long, "quota old", epoch);
+        acct.cool_quota("gpt-6.1-sol", short, "quota newer", epoch);
+        assert_eq!(acct.exhausted_until("gpt-6.1-sol"), Some(long));
+        assert_eq!(acct.state.lock().last_error(now), Some("quota newer"));
 
         // Exhausted quota window longer than a short "*" cooldown wins in pauses().
         acct.state.lock().cooldowns.clear();
+        acct.state.lock().quota_cooldowns.clear();
         acct.cool(None, short, "brief");
         acct.state.lock().quota.set(
             vec![crate::quota::Window { name: "5h".into(), used: 100.0, resets_at: Some(long), model: None }],

@@ -294,18 +294,45 @@ pub fn add_key(doc: &mut Yaml, k: &NewKey) {
 
 /// Removes an upstream API key from the matching provider (both layouts).
 /// `provider` restricts removal to one provider group (e.g. `"claude"`, `"codex"`,
-/// `"openai-compatibility"`); `compat_group` narrows compat removal to one entry.
-pub fn remove_key(doc: &mut Yaml, api_key: &str, provider: Option<&str>, compat_group: Option<&str>) {
+/// `"openai-compatibility"`); `compat_group` narrows compat removal to one entry;
+/// `target`, when `Some((base_url, prefix))`, matches normalized `base-url` and `prefix`
+/// and removes at most one matching entry so deleting a duplicate leaves siblings intact.
+pub fn remove_key(
+    doc: &mut Yaml,
+    api_key: &str,
+    provider: Option<&str>,
+    compat_group: Option<&str>,
+    target: Option<(Option<&str>, Option<&str>)>,
+) {
     let Some(root) = doc.as_object_mut() else { return };
     let is_it = |v: &Yaml| {
         v.as_object().and_then(|m| m.get("api-key")).and_then(Yaml::as_str).map(str::trim) == Some(api_key)
             || v.as_str().map(str::trim) == Some(api_key)
     };
+    fn norm_base(v: Option<&str>) -> &str {
+        v.unwrap_or_default().trim()
+    }
+    fn norm_prefix(v: Option<&str>) -> &str {
+        v.unwrap_or_default().trim().trim_matches('/')
+    }
+    let scope_matches = |base: Option<&str>, prefix: Option<&str>| {
+        target.is_none_or(|(tb, tp)| norm_base(base) == norm_base(tb) && norm_prefix(prefix) == norm_prefix(tp))
+    };
     let matches_provider = |name: &str| provider.is_none_or(|p| p == name);
-    let prune_compat = |list: &mut Vec<Yaml>| {
+    let mut removed = false;
+    let prune_compat = |list: &mut Vec<Yaml>, removed: &mut bool| {
         list.retain_mut(|e| {
+            if target.is_some() && *removed {
+                return true;
+            }
             let Some(m) = e.as_object_mut() else { return true };
             if compat_group.is_some_and(|g| m.get("name").and_then(Yaml::as_str) != Some(g)) {
+                return true;
+            }
+            if !scope_matches(
+                m.get("base-url").and_then(Yaml::as_str),
+                m.get("prefix").and_then(Yaml::as_str),
+            ) {
                 return true;
             }
             let mut had = false;
@@ -314,8 +341,19 @@ pub fn remove_key(doc: &mut Yaml, api_key: &str, provider: Option<&str>, compat_
                     had |= !keys.is_empty();
                     if api_key.is_empty() {
                         keys.clear();
+                        *removed = true;
                     } else {
-                        keys.retain(|k| !is_it(k));
+                        keys.retain(|k| {
+                            if target.is_some() && *removed {
+                                return true;
+                            }
+                            if is_it(k) {
+                                *removed = true;
+                                false
+                            } else {
+                                true
+                            }
+                        });
                     }
                 }
             }
@@ -323,7 +361,12 @@ pub fn remove_key(doc: &mut Yaml, api_key: &str, provider: Option<&str>, compat_
                 .iter()
                 .any(|f| m.get(*f).and_then(Yaml::as_array).is_some_and(|s| !s.is_empty()));
             // Removing a group's last key removes the group (a keyless one would stay usable).
-            !(had || api_key.is_empty()) || left
+            if !(had || api_key.is_empty()) || left {
+                true
+            } else {
+                *removed = true;
+                false
+            }
         });
     };
     for (group_name, flat) in GROUPS {
@@ -331,13 +374,25 @@ pub fn remove_key(doc: &mut Yaml, api_key: &str, provider: Option<&str>, compat_
             continue;
         }
         if let Some(Yaml::Array(list)) = root.get_mut(*flat) {
-            list.retain(|e| !is_it(e));
+            list.retain(|e| {
+                if target.is_some() && removed {
+                    return true;
+                }
+                let base = e.as_object().and_then(|m| m.get("base-url")).and_then(Yaml::as_str);
+                let prefix = e.as_object().and_then(|m| m.get("prefix")).and_then(Yaml::as_str);
+                if is_it(e) && scope_matches(base, prefix) {
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
     if matches_provider("openai-compatibility")
         && let Some(Yaml::Array(list)) = root.get_mut("openai-compatibility")
     {
-        prune_compat(list);
+        prune_compat(list, &mut removed);
     }
     if let Some(Yaml::Object(groups)) = root.get_mut("api-keys") {
         for (name, list) in groups.iter_mut() {
@@ -346,15 +401,40 @@ pub fn remove_key(doc: &mut Yaml, api_key: &str, provider: Option<&str>, compat_
             }
             let Some(list) = list.as_array_mut() else { continue };
             if name == "openai-compatibility" {
-                prune_compat(list);
+                prune_compat(list, &mut removed);
                 continue;
             }
             list.retain_mut(|g| {
+                if target.is_some() && removed {
+                    return true;
+                }
+                let g_base = g.as_object().and_then(|m| m.get("base-url")).and_then(Yaml::as_str).map(String::from);
+                let g_prefix = g.as_object().and_then(|m| m.get("prefix")).and_then(Yaml::as_str).map(String::from);
                 let Some(Yaml::Array(keys)) = g.as_object_mut().and_then(|m| m.get_mut("keys")) else {
                     return true;
                 };
                 let before = keys.len();
-                keys.retain(|k| !is_it(k));
+                keys.retain(|k| {
+                    if target.is_some() && removed {
+                        return true;
+                    }
+                    let base = k
+                        .as_object()
+                        .and_then(|m| m.get("base-url"))
+                        .and_then(Yaml::as_str)
+                        .or(g_base.as_deref());
+                    let prefix = k
+                        .as_object()
+                        .and_then(|m| m.get("prefix"))
+                        .and_then(Yaml::as_str)
+                        .or(g_prefix.as_deref());
+                    if is_it(k) && scope_matches(base, prefix) {
+                        removed = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
                 before == keys.len() || !keys.is_empty()
             });
         }
@@ -538,9 +618,9 @@ disable-claude-cloak-mode: true
         add_key(&mut v8, &NewKey { group: "claude", api_key: "sk-new", base_url: None, models: vec![], name: None });
         assert_eq!(v8["api-keys"]["claude"][0]["keys"][0]["api-key"], key("sk-new"));
         assert!(v8.get("claude-api-key").is_none());
-        remove_key(&mut v8, "AIza-1", Some("gemini"), None);
+        remove_key(&mut v8, "AIza-1", Some("gemini"), None, None);
         assert_eq!(v8["api-keys"]["gemini"][0]["keys"].as_array().unwrap().len(), 1);
-        remove_key(&mut v8, "sk-or-1", Some("openai-compatibility"), Some("openrouter"));
+        remove_key(&mut v8, "sk-or-1", Some("openai-compatibility"), Some("openrouter"), None);
         assert!(v8["api-keys"]["openai-compatibility"].as_array().unwrap().is_empty());
         // Untouched sections survive.
         assert_eq!(v8["payload"], crate::yaml::from_str("{ default: [] }").unwrap());
@@ -560,11 +640,21 @@ disable-claude-cloak-mode: true
         let ollama = &legacy["openai-compatibility"][0];
         assert_eq!(ollama["api-key-entries"].as_array().unwrap().len(), 2);
         assert_eq!(ollama["models"].as_array().unwrap().len(), 2);
-        remove_key(&mut legacy, "sk-ant-1", Some("claude"), None);
+        remove_key(&mut legacy, "sk-ant-1", Some("claude"), None, None);
         assert!(legacy["claude-api-key"].as_array().unwrap().is_empty());
         // Client keys are never touched.
-        remove_key(&mut legacy, "client-1", None, None);
+        remove_key(&mut legacy, "client-1", None, None, None);
         assert_eq!(legacy["api-keys"].as_array().unwrap().len(), 1);
+
+        // Removing one duplicate API key matches base-url/prefix and leaves its sibling intact.
+        let mut dups: Yaml = crate::yaml::from_str(
+            "claude-api-key:\n  - api-key: sk-dup\n    base-url: https://a.example\n  - api-key: sk-dup\n    base-url: https://b.example\n",
+        )
+        .unwrap();
+        remove_key(&mut dups, "sk-dup", Some("claude"), None, Some((Some("https://b.example"), None)));
+        let remaining = dups["claude-api-key"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["base-url"], key("https://a.example"));
     }
 
     #[test]

@@ -1375,13 +1375,22 @@ async fn delete_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
         app.reload_accounts();
         return ok();
     }
-    let key = match &*acct.cred.read() {
-        Credential::ApiKey { key, .. } => key.clone(),
-        _ => String::new(),
+    let (key, base_url) = match &*acct.cred.read() {
+        Credential::ApiKey { key, base_url } => (key.clone(), base_url.clone()),
+        _ => (String::new(), None),
     };
     let provider = if acct.provider == Provider::Compat { "openai-compatibility" } else { acct.provider.as_str() };
     let group = if acct.provider == Provider::Compat { acct.group.clone() } else { None };
-    edit_config(&app, |doc| crate::compat::remove_key(doc, &key, Some(provider), group.as_deref()))
+    let prefix = acct.prefix.clone();
+    edit_config(&app, |doc| {
+        crate::compat::remove_key(
+            doc,
+            &key,
+            Some(provider),
+            group.as_deref(),
+            Some((base_url.as_deref(), prefix.as_deref())),
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -1531,9 +1540,10 @@ async fn put_config(State(app): State<Arc<App>>, Json(b): Json<ConfigBody>) -> R
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     let restart = !crate::config_editor::restart_fields(&app.startup_config, &cfg).is_empty();
+    let warnings = cfg.warnings.clone();
     app.set_config(cfg);
     let revision = crate::config_editor::revision(&b.text);
-    Json(json!({ "ok": true, "restart_required": restart, "revision": revision })).into_response()
+    Json(json!({ "ok": true, "restart_required": restart, "revision": revision, "warnings": warnings })).into_response()
 }
 
 fn settings_response(app: &Arc<App>, text: &str) -> anyhow::Result<Value> {
@@ -1545,6 +1555,7 @@ fn settings_response(app: &Arc<App>, text: &str) -> anyhow::Result<Value> {
         "revision": crate::config_editor::revision(text),
         "path": app.cfg_path.display().to_string(),
         "ignored": cfg.ignored,
+        "warnings": cfg.warnings,
         "restart_fields": restart,
         "restart_required": !restart.is_empty(),
     }))
@@ -1789,85 +1800,71 @@ async fn set_priority(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         ("xai-api-key", "xai"),
         ("meta-api-key", "meta"),
     ];
-    let mut used_ids = std::collections::HashSet::new();
-    let mut change = None;
+    let compat_list = values["openai-compatibility"].as_array().cloned().unwrap_or_default();
+    let compat_prefixes: Vec<String> = compat_list
+        .iter()
+        .map(|entry| format!("compat-{}", entry["name"].as_str().unwrap_or_default()))
+        .collect();
+    let mut descriptors: Vec<crate::accounts::KeyEntryId<'_>> = Vec::new();
+    let mut locations: Vec<(&'static str, usize)> = Vec::new();
     for (field, provider) in fields {
-        let mut list = values[field].as_array().cloned().unwrap_or_default();
-        let mut matched = false;
-        for entry in &mut list {
-            let Some(k) = entry["api-key"].as_str().filter(|k| !k.trim().is_empty()) else { continue };
-            let entry_id = crate::accounts::disambiguated_key_id(
-                &mut used_ids,
-                provider,
-                k,
-                entry["base-url"].as_str(),
-                entry["prefix"].as_str(),
-            );
-            if entry_id == id {
-                set_entry_priority(entry, b.priority);
-                matched = true;
-                break;
+        if let Some(list) = values[field].as_array() {
+            for (idx, entry) in list.iter().enumerate() {
+                let Some(k) = entry["api-key"].as_str().filter(|k| !k.trim().is_empty()) else { continue };
+                descriptors.push(crate::accounts::KeyEntryId {
+                    provider_prefix: provider,
+                    api_key: Some(k),
+                    base_url: entry["base-url"].as_str(),
+                    model_prefix: entry["prefix"].as_str(),
+                });
+                locations.push((field, idx));
             }
-        }
-        if matched {
-            change = Some((field, list));
-            break;
         }
     }
-    if change.is_none() {
-        let mut list = values["openai-compatibility"].as_array().cloned().unwrap_or_default();
-        let mut matched = false;
-        for entry in &mut list {
-            if entry["disabled"].as_bool() == Some(true) {
-                continue;
-            }
-            let name = entry["name"].as_str().unwrap_or_default();
-            let base_url = entry["base-url"].as_str().unwrap_or_default();
-            let prefix = entry["prefix"].as_str();
-            let keys: Vec<&str> = entry["api-keys"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter(|k| !k.trim().is_empty())
-                .collect();
-            let hit = if !keys.is_empty() {
-                keys.iter().any(|k| {
-                    crate::accounts::disambiguated_key_id(
-                        &mut used_ids,
-                        &format!("compat-{name}"),
-                        k,
-                        Some(base_url),
-                        prefix,
-                    ) == id
-                })
-            } else if !base_url.is_empty() {
-                let mut nokey = format!("compat-{name}:nokey");
-                if !used_ids.insert(nokey.clone()) {
-                    let mut n = 2usize;
-                    loop {
-                        let candidate = format!("compat-{name}:nokey#{n}");
-                        if used_ids.insert(candidate.clone()) {
-                            nokey = candidate;
-                            break;
-                        }
-                        n += 1;
-                    }
-                }
-                nokey == id
-            } else {
-                false
-            };
-            if hit {
-                set_entry_priority(entry, b.priority);
-                matched = true;
-                break;
-            }
+    for ((idx, entry), compat_prefix) in compat_list.iter().enumerate().zip(compat_prefixes.iter()) {
+        if entry["disabled"].as_bool() == Some(true) {
+            continue;
         }
-        if matched {
-            change = Some(("openai-compatibility", list));
+        let base_url = entry["base-url"].as_str().unwrap_or_default();
+        let prefix = entry["prefix"].as_str();
+        let keys: Vec<&str> = entry["api-keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|k| !k.trim().is_empty())
+            .collect();
+        if !keys.is_empty() {
+            for k in keys {
+                descriptors.push(crate::accounts::KeyEntryId {
+                    provider_prefix: compat_prefix.as_str(),
+                    api_key: Some(k),
+                    base_url: Some(base_url),
+                    model_prefix: prefix,
+                });
+                locations.push(("openai-compatibility", idx));
+            }
+        } else if !base_url.is_empty() {
+            descriptors.push(crate::accounts::KeyEntryId {
+                provider_prefix: compat_prefix.as_str(),
+                api_key: None,
+                base_url: Some(base_url),
+                model_prefix: prefix,
+            });
+            locations.push(("openai-compatibility", idx));
         }
     }
+    let change = crate::accounts::assign_key_ids(&descriptors)
+        .into_iter()
+        .zip(locations)
+        .find_map(|((assigned, _), (field, idx))| {
+            if assigned != id {
+                return None;
+            }
+            let mut list = values[field].as_array().cloned().unwrap_or_default();
+            set_entry_priority(&mut list[idx], b.priority);
+            Some((field, list))
+        });
     let Some((field, list)) = change else { return err(StatusCode::NOT_FOUND, "that key isn't in config.yaml") };
     let changes = serde_json::Map::from_iter([(field.to_string(), Value::Array(list))]);
     let (out, cfg, rewritten) = match crate::config_editor::apply(&text, &changes) {
@@ -3127,6 +3124,13 @@ codex-api-key:
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(app.pool.all().iter().filter(|a| a.provider == Provider::Codex).count(), 0);
         assert_eq!(app.pool.all().iter().filter(|a| a.provider == Provider::Claude).count(), 2);
+
+        // Deleting one duplicate Claude entry removes only that base-url entry and leaves its sibling.
+        let resp = delete_account(State(app.clone()), Path(claude_ids[1].clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let remaining: Vec<_> = app.pool.all().into_iter().filter(|a| a.provider == Provider::Claude).collect();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, claude_ids[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
