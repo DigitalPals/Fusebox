@@ -1029,6 +1029,19 @@ impl Config {
         self.api_keys.is_empty() && self.named_clients.is_empty() && self.skipped_clients.is_empty()
     }
 
+    /// What the startup log says about who may send requests, when it is worth a warning.
+    pub fn access_warning(&self) -> Option<String> {
+        if self.api_keys.is_empty() && self.named_clients.is_empty() && !self.skipped_clients.is_empty() {
+            return Some(
+                "every named client was skipped (see the warnings above): Fusebox refuses every request until a client has a key of its own"
+                    .into(),
+            );
+        }
+        (self.is_open() && !self.is_loopback()).then(|| {
+            format!("listening on {} without api-keys: anyone who can reach this port can use your accounts", self.host)
+        })
+    }
+
     pub fn is_loopback(&self) -> bool {
         matches!(self.host.as_str(), "127.0.0.1" | "localhost" | "::1")
     }
@@ -1255,6 +1268,24 @@ mod tests {
     }
 
     #[test]
+    fn the_startup_warning_says_who_can_send_requests() {
+        let open = Config::parse("host: 0.0.0.0\n").unwrap();
+        assert!(open.access_warning().unwrap().contains("anyone who can reach this port"));
+        assert_eq!(Config::parse("host: 127.0.0.1\n").unwrap().access_warning(), None);
+        let keyed = "host: 0.0.0.0\nnamed-clients:\n  - id: a\n    label: A\n    key: fbx_a\n  - id: b\n    label: B\n    key: fbx_a\n";
+        assert_eq!(Config::parse(keyed).unwrap().access_warning(), None, "a working client keeps the proxy keyed");
+        // Every client skipped: requests without a valid key are refused, here or not.
+        for host in ["0.0.0.0", "127.0.0.1"] {
+            let skipped = format!("host: {host}\nnamed-clients:\n  - id: a\n    label: A\n    key: \" fbx_a \"\n");
+            let cfg = Config::parse(&skipped).unwrap();
+            assert!(!cfg.is_open());
+            let warning = cfg.access_warning().unwrap();
+            assert!(warning.contains("every named client was skipped") && warning.contains("refuses every request"));
+            assert!(!warning.contains("anyone"), "{warning}");
+        }
+    }
+
+    #[test]
     fn named_client_keys_warn_and_skip_duplicates_and_surrounding_whitespace() {
         let dup =
             "named-clients:\n  - id: a\n    label: A\n    key: fbx_same\n  - id: b\n    label: B\n    key: fbx_same\n";
@@ -1269,6 +1300,8 @@ mod tests {
         assert!(cfg.named_clients.is_empty());
         assert!(cfg.warnings.iter().any(|w| w.contains("skipped a") && w.contains("whitespace")));
         assert!(!cfg.is_open(), "skipping the only named client must not fall back to open access");
+        let warning = cfg.access_warning().unwrap();
+        assert!(warning.contains("refuses every request") && !warning.contains("anyone"), "{warning}");
 
         // Overlap with legacy shared api-keys remains valid (named client wins).
         let overlap = "api-keys: [fbx_shared]\nnamed-clients:\n  - id: a\n    label: A\n    key: fbx_shared\n";

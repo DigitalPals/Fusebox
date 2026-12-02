@@ -155,11 +155,16 @@ function configHeaders(path) {
 // listed until each is named; none are made here. Changes here are saved at once.
 function configClientsHTML() {
   loadClientUsage();
-  const open = !sharedKeys().length && !(configGet(['named-clients']) || []).length;
+  const list = configGet(['named-clients']) || [];
+  const open = !sharedKeys().length && !list.length;
+  // Clients that are all skipped leave no key that works: every request is refused, never let in.
+  const refused = !sharedKeys().length && list.length > 0 && list.every((client) => client._skipped);
   const help = open
     ? 'Fusebox takes requests without a key until you add a client. Give each machine or tool its own, and the Usage page shows each by name.'
-    : 'Each client sends its own key. Give each machine or tool its own, and the Usage page shows each by name.';
-  return `<div class="cfg-clients">${endpointItemHTML()}<p class="cfg-description">${help}</p></div>
+    : refused
+      ? 'Every client in config.yaml is skipped, so Fusebox refuses every request. Give a skipped client a key of its own, or add a client.'
+      : 'Each client sends its own key. Give each machine or tool its own, and the Usage page shows each by name.';
+  return `<div class="cfg-clients">${endpointItemHTML()}<p class="cfg-description"${refused ? ' role="alert"' : ''}>${help}</p></div>
     ${open ? `<div class="setup" data-setup="">${setupHTML()}</div>` : ''}
     ${sharedKeys().length ? `<div class="cfg-divider"></div><div class="cfg-list" id="shared-keys">${sharedKeysHTML()}</div>` : ''}
     <div class="cfg-divider"></div>
@@ -169,6 +174,12 @@ function configClientsHTML() {
 }
 
 const sharedKeys = () => configGet(['api-keys']) || [];
+
+// What removing the last working key does: with skipped clients left in config.yaml no key
+// works, so every request is refused; without them, Fusebox is open again.
+const lastKeyText = (clients) => (clients.some((client) => client._skipped)
+  ? ' No key will work then: Fusebox refuses every request until a skipped client gets a key of its own.'
+  : ' Fusebox will accept requests without a key again.');
 
 // Named clients: a key per machine or tool. Other tools (Whombat, for one) add their own
 // through the same settings API. A row has one thing open at a time.
@@ -246,7 +257,7 @@ function namedClientsHTML() {
       ${n.rename === client.id ? namedRenameForm(client) : ''}
       ${n.limits === client.id ? namedLimitsForm(client) : ''}
       ${n.replace === client.id ? confirm(`Replace the key for ${name}? Tools using the current key stop working until you give them the new one.`, 'named-replace-keep', 'named-replace-confirm', 'Replacing…', 'Replace key') : ''}
-      ${n.confirm === client.id ? confirm(`Remove ${name}? Tools using its key stop working.${last ? ' Fusebox will accept requests without a key again.' : ''}`, 'named-keep', 'named-confirm', 'Removing…', 'Remove', last ? ' keyless' : '') : ''}`;
+      ${n.confirm === client.id ? confirm(`Remove ${name}? Tools using its key stop working.${last ? lastKeyText(list) : ''}`, 'named-keep', 'named-confirm', 'Removing…', 'Remove', last ? ' keyless' : '') : ''}`;
   };
   const created = list.find((client) => client.id === n.created);
   const createdName = created && esc(namedName(created));
@@ -283,7 +294,7 @@ function sharedKeysHTML() {
   const keys = sharedKeys();
   const off = c.busy ? ' disabled' : '';
   const used = c.clientUsage?.shared_last_used || [];
-  const last = keys.length === 1 && !(configGet(['named-clients']) || []).length; // removing it turns keys off
+  const last = keys.length === 1 && !(configGet(['named-clients']) || []).some((client) => !client._skipped); // removing it turns keys off
   const row = (key, i) => {
     const mask = esc(configMask(key));
     const label = `shared key ${i + 1}`;
@@ -294,7 +305,7 @@ function sharedKeysHTML() {
       ${s.naming === key ? `<form class="named-add named-inline" id="shared-name-form" novalidate>
         ${namedLabelField('shared-label', s.label, s.error, 'The machine or tool that uses this key. Shown on the Usage page.', 'MacBook Pro', (configGet(['named-clients']) || []).map((x) => x.id))}
         <div class="named-actions"><button type="submit" class="btn primary"${off}>${c.busy ? 'Saving…' : 'Save name'}</button>${btn('shared-cancel', 'Cancel', '', ' ghost')}</div></form>` : ''}
-      ${s.confirm === key ? `<div class="named-confirm${last ? ' keyless' : ''}" role="alert"><span>Remove ${mask}? Tools using it stop working.${last ? ' Fusebox will accept requests without a key again.' : ''}</span>
+      ${s.confirm === key ? `<div class="named-confirm${last ? ' keyless' : ''}" role="alert"><span>Remove ${mask}? Tools using it stop working.${last ? lastKeyText(configGet(['named-clients']) || []) : ''}</span>
         <div class="named-actions">${btn('shared-keep', 'Keep', '', ' ghost')}${btn('shared-confirm', c.busy ? 'Removing…' : 'Remove', '', ' danger')}</div></div>` : ''}`;
   };
   return `${configListHead('Shared keys', 'Keys without a name, from before each client had its own. The Usage page shows them as “Shared key …”, and limits don’t apply to them. Name each one to make it a client. It keeps its value, so whatever uses it keeps working.')}
@@ -1357,7 +1368,8 @@ async function configPatch(changes) {
   acceptConfig(result);
   // The main line and setup snippets read the keys from the overview; keep them current until it refreshes.
   const clients = result.values['named-clients'] || [];
-  Object.assign(S.overview, { client_keys: result.values['api-keys'] || [], named_clients: clients.filter((x) => !x._skipped).length });
+  Object.assign(S.overview, { client_keys: result.values['api-keys'] || [], named_clients: clients.filter((x) => !x._skipped).length,
+    skipped_clients: clients.filter((x) => x._skipped).length });
   return result;
 }
 

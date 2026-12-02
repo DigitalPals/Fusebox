@@ -1633,7 +1633,7 @@ const GATEWAY_KEY = 'eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjbGF1ZGUtZ2F
 // provider metadata is kept; unknown limits are omitted rather than guessed.
 function snippet(kind, key = null, modelId = null) {
   const origin = location.origin;
-  const keyed = !!key || S.overview.client_keys.length > 0 || S.overview.named_clients > 0;
+  const keyed = !!key || S.overview.client_keys.length > 0 || S.overview.named_clients > 0 || S.overview.skipped_clients > 0;
   const token = key || (keyed ? 'your-client-key' : 'fbx_local');
   const model = setupModel(kind, key, modelId);
   const id = model?.id || (kind === 'codex' ? 'gpt-6-astra' : 'claude-sonnet-5-5');
@@ -1710,9 +1710,12 @@ const endpointItemHTML = () => `<div class="ml-item"><span class="k">Endpoint</s
 // The main line's endpoint and key: each client has its own, made in Config, Clients.
 function connectItemsHTML() {
   const keyed = S.overview.client_keys.length > 0 || S.overview.named_clients > 0;
+  // Every client skipped: no key works, so nothing gets in (it is not open).
+  const refused = !keyed && S.overview.skipped_clients > 0;
   return `${endpointItemHTML()}
       <div class="ml-item"><span class="k">Key</span><span class="v" style="font-family:var(--sans);font-size:13px;color:var(--fg-2)">${keyed
-        ? 'Each client\u2019s own, from <a class="linkbtn" href="#/config/clients">Config, Clients</a>' : 'None required'}</span></div>`;
+        ? 'Each client\u2019s own, from <a class="linkbtn" href="#/config/clients">Config, Clients</a>'
+        : refused ? 'None works: every client is skipped, so requests are refused. See <a class="linkbtn" href="#/config/clients">Config, Clients</a>' : 'None required'}</span></div>`;
 }
 
 function mainlineHTML() {

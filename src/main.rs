@@ -313,11 +313,8 @@ fn config_path(flag: Option<PathBuf>, get: impl Fn(&str) -> Option<String>) -> P
 
 async fn serve(app: Arc<App>) -> Result<()> {
     let cfg = app.cfg();
-    if !cfg.is_loopback() && cfg.api_keys.is_empty() && cfg.named_clients.is_empty() {
-        tracing::warn!(
-            "listening on {} without api-keys: anyone who can reach this port can use your accounts",
-            cfg.host
-        );
+    if let Some(warning) = cfg.access_warning() {
+        tracing::warn!("{warning}");
     }
     let addr: SocketAddr = format!("{}:{}", if cfg.host.is_empty() { "0.0.0.0" } else { &cfg.host }, cfg.port)
         .parse()

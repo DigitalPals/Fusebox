@@ -725,6 +725,9 @@ async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
         "client_keys": cfg.api_keys,
         // With named clients and no shared key, clients still need a key: their own.
         "named_clients": cfg.named_clients.len(),
+        // Clients config.yaml names but whose keys can't be used: with no other key, every
+        // request is refused (never open).
+        "skipped_clients": cfg.skipped_clients.len(),
         "routing": cfg.routing,
         "banked_resets": cfg.banked_resets,
         "banked_reset_policy": cfg.banked_reset_policy,
@@ -3103,6 +3106,20 @@ mod tests {
         assert_eq!(ov["accounts"]["disabled"], 0);
         assert_eq!(ov["accounts"]["cooling"], 1);
         assert_eq!(ov["accounts"]["active"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn overview_counts_skipped_clients_so_the_dashboard_never_calls_fusebox_open() {
+        let dir = std::env::temp_dir().join(format!("fusebox-overview-skipped-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::parse("named-clients:\n  - id: a\n    label: A\n    key: \" fbx_a \"\n").unwrap();
+        cfg.auth_dir = dir.to_string_lossy().into();
+        let app = App::new(cfg, dir.join("config.yaml"));
+        let Json(ov) = overview(State(app)).await;
+        assert_eq!(ov["named_clients"], 0);
+        assert_eq!(ov["skipped_clients"], 1);
+        assert_eq!(ov["client_keys"], json!([]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

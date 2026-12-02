@@ -349,6 +349,41 @@ test('saves send skipped clients back where they are, so the server keeps them',
   assert.equal(other.key, whombat.key);
 });
 
+test('with every client skipped, the page says requests are refused, never that Fusebox is open', () => {
+  const page = clients({ 'api-keys': [], 'named-clients': [copy, padded] });
+  page.run('S.config.clientUsageAt = Date.now()');
+  const text = page.run('configClientsHTML()');
+  assert.ok(text.includes('Every client in config.yaml is skipped, so Fusebox refuses every request.'), text);
+  assert.ok(!text.includes('without a key'), text);
+  assert.ok(!text.includes('stub-setup'), 'no keyless setup snippet');
+  // Removing the last working client while skipped ones remain: refused, not open.
+  const one = clients({ 'api-keys': [], 'named-clients': [laptop, padded] });
+  one.named.confirm = 'laptop';
+  assert.ok(one.visible().includes('No key will work then: Fusebox refuses every request until a skipped client gets a key of its own.'));
+  assert.ok(!one.visible().includes('without a key again'));
+  // The same for the last shared key.
+  const sharedOnly = clients({ 'api-keys': ['fbx_sharedkeysharedkey01'], 'named-clients': [padded] });
+  sharedOnly.named.shared.confirm = 'fbx_sharedkeysharedkey01';
+  assert.ok(sharedOnly.visible().includes('Fusebox refuses every request'));
+  assert.ok(!sharedOnly.visible().includes('without a key again'));
+  // No skipped clients: removing the last key still says it opens up.
+  const open = clients({ 'api-keys': [], 'named-clients': [] });
+  assert.ok(open.run('configClientsHTML()').includes('Fusebox takes requests without a key until you add a client.'));
+});
+
+test('the main line says no key works when every client is skipped', () => {
+  const context = { S: { overview: { client_keys: [], named_clients: 0, skipped_clients: 1 } }, endpointItemHTML: () => '' };
+  vm.createContext(context);
+  vm.runInContext(fn('connectItemsHTML'), context);
+  const text = vm.runInContext('connectItemsHTML()', context);
+  assert.ok(text.includes('None works: every client is skipped, so requests are refused.'), text);
+  assert.ok(!text.includes('None required'));
+  context.S.overview.skipped_clients = 0;
+  assert.ok(vm.runInContext('connectItemsHTML()', context).includes('None required'));
+  context.S.overview.named_clients = 1;
+  assert.ok(vm.runInContext('connectItemsHTML()', context).includes('Each client'));
+});
+
 test('configValidate jumps to models, routing, and clients on bad values, renders auth-dir restart badge, and shows skipped client warnings', () => {
   const base = {
     'extra-models': { claude: ['claude-ok'] },
