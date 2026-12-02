@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use super::{Frame, StreamParser, StreamRenderer, args_string, is_complete_json, text_of};
+use super::{Frame, StreamParser, StreamRenderer, args_settled, args_string, is_complete_json, text_of};
 use crate::ir::*;
 use crate::sse::SseEvent;
 
@@ -998,8 +998,20 @@ impl StreamRenderer for Renderer {
                 if self.block == Block::Tool(*key) {
                     self.tool_args.push_str(delta);
                     self.delta(json!({ "type": "input_json_delta", "partial_json": delta }), out);
-                } else if let Some(q) = self.queued_tools.iter_mut().rev().find(|q| q.key == *key) {
-                    q.args.push_str(delta);
+                } else if let Some(pos) = self.queued_tools.iter().rposition(|q| q.key == *key) {
+                    self.queued_tools[pos].args.push_str(delta);
+                    // Arguments for a later call mean the earlier calls are finished when
+                    // they have none (no-argument calls) or complete ones: close them and
+                    // stream this call. A partial earlier call stays open so its JSON is
+                    // never split; this call then waits in the queue.
+                    if args_settled(&self.tool_args) && self.queued_tools[..pos].iter().all(|q| args_settled(&q.args)) {
+                        self.close_active(out);
+                        let finished: Vec<_> = self.queued_tools.drain(..pos).collect();
+                        for q in finished {
+                            self.emit_queued_tool(q, out);
+                        }
+                        self.promote_queued(out);
+                    }
                 }
             }
             Event::ToolEnd { key } => {

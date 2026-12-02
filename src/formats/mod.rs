@@ -611,6 +611,13 @@ pub(crate) fn is_complete_json(args: &str) -> bool {
     !trimmed.is_empty() && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
 }
 
+/// True when a tool call whose arguments are `args` can be treated as finished once a
+/// later call's arguments start arriving: it has no arguments (a no-argument call) or
+/// complete ones. A call with partial JSON is still receiving interleaved arguments.
+pub(crate) fn args_settled(args: &str) -> bool {
+    args.trim().is_empty() || is_complete_json(args)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1207,6 +1214,169 @@ mod tests {
         assert_eq!(output[0]["arguments"], r#"{"x":1}"#);
         assert_eq!(output[1]["name"], "second");
         assert_eq!(output[1]["arguments"], r#"{"y":2}"#);
+    }
+
+    /// A Chat Completions tool-call chunk; Chat upstreams never send a per-call end.
+    fn chat_tool_chunk(index: u64, start: Option<(&str, &str)>, args: &str) -> Value {
+        let mut tc = json!({ "index": index, "function": { "arguments": args } });
+        if let Some((id, name)) = start {
+            tc["id"] = id.into();
+            tc["type"] = "function".into();
+            tc["function"]["name"] = name.into();
+        }
+        json!({ "id": "chatcmpl-1", "model": "gpt-6-astra", "choices": [{ "index": 0, "delta": { "tool_calls": [tc] } }] })
+    }
+
+    /// Feeds Chat upstream chunks through `target`'s renderer and returns the frames
+    /// rendered after each chunk (before the stream ends) plus the frames from finish().
+    fn render_chat_chunks(target: Format, chunks: &[Value]) -> (Vec<Vec<Frame>>, Vec<Frame>) {
+        let mut p = chat::Parser::default();
+        let mut r = renderer(target, "gpt-6-astra", &Request::default());
+        let mut steps = Vec::new();
+        for chunk in chunks {
+            let mut events = Vec::new();
+            p.feed(&sse(chunk.clone()), &mut events);
+            let mut frames = Vec::new();
+            for ev in &events {
+                r.push(ev, &mut frames);
+            }
+            steps.push(frames);
+        }
+        let mut events = Vec::new();
+        p.feed(&sse(json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] })), &mut events);
+        let mut tail = Vec::new();
+        for ev in &events {
+            r.push(ev, &mut tail);
+        }
+        r.finish(&mut tail);
+        (steps, tail)
+    }
+
+    /// Parses rendered frames back with `target`'s own parser into (name, args) pairs.
+    fn tool_calls_of(target: Format, frames: &[Frame]) -> Vec<(String, Value)> {
+        let mut p = parser(target);
+        let mut agg = Aggregate::default();
+        for f in frames {
+            let mut events = Vec::new();
+            p.feed(&SseEvent { event: f.event.as_deref().map(String::from), data: f.data.clone() }, &mut events);
+            events.iter().for_each(|e| agg.push(e));
+        }
+        agg.parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::ToolCall { name, args, .. } => Some((name.clone(), crate::ir::parse_args(args))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn frames_json(frames: &[Frame]) -> Vec<Value> {
+        frames.iter().filter_map(|f| serde_json::from_str(&f.data).ok()).collect()
+    }
+
+    #[test]
+    fn no_argument_tool_calls_do_not_hold_back_later_calls() {
+        // No-argument calls (arguments "") followed by a call with arguments, from a Chat
+        // upstream that never ends a call before the stream ends. The later call must
+        // stream as soon as its arguments arrive, not when the reply ends.
+        for no_arg_calls in [1u64, 2] {
+            let mut chunks: Vec<Value> =
+                (0..no_arg_calls).map(|i| chat_tool_chunk(i, Some((&format!("call_{i}"), "get_time")), "")).collect();
+            chunks.push(chat_tool_chunk(no_arg_calls, Some(("call_q", "lookup")), ""));
+            chunks.push(chat_tool_chunk(no_arg_calls, None, r#"{"q":"#));
+            chunks.push(chat_tool_chunk(no_arg_calls, None, r#""x"}"#));
+            let first_args = chunks.len() - 2;
+            let mut expected: Vec<(String, Value)> =
+                (0..no_arg_calls).map(|_| ("get_time".to_string(), json!({}))).collect();
+            expected.push(("lookup".to_string(), json!({ "q": "x" })));
+            let last = no_arg_calls;
+
+            let (steps, tail) = render_chat_chunks(Format::Claude, &chunks);
+            let early = frames_json(&steps[first_args]);
+            assert!(
+                early.iter().any(|v| v["type"] == "content_block_start"
+                    && v["index"] == last
+                    && v["content_block"]["name"] == "lookup"),
+                "claude: the later call must start once its arguments arrive ({no_arg_calls} no-arg): {early:?}"
+            );
+            assert!(
+                early.iter().any(|v| v["type"] == "content_block_delta"
+                    && v["index"] == last
+                    && v["delta"]["partial_json"] == r#"{"q":"#),
+                "claude: the later call must stream its arguments ({no_arg_calls} no-arg): {early:?}"
+            );
+            let next = frames_json(&steps[first_args + 1]);
+            assert!(next.iter().any(|v| v["delta"]["partial_json"] == r#""x"}"#), "claude: {next:?}");
+            let all: Vec<Frame> = steps.into_iter().flatten().chain(tail).collect();
+            assert_eq!(tool_calls_of(Format::Claude, &all), expected, "claude ({no_arg_calls} no-arg)");
+
+            let (steps, tail) = render_chat_chunks(Format::Responses, &chunks);
+            let early = frames_json(&steps[first_args]);
+            for i in 0..no_arg_calls {
+                assert!(
+                    early.iter().any(|v| v["type"] == "response.output_item.done"
+                        && v["output_index"] == i
+                        && v["item"]["arguments"] == "{}"),
+                    "responses: no-arg call {i} must finish with {{}} ({no_arg_calls} no-arg): {early:?}"
+                );
+            }
+            assert!(
+                early.iter().any(|v| v["type"] == "response.function_call_arguments.delta"
+                    && v["output_index"] == last
+                    && v["delta"] == r#"{"q":"#),
+                "responses: the later call must stream its arguments ({no_arg_calls} no-arg): {early:?}"
+            );
+            let all: Vec<Frame> = steps.into_iter().flatten().chain(tail).collect();
+            assert_eq!(tool_calls_of(Format::Responses, &all), expected, "responses ({no_arg_calls} no-arg)");
+
+            // Gemini sends whole calls: the no-arg calls go out once the later call's
+            // arguments show they are finished, without waiting for the reply to end.
+            let (steps, tail) = render_chat_chunks(Format::Gemini, &chunks);
+            let early = frames_json(&steps[first_args]);
+            let sent: Vec<&Value> =
+                early.iter().filter_map(|v| v["candidates"][0]["content"]["parts"][0].get("functionCall")).collect();
+            assert_eq!(sent.len() as u64, no_arg_calls, "gemini: no-arg calls must go out early: {early:?}");
+            assert!(sent.iter().all(|c| c["name"] == "get_time" && c["args"] == json!({})), "gemini: {sent:?}");
+            let all: Vec<Frame> = steps.into_iter().flatten().chain(tail).collect();
+            assert_eq!(tool_calls_of(Format::Gemini, &all), expected, "gemini ({no_arg_calls} no-arg)");
+        }
+    }
+
+    #[test]
+    fn interleaved_partial_tool_call_stays_buffered() {
+        // The first call's JSON is still partial when the second call starts and sends its
+        // arguments; the second must wait so neither call's JSON is split or mixed.
+        let chunks = [
+            chat_tool_chunk(0, Some(("call_a", "first")), r#"{"a":"#),
+            chat_tool_chunk(1, Some(("call_b", "second")), r#"{"b":2}"#),
+            chat_tool_chunk(0, None, "1}"),
+        ];
+        let expected = vec![("first".to_string(), json!({ "a": 1 })), ("second".to_string(), json!({ "b": 2 }))];
+
+        let (steps, tail) = render_chat_chunks(Format::Claude, &chunks);
+        let held = frames_json(&steps[1]);
+        assert!(held.is_empty(), "claude: the second call must stay buffered: {held:?}");
+        let resumed = frames_json(&steps[2]);
+        assert!(
+            resumed.iter().any(|v| v["index"] == 0 && v["delta"]["partial_json"] == "1}"),
+            "claude: the first call keeps streaming: {resumed:?}"
+        );
+        assert!(!resumed.iter().any(|v| v["index"] == 1), "claude: {resumed:?}");
+        let all: Vec<Frame> = steps.into_iter().flatten().chain(tail).collect();
+        assert_eq!(tool_calls_of(Format::Claude, &all), expected);
+
+        let (steps, tail) = render_chat_chunks(Format::Responses, &chunks);
+        let held = frames_json(&steps[1]);
+        assert!(held.is_empty(), "responses: the second call must stay buffered: {held:?}");
+        let resumed = frames_json(&steps[2]);
+        assert!(!resumed.iter().any(|v| v["output_index"] == 1), "responses: {resumed:?}");
+        let all: Vec<Frame> = steps.into_iter().flatten().chain(tail).collect();
+        assert_eq!(tool_calls_of(Format::Responses, &all), expected);
+
+        let (steps, tail) = render_chat_chunks(Format::Gemini, &chunks);
+        assert!(steps[1].is_empty(), "gemini: nothing may go out while the first call is partial");
+        let all: Vec<Frame> = steps.into_iter().flatten().chain(tail).collect();
+        assert_eq!(tool_calls_of(Format::Gemini, &all), expected);
     }
 
     #[test]

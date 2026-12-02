@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::{Value, json};
 
-use super::{Frame, StreamParser, StreamRenderer, args_string, is_complete_json};
+use super::{Frame, StreamParser, StreamRenderer, args_settled, args_string, is_complete_json};
 use crate::ir::*;
 use crate::sse::SseEvent;
 
@@ -668,8 +668,17 @@ impl StreamRenderer for Renderer {
                 return;
             }
             Event::ToolArgs { key, delta } => {
-                if let Some(t) = self.tools.iter_mut().rev().find(|t| t.key == *key) {
-                    t.args.push_str(delta);
+                if let Some(pos) = self.tools.iter().rposition(|t| t.key == *key) {
+                    self.tools[pos].args.push_str(delta);
+                    // Arguments for a later call mean the earlier calls are finished when
+                    // they have none (no-argument calls) or complete ones: emit them now.
+                    // A partial earlier call keeps them all buffered.
+                    if self.tools[..pos].iter().all(|t| args_settled(&t.args)) {
+                        let finished: Vec<_> = self.tools.drain(..pos).collect();
+                        for t in finished {
+                            self.emit_tool(t, out);
+                        }
+                    }
                 }
                 return;
             }
