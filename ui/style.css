@@ -1038,6 +1038,7 @@ button[aria-current="page"] > .cfg-label::before, button[aria-current="page"] > 
 .named-row > .cell2 { gap: 1px; }
 .named-row > .cell2 > :first-child { font-size: 13px; }
 .named-row > .cell2 > .mono { font-size: 12px; color: var(--fg-3); }
+.named-row > .cell2 > .named-skip { color: var(--warn); }
 .named-key { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .named-key > .mono { font-size: 13px; color: var(--fg-2); overflow-wrap: anywhere; }
 .named-confirm, .named-new { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--line-strong); border-radius: 6px; font-size: 13px; }

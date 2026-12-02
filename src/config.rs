@@ -132,10 +132,11 @@ pub struct Config {
     /// Non-fatal warnings found while parsing the config (e.g. skipped invalid named clients).
     #[serde(skip)]
     pub warnings: Vec<String>,
-    /// True when at least one `named-clients` entry was skipped during parsing so an
-    /// otherwise empty client list never silently falls back to open access.
+    /// `named-clients` entries skipped while parsing (duplicate or space-padded keys), with
+    /// where each stands in the file. An otherwise empty client list with skipped entries
+    /// never falls back to open access, and the dashboard editor keeps them in place.
     #[serde(skip)]
-    pub skipped_named_clients: bool,
+    pub skipped_clients: Vec<SkippedClient>,
     /// The file names no auth-dir and only the pre-Fusebox directory exists, so it is used.
     #[serde(skip)]
     pub legacy_auth_dir: bool,
@@ -242,6 +243,15 @@ fn percentage<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
         return Err(serde::de::Error::custom("5-hour reserve must be a whole percentage between 0 and 100"));
     }
     Ok(n)
+}
+
+/// A `named-clients` entry left out because its key can't be used; see `Config::skipped_clients`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkippedClient {
+    /// Its place in the file's `named-clients` list.
+    pub index: usize,
+    pub client: NamedClient,
+    pub warning: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -511,7 +521,7 @@ impl Default for Config {
             background_model: None,
             ignored: vec![],
             warnings: vec![],
-            skipped_named_clients: false,
+            skipped_clients: vec![],
             legacy_auth_dir: false,
             claude_api_key: vec![],
             codex_api_key: vec![],
@@ -884,7 +894,7 @@ impl Config {
         let mut ids = std::collections::HashSet::new();
         let mut keys = std::collections::HashSet::new();
         let mut kept_clients = Vec::with_capacity(cfg.named_clients.len());
-        for client in cfg.named_clients {
+        for (index, client) in std::mem::take(&mut cfg.named_clients).into_iter().enumerate() {
             let id = &client.id;
             anyhow::ensure!(!id.trim().is_empty(), "named-clients: every client needs an id");
             anyhow::ensure!(!client.key.trim().is_empty(), "named-clients: {id} needs a key");
@@ -920,8 +930,8 @@ impl Config {
                     "named-clients: skipped {id} because its key has leading or trailing whitespace; remove the extra spaces so it can authenticate"
                 );
                 tracing::warn!("{msg}");
-                cfg.warnings.push(msg);
-                cfg.skipped_named_clients = true;
+                cfg.warnings.push(msg.clone());
+                cfg.skipped_clients.push(SkippedClient { index, client, warning: msg });
                 continue;
             }
             if !keys.insert(client.key.clone()) {
@@ -929,8 +939,8 @@ impl Config {
                     "named-clients: skipped {id} because its key is already used by another client; give each client a unique key"
                 );
                 tracing::warn!("{msg}");
-                cfg.warnings.push(msg);
-                cfg.skipped_named_clients = true;
+                cfg.warnings.push(msg.clone());
+                cfg.skipped_clients.push(SkippedClient { index, client, warning: msg });
                 continue;
             }
             kept_clients.push(client);
@@ -1016,7 +1026,7 @@ impl Config {
     /// Whether the proxy allows requests without any client key.
     /// Skipping bad `named-clients` entries never silently opens a key-protected proxy.
     pub fn is_open(&self) -> bool {
-        self.api_keys.is_empty() && self.named_clients.is_empty() && !self.skipped_named_clients
+        self.api_keys.is_empty() && self.named_clients.is_empty() && self.skipped_clients.is_empty()
     }
 
     pub fn is_loopback(&self) -> bool {

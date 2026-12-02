@@ -187,6 +187,9 @@ function namedClientId(label, taken) {
 
 const namedName = (client) => (S.private ? '••••••' : client.label || client.id);
 
+// Why the server skipped a client, from its warning: "…skipped laptop because its key is …; give …" → "its key is …".
+const namedSkipReason = (client) => String(client._skipped).replace(/^.*? because /, '').replace(/;.*$/, '');
+
 // A client's name must be given, and differ from the others' so the Usage page can tell them apart.
 function namedLabelProblem(label, list, except = null) {
   if (!label) return 'Enter a name.';
@@ -207,6 +210,7 @@ function namedClientsHTML() {
   const c = S.config;
   const n = c.named;
   const list = configGet(['named-clients']) || [];
+  const active = list.filter((client) => !client._skipped);
   const shared = sharedKeys().length > 0;
   const off = c.busy ? ' disabled' : '';
   const used = c.clientUsage?.last_used || {};
@@ -221,9 +225,18 @@ function namedClientsHTML() {
     const sub = [used[client.id] ? `Last used ${liveAgo(used[client.id])}${from ? ` from <span class="mono">${esc(addrText(from.ip))}</span>` : ''}` : '', S.private ? '' : `<span class="mono">${id}</span>`].filter(Boolean).join(' · ');
     const limits = namedLimitsText(client);
     const asking = [n.confirm, n.replace, n.rename, n.limits].includes(client.id);
-    const last = list.length === 1 && !shared; // removing it turns client keys off
+    const last = !client._skipped && active.length === 1 && !shared; // removing it turns client keys off
     const confirm = (text, keep, act, doing, done, cls = '') => `<div class="named-confirm${cls}" role="alert"><span>${text}</span>
         <div class="named-actions">${btn(keep, 'Keep', 'Keep', ' ghost')}${btn(act, c.busy ? doing : done, c.busy ? doing : done, ' danger')}</div></div>`;
+    // Its key can't be used (it repeats another client's, or has spaces around it), so it
+    // only offers a new key or removal; it stays in the list so saves never drop it.
+    if (client._skipped) {
+      return `<div class="named-row named-skipped"><span class="cell2"><span>${name}</span><span class="meta named-skip">Skipped: ${esc(namedSkipReason(client))}</span>${S.private ? '' : `<span class="meta named-sub"><span class="mono">${id}</span></span>`}</span>
+      <span class="named-key"><span class="mono">${esc(S.private ? secret(client.key) : configMask(client.key.trim()))}</span></span>
+      ${asking ? '<span></span>' : `<span class="named-btns">${btn('named-replace', 'Replace key', `Give ${name} a key of its own`)}${btn('named-remove', 'Remove', `Remove ${name}`, ' danger')}</span>`}</div>
+      ${n.replace === client.id ? confirm(`Give ${name} a new key of its own? It starts working with the new key.`, 'named-replace-keep', 'named-replace-confirm', 'Replacing…', 'Replace key') : ''}
+      ${n.confirm === client.id ? confirm(`Remove ${name} from config.yaml?`, 'named-keep', 'named-confirm', 'Removing…', 'Remove') : ''}`;
+    }
     return `<div class="named-row"><span class="cell2"><span>${name}</span>${sub ? `<span class="meta named-sub">${sub}</span>` : ''}${limits ? `<span class="meta named-limits">${esc(limits)}</span>` : ''}</span>
       <span class="named-key"><span class="mono">${esc(key)}</span>${copyBtn(client.key, `Copy the key for ${name}`, 'Key copied')}</span>
       ${asking ? '<span></span>' : `<span class="named-btns">${btn('named-setup', 'Set up', `Set up a tool with the key for ${name}`, '', ` aria-expanded="${n.setup === client.id}"`)}${btn('limits-edit', 'Limits', `Limits for ${name}`)}${btn('named-more', 'More', `More for ${name}`, ' ghost', ` aria-expanded="${n.open === client.id}"`)}</span>`}</div>
@@ -238,9 +251,10 @@ function namedClientsHTML() {
   const created = list.find((client) => client.id === n.created);
   const createdName = created && esc(namedName(created));
   const form = `<form class="named-add" id="named-add" novalidate>
-      ${namedLabelField('named-label', n.label, n.error, `Shown on the Usage page.${list.length || shared ? '' : '<br>After this, Fusebox only accepts requests with a key.'}`, 'Build server', list.map((client) => client.id))}
+      ${namedLabelField('named-label', n.label, n.error, `Shown on the Usage page.${active.length || shared ? '' : '<br>After this, Fusebox only accepts requests with a key.'}`, 'Build server', list.map((client) => client.id))}
       <div class="named-actions"><button type="submit" class="btn primary"${off}>${c.busy ? 'Adding…' : 'Add client'}</button><button type="button" class="btn ghost" data-config-act="named-cancel"${off}>Cancel</button></div></form>`;
-  const warnings = c.warnings || [];
+  // A skipped client's warning shows on its own row; anything else, above the list.
+  const warnings = (c.warnings || []).filter((w) => !list.some((client) => client._skipped === w));
   return `${configListHead('Clients', 'A key for each machine or tool, so the Usage page shows each by name and limits can apply. Some tools, such as Whombat, add their own.', 'Add client', `data-config-act="named-add" aria-expanded="${n.adding}"${off}`, true)}
     ${warnings.length ? `<div class="named-confirm keyless" role="alert"><span>Skipped client entries in config.yaml</span><ul class="cfg-notices">${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
     ${created ? `<div class="named-new" role="status"><span>${n.replaced ? `New key for ${createdName}` : `${createdName} is ready`}</span>
@@ -1310,7 +1324,7 @@ function configValidate() {
   if ('named-clients' in changed) {
     const seenKeys = new Set();
     (v['named-clients'] || []).forEach((client, i) => {
-      if (typeof client?.key !== 'string') return;
+      if (typeof client?.key !== 'string' || client._skipped) return;
       if (client.key !== client.key.trim()) {
         invalid(['named-clients', i, 'key'], `${namedName(client)}'s key cannot start or end with a space.`);
       } else if (seenKeys.has(client.key)) {
@@ -1342,7 +1356,8 @@ async function configPatch(changes) {
   const result = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: S.config.revision, changes }) });
   acceptConfig(result);
   // The main line and setup snippets read the keys from the overview; keep them current until it refreshes.
-  Object.assign(S.overview, { client_keys: result.values['api-keys'] || [], named_clients: (result.values['named-clients'] || []).length });
+  const clients = result.values['named-clients'] || [];
+  Object.assign(S.overview, { client_keys: result.values['api-keys'] || [], named_clients: clients.filter((x) => !x._skipped).length });
   return result;
 }
 

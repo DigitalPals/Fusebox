@@ -298,6 +298,57 @@ test('learned identity inspection escapes values and respects privacy mode', () 
   assert.ok(!page.run('clientIdentitiesHTML()').includes('private-client'));
 });
 
+// What the settings API lists when config.yaml has clients it skipped: each where the file
+// has it, marked with the server's warning.
+const dupWarning = 'named-clients: skipped copy because its key is already used by another client; give each client a unique key';
+const padWarning = 'named-clients: skipped padded because its key has leading or trailing whitespace; remove the extra spaces so it can authenticate';
+const copy = { id: 'copy', label: 'Copy', key: laptop.key, _skipped: dupWarning };
+const padded = { id: 'padded', label: 'Padded', key: ' fbx_paddedpaddedpadded01 ', _skipped: padWarning };
+
+test('skipped clients show in place with why, and offer only a new key or removal', () => {
+  const page = clients({ 'named-clients': [laptop, copy, whombat, padded] });
+  page.run(`S.config.warnings = ${JSON.stringify([dupWarning, padWarning, 'something else'])}`);
+  const text = page.visible();
+  assert.ok(text.includes('Skipped: its key is already used by another client'), text);
+  assert.ok(text.includes('Skipped: its key has leading or trailing whitespace'), text);
+  for (const name of ['Copy', 'Padded']) {
+    assert.ok(text.includes(`Give ${name} a key of its own`));
+    assert.ok(text.includes(`Remove ${name}`));
+    for (const hidden of [`Set up a tool with the key for ${name}`, `Limits for ${name}`, `More for ${name}`, `Copy the key for ${name}`]) assert.ok(!text.includes(hidden), hidden);
+  }
+  // Row warnings aren't repeated above the list; other warnings still are.
+  const html = page.html();
+  assert.ok(!html.includes(`<li>${dupWarning}</li>`));
+  assert.ok(html.includes('<li>something else</li>'));
+  // Order follows the file.
+  assert.ok(html.indexOf('>Laptop<') < html.indexOf('>Copy<') && html.indexOf('>Copy<') < html.indexOf('>Whombat') && html.indexOf('>Whombat') < html.indexOf('>Padded<'));
+});
+
+test('saves send skipped clients back where they are, so the server keeps them', async () => {
+  const page = clients({ 'named-clients': [laptop, copy, whombat, padded] });
+  const form = `(() => { const elements = {}; for (const [k] of LIMITS) elements[k] = { value: '' };
+    elements['requests-per-minute'].value = '30';
+    return { dataset: { id: 'whombat-cybex' }, elements, ownerDocument: { getElementById: () => null } }; })()`;
+  assert.equal(page.run('configValidate()'), true, 'skipped entries are not new mistakes to fix first');
+  await page.run(`saveLimits(${form})`);
+  assert.deepEqual(page.saves[0]['named-clients'], [laptop, copy, { ...whombat, 'requests-per-minute': 30 }, padded]);
+  await page.run('namedAction("named-confirm", "laptop")');
+  assert.deepEqual(page.saves[1]['named-clients'].map((x) => x.id), ['copy', 'whombat-cybex', 'padded']);
+  // Removing a skipped entry takes only that one out of the file.
+  page.run('namedAction("named-remove", "padded")');
+  assert.ok(page.visible().includes('Remove Padded from config.yaml?'));
+  await page.run('namedAction("named-confirm", "padded")');
+  assert.deepEqual(page.saves[2]['named-clients'].map((x) => x.id), ['copy', 'whombat-cybex']);
+  // The main line counts working clients only.
+  assert.equal(page.run('S.overview.named_clients'), 1);
+  // A new key of its own puts it back in use; the other clients keep theirs.
+  await page.run('namedAction("named-replace-confirm", "copy")');
+  const [fixed, other] = page.saves[3]['named-clients'];
+  assert.match(fixed.key, /^fbx_[a-z0-9]{24}$/);
+  assert.notEqual(fixed.key, laptop.key);
+  assert.equal(other.key, whombat.key);
+});
+
 test('configValidate jumps to models, routing, and clients on bad values, renders auth-dir restart badge, and shows skipped client warnings', () => {
   const base = {
     'extra-models': { claude: ['claude-ok'] },
