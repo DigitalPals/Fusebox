@@ -1397,22 +1397,7 @@ async fn delete_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
         app.reload_accounts();
         return ok();
     }
-    let (key, base_url) = match &*acct.cred.read() {
-        Credential::ApiKey { key, base_url } => (key.clone(), base_url.clone()),
-        _ => (String::new(), None),
-    };
-    let provider = if acct.provider == Provider::Compat { "openai-compatibility" } else { acct.provider.as_str() };
-    let group = if acct.provider == Provider::Compat { acct.group.clone() } else { None };
-    let prefix = acct.prefix.clone();
-    edit_config(&app, |doc| {
-        crate::compat::remove_key(
-            doc,
-            &key,
-            Some(provider),
-            group.as_deref(),
-            Some((base_url.as_deref(), prefix.as_deref())),
-        )
-    })
+    delete_key_entry(&app, &id)
 }
 
 #[derive(Deserialize)]
@@ -1784,6 +1769,142 @@ async fn live(State(app): State<Arc<App>>, ws: WebSocketUpgrade) -> Response {
     })
 }
 
+/// An API-key entry (or one key of a compatible provider) as the settings API lists it:
+/// `values[field][idx]`, `["api-keys"][key_idx]` for a compatible provider's key.
+struct KeyPlace {
+    field: &'static str,
+    idx: usize,
+    key_idx: Option<usize>,
+    provider_prefix: String,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    prefix: Option<String>,
+}
+
+/// The config's API-key entries in the order the pool makes accounts of them, so
+/// [`key_place_ids`] gives each its account's ID.
+fn key_places(values: &Value) -> Vec<KeyPlace> {
+    let fields = [
+        ("claude-api-key", "claude"),
+        ("codex-api-key", "codex"),
+        ("gemini-api-key", "gemini"),
+        ("vertex-api-key", "vertex"),
+        ("kimi-api-key", "kimi"),
+        ("xai-api-key", "xai"),
+        ("meta-api-key", "meta"),
+    ];
+    let text = |v: &Value| v.as_str().map(String::from);
+    let mut places = Vec::new();
+    for (field, provider) in fields {
+        for (idx, entry) in values[field].as_array().into_iter().flatten().enumerate() {
+            let Some(k) = entry["api-key"].as_str().filter(|k| !k.trim().is_empty()) else { continue };
+            places.push(KeyPlace {
+                field,
+                idx,
+                key_idx: None,
+                provider_prefix: provider.into(),
+                api_key: Some(k.into()),
+                base_url: text(&entry["base-url"]),
+                prefix: text(&entry["prefix"]),
+            });
+        }
+    }
+    for (idx, entry) in values["openai-compatibility"].as_array().into_iter().flatten().enumerate() {
+        if entry["disabled"].as_bool() == Some(true) {
+            continue;
+        }
+        let provider_prefix = format!("compat-{}", entry["name"].as_str().unwrap_or_default());
+        let base_url = entry["base-url"].as_str().unwrap_or_default();
+        let keys: Vec<(usize, &str)> = entry["api-keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(i, k)| Some((i, k.as_str()?)))
+            .filter(|(_, k)| !k.trim().is_empty())
+            .collect();
+        let place = |key_idx, api_key| KeyPlace {
+            field: "openai-compatibility",
+            idx,
+            key_idx,
+            provider_prefix: provider_prefix.clone(),
+            api_key,
+            base_url: Some(base_url.into()),
+            prefix: text(&entry["prefix"]),
+        };
+        if !keys.is_empty() {
+            places.extend(keys.into_iter().map(|(i, k)| place(Some(i), Some(k.to_string()))));
+        } else if !base_url.is_empty() {
+            places.push(place(None, None));
+        }
+    }
+    places
+}
+
+fn key_place_ids(places: &[KeyPlace], holders: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let descriptors: Vec<_> = places
+        .iter()
+        .map(|p| crate::accounts::KeyEntryId {
+            provider_prefix: &p.provider_prefix,
+            api_key: p.api_key.as_deref(),
+            base_url: p.base_url.as_deref(),
+            model_prefix: p.prefix.as_deref(),
+        })
+        .collect();
+    crate::accounts::assign_key_ids(&descriptors, holders).0.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Deletes exactly the API-key entry behind account `id`, not the first entry with the same
+/// key. The copies left keep their own on/off switches, even those whose IDs move up.
+fn delete_key_entry(app: &Arc<App>, id: &str) -> Response {
+    let _guard = app.config_write.lock();
+    let text = match std::fs::read_to_string(&app.cfg_path) {
+        Ok(text) => text,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not read config: {e}")),
+    };
+    let values = match crate::config_editor::values(&text) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    let holders = app.pool.key_holders();
+    let mut places = key_places(&values);
+    let ids = key_place_ids(&places, &holders);
+    let Some(pos) = ids.iter().position(|assigned| assigned == id) else {
+        return err(StatusCode::NOT_FOUND, "that key isn't in config.yaml");
+    };
+    let place = places.remove(pos);
+    let mut list = values[place.field].as_array().cloned().unwrap_or_default();
+    let keys_left = place.key_idx.and_then(|k| {
+        let keys = list[place.idx]["api-keys"].as_array_mut()?;
+        keys.remove(k);
+        Some(keys.iter().any(|k| k.as_str().is_some_and(|k| !k.trim().is_empty())))
+    });
+    // A compatible provider without keys would take requests keyless: it goes with its last key.
+    if keys_left != Some(true) {
+        list.remove(place.idx);
+    }
+    let changes = serde_json::Map::from_iter([(place.field.to_string(), Value::Array(list))]);
+    let (out, cfg, rewritten) = match crate::config_editor::apply(&text, &changes) {
+        Ok(result) => result,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    if rewritten {
+        keep_original(app, &text);
+    }
+    if let Err(e) = std::fs::write(&app.cfg_path, &out) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save config: {e}"));
+    }
+    let mut before = ids;
+    before.remove(pos);
+    let moved: Vec<(String, String)> =
+        before.into_iter().zip(key_place_ids(&places, &holders)).filter(|(old, new)| old != new).collect();
+    if let Err(e) = app.pool.key_deleted(id, &moved) {
+        tracing::warn!("could not save which API keys are switched off: {e}");
+    }
+    app.set_config(cfg);
+    ok()
+}
+
 #[derive(Deserialize)]
 struct PriorityBody {
     priority: i32,
@@ -1813,77 +1934,13 @@ async fn set_priority(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
-    let fields = [
-        ("claude-api-key", "claude"),
-        ("codex-api-key", "codex"),
-        ("gemini-api-key", "gemini"),
-        ("vertex-api-key", "vertex"),
-        ("kimi-api-key", "kimi"),
-        ("xai-api-key", "xai"),
-        ("meta-api-key", "meta"),
-    ];
-    let compat_list = values["openai-compatibility"].as_array().cloned().unwrap_or_default();
-    let compat_prefixes: Vec<String> =
-        compat_list.iter().map(|entry| format!("compat-{}", entry["name"].as_str().unwrap_or_default())).collect();
-    let mut descriptors: Vec<crate::accounts::KeyEntryId<'_>> = Vec::new();
-    let mut locations: Vec<(&'static str, usize)> = Vec::new();
-    for (field, provider) in fields {
-        if let Some(list) = values[field].as_array() {
-            for (idx, entry) in list.iter().enumerate() {
-                let Some(k) = entry["api-key"].as_str().filter(|k| !k.trim().is_empty()) else { continue };
-                descriptors.push(crate::accounts::KeyEntryId {
-                    provider_prefix: provider,
-                    api_key: Some(k),
-                    base_url: entry["base-url"].as_str(),
-                    model_prefix: entry["prefix"].as_str(),
-                });
-                locations.push((field, idx));
-            }
-        }
-    }
-    for ((idx, entry), compat_prefix) in compat_list.iter().enumerate().zip(compat_prefixes.iter()) {
-        if entry["disabled"].as_bool() == Some(true) {
-            continue;
-        }
-        let base_url = entry["base-url"].as_str().unwrap_or_default();
-        let prefix = entry["prefix"].as_str();
-        let keys: Vec<&str> = entry["api-keys"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|k| !k.trim().is_empty())
-            .collect();
-        if !keys.is_empty() {
-            for k in keys {
-                descriptors.push(crate::accounts::KeyEntryId {
-                    provider_prefix: compat_prefix.as_str(),
-                    api_key: Some(k),
-                    base_url: Some(base_url),
-                    model_prefix: prefix,
-                });
-                locations.push(("openai-compatibility", idx));
-            }
-        } else if !base_url.is_empty() {
-            descriptors.push(crate::accounts::KeyEntryId {
-                provider_prefix: compat_prefix.as_str(),
-                api_key: None,
-                base_url: Some(base_url),
-                model_prefix: prefix,
-            });
-            locations.push(("openai-compatibility", idx));
-        }
-    }
-    let change = crate::accounts::assign_key_ids(&descriptors).into_iter().zip(locations).find_map(
-        |((assigned, _), (field, idx))| {
-            if assigned != id {
-                return None;
-            }
-            let mut list = values[field].as_array().cloned().unwrap_or_default();
-            set_entry_priority(&mut list[idx], b.priority);
-            Some((field, list))
-        },
-    );
+    let places = key_places(&values);
+    let ids = key_place_ids(&places, &app.pool.key_holders());
+    let change = ids.iter().zip(&places).find(|(assigned, _)| **assigned == id).map(|(_, place)| {
+        let mut list = values[place.field].as_array().cloned().unwrap_or_default();
+        set_entry_priority(&mut list[place.idx], b.priority);
+        (place.field, list)
+    });
     let Some((field, list)) = change else { return err(StatusCode::NOT_FOUND, "that key isn't in config.yaml") };
     let changes = serde_json::Map::from_iter([(field.to_string(), Value::Array(list))]);
     let (out, cfg, rewritten) = match crate::config_editor::apply(&text, &changes) {
@@ -3165,6 +3222,49 @@ codex-api-key:
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, claude_ids[0]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deletes the copy labelled `label` through the API and returns the labels left in
+    /// config.yaml, with whether each copy is switched off now.
+    async fn delete_copy(app: &Arc<App>, label: &str) -> Vec<(String, bool)> {
+        let id = app.pool.all().into_iter().find(|a| a.label == label).unwrap().id.clone();
+        let resp = delete_account(State(app.clone()), Path(id)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cfg = Config::parse(&std::fs::read_to_string(&app.cfg_path).unwrap()).unwrap();
+        cfg.claude_api_key
+            .iter()
+            .map(|e| {
+                let label = e.label.clone().unwrap();
+                let off = app.pool.all().into_iter().find(|a| a.label == label).unwrap().state.lock().disabled;
+                (label, off)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn deleting_one_of_identical_key_copies_removes_that_one_and_keeps_the_others_switches() {
+        let flat = "claude-api-key:\n  - api-key: sk-dup\n    label: one\n  - api-key: sk-dup\n    label: two\n  - api-key: sk-dup\n    label: three\n";
+        let v8 = "config-version: 8\napi-keys:\n  claude:\n    - keys:\n        - api-key: sk-dup\n          label: one\n        - api-key: sk-dup\n          label: two\n        - api-key: sk-dup\n          label: three\n";
+        for layout in [flat, v8] {
+            let dir = std::env::temp_dir().join(format!("fusebox-del-copy-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg_path = dir.join("config.yaml");
+            let yaml = format!("auth-dir: {}\n{layout}", dir.display());
+            std::fs::write(&cfg_path, &yaml).unwrap();
+            let app = App::new(Config::parse(&yaml).unwrap(), cfg_path.clone());
+            let id = |label: &str| app.pool.all().into_iter().find(|a| a.label == label).unwrap().id.clone();
+            app.pool.set_key_disabled(&id("two"), true).unwrap();
+
+            // The middle copy goes, not the first with the same key.
+            let left = delete_copy(&app, "three").await;
+            assert_eq!(left, [("one".to_string(), false), ("two".to_string(), true)], "{yaml}");
+            // Deleting the first moves "two" up a place: it stays off, and "one" is gone.
+            let left = delete_copy(&app, "one").await;
+            assert_eq!(left, [("two".to_string(), true)], "{yaml}");
+            // A copy added later starts switched on, whatever was deleted before it.
+            app.pool.set_key_disabled(&id("two"), false).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]

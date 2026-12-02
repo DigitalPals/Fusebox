@@ -1698,14 +1698,32 @@ pub struct KeyEntryId<'a> {
     pub model_prefix: Option<&'a str>,
 }
 
-/// Assigns `(assigned_id, legacy_id)` for every entry in `entries`.
-/// Within any group sharing the same legacy ID (`provider:hash` or `compat-name:nokey`),
-/// the legacy holder is chosen deterministically by content — an entry with neither
-/// `base_url` nor `prefix` first, else the smallest normalized `(base_url, prefix)` —
-/// so reordering entries in `config.yaml` never swaps IDs or history. Every other entry
-/// gets a deterministic suffix from `(base_url, prefix)`, falling back to `#2`, `#3`, ...
-/// only for identical `(base_url, prefix)` clones.
-pub fn assign_key_ids(entries: &[KeyEntryId<'_>]) -> Vec<(String, String)> {
+/// Where an API-key entry sends its key: a short hash of its base URL and model prefix.
+fn key_scope(e: &KeyEntryId<'_>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(e.base_url.unwrap_or_default().trim().as_bytes());
+    h.update(b"\0");
+    h.update(e.model_prefix.unwrap_or_default().trim().trim_matches('/').as_bytes());
+    hex::encode(h.finalize())[..6].to_string()
+}
+
+/// Assigns `(assigned_id, legacy_id)` for every entry in `entries`, and returns which scope
+/// ([`key_scope`]) holds each legacy ID now, to be kept and passed in next time as `holders`.
+///
+/// Entries sharing a key share the legacy ID (`provider:hash`, or `compat-name:nokey`) that
+/// earlier versions gave them all. One scope holds it: the one in `holders`, or, the first
+/// time a key is seen, the entry with neither base URL nor prefix, else the smallest
+/// `(base_url, prefix)`. Other scopes get `legacy-<scope>`. So an entry's ID depends on its
+/// own key, base URL and prefix only: reordering, adding or deleting other entries never
+/// moves an ID (with its history and its on/off switch) to another entry, and a scope whose
+/// entry was deleted keeps its claim, so a later copy doesn't take its place. Copies with
+/// the same scope too (the same key sent to the same place) are told apart by their order
+/// in the file: `#2`, `#3`, ...
+pub fn assign_key_ids(
+    entries: &[KeyEntryId<'_>],
+    holders: &BTreeMap<String, String>,
+) -> (Vec<(String, String)>, BTreeMap<String, String>) {
     let mut out = vec![(String::new(), String::new()); entries.len()];
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, e) in entries.iter().enumerate() {
@@ -1715,52 +1733,29 @@ pub fn assign_key_ids(entries: &[KeyEntryId<'_>]) -> Vec<(String, String)> {
         };
         groups.entry(legacy).or_default().push(idx);
     }
-    let mut used = std::collections::HashSet::with_capacity(entries.len());
-    for (legacy, mut indices) in groups {
-        indices.sort_by(|&a, &b| {
+    let mut kept = BTreeMap::new();
+    for (legacy, indices) in groups {
+        let holder = holders.get(&legacy).cloned().unwrap_or_else(|| {
             let norm = |idx: usize| {
                 let e = &entries[idx];
                 let base = e.base_url.unwrap_or_default().trim();
                 let pfx = e.model_prefix.unwrap_or_default().trim().trim_matches('/');
-                let plain = base.is_empty() && pfx.is_empty();
-                (!plain, base, pfx)
+                (!(base.is_empty() && pfx.is_empty()), base, pfx)
             };
-            norm(a).cmp(&norm(b))
+            let first = indices.iter().copied().min_by(|&a, &b| norm(a).cmp(&norm(b))).unwrap();
+            key_scope(&entries[first])
         });
+        let mut copies: HashMap<String, usize> = HashMap::new();
         for idx in indices {
-            let e = &entries[idx];
-            let assigned = if used.insert(legacy.clone()) {
-                legacy.clone()
-            } else {
-                let clean_base = e.base_url.unwrap_or_default().trim();
-                let clean_prefix = e.model_prefix.unwrap_or_default().trim().trim_matches('/');
-                let mut chosen = None;
-                if !clean_base.is_empty() || !clean_prefix.is_empty() {
-                    use sha2::{Digest, Sha256};
-                    let mut h = Sha256::new();
-                    h.update(clean_base.as_bytes());
-                    h.update(b"\0");
-                    h.update(clean_prefix.as_bytes());
-                    let candidate = format!("{legacy}-{}", &hex::encode(h.finalize())[..6]);
-                    if used.insert(candidate.clone()) {
-                        chosen = Some(candidate);
-                    }
-                }
-                chosen.unwrap_or_else(|| {
-                    let mut n = 2usize;
-                    loop {
-                        let candidate = format!("{legacy}#{n}");
-                        if used.insert(candidate.clone()) {
-                            break candidate;
-                        }
-                        n += 1;
-                    }
-                })
-            };
-            out[idx] = (assigned, legacy.clone());
+            let scope = key_scope(&entries[idx]);
+            let n = copies.entry(scope.clone()).or_insert(0);
+            *n += 1;
+            let id = if scope == holder { legacy.clone() } else { format!("{legacy}-{scope}") };
+            out[idx] = (if *n == 1 { id } else { format!("{id}#{n}") }, legacy.clone());
         }
+        kept.insert(legacy, holder);
     }
-    out
+    (out, kept)
 }
 
 fn key_id(prefix: &str, key: &str) -> String {
@@ -1882,7 +1877,10 @@ fn oauth_spec(
 /// The accounts the config and the auth directory describe, and the error when that
 /// directory exists but can't be read (no files are collected then). A missing directory
 /// simply has no files.
-fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
+fn collect(
+    cfg: &Config,
+    holders: &BTreeMap<String, String>,
+) -> (Vec<Spec>, Option<std::io::Error>, BTreeMap<String, String>) {
     let mut specs = Vec::new();
     let dir = cfg.auth_dir();
     // Only a missing directory has no accounts. An error part-way through the listing is
@@ -1946,7 +1944,8 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             });
         }
     }
-    let mut assigned_ids = assign_key_ids(&key_descriptors).into_iter();
+    let (assigned_ids, holders) = assign_key_ids(&key_descriptors, holders);
+    let mut assigned_ids = assigned_ids.into_iter();
     for (provider, entries) in keys {
         for e in entries.iter().filter(|e| !e.api_key.trim().is_empty()) {
             let (id, legacy) = assigned_ids.next().unwrap();
@@ -2027,7 +2026,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             });
         }
     }
-    (specs, unreadable)
+    (specs, unreadable, holders)
 }
 
 // ------------------------------------------------------------------------ pool
@@ -2059,6 +2058,11 @@ struct DisabledKeys {
     /// since): a legacy ID there switches every copy of its key off, so a disabled key never
     /// comes back into rotation.
     migrated: bool,
+    /// Which scope of each key holds its legacy ID ([`assign_key_ids`]). Only keys listed
+    /// more than once (`duplicated`) are saved: a key listed once holds it anyway, and
+    /// installs without copies never get the side file.
+    holders: BTreeMap<String, String>,
+    duplicated: BTreeSet<String>,
     /// Each API-key account's legacy ID, from the last reload.
     legacy_of: HashMap<String, String>,
 }
@@ -2071,6 +2075,8 @@ struct KeyState {
     version: u8,
     disabled: BTreeSet<String>,
     written: BTreeSet<String>,
+    #[serde(default)]
+    holders: BTreeMap<String, String>,
 }
 
 /// The object an unreleased build wrote in place of the array; read, never written.
@@ -2100,6 +2106,7 @@ impl DisabledKeys {
                 (BTreeSet::new(), None)
             }
         };
+        let holders = state.as_ref().map(|s| s.holders.clone()).unwrap_or_default();
         let (ids, migrated) = match (state, exact) {
             (_, Some(ids)) => (ids, true),
             (Some(state), None) if state.written == array => (state.disabled, true),
@@ -2108,14 +2115,21 @@ impl DisabledKeys {
                 (array, migrated)
             }
         };
-        Self { path, ids, migrated, legacy_of: HashMap::new() }
+        let duplicated = holders.keys().cloned().collect();
+        Self { path, ids, migrated, holders, duplicated, legacy_of: HashMap::new() }
+    }
+
+    /// The holders worth saving: those of keys listed more than once.
+    fn saved_holders(&self) -> BTreeMap<String, String> {
+        self.holders.iter().filter(|(k, _)| self.duplicated.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
     /// Saves `ids` in both files: the side file first, so when the array can't be written
     /// the two disagree and the array, still as it was, is read as before.
     fn save(&mut self, ids: BTreeSet<String>) -> std::io::Result<()> {
         let written = self.old_format(&ids);
-        let state = KeyState { version: 2, disabled: ids.clone(), written: written.clone() };
+        let state =
+            KeyState { version: 2, disabled: ids.clone(), written: written.clone(), holders: self.saved_holders() };
         let state_path = self.path.with_file_name(KEY_STATE_FILE);
         crate::files::write_private(&state_path, &serde_json::to_vec(&state)?).map_err(std::io::Error::other)?;
         crate::files::write_private(&self.path, &serde_json::to_vec(&written)?).map_err(std::io::Error::other)?;
@@ -2180,6 +2194,30 @@ impl Pool {
         Ok(())
     }
 
+    /// Which scope holds each duplicated key's legacy ID, for [`assign_key_ids`].
+    pub fn key_holders(&self) -> BTreeMap<String, String> {
+        self.disabled_keys.lock().as_ref().map(|saved| saved.holders.clone()).unwrap_or_default()
+    }
+
+    /// After an API-key entry was deleted from the config: its own on/off switch goes, and
+    /// the copies whose IDs moved (`old`, `new`) take theirs along. Call before the reload.
+    pub fn key_deleted(&self, deleted: &str, moved: &[(String, String)]) -> std::io::Result<()> {
+        let mut saved = self.disabled_keys.lock();
+        let Some(saved) = saved.as_mut() else { return Ok(()) };
+        let mut ids = saved.ids.clone();
+        ids.remove(deleted);
+        let off: Vec<bool> = moved.iter().map(|(old, _)| ids.remove(old)).collect();
+        for ((_, new), off) in moved.iter().zip(off) {
+            if off {
+                ids.insert(new.clone());
+            }
+        }
+        if ids == saved.ids {
+            return Ok(());
+        }
+        saved.save(ids)
+    }
+
     /// Resolve a pinned account without replacing it with a different provider.
     /// Whether an account other than `except` could take `model` now: switched on, not
     /// held out for a sign-in, and not paused for it.
@@ -2214,8 +2252,15 @@ impl Pool {
         }
         let disabled_keys = disabled_keys.as_mut().unwrap();
         self.force_prefix.store(cfg.force_model_prefix, std::sync::atomic::Ordering::Relaxed);
-        let (specs, unreadable) = collect(cfg);
+        let (specs, unreadable, holders) = collect(cfg, &disabled_keys.holders);
         disabled_keys.legacy_of = specs.iter().filter_map(|s| Some((s.id.clone(), s.legacy_id.clone()?))).collect();
+        let saved_before = disabled_keys.saved_holders();
+        let mut copies: HashMap<&str, usize> = HashMap::new();
+        for legacy in specs.iter().filter_map(|s| s.legacy_id.as_deref()) {
+            *copies.entry(legacy).or_default() += 1;
+        }
+        disabled_keys.duplicated = copies.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k.to_string()).collect();
+        disabled_keys.holders = holders;
         let mut ids = disabled_keys.ids.clone();
         if !disabled_keys.migrated {
             for s in &specs {
@@ -2226,7 +2271,7 @@ impl Pool {
                 }
             }
         }
-        if !disabled_keys.migrated || ids != disabled_keys.ids {
+        if !disabled_keys.migrated || disabled_keys.saved_holders() != saved_before || ids != disabled_keys.ids {
             if let Err(e) = disabled_keys.save(ids.clone()) {
                 tracing::warn!("could not save the API-key accounts' state: {e}");
                 // Still applies now; the files are written at the next change.
@@ -4170,6 +4215,42 @@ claude-api-key:
         off_on_main.reload(&cfg);
         assert!(is_off(&off_on_main, "plain") && is_off(&off_on_main, "url-a"));
         assert!(!is_off(&off_on_main, "solo"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_key_copies_keep_their_ids_and_switches_when_copies_come_and_go() {
+        let dir = std::env::temp_dir().join(format!("fusebox-keys-stable-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = key_account_id("claude", "sk-dup");
+        let url_a = key_entry("sk-dup", Some("https://a.example"), "url-a");
+        let plain = key_entry("sk-dup", None, "plain");
+        let url_b = key_entry("sk-dup", Some("https://b.example"), "url-b");
+        let pool = Pool::default();
+        pool.reload(&key_cfg(&dir, vec![url_a.clone()]));
+        assert_eq!(label_id(&pool, "url-a"), legacy, "a key listed once keeps the ID it always had");
+        pool.set_key_disabled(&legacy, true).unwrap();
+
+        // Adding a plain copy takes neither the ID nor the switch of the one already there.
+        pool.reload(&key_cfg(&dir, vec![url_a.clone(), plain.clone()]));
+        assert_eq!(label_id(&pool, "url-a"), legacy);
+        assert!(is_off(&pool, "url-a"));
+        assert!(!is_off(&pool, "plain"));
+        let plain_id = label_id(&pool, "plain");
+
+        // Nor after a restart, with the copies the other way round and a third one added.
+        let restarted = Pool::default();
+        restarted.reload(&key_cfg(&dir, vec![url_b.clone(), plain.clone(), url_a.clone()]));
+        assert_eq!(label_id(&restarted, "url-a"), legacy);
+        assert_eq!(label_id(&restarted, "plain"), plain_id);
+        assert!(is_off(&restarted, "url-a") && !is_off(&restarted, "plain") && !is_off(&restarted, "url-b"));
+        let b_id = label_id(&restarted, "url-b");
+
+        // Deleting the copy that held the legacy ID moves no other copy's ID.
+        restarted.reload(&key_cfg(&dir, vec![url_b.clone(), plain.clone()]));
+        assert_eq!(label_id(&restarted, "plain"), plain_id);
+        assert_eq!(label_id(&restarted, "url-b"), b_id);
+        assert!(!is_off(&restarted, "plain") && !is_off(&restarted, "url-b"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
