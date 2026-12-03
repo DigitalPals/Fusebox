@@ -149,16 +149,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let Some(s) = &app.usage else {
         return Json(json!({"health":{"state":if app.usage_error.is_some(){"error"}else{"disabled"},"message":app.usage_error},"imports":[],"collectors":[]})).into_response();
     };
-    let (i, mut c) = tokio::join!(imports::status(s), collector::status(s));
-    // Whether each collector reads Antigravity quota on request now (known from its batches).
-    if let Ok(c) = &mut c
-        && let Some(collectors) = c["collectors"].as_array_mut()
-    {
-        for collector in collectors {
-            let reads = collector["id"].as_str().is_some_and(crate::watch::reads_now);
-            collector["reads_quota"] = reads.into();
-        }
-    }
+    let (i, c) = tokio::join!(imports::status(s), collector::status(s));
     match (i,c){(Ok(i),Ok(c))=>Json(json!({"health":s.health(),"imports":i["imports"],"import_candidates":i["candidates"],"collectors":c["collectors"],"pricing":super::pricing::catalogue_info(),"database":s.database_stats()})).into_response(),_=>error(StatusCode::SERVICE_UNAVAILABLE,"Usage status unavailable")}
 }
 #[derive(Deserialize)]
@@ -249,21 +240,12 @@ pub async fn ingest(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
         Ok(s) => s,
         Err(r) => return *r,
     };
-    // A collector that reads quota on request says so with every batch, and the answer
-    // tells it when a read was asked for.
-    let reads = headers.get(collector::READS_HEADER).is_some_and(|v| v.as_bytes() == b"on-request");
-    let (response, quota_from) = collector::ingest_reporting(&s, headers, body, |id, brought_reading| {
-        crate::watch::contact(id, reads, brought_reading)
-    })
-    .await;
-    // A stored quota reading shows on the watch-only accounts of its collector at once,
-    // and ends the read it was asked for.
-    if let Some(id) = quota_from {
-        match crate::watch::refresh(&app, Some(id)).await {
-            Ok(0) => app.broadcast("accounts", serde_json::Value::Null),
-            Ok(_) => {}
-            Err(e) => tracing::warn!("showing a collector's quota failed: {e:#}"),
-        }
+    let (response, quota_from) = collector::ingest_reporting(&s, headers, body).await;
+    // A stored quota reading shows on the watch-only accounts of its collector at once.
+    if let Some(id) = quota_from
+        && let Err(e) = crate::watch::refresh(&app, Some(id)).await
+    {
+        tracing::warn!("showing a collector's quota failed: {e:#}");
     }
     response
 }

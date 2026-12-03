@@ -412,7 +412,7 @@ async fn standalone_commands_close_writer_even_when_offline() {
         CollectorCommand::Run {
             state_dir: dir.0.clone(),
             once: true,
-            quota: QuotaArgs { antigravity_quota: false, agy: "agy".into(), agy_home: None },
+            quota: QuotaArgs { antigravity_quota: false, agy: "agy".into(), agy_home: None, quota_every: 300 },
         },
     ] {
         let succeeds = matches!(&command, CollectorCommand::Status { .. });
@@ -785,8 +785,8 @@ async fn antigravity_collector_ingest_validates_provider_and_emits_progress_only
     store.shutdown().await.unwrap();
 }
 
-/// What `agy -p /quota --output-format json` printed on 1 December 2026 (agy 1.5.14), less
-/// the group and bucket descriptions, with reset times moved to the coming days.
+/// What `agy usage --json` (agy 1.5.22+) prints, less the group and bucket descriptions,
+/// with reset times moved to the coming days.
 fn agy_quota_answer() -> Value {
     let at = |hours: i64| (chrono::Utc::now() + chrono::Duration::hours(hours)).to_rfc3339();
     let (weekly, short) = (at(49), at(4));
@@ -906,7 +906,7 @@ async fn ingest_keeps_the_newest_reading_and_the_last_good_one() {
     let id = enrolled["collector"]["id"].as_str().unwrap().to_string();
     let send = |quota: Vec<QuotaReport>| {
         let raw = json!({"version":1,"observations":[],"pending":0,"quota":quota});
-        ingest_reporting(&store, headers(token), Bytes::from(serde_json::to_vec(&raw).unwrap()), |_, _| None)
+        ingest_reporting(&store, headers(token), Bytes::from(serde_json::to_vec(&raw).unwrap()))
     };
     let now = chrono::Utc::now().timestamp_millis();
     let (response, from) = send(vec![good_reading(now - 10_000)]).await;
@@ -950,133 +950,38 @@ fn fake_agy(dir: &Path, script: &str) -> Agy {
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
     let work = dir.join("work");
     fs::create_dir_all(&work).unwrap();
-    Agy { program, home: Some(dir.join("home")), work, log: dir.join("agy.log"), timeout: Duration::from_secs(3) }
-}
-
-/// A server that asks for a read as `crate::watch` does: a request stands until a batch
-/// brings a reading, and only a collector that says it reads on request is asked.
-#[derive(Clone)]
-struct Asking {
-    store: Store,
-    asked: Arc<parking_lot::Mutex<Option<i64>>>,
-    told: Arc<std::sync::atomic::AtomicBool>,
-}
-async fn asking_endpoint(State(s): State<Asking>, headers: HeaderMap, body: Bytes) -> Response {
-    let reads = headers.get(READS_HEADER).is_some_and(|v| v.as_bytes() == b"on-request");
-    s.told.store(reads, std::sync::atomic::Ordering::SeqCst);
-    let asked = s.asked.clone();
-    ingest_reporting(&s.store, headers, body, move |_, brought_reading| {
-        let mut asked = asked.lock();
-        if brought_reading {
-            *asked = None;
-        }
-        if reads { *asked } else { None }
-    })
-    .await
-    .0
+    Agy {
+        program,
+        home: Some(dir.join("home")),
+        work,
+        every: Duration::from_secs(300),
+        timeout: Duration::from_secs(3),
+    }
 }
 
 #[tokio::test]
 #[cfg(unix)]
-async fn the_collector_reads_only_when_the_server_asks_and_once_per_request() {
+async fn the_collector_reads_quota_with_agy_usage_and_sends_it_once() {
     let d = TestDir::new();
     let answer = agy_quota_answer().to_string();
-    let calls = d.0.join("calls");
-    let script = format!(
-        "echo \"$2\" >> \"{}\"\ncase \"$2\" in /quota) printf '%s\\n' '{answer}';; /credits) echo '{{\"status\":\"SUCCESS\",\"command\":{{\"data\":{{\"remaining_credits\":3}}}}}}';; esac",
-        calls.display()
-    );
-    let store = d.store();
-    let enrolled = enroll(&store, "fake".into()).await.unwrap();
-    let asking = Asking { store: store.clone(), asked: Default::default(), told: Default::default() };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/api/usage-ingest", listener.local_addr().unwrap());
-    let app = Router::new().route("/api/usage-ingest", post(asking_endpoint)).with_state(asking.clone());
-    let _server = AbortOnDrop(tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }));
-    let local = local_store(d.0.join("collector")).await.unwrap();
-    let state = LocalState {
-        version: 1,
-        id: Uuid::new_v4().to_string(),
-        destination: url,
-        credential: enrolled["credential"].as_str().unwrap().into(),
-    };
-    let told = || asking.told.load(std::sync::atomic::Ordering::SeqCst);
-    let read_lines = || fs::read_to_string(&calls).unwrap_or_default().lines().count();
-
-    // Nobody asked: agy never runs, though the server hears that it could.
-    run_loop(&local, &state, true, Some(fake_agy(&d.0, &script))).await.unwrap();
-    assert_eq!(read_lines(), 0, "no read without a request");
-    assert!(told());
-    assert!(quota_reports(&store, None).await.unwrap().is_empty());
-
-    // Asked once: one read (quota and credits), delivered, and the request ends.
-    *asking.asked.lock() = Some(7);
-    run_loop(&local, &state, true, Some(fake_agy(&d.0, &script))).await.unwrap();
-    assert_eq!(fs::read_to_string(&calls).unwrap(), "/quota\n/credits\n");
-    let stored = quota_reports(&store, None).await.unwrap();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].report.state, QuotaState::Ok);
-    assert_eq!(stored[0].report.credits, Some(3.0));
-    assert_eq!(*asking.asked.lock(), None, "the reading answered the request");
-    run_loop(&local, &state, true, Some(fake_agy(&d.0, &script))).await.unwrap();
-    assert_eq!(read_lines(), 2, "nothing more once answered");
-
-    // A collector started without --antigravity-quota never says it reads, so it is never asked.
-    *asking.asked.lock() = Some(8);
-    run_loop(&local, &state, true, None).await.unwrap();
-    assert!(!told());
-    assert_eq!(read_lines(), 2);
-    local.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-#[cfg(unix)]
-async fn reads_run_one_at_a_time_and_a_minute_apart() {
-    let d = TestDir::new();
-    let local = local_store(d.0.join("collector")).await.unwrap();
-    let mut reads = Reads::new(fake_agy(&d.0, "sleep 5"));
-    assert!(reads.start(&local, 1));
-    let first = reads.last_start.unwrap();
-    assert!(!reads.start(&local, 1), "a request is read once");
-    assert!(!reads.start(&local, 2), "one read at a time");
-    reads.running = None;
-    assert!(reads.start(&local, 2));
-    assert_eq!(reads.last_start.unwrap(), first + READ_GAP, "the next read waits for the gap");
-    reads.running = None;
-    local.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-#[cfg(unix)]
-async fn the_collector_reads_quota_with_agy_and_sends_it_once() {
-    let d = TestDir::new();
-    let answer = agy_quota_answer().to_string();
-    let credits = json!({"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":42}}}).to_string();
-    // Records its arguments and HOME, then answers the command it was given.
+    // Records its arguments and HOME, then answers `usage --json`.
     let agy = fake_agy(
         &d.0,
         &format!(
-            "echo \"$@|$HOME|$AGY_CLI_DISABLE_AUTO_UPDATE|$(pwd)\" >> \"{}\"\ncase \"$2\" in /quota) printf '%s\\n' '{answer}';; /credits) printf '%s\\n' '{credits}';; esac",
+            "echo \"$@|$HOME|$AGY_CLI_DISABLE_AUTO_UPDATE|$(pwd)\" >> \"{}\"\n[ \"$1 $2\" = \"usage --json\" ] || exit 9\nprintf '%s\\n' '{answer}'",
             d.0.join("calls").display()
         ),
     );
     let report = read_quota(&agy).await;
     assert_eq!(report.state, QuotaState::Ok);
     assert_eq!(report.groups.len(), 2);
-    assert_eq!(report.credits, Some(42.0));
+    assert_eq!(report.credits, None);
     assert!(report.valid());
     let calls = fs::read_to_string(d.0.join("calls")).unwrap();
     let lines: Vec<_> = calls.lines().collect();
-    assert_eq!(lines.len(), 2);
-    let log = d.0.join("agy.log");
-    let expected = format!(
-        "-p /quota --output-format json --log-file {}|{}|true|{}",
-        log.display(),
-        d.0.join("home").display(),
-        d.0.join("work").display()
-    );
+    assert_eq!(lines.len(), 1);
+    let expected = format!("usage --json|{}|true|{}", d.0.join("home").display(), d.0.join("work").display());
     assert_eq!(lines[0], expected);
-    assert!(lines[1].starts_with("-p /credits "));
 
     // Delivered with the next batch, then not again.
     let store = d.store();
@@ -1100,6 +1005,14 @@ async fn the_collector_reads_quota_with_agy_and_sends_it_once() {
     record_quota(&local, &report).await.unwrap();
     let shown = local_status(&local, &state).await.unwrap();
     assert_eq!(shown["collector"]["outbox"]["metadata"]["quota_state"], "ok");
+
+    // `run_loop` with `once: true` reads automatically and delivers the reading before returning.
+    run_loop(&local, &state, true, Some(agy)).await.unwrap();
+    assert_eq!(fs::read_to_string(d.0.join("calls")).unwrap().lines().count(), 2);
+    let stored = quota_reports(&store, None).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].report.state, QuotaState::Ok);
+
     local.shutdown().await.unwrap();
     server_task.abort();
 }
@@ -1108,16 +1021,25 @@ async fn the_collector_reads_quota_with_agy_and_sends_it_once() {
 #[cfg(unix)]
 async fn agy_without_a_sign_in_or_answer_is_reported_not_retried_forever() {
     let d = TestDir::new();
-    // Without a sign-in the CLI prints a link and waits for one.
+    // Without a sign-in, `agy usage --json` exits 1 immediately with "Please sign in…".
+    let signed_out = fake_agy(
+        &d.0,
+        "echo 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.' >&2; exit 1",
+    );
+    let report = read_quota(&signed_out).await;
+    assert_eq!(report.state, QuotaState::SignedOut);
+    assert!(report.valid() && report.groups.is_empty());
+    // Older prints or hung sign-in links also end cleanly.
     let waiting = fake_agy(&d.0, "echo 'Authentication required. Please visit the URL to log in:' >&2\nsleep 30");
     let started = std::time::Instant::now();
     let report = read_quota(&waiting).await;
     assert_eq!(report.state, QuotaState::SignedOut);
     assert!(started.elapsed() < Duration::from_secs(10), "ended at the timeout");
-    assert!(report.valid() && report.groups.is_empty());
-    // Or gives up on its own.
     let gave_up = fake_agy(&d.0, r#"echo '{"status":"ERROR","error":"authentication failed or timed out"}'; exit 1"#);
     assert_eq!(read_quota(&gave_up).await.state, QuotaState::SignedOut);
+    // An older CLI without `usage` is reported as unavailable.
+    let old_cli = fake_agy(&d.0, r#"echo 'Error: unexpected argument "usage".' >&2; exit 1"#);
+    assert_eq!(read_quota(&old_cli).await.state, QuotaState::Unavailable);
     // Anything else is unavailable: a crash, no groups, or no program at all.
     let crashed = fake_agy(&d.0, "echo boom >&2; exit 3");
     assert_eq!(read_quota(&crashed).await.state, QuotaState::Unavailable);
@@ -1131,10 +1053,17 @@ async fn agy_without_a_sign_in_or_answer_is_reported_not_retried_forever() {
 #[test]
 fn quota_options_are_checked() {
     let d = TestDir::new();
-    let args = |agy: &str| QuotaArgs { antigravity_quota: true, agy: agy.into(), agy_home: None };
-    assert!(Agy::new(&d.0, args("")).is_err());
-    let agy = Agy::new(&d.0, args("agy")).unwrap();
+    let args = |agy: &str, quota_every: u64| QuotaArgs {
+        antigravity_quota: true,
+        agy: agy.into(),
+        agy_home: None,
+        quota_every,
+    };
+    assert!(Agy::new(&d.0, args("", 300)).is_err());
+    assert!(Agy::new(&d.0, args("agy", 59)).is_err());
+    let agy = Agy::new(&d.0, args("agy", 300)).unwrap();
     assert_eq!(agy.work, d.0.join("agy"));
     assert!(agy.work.is_dir());
+    assert_eq!(agy.every, Duration::from_secs(300));
     assert_eq!(agy.timeout, AGY_TIMEOUT);
 }

@@ -93,27 +93,6 @@ async fn send(app: &Arc<App>, credential: &str, report: QuotaReport) -> StatusCo
     crate::usage::api::ingest(State(app.clone()), headers, body).await.status()
 }
 
-/// Sends a batch the way a collector that reads on request does (`reads`), or one that
-/// doesn't, and returns the server's answer.
-async fn contact(app: &Arc<App>, credential: &str, reads: bool, report: Option<QuotaReport>) -> Value {
-    let mut headers = HeaderMap::new();
-    headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {credential}").parse().unwrap());
-    if reads {
-        headers.insert(collector::READS_HEADER, "on-request".parse().unwrap());
-    }
-    let batch = json!({"version":1,"observations":[],"pending":0,"quota":report.into_iter().collect::<Vec<_>>()});
-    let body = Bytes::from(serde_json::to_vec(&batch).unwrap());
-    let response = crate::usage::api::ingest(State(app.clone()), headers, body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap()
-}
-
-async fn ask_read(app: &Arc<App>, id: &str) -> (StatusCode, Value) {
-    let response = read(State(app.clone()), Path(id.into())).await;
-    let status = response.status();
-    (status, serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap())
-}
-
 fn used(acct: &Account, id: &str) -> Option<f64> {
     acct.state.lock().quota.limits.iter().find(|l| l.id == id).and_then(|l| l.used_percent)
 }
@@ -144,6 +123,8 @@ async fn a_watch_only_file_loads_without_its_sign_in_and_never_routes() {
     assert_eq!(snapshot["disabled"], false, "shown like any account, not as switched off");
     assert_eq!(snapshot["watch"]["collector_id"], collector);
     assert!(snapshot["watch"]["state"].is_null(), "no reading yet");
+    assert!(snapshot["watch"].get("can_read").is_none());
+    assert!(snapshot["watch"].get("requested_at").is_none());
     assert!(!snapshot.to_string().contains("secret-"));
     let refused = crate::oauth::ensure_fresh(&app, &acct, chrono::Duration::minutes(5), true).await.unwrap_err();
     assert_eq!(refused.to_string(), NO_SIGN_IN);
@@ -296,83 +277,4 @@ async fn a_collector_gets_a_new_watch_only_account_once() {
     let (fresh, _) = enroll(&app, "Other").await;
     collector::revoke(app.usage.as_ref().unwrap(), fresh.clone()).await.unwrap();
     assert_eq!(create(State(app.clone()), Path(fresh)).await.status(), StatusCode::CONFLICT, "revoked");
-}
-
-#[tokio::test]
-async fn refresh_asks_the_collector_for_one_read_and_its_reading_answers_it() {
-    let temp = Temp::new();
-    let pre = app(&temp);
-    let (collector, credential) = enroll(&pre, "The Dragon").await;
-    drop(pre);
-    write(&temp, "watch.json", json!({"type":"antigravity","user_name":"Antigravity","quota_collector":collector}));
-    let app = app(&temp);
-    let id = "file:watch.json";
-
-    // A collector that doesn't read on request (or hasn't been heard from) can't be asked.
-    let (status, body) = ask_read(&app, id).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(body["error"].as_str().unwrap().starts_with("The Dragon can't read the quota now"), "{body}");
-    assert!(contact(&app, &credential, false, None).await.get("read_quota").is_none());
-    assert_eq!(ask_read(&app, id).await.0, StatusCode::CONFLICT);
-    assert_eq!(app.pool.get(id).unwrap().snapshot()["watch"]["can_read"], false);
-
-    // Once it says it reads on request, Refresh leaves one request for it.
-    assert!(contact(&app, &credential, true, None).await.get("read_quota").is_none(), "nothing asked yet");
-    let (status, body) = ask_read(&app, id).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["watch"]["can_read"], true);
-    let asked_at = body["watch"]["requested_at"].as_str().expect("asked").to_string();
-    let token = contact(&app, &credential, true, None).await["read_quota"].as_i64().expect("handed out");
-    assert_eq!(
-        ask_read(&app, id).await.1["watch"]["requested_at"],
-        asked_at.as_str(),
-        "pressing again asks nothing new"
-    );
-    assert_eq!(contact(&app, &credential, true, None).await["read_quota"], token, "the same request until answered");
-
-    // Its reading answers it and shows at once.
-    let reply = contact(&app, &credential, true, Some(reading(Utc::now().timestamp_millis(), 0.5))).await;
-    assert!(reply.get("read_quota").is_none(), "{reply}");
-    let acct = app.pool.get(id).unwrap();
-    assert!(acct.snapshot()["watch"]["requested_at"].is_null());
-    assert!((used(&acct, WEEKLY).unwrap() - 50.0).abs() < 0.01);
-
-    // A reading that just arrived is as fresh as a new one: no request within the minute.
-    let (status, body) = ask_read(&app, id).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(body["watch"]["requested_at"].is_null());
-    assert!(contact(&app, &credential, true, None).await.get("read_quota").is_none());
-
-    // A request that is never answered lapses.
-    READERS.lock().get_mut(&collector).unwrap().requested_ms = Some(Utc::now().timestamp_millis() - REQUEST_LAPSES_MS);
-    assert!(contact(&app, &credential, true, None).await.get("read_quota").is_none());
-
-    // Accounts that don't watch a collector have nothing to ask.
-    write(&temp, "plain.json", json!({"type":"antigravity","email":"p@example.com","disabled":true}));
-    app.reload_accounts();
-    assert_eq!(ask_read(&app, "file:plain.json").await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(ask_read(&app, "file:none.json").await.0, StatusCode::NOT_FOUND);
-    // Nor has a revoked collector.
-    collector::revoke(app.usage.as_ref().unwrap(), collector.clone()).await.unwrap();
-    assert_eq!(ask_read(&app, id).await.0, StatusCode::CONFLICT);
-}
-
-#[tokio::test]
-async fn linking_or_creating_asks_for_a_first_read() {
-    let temp = Temp::new();
-    let app = app(&temp);
-    let (collector, credential) = enroll(&app, "The Dragon").await;
-    contact(&app, &credential, true, None).await;
-    let created = create(State(app.clone()), Path(collector.clone())).await;
-    assert_eq!(created.status(), StatusCode::OK);
-    assert!(contact(&app, &credential, true, None).await["read_quota"].is_i64(), "a new account asks for its numbers");
-
-    let (other, other_credential) = enroll(&app, "Laptop").await;
-    contact(&app, &other_credential, true, None).await;
-    write(&temp, "linked.json", signed_in("l@example.com"));
-    app.reload_accounts();
-    let linked =
-        link(State(app.clone()), Path("file:linked.json".into()), Json(LinkBody { collector_id: Some(other) })).await;
-    assert_eq!(linked.status(), StatusCode::OK);
-    assert!(contact(&app, &other_credential, true, None).await["read_quota"].is_i64());
 }
