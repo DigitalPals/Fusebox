@@ -205,7 +205,7 @@ final class ScreenshotTests: XCTestCase {
     /// Antigravity one: an app without watch support doesn't say "Watch only".
     private func antigravityRow(_ prefix: String) -> XCUIElement {
         let rows = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", prefix))
-        let watched = rows.matching(NSPredicate(format: "label CONTAINS 'Watch only' OR label CONTAINS 'Watching' OR label CONTAINS 'Not read yet' OR label CONTAINS 'Reading…' OR label CONTAINS 'No reading' OR label CONTAINS 'agy signed out' OR label CONTAINS 'Collector revoked'")).firstMatch
+        let watched = rows.matching(NSPredicate(format: "label CONTAINS 'Watch only' OR label CONTAINS 'Watching' OR label CONTAINS 'Waiting' OR label CONTAINS 'Stale' OR label CONTAINS 'No reading' OR label CONTAINS 'agy signed out' OR label CONTAINS 'Collector revoked'")).firstMatch
         if watched.waitForExistence(timeout: 5) { return watched }
         return rows.matching(NSPredicate(format: "label CONTAINS 'Antigravity'")).firstMatch
     }

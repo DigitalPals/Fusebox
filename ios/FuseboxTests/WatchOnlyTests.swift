@@ -2,9 +2,9 @@ import Foundation
 import Testing
 @testable import Fusebox
 
-/// Watch-only Antigravity accounts (src/watch.rs): a usage collector reads their quota with
-/// Google's own agy CLI when someone presses Refresh. The app says what the dashboard says
-/// (ui/app.js `watchState`, `acctSub`, `watchRefreshOff`, `detWatchHTML`, `subsMeta`).
+/// Watch-only Antigravity accounts (src/watch.rs): a usage collector reads their quota
+/// automatically with Google's own agy CLI. The app says what the dashboard says
+/// (ui/app.js `watchState`, `acctSub`, `detWatchHTML`, `subsMeta`).
 @Suite("Watch-only accounts")
 struct WatchOnlyTests {
     let now = FuseboxDate.parse("2026-12-01T12:00:00Z")!
@@ -25,7 +25,7 @@ struct WatchOnlyTests {
          "disabled":false,"quota":{"windows":[{"name":"5h","used":12,"resets_at":"2026-12-01T14:00:00Z"}],"plan_name":"Google AI Ultra"},
          "watch":{"collector_id":"5f0c7a52-3c1e-4f43-9d55-0d6a3f1c2b10","collector_label":"The Dragon","revoked":false,
                   "state":"signed_out","read_at":"2026-12-01T11:57:00Z","received_at":"2026-12-01T11:57:02.123456789Z",
-                  "numbers_read_at":"2026-12-01T09:00:00+00:00","can_read":true,"requested_at":null}}
+                  "numbers_read_at":"2026-12-01T09:00:00+00:00"}}
         """#
         let a = try JSONDecoder.fusebox.decode(Account.self, from: Data(json.utf8))
         let w = try #require(a.watch)
@@ -36,8 +36,6 @@ struct WatchOnlyTests {
         #expect(w.readAt == ago(3))
         #expect(w.receivedAt != nil)
         #expect(w.numbersReadAt == ago(180))
-        #expect(w.canRead == true)
-        #expect(w.requestedAt == nil)
         #expect(a.authName == "Watch only")
         #expect(a.metered, "its quota keeps its meters")
         #expect(a.planName == "Ultra")
@@ -47,13 +45,13 @@ struct WatchOnlyTests {
         let json = #"""
         {"id":"a","provider":"antigravity","label":"u","kind":"oauth","disabled":false,
          "watch":{"collector_id":"c","collector_label":null,"revoked":false,"state":null,"read_at":null,
-                  "received_at":null,"numbers_read_at":null,"can_read":false,"requested_at":null}}
+                  "received_at":null,"numbers_read_at":null}}
         """#
         let a = try JSONDecoder.fusebox.decode(Account.self, from: Data(json.utf8))
         let w = try #require(a.watch)
-        #expect(w.collectorLabel == nil && w.state == nil && w.readAt == nil && w.canRead == false)
+        #expect(w.collectorLabel == nil && w.state == nil && w.readAt == nil)
         #expect(a.watchWhere == "its collector")
-        #expect(a.state(now: now).word == "Not read yet")
+        #expect(a.state(now: now).word == "Waiting")
     }
 
     @Test func otherAccountsHaveNoWatch() throws {
@@ -68,33 +66,27 @@ struct WatchOnlyTests {
     @Test func aChangedReadingIsAChangedAccount() {
         let before = watched(AccountWatch(state: "ok", readAt: ago(10)))
         var after = before
-        after.watch?.requestedAt = now
+        after.watch?.readAt = now
         #expect(before != after, "SwiftUI redraws when only the watch changes")
     }
 
     // MARK: State words, in the dashboard's order
 
     @Test func stateWordsInOrder() {
-        // Revoked beats everything, even a read that was asked.
-        var a = watched(AccountWatch(collectorLabel: "The Dragon", revoked: true, state: "ok", readAt: ago(3), requestedAt: ago(1)))
+        var a = watched(AccountWatch(collectorLabel: "The Dragon", revoked: true, state: "ok", readAt: ago(3)))
         #expect(a.state(now: now) == AccountState(kind: .error, word: "Collector revoked"))
 
-        // A read asked less than five minutes ago beats how the last one went.
         a.watch?.revoked = false
         a.watch?.state = "signed_out"
-        #expect(a.state(now: now) == AccountState(kind: .watch, word: "Reading…", tone: .idle))
-        #expect(a.statusWord(now: now) == "Reading…")
-        // …and lapses after five minutes.
-        a.watch?.requestedAt = ago(5.1)
         #expect(a.state(now: now) == AccountState(kind: .error, word: "agy signed out"))
-        #expect(!a.watchAsked(now: now))
-
-        a.watch?.requestedAt = nil
         a.watch?.state = nil
-        #expect(a.state(now: now) == AccountState(kind: .watch, word: "Not read yet", tone: .idle))
+        #expect(a.state(now: now) == AccountState(kind: .watch, word: "Waiting", tone: .idle))
         a.watch?.state = "unavailable"
         #expect(a.state(now: now) == AccountState(kind: .watch, word: "No reading", tone: .warn))
         a.watch?.state = "ok"
+        a.watch?.readAt = ago(25)
+        #expect(a.state(now: now) == AccountState(kind: .watch, word: "Stale", tone: .warn))
+        a.watch?.readAt = ago(3)
         #expect(a.state(now: now) == AccountState(kind: .watch, word: "Watching", tone: .ok))
         #expect(a.statusWord(inFlight: 2, now: now) == "Watching", "never Serving")
     }
@@ -115,12 +107,10 @@ struct WatchOnlyTests {
     @Test func subLine() {
         var a = watched(AccountWatch(collectorLabel: "The Dragon", state: "ok", readAt: ago(3)))
         #expect(a.watchSubtitle(now: now) == "Antigravity · Watch only · read by The Dragon 3m ago")
-        a.watch?.requestedAt = ago(0.5)
-        #expect(a.watchSubtitle(now: now) == "Antigravity · Watch only · asking The Dragon to read")
+        a.watch = AccountWatch(collectorLabel: "The Dragon", state: nil)
+        #expect(a.watchSubtitle(now: now) == "Antigravity · Watch only · waiting for The Dragon")
         a.watch = AccountWatch(collectorLabel: nil, state: nil)
-        #expect(a.watchSubtitle(now: now) == "Antigravity · Watch only · not read yet")
-        a.watch?.requestedAt = ago(1)
-        #expect(a.watchSubtitle(now: now) == "Antigravity · Watch only · asking its collector to read")
+        #expect(a.watchSubtitle(now: now) == "Antigravity · Watch only · waiting for its collector")
         #expect(Account(id: "c", provider: "claude", label: "u").watchSubtitle(now: now) == nil)
     }
 
@@ -135,63 +125,30 @@ struct WatchOnlyTests {
 
     // MARK: Refresh
 
-    @Test func refreshIsOfferedAndSwitchedOff() {
-        var a = watched(AccountWatch(collectorLabel: "The Dragon", state: "ok", readAt: ago(10), canRead: true))
-        #expect(a.refreshable)
-        #expect(!a.refreshOff(now: now))
-        #expect(a.refreshHint(now: now) == "Ask The Dragon to read the quota with agy")
-
-        a.watch?.requestedAt = ago(1)
-        #expect(a.refreshOff(now: now), "off while a read is asked")
-        #expect(a.refreshHint(now: now) == "Asked The Dragon to read the quota")
-        a.watch?.requestedAt = ago(6)
-        #expect(!a.refreshOff(now: now), "on again once the request lapsed")
-
-        a.watch?.canRead = false
-        #expect(a.refreshOff(now: now))
-        #expect(a.refreshHint(now: now) == "The Dragon can't read the quota now")
-
-        a.watch?.canRead = true
-        a.watch?.revoked = true
-        #expect(a.refreshOff(now: now))
-
-        // Only subscriptions whose quota Fusebox reads have Refresh otherwise.
+    @Test func refreshIsNotOfferedForWatchAccounts() {
+        let a = watched(AccountWatch(collectorLabel: "The Dragon", state: "ok", readAt: ago(10)))
+        #expect(!a.refreshable)
+        // Only subscriptions whose quota Fusebox reads itself have Refresh.
         #expect(Account(id: "c", provider: "claude", label: "u").refreshable)
         #expect(Account(id: "m", provider: "meta", label: "u").refreshable)
         #expect(!Account(id: "g", provider: "antigravity", label: "u").refreshable)
         #expect(!Account(id: "k", provider: "claude", label: "key", kind: "api-key").refreshable)
-        #expect(!Account(id: "c", provider: "claude", label: "u").refreshOff(now: now))
-    }
-
-    @Test func readReply() {
-        var a = watched(AccountWatch(collectorLabel: "The Dragon", state: "ok", readAt: ago(0.5), requestedAt: nil))
-        #expect(a.watchReadReply == "Read less than a minute ago")
-        a.watch?.requestedAt = now
-        #expect(a.watchReadReply == "Asked The Dragon to read the quota")
     }
 
     // MARK: Quota source panel
 
     @Test func quotaSourceNotes() {
-        let offline = WatchNote("The Dragon can't read the quota now: its collector is offline, or runs without --antigravity-quota.", .warn)
-        var a = watched(AccountWatch(collectorLabel: "The Dragon", state: "ok", readAt: ago(3), canRead: true))
+        var a = watched(AccountWatch(collectorLabel: "The Dragon", state: "ok", readAt: ago(3)))
         #expect(a.watchNotes(now: now).isEmpty)
-        a.watch?.canRead = false
-        #expect(a.watchNotes(now: now) == [offline])
 
         a.watch?.state = "signed_out"
-        #expect(a.watchNotes(now: now) == [WatchNote("agy on The Dragon has no Google sign-in. Run agy there once and sign in.", .err), offline])
+        #expect(a.watchNotes(now: now) == [WatchNote("agy on The Dragon has no Google sign-in. Run agy there once and sign in.", .err)])
         a.watch?.state = "unavailable"
-        #expect(a.watchNotes(now: now) == [WatchNote("agy on The Dragon gave no quota on its last try. Press Refresh to try again.", .warn), offline])
+        #expect(a.watchNotes(now: now) == [WatchNote("agy on The Dragon gave no quota on its last try. The collector tries again every few minutes.", .warn)])
         a.watch?.state = nil
-        a.watch?.canRead = true
-        #expect(a.watchNotes(now: now) == [WatchNote("Not read yet. Press Refresh to ask The Dragon for a reading.", .plain)])
-
-        a.watch?.requestedAt = ago(1)
-        #expect(a.watchNotes(now: now) == [WatchNote("Asked The Dragon to read the quota. It usually arrives within a minute.", .plain)])
+        #expect(a.watchNotes(now: now) == [WatchNote("Waiting for the first reading. Run the collector on The Dragon with --antigravity-quota.", .plain)])
 
         a.watch?.revoked = true
-        a.watch?.canRead = false
         #expect(a.watchNotes(now: now) == [WatchNote("The collector The Dragon was revoked, so its readings are no longer taken.", .err)],
                 "a revoked collector's note stands alone")
     }

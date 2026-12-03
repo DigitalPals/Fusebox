@@ -195,22 +195,9 @@ struct AccountDetail: View {
             .accessibilityIdentifier("account-status")
     }
 
-    /// Refresh and the on/off switch: the dashboard's breaker. A watch-only account has no
-    /// switch, and its Refresh asks the collector for one read (off while one is asked).
+    /// Refresh and the on/off switch: the dashboard's breaker. A watch-only account has neither.
     @ViewBuilder private var actions: some View {
-        if account.watch != nil {
-            TimelineView(.periodic(from: .now, by: 30)) { ctx in
-                Button {
-                    Task { await watchRead() }
-                } label: {
-                    Label(account.watchAsked(now: ctx.date) ? "Reading…" : "Refresh", systemImage: "arrow.clockwise").labelStyle(.titleOnly)
-                }
-                .buttonStyle(.outline)
-                .disabled(busy || account.refreshOff(now: ctx.date))
-                .accessibilityHint(account.refreshHint(now: ctx.date))
-                .accessibilityIdentifier("refresh-quota")
-            }
-        } else if account.refreshable {
+        if account.refreshable {
             Button {
                 Task { await run("Quota refreshed") { try await store.refreshQuota(account.id) } }
             } label: {
@@ -296,8 +283,6 @@ struct AccountDetail: View {
                     .padding(.bottom, 8)
                 Hairline()
                 KeyValueRow(key: "Collector", value: at)
-                Hairline()
-                KeyValueRow(key: "Reads", value: "When you press Refresh")
                 Hairline()
                 KeyValueRow(key: "Last read", value: w?.readAt.map { "\(Fmt.when($0, now: ctx.date)) · \(Fmt.ago($0, now: ctx.date))" } ?? "Not yet")
                 if let numbers = w?.numbersReadAt, numbers != w?.readAt {
@@ -433,17 +418,6 @@ struct AccountDetail: View {
             } catch {
                 errorText = error.localizedDescription
             }
-        }
-    }
-
-    /// Refresh on a watch-only account: the toast says whether a read was asked.
-    private func watchRead() async {
-        busy = true; errorText = nil
-        defer { busy = false }
-        do {
-            toastText = try await store.watchRead(account.id)
-        } catch {
-            errorText = error.localizedDescription
         }
     }
 
