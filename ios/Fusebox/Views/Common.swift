@@ -371,8 +371,8 @@ struct ChildHeading: View {
 }
 
 /// An 8pt dot and a word (DESIGN.md "Status"): Ready is an `ok` dot with an `fg-2` word;
-/// Cooling, Error and Disabled take their state colour. A watch-only account's "Reading…"
-/// lapses after five minutes, so the dot is redrawn with the word.
+/// Cooling, Error and Disabled take their state colour. A watch-only account turns "Stale"
+/// after 20 minutes without a reading, so the dot is redrawn with the word.
 struct StatusLabel: View {
     var account: Account
     var inFlight: Int

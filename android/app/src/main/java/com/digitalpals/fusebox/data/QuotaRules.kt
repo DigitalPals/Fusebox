@@ -423,12 +423,12 @@ fun Account.bankedPolicyText(now: Instant = Instant.now()): String {
 
 /**
  * Watch-only Antigravity accounts (src/watch.rs, ui/app.js): a usage collector reads their quota
- * with Google's own agy CLI, only when someone presses Refresh (never on a timer). Fusebox has no
- * sign-in for them and never sends requests to them, so they are never ready, disabled or cooling.
+ * automatically with Google's own agy CLI. Fusebox has no sign-in for them and never sends
+ * requests to them, so they are never ready, disabled or cooling.
  */
 object Watch {
-    /** The server drops a read asked of the collector and not answered after 5 minutes. */
-    val requestLapses: Duration = Duration.ofMinutes(5)
+    /** No reading for 20 minutes means the collector has gone quiet (ui/app.js `WATCH_STALE_MS`). */
+    val staleAfter: Duration = Duration.ofMinutes(20)
 }
 
 val Account.isWatch: Boolean get() = watch != null
@@ -436,16 +436,9 @@ val Account.isWatch: Boolean get() = watch != null
 /** The collector that reads the account: its label, or "its collector". */
 val Account.watchWhere: String get() = watch?.collectorLabel?.takeIf { it.isNotEmpty() } ?: "its collector"
 
-/** A read asked of the collector and not answered yet, less than 5 minutes ago. */
-fun Account.watchAsked(now: Instant = Instant.now()): Boolean {
-    val at = watch?.requestedAt ?: return false
-    return Duration.between(at, now) < Watch.requestLapses
-}
-
 /** "read by The Dragon 3m ago", or why there is no reading. */
 fun Account.watchReadText(now: Instant = Instant.now()): String {
-    if (watchAsked(now)) return "asking $watchWhere to read"
-    val at = watch?.readAt ?: return "not read yet"
+    val at = watch?.readAt ?: return "waiting for $watchWhere"
     return "read by $watchWhere ${Fmt.ago(at, now)}"
 }
 
@@ -454,51 +447,29 @@ private fun Account.watchState(now: Instant): AccountState {
     fun st(kind: AccountState.Kind, word: String, dot: AccountState.Dot) = AccountState(kind, word, dot = dot)
     return when {
         w.revoked -> st(AccountState.Kind.ERROR, "Collector revoked", AccountState.Dot.ERR)
-        watchAsked(now) -> st(AccountState.Kind.WATCH, "Reading…", AccountState.Dot.IDLE)
-        w.state == null -> st(AccountState.Kind.WATCH, "Not read yet", AccountState.Dot.IDLE)
+        w.state == null -> st(AccountState.Kind.WATCH, "Waiting", AccountState.Dot.IDLE)
         w.state == "signed_out" -> st(AccountState.Kind.ERROR, "agy signed out", AccountState.Dot.ERR)
         w.state == "unavailable" -> st(AccountState.Kind.WATCH, "No reading", AccountState.Dot.WARN)
+        w.readAt != null && Duration.between(w.readAt, now) > Watch.staleAfter ->
+            st(AccountState.Kind.WATCH, "Stale", AccountState.Dot.WARN)
         else -> st(AccountState.Kind.WATCH, "Watching", AccountState.Dot.OK)
     }
 }
 
-/** Whether the account page offers Refresh: subscriptions with quota checks, and watch-only accounts. */
+/** Whether the account page offers Refresh: subscriptions whose quota Fusebox reads itself. */
 val Account.canRefreshQuota: Boolean
-    get() = kind == "oauth" && (watch != null || provider in setOf("claude", "codex", "meta"))
-
-/** Refresh on a watch-only account is off while a read is asked and when the collector can't read now. */
-fun Account.watchRefreshOff(now: Instant = Instant.now()): Boolean {
-    val w = watch ?: return false
-    return w.revoked || watchAsked(now) || !w.canRead
-}
-
-fun Account.refreshLabel(now: Instant = Instant.now()): String =
-    if (watch != null && watchAsked(now)) "Reading…" else "Refresh"
-
-fun Account.refreshDescription(now: Instant = Instant.now()): String {
-    val w = watch ?: return "Refresh"
-    return when {
-        watchAsked(now) -> "Asked $watchWhere to read the quota"
-        !w.canRead -> "$watchWhere can't read the quota now"
-        else -> "Ask $watchWhere to read the quota with agy"
-    }
-}
-
-/** What Refresh says once the server answered: no new request when it was read less than a minute ago. */
-fun Account.watchReadToast(reply: Account?): String =
-    if (reply?.watch?.requestedAt != null) "Asked $watchWhere to read the quota" else "Read less than a minute ago"
+    get() = watch == null && kind == "oauth" && provider in setOf("claude", "codex", "meta")
 
 val Account.watchIntro: String
     get() = "Google's own agy CLI reads this account's quota on $watchWhere, and the collector sends it here. " +
         "Fusebox has no sign-in for this account and never sends requests to it."
 
-/** The Quota source card's rows: Collector, Reads, Last read, and Numbers from when they are older. */
+/** The Quota source card's rows: Collector, Last read, and Numbers from when they are older. */
 fun Account.watchRows(now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): List<Pair<String, String>> {
     val w = watch ?: return emptyList()
     val read = w.readAt?.let { "${Fmt.whenText(it, now, zone)} · ${Fmt.ago(it, now)}" } ?: "Not yet"
     return listOfNotNull(
         "Collector" to watchWhere,
-        "Reads" to "When you press Refresh",
         "Last read" to read,
         w.numbersReadAt?.takeIf { it != w.readAt }?.let { "Numbers from" to Fmt.ago(it, now) },
     )
@@ -508,26 +479,18 @@ data class WatchNote(val text: String, val level: Level) {
     enum class Level { PLAIN, WARN, ERR }
 }
 
-/** The Quota source card's notes: the reading's state, then whether the collector can read now. */
+/** The Quota source card's notes: what needs attention at the collector, if anything. */
 fun Account.watchNotes(now: Instant = Instant.now()): List<WatchNote> {
     val w = watch ?: return emptyList()
     val where = watchWhere
-    if (w.revoked) {
-        return listOf(WatchNote("The collector $where was revoked, so its readings are no longer taken.", WatchNote.Level.ERR))
-    }
-    if (watchAsked(now)) {
-        return listOf(WatchNote("Asked $where to read the quota. It usually arrives within a minute.", WatchNote.Level.PLAIN))
-    }
-    val note = when (w.state) {
-        null -> WatchNote("Not read yet. Press Refresh to ask $where for a reading.", WatchNote.Level.PLAIN)
-        "signed_out" -> WatchNote("agy on $where has no Google sign-in. Run agy there once and sign in.", WatchNote.Level.ERR)
-        "unavailable" -> WatchNote("agy on $where gave no quota on its last try. Press Refresh to try again.", WatchNote.Level.WARN)
+    val note = when {
+        w.revoked -> WatchNote("The collector $where was revoked, so its readings are no longer taken.", WatchNote.Level.ERR)
+        w.state == "signed_out" -> WatchNote("agy on $where has no Google sign-in. Run agy there once and sign in.", WatchNote.Level.ERR)
+        w.state == "unavailable" -> WatchNote("agy on $where gave no quota on its last try. The collector tries again every few minutes.", WatchNote.Level.WARN)
+        w.state == null -> WatchNote("Waiting for the first reading. Run the collector on $where with --antigravity-quota.", WatchNote.Level.PLAIN)
         else -> null
     }
-    val offline = if (!w.canRead) {
-        WatchNote("$where can't read the quota now: its collector is offline, or runs without --antigravity-quota.", WatchNote.Level.WARN)
-    } else null
-    return listOfNotNull(note, offline)
+    return listOfNotNull(note)
 }
 
 // MARK: - Requests & Routing

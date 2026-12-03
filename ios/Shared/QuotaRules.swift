@@ -185,7 +185,7 @@ public struct AccountState: Equatable, Sendable {
     /// collector was revoked or whose agy lost its sign-in is an `error`.
     public enum Kind: Sendable { case ready, cooling, error, disabled, watch }
     /// A watch-only account's dot (ui/app.js `watchState`): `ok` "Watching", `warn` "No
-    /// reading" (its word in `warn` too), `idle` "Reading…" and "Not read yet".
+    /// reading" and "Stale" (its word in `warn` too), `idle` "Waiting".
     public enum Tone: Sendable { case ok, warn, idle }
     public var kind: Kind
     public var word: String
@@ -290,12 +290,15 @@ extension Account {
     public func state(now: Date = .now) -> AccountState {
         if let w = watch {
             if w.revoked == true { return AccountState(kind: .error, word: "Collector revoked") }
-            if watchAsked(now: now) { return AccountState(kind: .watch, word: "Reading…", tone: .idle) }
             switch w.state {
-            case nil: return AccountState(kind: .watch, word: "Not read yet", tone: .idle)
+            case nil: return AccountState(kind: .watch, word: "Waiting", tone: .idle)
             case "signed_out": return AccountState(kind: .error, word: "agy signed out")
             case "unavailable": return AccountState(kind: .watch, word: "No reading", tone: .warn)
-            default: return AccountState(kind: .watch, word: "Watching", tone: .ok)
+            default:
+                if let read = w.readAt, now.timeIntervalSince(read) > 20 * 60 {
+                    return AccountState(kind: .watch, word: "Stale", tone: .warn)
+                }
+                return AccountState(kind: .watch, word: "Watching", tone: .ok)
             }
         }
         if disabled { return AccountState(kind: .disabled, word: "Disabled") }
@@ -364,16 +367,9 @@ extension Account {
         return "its collector"
     }
 
-    /// A read asked of the collector and not answered yet; the server drops it after 5 minutes.
-    public func watchAsked(now: Date = .now) -> Bool {
-        guard let at = watch?.requestedAt else { return false }
-        return now.timeIntervalSince(at) < 5 * 60
-    }
-
-    /// "read by The Dragon 3m ago", "asking The Dragon to read", "not read yet".
+    /// "read by The Dragon 3m ago", "waiting for The Dragon".
     public func watchReadText(now: Date = .now) -> String {
-        if watchAsked(now: now) { return "asking \(watchWhere) to read" }
-        guard let read = watch?.readAt else { return "not read yet" }
+        guard let read = watch?.readAt else { return "waiting for \(watchWhere)" }
         return "read by \(watchWhere) \(Fmt.ago(read, now: now))"
     }
 
@@ -384,50 +380,23 @@ extension Account {
         watch == nil ? nil : "\(providerName) · \(authName) · \(watchReadText(now: now))"
     }
 
-    /// Whether the account page offers Refresh: subscriptions whose quota Fusebox reads, and
-    /// watch-only accounts, where it asks the collector for one read.
+    /// Whether the account page offers Refresh: subscriptions whose quota Fusebox reads itself.
     public var refreshable: Bool {
-        watch != nil || (kind == "oauth" && ["claude", "codex", "meta"].contains(provider))
-    }
-
-    /// Refresh is off on a watch-only account while a read is asked, and when its collector
-    /// was revoked or can't read now.
-    public func refreshOff(now: Date = .now) -> Bool {
-        guard let w = watch else { return false }
-        return w.revoked == true || watchAsked(now: now) || w.canRead != true
-    }
-
-    /// What Refresh does, for its accessibility hint.
-    public func refreshHint(now: Date = .now) -> String {
-        guard let w = watch else { return "Reads the quota again" }
-        if watchAsked(now: now) { return "Asked \(watchWhere) to read the quota" }
-        if w.canRead != true { return "\(watchWhere) can't read the quota now" }
-        return "Ask \(watchWhere) to read the quota with agy"
+        watch == nil && kind == "oauth" && ["claude", "codex", "meta"].contains(provider)
     }
 
     /// What the account page's Quota source panel says under its rows (ui/app.js
-    /// `detWatchHTML`): how the last read went, and whether the collector can read now.
+    /// `detWatchHTML`): what needs attention at the collector, if anything.
     public func watchNotes(now: Date = .now) -> [WatchNote] {
         guard let w = watch else { return [] }
         let at = watchWhere
         if w.revoked == true { return [WatchNote("The collector \(at) was revoked, so its readings are no longer taken.", .err)] }
-        if watchAsked(now: now) { return [WatchNote("Asked \(at) to read the quota. It usually arrives within a minute.", .plain)] }
-        var notes: [WatchNote] = switch w.state {
+        return switch w.state {
         case "signed_out": [WatchNote("agy on \(at) has no Google sign-in. Run agy there once and sign in.", .err)]
-        case "unavailable": [WatchNote("agy on \(at) gave no quota on its last try. Press Refresh to try again.", .warn)]
-        case nil: [WatchNote("Not read yet. Press Refresh to ask \(at) for a reading.", .plain)]
+        case "unavailable": [WatchNote("agy on \(at) gave no quota on its last try. The collector tries again every few minutes.", .warn)]
+        case nil: [WatchNote("Waiting for the first reading. Run the collector on \(at) with --antigravity-quota.", .plain)]
         default: []
         }
-        if w.canRead != true {
-            notes.append(WatchNote("\(at) can't read the quota now: its collector is offline, or runs without --antigravity-quota.", .warn))
-        }
-        return notes
-    }
-
-    /// The toast after Refresh on a watch-only account, from the server's reply: no read is
-    /// asked within a minute of the last one.
-    public var watchReadReply: String {
-        watch?.requestedAt != nil ? "Asked \(watchWhere) to read the quota" : "Read less than a minute ago"
     }
 
     // MARK: Banked resets

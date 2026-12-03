@@ -46,7 +46,7 @@ fusebox collector sync --state-dir "$HOME/.local/state/fusebox-collector"
 fusebox collector run --state-dir "$HOME/.local/state/fusebox-collector"
 ```
 
-A collector can also read Antigravity quota with Google's own `agy` CLI (`run --antigravity-quota`) for a watch-only account, only when someone presses Refresh on that account: see [Antigravity quota through a collector](antigravity-quota.md).
+A collector can also read Antigravity quota automatically with Google's own `agy usage --json` CLI (`run --antigravity-quota`) for a watch-only account: see [Antigravity quota through a collector](antigravity-quota.md).
 
 Without `--credential-file`, `enroll` reads the raw credential from stdin. The destination must be exactly an `/api/usage-ingest` endpoint, without userinfo, query keys or fragments. HTTPS uses normal certificate verification against the bundled Mozilla roots plus the system certificate store (so a locally installed CA works) and redirects are disabled; plaintext is accepted only for a literal loopback address or `localhost`. `run` and `sync` execute before proxy configuration/App initialization and never start a provider pool or proxy. `sync` delivers queued metadata; `run` additionally scans consented roots. Enrollment with no roots reads no histories. Root selection is additive on reenrollment; existing consented roots remain enabled until disabled through `usage disable --database <state-dir>/outbox.sqlite3 ...`.
 

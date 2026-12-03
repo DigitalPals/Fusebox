@@ -6,11 +6,8 @@ import android.graphics.Canvas
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsEnabled
-import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
@@ -39,7 +36,7 @@ import java.time.Instant
 
 /**
  * Watch-only Antigravity accounts on the folded (cover) screen: the overview row, and the account
- * page with its Refresh (asks the collector), no on/off switch, and the Quota source card.
+ * page with no Refresh button, no on/off switch, and the Quota source card.
  *
  * Pass `-Dfusebox.screenshots.dir=/abs/path` to save PNG screenshots.
  */
@@ -61,11 +58,11 @@ class WatchAccountUiTest {
           {"id":"antigravity:Gemini Models:weekly","name":"Gemini Models · weekly","scope":{"kind":"model_families","value":["gemini-"]},"used_percent":$week,"resets_at":"${iso(now.plusSeconds(4 * 86_400))}"}]"""
         val watching = """{"id":"$watchingId","provider":"antigravity","label":"studio@watch.example","kind":"oauth","disabled":false,
           "watch":{"collector_id":"c1","collector_label":"The Dragon","revoked":false,"state":"ok","read_at":"${iso(now.minusSeconds(180))}",
-           "received_at":"${iso(now.minusSeconds(178))}","numbers_read_at":"${iso(now.minusSeconds(180))}","can_read":true,"requested_at":null},
+           "received_at":"${iso(now.minusSeconds(178))}","numbers_read_at":"${iso(now.minusSeconds(180))}"},
           "quota":{"plan_name":"Google AI Ultra","limits":${limits(35, 62)}}}"""
         val signedOut = """{"id":"$signedOutId","provider":"antigravity","label":"lab@watch.example","kind":"oauth","disabled":false,
           "watch":{"collector_id":"c2","collector_label":"Mac Studio","revoked":false,"state":"signed_out","read_at":"${iso(now.minusSeconds(600))}",
-           "received_at":"${iso(now.minusSeconds(598))}","numbers_read_at":"${iso(now.minusSeconds(2 * 3600))}","can_read":false,"requested_at":null},
+           "received_at":"${iso(now.minusSeconds(598))}","numbers_read_at":"${iso(now.minusSeconds(2 * 3600))}"},
           "quota":{"plan_name":"Google AI Pro","limits":${limits(10, 48)}}}"""
         return listOf(watching, signedOut).map { FuseboxJson.decodeFromString(Account.serializer(), it) }
     }
@@ -120,31 +117,30 @@ class WatchAccountUiTest {
     }
 
     @Test
-    fun accountPageRefreshAsksTheCollectorAndShowsQuotaSource() {
+    fun accountPageHasNoRefreshAndShowsQuotaSource() {
         show(DeepLink.Account(watchingId))
         composeRule.onNodeWithText("Watching").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("Ask The Dragon to read the quota with agy").assertIsDisplayed().assertIsEnabled()
+        composeRule.onNodeWithText("Refresh").assertDoesNotExist()
         composeRule.onNodeWithText("Enabled").assertDoesNotExist()
         composeRule.onNodeWithText("Antigravity · Watch only · read by The Dragon 3m ago").assertIsDisplayed()
         composeRule.onNodeWithText("NEW SESSIONS").assertDoesNotExist()
         maybeSaveScreenshot("watch-02-folded-account-dark")
 
         composeRule.onNodeWithText("QUOTA SOURCE").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("When you press Refresh").assertExists()
+        composeRule.onNodeWithText("When you press Refresh").assertDoesNotExist()
         composeRule.onNodeWithText("Watch only").assertExists()
         composeRule.onNodeWithText("Method").performScrollTo()
         maybeSaveScreenshot("watch-03-folded-account-quota-source-dark")
     }
 
     @Test
-    fun signedOutCollectorOfflineTurnsRefreshOff() {
+    fun signedOutShowsSignInNoteAndNumbersFrom() {
         show(DeepLink.Account(signedOutId))
         composeRule.onNodeWithText("agy signed out").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("Mac Studio can't read the quota now").assertIsNotEnabled()
+        composeRule.onNodeWithText("Refresh").assertDoesNotExist()
         maybeSaveScreenshot("watch-04-folded-signed-out-dark")
 
         composeRule.onNodeWithText("agy on Mac Studio has no Google sign-in. Run agy there once and sign in.").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Mac Studio can't read the quota now: its collector is offline, or runs without --antigravity-quota.").assertExists()
         composeRule.onNodeWithText("Numbers from").assertExists()
         composeRule.onNodeWithText("Method").performScrollTo()
         maybeSaveScreenshot("watch-05-folded-signed-out-quota-source-dark")

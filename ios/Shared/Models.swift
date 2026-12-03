@@ -361,8 +361,8 @@ public struct Account: Codable, Sendable, Equatable, Identifiable, Hashable {
 }
 
 /// A watch-only Antigravity account's quota source (src/watch.rs `snapshot`): a usage
-/// collector reads the quota with Google's own agy CLI, only when someone presses Refresh.
-/// Fusebox has no sign-in for the account and never sends requests to it.
+/// collector reads the quota automatically with Google's own agy CLI. Fusebox has no
+/// sign-in for the account and never sends requests to it.
 public struct AccountWatch: Codable, Sendable, Equatable {
     public var collectorID: String?
     /// Nil until the collector's first reading.
@@ -375,24 +375,17 @@ public struct AccountWatch: Codable, Sendable, Equatable {
     /// When the numbers shown were read: the last good reading, older than `readAt` when
     /// agy has lost its sign-in since.
     public var numbersReadAt: Date?
-    /// The collector is online and reads on request.
-    public var canRead: Bool?
-    /// A read asked of the collector and not answered yet (the server drops it after 5 minutes).
-    public var requestedAt: Date?
 
     enum CodingKeys: String, CodingKey {
         case revoked, state
         case collectorID = "collector_id", collectorLabel = "collector_label", readAt = "read_at"
-        case receivedAt = "received_at", numbersReadAt = "numbers_read_at", canRead = "can_read"
-        case requestedAt = "requested_at"
+        case receivedAt = "received_at", numbersReadAt = "numbers_read_at"
     }
 
     public init(collectorID: String? = nil, collectorLabel: String? = nil, revoked: Bool? = false, state: String? = nil,
-                readAt: Date? = nil, receivedAt: Date? = nil, numbersReadAt: Date? = nil, canRead: Bool? = true,
-                requestedAt: Date? = nil) {
+                readAt: Date? = nil, receivedAt: Date? = nil, numbersReadAt: Date? = nil) {
         self.collectorID = collectorID; self.collectorLabel = collectorLabel; self.revoked = revoked; self.state = state
-        self.readAt = readAt; self.receivedAt = receivedAt; self.numbersReadAt = numbersReadAt; self.canRead = canRead
-        self.requestedAt = requestedAt
+        self.readAt = readAt; self.receivedAt = receivedAt; self.numbersReadAt = numbersReadAt
     }
 }
 
