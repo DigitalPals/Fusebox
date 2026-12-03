@@ -938,18 +938,15 @@ const accountOf = (r) => (r.account_id && accountById(r.account_id)) || (S.accou
 
 const SIGNIN_ERR = /invalid_grant|refresh token|sign in again|re-?authenticat|unauthori[sz]ed|\b401\b|token (?:has )?expired|expired token|revoked/i;
 
-// Watch-only Antigravity accounts (src/watch.rs): a usage collector reads their quota with
-// Google's own agy CLI, only when someone presses Refresh (never on a timer). Fusebox has
-// no sign-in for them and never sends requests to them.
-const WATCH_REQUEST_LAPSES_MS = 5 * 60 * 1000;
+// Watch-only Antigravity accounts (src/watch.rs): a usage collector reads their quota
+// automatically with Google's own agy CLI. Fusebox has no sign-in for them and never
+// sends requests to them.
+const WATCH_STALE_MS = 20 * 60 * 1000;
 const watchWhere = (a) => a.watch?.collector_label || 'its collector';
-// A read asked of the collector and not answered yet (the server drops it after 5 minutes).
-const watchAsked = (a) => !!a.watch?.requested_at && Date.now() - Date.parse(a.watch.requested_at) < WATCH_REQUEST_LAPSES_MS;
 // "read by The Dragon 3m ago", or why there is no reading.
 function watchReadText(a) {
   const w = a.watch;
-  if (watchAsked(a)) return `asking ${watchWhere(a)} to read`;
-  if (!w?.read_at) return 'not read yet';
+  if (!w?.read_at) return `waiting for ${watchWhere(a)}`;
   return `read by ${watchWhere(a)} ${ago(w.read_at)}`;
 }
 // Only what needs someone at the collector: the numbers on the account stay as they were.
@@ -963,10 +960,10 @@ function watchAlert(a, st) {
 function watchState(a) {
   const w = a.watch;
   if (w.revoked) return { cls: 'error', dot: 'err', word: 'Collector revoked' };
-  if (watchAsked(a)) return { cls: 'watch', dot: 'idle', word: 'Reading…' };
-  if (!w.state) return { cls: 'watch', dot: 'idle', word: 'Not read yet' };
+  if (!w.state) return { cls: 'watch', dot: 'idle', word: 'Waiting' };
   if (w.state === 'signed_out') return { cls: 'error', dot: 'err', word: 'agy signed out' };
   if (w.state === 'unavailable') return { cls: 'watch stale', dot: 'warn', word: 'No reading' };
+  if (Date.now() - Date.parse(w.read_at) > WATCH_STALE_MS) return { cls: 'watch stale', dot: 'warn', word: 'Stale' };
   return { cls: 'watch', dot: 'ok', word: 'Watching' };
 }
 
@@ -2044,7 +2041,7 @@ function drawerActionsHTML(a) {
   const result = tested && tested.result ? (tested.result.ok
     ? `<span class="meta" role="status">Replied “${esc(tested.result.reply || 'ok')}” in ${ms(tested.result.ms)} · ${esc(tested.result.model)}</span>`
     : `<span class="meta warn" role="status">HTTP ${tested.result.status} · ${esc(tested.result.error || 'failed')}</span>`) : '';
-  if (a.watch) return `${refreshButtonHTML(a)}<span class="grow"></span><button class="btn danger" type="button" data-act="confirm-delete" data-id="${esc(a.id)}">Remove</button>`;
+  if (a.watch) return `<span class="grow"></span><button class="btn danger" type="button" data-act="confirm-delete" data-id="${esc(a.id)}">Remove</button>`;
   return `${a.kind === 'oauth' ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Refresh</button>` : ''}
     <button class="btn" type="button" data-act="test" data-id="${esc(a.id)}" ${a.disabled || tested?.running ? 'disabled' : ''} title="Sends one small request to this account only — no other account is tried. It counts against quota and may start a 5-hour window.">${tested?.running ? 'Testing…' : 'Test'}</button>
     ${result}
@@ -2326,7 +2323,7 @@ function breakerHTML(a) {
     return `<div class="breaker"><span class="confirm"><button class="btn sm ghost" type="button" data-act="cancel-delete">Keep</button><button class="btn sm danger" type="button" data-act="delete" data-id="${esc(a.id)}" aria-label="Confirm removing ${esc(acctLabel(a))}">Remove</button></span></div>`;
   }
   return `<div class="breaker">
-    ${a.kind === 'oauth' ? `<button class="icon-btn row" type="button" data-act="refresh" data-id="${esc(a.id)}" aria-label="Refresh ${esc(acctLabel(a))}" title="${esc(refreshTitle(a))}" ${watchRefreshOff(a) ? 'disabled' : ''}>${ICON.refresh}</button>` : '<span style="width:28px"></span>'}
+    ${a.kind === 'oauth' && !a.watch ? `<button class="icon-btn row" type="button" data-act="refresh" data-id="${esc(a.id)}" aria-label="Refresh ${esc(acctLabel(a))}" title="Refresh">${ICON.refresh}</button>` : '<span style="width:28px"></span>'}
     ${a.watch ? '<span class="switch-gap" title="Watch only: never in rotation"></span>' : `<button class="switch" type="button" role="switch" aria-checked="${!a.disabled}" data-act="toggle" data-id="${esc(a.id)}" aria-label="${esc(acctLabel(a))} in rotation" title="${a.disabled ? 'Turn on' : 'Turn off'}"></button>`}
     <button class="icon-btn row del" type="button" data-act="confirm-delete" data-id="${esc(a.id)}" aria-label="Remove ${esc(acctLabel(a))}" title="Remove">${ICON.trash}</button></div>`;
 }
@@ -2412,7 +2409,7 @@ function detailBodyHTML() {
        ${accountErrorHTML(a)}`
     : `<nav class="crumbs" aria-label="Breadcrumb"><a href="#/accounts">Accounts</a><span aria-hidden="true">/</span><span>${esc(provName(a))}</span><span aria-hidden="true">/</span><span aria-current="page">${esc(acctLabel(a))}</span></nav>
        <div class="det-head">${acctLogo(a, 34)}<div class="cell2"><h1>${esc(acctLabel(a))}</h1><span class="sub"><span class="mono">${idx}</span><span>${esc(acctSub(a))}</span></span></div>
-         <div class="det-actions"><span class="status-pill">${statusHTML(a)}</span>${a.kind === 'oauth' ? refreshButtonHTML(a) : ''}${a.watch ? '' : toggle}${remove}</div></div>
+         <div class="det-actions"><span class="status-pill">${statusHTML(a)}</span>${a.kind === 'oauth' && !a.watch ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Refresh</button>` : ''}${a.watch ? '' : toggle}${remove}</div></div>
        ${accountErrorHTML(a)}`;
   const limits = metered(a) ? `<section class="card pad block" style="gap:20px" aria-label="Limits">
       <div class="card-head"><span class="label">Limits · ${quotaWord()}</span>${quotaControlsHTML(mob(), false)}</div>
@@ -2433,7 +2430,7 @@ function detailBodyHTML() {
   const sessions = `<section class="card" style="padding:${mob() ? '12px 14px 4px' : '18px 20px 8px'}" aria-label="Pinned sessions" id="det-sess">${detSessionsHTML()}</section>`;
   if (mob()) {
     return `${head}${limits}${cools}${load}${reqs}${sessions}${signin}
-      <div class="acct-actions">${a.kind === 'oauth' ? refreshButtonHTML(a) : ''}${a.watch ? '' : `<button class="btn" type="button" data-act="toggle" data-id="${esc(a.id)}">${a.disabled ? 'Enable' : 'Disable'}</button>`}${S.confirm === a.id
+      <div class="acct-actions">${a.kind === 'oauth' && !a.watch ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Refresh</button>` : ''}${a.watch ? '' : `<button class="btn" type="button" data-act="toggle" data-id="${esc(a.id)}">${a.disabled ? 'Enable' : 'Disable'}</button>`}${S.confirm === a.id
         ? `<button class="btn danger" type="button" data-act="delete" data-id="${esc(a.id)}" style="border-color:var(--err-btn-line)">Confirm</button>`
         : `<button class="btn danger" type="button" data-act="confirm-delete" data-id="${esc(a.id)}" style="border-color:var(--err-btn-line)">Remove</button>`}</div>`;
   }
@@ -2684,20 +2681,6 @@ async function loadWatchCollectors() {
   if (S.route === 'accounts' && S.sub) patch('det-root', detailBodyHTML);
 }
 
-// Refresh on a watch-only account asks its collector for one agy read; it is off while a
-// read is asked and when the collector can't read now.
-const watchRefreshOff = (a) => !!a.watch && (a.watch.revoked || watchAsked(a) || !a.watch.can_read);
-function refreshTitle(a) {
-  if (!a.watch) return 'Refresh';
-  if (watchAsked(a)) return `Asked ${watchWhere(a)} to read the quota`;
-  if (!a.watch.can_read) return `${watchWhere(a)} can't read the quota now`;
-  return `Ask ${watchWhere(a)} to read the quota with agy`;
-}
-function refreshButtonHTML(a) {
-  const label = a.watch && watchAsked(a) ? 'Reading…' : 'Refresh';
-  return `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}" title="${esc(refreshTitle(a))}" ${watchRefreshOff(a) ? 'disabled' : ''}>${label}</button>`;
-}
-
 // Where an Antigravity account's quota comes from: a collector running Google's agy, or an
 // offer to switch to that (which removes the account's Google sign-in from Fusebox).
 function detWatchHTML(a) {
@@ -2708,36 +2691,24 @@ function detWatchHTML(a) {
     const where = esc(watchWhere(a));
     const read = w.read_at ? `${esc(when(w.read_at))} · ${esc(ago(w.read_at))}` : 'Not yet';
     const old = w.numbers_read_at && w.numbers_read_at !== w.read_at ? `<div class="kv"><span>Numbers from</span><span>${esc(ago(w.numbers_read_at))}</span></div>` : '';
-    const offline = !w.can_read ? `<p class="meta warn" style="margin:8px 0 0">${where} can't read the quota now: its collector is offline, or runs without <code>--antigravity-quota</code>.</p>` : '';
     const note = w.revoked ? `<p class="errline" style="margin:8px 0 0">The collector ${where} was revoked, so its readings are no longer taken.</p>`
-      : watchAsked(a) ? `<p class="meta" style="margin:8px 0 0">Asked ${where} to read the quota. It usually arrives within a minute.</p>`
-      : w.state === 'signed_out' ? `<p class="errline" style="margin:8px 0 0">agy on ${where} has no Google sign-in. Run agy there once and sign in.</p>${offline}`
-      : w.state === 'unavailable' ? `<p class="meta warn" style="margin:8px 0 0">agy on ${where} gave no quota on its last try. Press Refresh to try again.</p>${offline}`
-      : !w.state ? `<p class="meta" style="margin:8px 0 0">Not read yet. Press Refresh to ask ${where} for a reading.</p>${offline}` : offline;
+      : w.state === 'signed_out' ? `<p class="errline" style="margin:8px 0 0">agy on ${where} has no Google sign-in. Run agy there once and sign in.</p>`
+      : w.state === 'unavailable' ? `<p class="meta warn" style="margin:8px 0 0">agy on ${where} gave no quota on its last try. The collector tries again every few minutes.</p>`
+      : !w.state ? `<p class="meta" style="margin:8px 0 0">Waiting for the first reading. Run the collector on ${where} with <code>--antigravity-quota</code>.</p>` : '';
     const stop = S.watchConfirm === a.id
       ? `<div class="u-confirm" role="alert" style="margin-top:10px"><span class="meta">Stop watching? The account stays switched off until someone signs in to it again.</span><div class="acct-actions" style="margin-top:8px"><button class="btn ghost" type="button" data-act="watch-cancel">Keep</button><button class="btn danger" type="button" data-act="watch-unlink" data-id="${esc(a.id)}">Stop watching</button></div></div>`
       : `<button class="btn" type="button" data-act="watch-unlink-ask" data-id="${esc(a.id)}" style="margin-top:10px">Stop watching</button>`;
     return `<section class="card" style="padding:${pad}" aria-label="Quota source"><span class="label">Quota source</span>
       <p class="meta" style="font-size:12.5px;margin:8px 0">Google's own agy CLI reads this account's quota on ${where}, and the collector sends it here. Fusebox has no sign-in for this account and never sends requests to it.</p>
-      <div class="kv"><span>Collector</span><span>${where}</span></div><div class="kv"><span>Reads</span><span>When you press Refresh</span></div><div class="kv"><span>Last read</span><span>${read}</span></div>${old}
+      <div class="kv"><span>Collector</span><span>${where}</span></div><div class="kv"><span>Last read</span><span>${read}</span></div>${old}
       ${note}${stop}</section>`;
   }
   if (!S.watchCollectors) { loadWatchCollectors(); return ''; }
   if (!S.watchCollectors.length) return '';
-  const options = S.watchCollectors.map((c) => `<option value="${esc(c.id)}">${esc(c.label || c.id)}${c.reads_quota || (c.quota || []).some((q) => q.source === 'antigravity') ? ' · reads quota' : ''}</option>`).join('');
+  const options = S.watchCollectors.map((c) => `<option value="${esc(c.id)}">${esc(c.label || c.id)}${(c.quota || []).some((q) => q.source === 'antigravity') ? ' · reads quota' : ''}</option>`).join('');
   return `<section class="card" style="padding:${pad}" aria-label="Quota source"><span class="label">Quota source</span>
     <p class="meta" style="font-size:12.5px;margin:8px 0">Google forbids using an Antigravity sign-in outside its own apps. A collector can read this account's quota with Google's agy CLI instead. Switching removes the Google sign-in from Fusebox, and the account stops serving requests.</p>
     <div class="u-inline"><select aria-label="Collector that reads this account's quota" id="watch-collector">${options}</select><button class="btn" type="button" data-act="watch-link" data-id="${esc(a.id)}">Watch only</button></div></section>`;
-}
-
-// Refresh on a watch-only account: one agy read on its collector. The reading arrives on
-// its own (the accounts update when it does).
-async function watchRead(a) {
-  for (const btn of $$(`[data-act="refresh"][data-id="${CSS.escape(a.id)}"]`)) btn.disabled = true;
-  try {
-    const r = await api(`/accounts/${encodeURIComponent(a.id)}/watch/read`, { method: 'POST' });
-    toast(r?.watch?.requested_at ? `Asked ${watchWhere(a)} to read the quota` : 'Read less than a minute ago');
-  } catch (e) { toast(e.message); }
 }
 
 async function watchLink(id, collectorId) {
@@ -3974,8 +3945,6 @@ async function accountAction(act, id) {
       a.disabled = !a.disabled;
       refreshViews();
       await api(`/accounts/${encodeURIComponent(id)}/toggle`, { method: 'POST', body: JSON.stringify({ disabled: a.disabled }) });
-    } else if (act === 'refresh' && a?.watch) {
-      await watchRead(a);
     } else if (act === 'refresh') {
       for (const btn of $$(`[data-act="refresh"][data-id="${CSS.escape(id)}"]`)) { btn.disabled = true; btn.style.opacity = 1; btn.firstElementChild && (btn.firstElementChild.style.animation = 'pulse 1s infinite'); }
       await api(`/accounts/${encodeURIComponent(id)}/refresh`, { method: 'POST' });
