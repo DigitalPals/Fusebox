@@ -332,8 +332,8 @@ data class BankedResetPlan(
 
 /**
  * Where a watch-only Antigravity account's quota comes from (src/watch.rs): a usage collector
- * reads it with Google's own agy CLI, only when someone presses Refresh. Fusebox has no sign-in
- * for the account and never sends requests to it. Absent on every other account.
+ * reads it automatically with Google's own agy CLI. Fusebox has no sign-in for the account and
+ * never sends requests to it. Absent on every other account.
  */
 @Serializable
 data class AccountWatch(
@@ -345,10 +345,6 @@ data class AccountWatch(
     @SerialName("read_at") val readAt: FbInstant? = null,
     @SerialName("received_at") val receivedAt: FbInstant? = null,
     @SerialName("numbers_read_at") val numbersReadAt: FbInstant? = null,
-    /** The collector is online and reads on request. */
-    @SerialName("can_read") val canRead: Boolean = false,
-    /** A read asked and not answered yet (the server drops it after 5 minutes). */
-    @SerialName("requested_at") val requestedAt: FbInstant? = null,
 )
 
 @Serializable

@@ -519,25 +519,6 @@ class AppStore(
         }
     }
 
-    /**
-     * Refresh on a watch-only account: asks its collector for one agy read. The reply is the
-     * account, with `watch.requested_at` set when a read was asked (null when it was read less
-     * than a minute ago); it replaces the account at once. The reading arrives later on its own
-     * through the accounts updates.
-     */
-    suspend fun watchRead(id: String): Account? {
-        val currentApi = api ?: return null
-        val gen = generation
-        val raw = currentApi.request("POST", "/accounts/${ConnectionHelper.encodePathSegment(id)}/watch/read")
-        val reply = FuseboxJson.decodeFromString(Account.serializer(), raw).normalized()
-        if (gen == generation) {
-            _state.update { st ->
-                st.copy(accounts = st.accounts.map { if (it.id == id) reply else it })
-            }
-        }
-        return reply
-    }
-
     suspend fun setDisabled(id: String, disabled: Boolean) {
         val currentApi = api ?: return
         val gen = generation

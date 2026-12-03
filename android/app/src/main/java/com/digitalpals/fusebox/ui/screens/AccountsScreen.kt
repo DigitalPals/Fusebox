@@ -68,14 +68,10 @@ import com.digitalpals.fusebox.data.metered
 import com.digitalpals.fusebox.data.noShortLimit
 import com.digitalpals.fusebox.data.planName
 import com.digitalpals.fusebox.data.providerName
-import com.digitalpals.fusebox.data.refreshDescription
-import com.digitalpals.fusebox.data.refreshLabel
 import com.digitalpals.fusebox.data.renewalRow
 import com.digitalpals.fusebox.data.state
 import com.digitalpals.fusebox.data.watchIntro
 import com.digitalpals.fusebox.data.watchNotes
-import com.digitalpals.fusebox.data.watchReadToast
-import com.digitalpals.fusebox.data.watchRefreshOff
 import com.digitalpals.fusebox.data.watchRows
 import com.digitalpals.fusebox.data.watchSubtitle
 import com.digitalpals.fusebox.data.windowSpent
@@ -283,24 +279,19 @@ private fun AccountDetailPane(
         store.loadActivity(account.id)
     }
 
-    /** Runs an account action and shows the message it returns, or the server's error. */
-    fun runActionWith(block: suspend () -> String) {
+    fun runAction(successMsg: String, block: suspend () -> Unit) {
         scope.launch {
             busy = true
             errorText = null
             try {
-                toastText = block()
+                block()
+                toastText = successMsg
             } catch (e: Exception) {
                 errorText = e.message ?: "Action failed"
             } finally {
                 busy = false
             }
         }
-    }
-
-    fun runAction(successMsg: String, block: suspend () -> Unit) = runActionWith {
-        block()
-        successMsg
     }
 
     Box(modifier = Modifier.fillMaxSize().background(colors.bg)) {
@@ -368,23 +359,14 @@ private fun AccountDetailPane(
                         }
                     }
 
-                    // Status + Refresh + Breaker switch (a watch-only account is never in rotation: no switch)
+                    // Status + Refresh + Breaker switch (a watch-only account has neither Refresh nor switch)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         StatusLabel(account = account, inFlight = state.inFlight(account.id), now = now, modifier = Modifier.weight(1f))
-                        if (account.isWatch) {
-                            // Refresh asks the collector for one agy read; the reading arrives on its own.
-                            FuseButton(
-                                text = account.refreshLabel(now),
-                                compact = true,
-                                enabled = !busy && !account.watchRefreshOff(now),
-                                contentDescription = account.refreshDescription(now),
-                                onClick = { runActionWith { account.watchReadToast(store.watchRead(account.id)) } },
-                            )
-                        } else if (account.canRefreshQuota) {
+                        if (account.canRefreshQuota) {
                             FuseButton(
                                 text = "Refresh",
                                 compact = true,
