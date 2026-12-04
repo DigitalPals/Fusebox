@@ -57,7 +57,7 @@ class WatchAccountUiTest {
           {"id":"antigravity:Gemini Models:5h","name":"Gemini Models · 5h","scope":{"kind":"model_families","value":["gemini-"]},"used_percent":$short,"resets_at":"${iso(now.plusSeconds(3 * 3600))}"},
           {"id":"antigravity:Gemini Models:weekly","name":"Gemini Models · weekly","scope":{"kind":"model_families","value":["gemini-"]},"used_percent":$week,"resets_at":"${iso(now.plusSeconds(4 * 86_400))}"}]"""
         val watching = """{"id":"$watchingId","provider":"antigravity","label":"studio@watch.example","kind":"oauth","disabled":false,
-          "watch":{"collector_id":"c1","collector_label":"The Dragon","revoked":false,"state":"ok","read_at":"${iso(now.minusSeconds(180))}",
+          "watch":{"collector_id":"c1","account_key":"antigravity_work","collector_label":"The Dragon","revoked":false,"state":"ok","read_at":"${iso(now.minusSeconds(180))}",
            "received_at":"${iso(now.minusSeconds(178))}","numbers_read_at":"${iso(now.minusSeconds(180))}"},
           "quota":{"plan_name":"Google AI Ultra","limits":${limits(35, 62)}}}"""
         val signedOut = """{"id":"$signedOutId","provider":"antigravity","label":"lab@watch.example","kind":"oauth","disabled":false,
@@ -109,7 +109,8 @@ class WatchAccountUiTest {
     fun overviewShowsWatchStateAndSubLine() {
         show(DeepLink.Overview)
         composeRule.onNodeWithText("studio@watch.example").assertIsDisplayed()
-        composeRule.onNodeWithText("Watching").assertIsDisplayed()
+        composeRule.onAllNodesWithText("Ready")[0].assertIsDisplayed()
+        composeRule.onNodeWithText("Watching").assertDoesNotExist()
         // Rows keep the short line, as the web's overview does; the page has the full one.
         composeRule.onAllNodesWithText("Antigravity · Ultra")[0].assertIsDisplayed()
         composeRule.onNodeWithText("agy signed out").assertIsDisplayed()
@@ -119,17 +120,18 @@ class WatchAccountUiTest {
     @Test
     fun accountPageHasNoRefreshAndShowsQuotaSource() {
         show(DeepLink.Account(watchingId))
-        composeRule.onNodeWithText("Watching").assertIsDisplayed()
+        composeRule.onNodeWithText("Ready").assertIsDisplayed()
         composeRule.onNodeWithText("Refresh").assertDoesNotExist()
         composeRule.onNodeWithText("Enabled").assertDoesNotExist()
-        composeRule.onNodeWithText("Antigravity · Watch only · read by The Dragon 3m ago").assertIsDisplayed()
+        composeRule.onNodeWithText("Antigravity · OAuth · read by The Dragon 3m ago").assertIsDisplayed()
         composeRule.onNodeWithText("NEW SESSIONS").assertDoesNotExist()
         maybeSaveScreenshot("watch-02-folded-account-dark")
 
         composeRule.onNodeWithText("QUOTA SOURCE").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("antigravity_work").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("When you press Refresh").assertDoesNotExist()
-        composeRule.onNodeWithText("Watch only").assertExists()
         composeRule.onNodeWithText("Method").performScrollTo()
+        composeRule.onNodeWithText("Watch only (agy)").assertExists()
         maybeSaveScreenshot("watch-03-folded-account-quota-source-dark")
     }
 

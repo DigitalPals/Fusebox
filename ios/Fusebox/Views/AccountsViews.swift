@@ -40,7 +40,7 @@ struct AccountsList: View {
     }
 
     private var meta: String {
-        let ready = store.accounts.filter { $0.state().kind == .ready }.count
+        let ready = store.accounts.filter { $0.isHealthyReady() }.count
         let cooling = store.accounts.filter { $0.state().kind == .cooling }.count
         return "\(ready) ready" + (cooling > 0 ? " · \(cooling) cooling" : "")
     }
@@ -283,6 +283,10 @@ struct AccountDetail: View {
                     .padding(.bottom, 8)
                 Hairline()
                 KeyValueRow(key: "Collector", value: at)
+                if let inst = w?.accountKey?.trimmingCharacters(in: .whitespacesAndNewlines), !inst.isEmpty, inst != "antigravity" {
+                    Hairline()
+                    KeyValueRow(key: "Instance", value: inst, mono: true)
+                }
                 Hairline()
                 KeyValueRow(key: "Last read", value: w?.readAt.map { "\(Fmt.when($0, now: ctx.date)) · \(Fmt.ago($0, now: ctx.date))" } ?? "Not yet")
                 if let numbers = w?.numbersReadAt, numbers != w?.readAt {
@@ -374,7 +378,7 @@ struct AccountDetail: View {
         return Card(spacing: 0) {
             PanelHead("Sign-in").padding(.bottom, 4)
             Hairline()
-            KeyValueRow(key: "Method", value: account.authName)
+            KeyValueRow(key: "Method", value: account.watch != nil ? "Watch only (agy)" : account.authName)
             if let plan = account.planName {
                 Hairline()
                 KeyValueRow(key: "Plan", value: "\(account.providerName) \(plan)")

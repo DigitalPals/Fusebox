@@ -57,13 +57,13 @@ data class AppUiState(
     val subscriptions: List<Account> get() = accounts.filter { it.metered && !it.disabled }
     val otherCircuits: List<Account> get() = accounts.filter { !it.metered && !it.disabled }
 
-    /** The subscriptions counted in "N of M ready": a watch-only account shows its quota but never takes requests. */
+    /** Subscriptions that Fusebox itself routes requests to (excluding watch-only accounts). */
     val routedSubscriptions: List<Account> get() = subscriptions.filter { !it.isWatch }
 
-    /** "5 of 6 ready": how many routed subscriptions are ready, and how many there are. */
+    /** "5 of 6 ready": counts healthy watch-only accounts alongside subscribed accounts (matching ui/app.js `subsMeta`). */
     fun readyOf(now: Instant = Instant.now()): Pair<Int, Int> {
-        val subs = routedSubscriptions
-        return subs.count { it.state(now).kind == AccountState.Kind.READY } to subs.size
+        val subs = subscriptions
+        return subs.count { it.isHealthyReady(now) } to subs.size
     }
 
     fun account(id: String?): Account? = if (id == null) null else accounts.firstOrNull { it.id == id }

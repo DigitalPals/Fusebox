@@ -258,7 +258,6 @@ val Account.providerName: String
 
 val Account.authName: String
     get() = when {
-        watch != null -> "Watch only"
         kind == "service-account" -> "Service account"
         kind == "api-key" -> "API key"
         provider in ProviderInfo.deviceCode -> "Device code"
@@ -325,7 +324,7 @@ fun Account.noShortLimit(now: Instant = Instant.now()): Boolean =
 fun Account.subtitle(now: Instant = Instant.now()): String =
     "$providerName · ${planName ?: authName}" + if (noShortLimit(now)) " · no 5h limit" else ""
 
-/** The account page's line: "Antigravity · Watch only · read by The Dragon 3m ago" for a watch-only account. */
+/** The account page's line: "Antigravity · OAuth · read by The Dragon 3m ago" for a watch-only account. */
 fun Account.watchSubtitle(now: Instant = Instant.now()): String = "$providerName · $authName · ${watchReadText(now)}"
 
 fun Account.scopedWindows(now: Instant = Instant.now()): List<QuotaWindow> =
@@ -368,12 +367,19 @@ fun Account.state(now: Instant = Instant.now()): AccountState {
     return AccountState(AccountState.Kind.READY, "Ready")
 }
 
+fun Account.isHealthyReady(now: Instant = Instant.now()): Boolean {
+    val st = state(now)
+    return st.kind == AccountState.Kind.READY || (st.kind == AccountState.Kind.WATCH && st.dot == AccountState.Dot.OK)
+}
+
 fun Account.statusWord(inFlight: Int = 0, now: Instant = Instant.now()): String {
     val st = state(now)
     if (st.kind == AccountState.Kind.COOLING) {
         return if (st.resetUnknown) st.word else "Cooling ${Fmt.left(st.until ?: now, now)}"
     }
-    if (st.kind == AccountState.Kind.READY && inFlight > 0) return "Serving ${Fmt.count(inFlight)}"
+    if ((st.kind == AccountState.Kind.READY || st.kind == AccountState.Kind.WATCH) && inFlight > 0) {
+        return "Serving ${Fmt.count(inFlight)}"
+    }
     return st.word
 }
 
@@ -452,7 +458,7 @@ private fun Account.watchState(now: Instant): AccountState {
         w.state == "unavailable" -> st(AccountState.Kind.WATCH, "No reading", AccountState.Dot.WARN)
         w.readAt != null && Duration.between(w.readAt, now) > Watch.staleAfter ->
             st(AccountState.Kind.WATCH, "Stale", AccountState.Dot.WARN)
-        else -> st(AccountState.Kind.WATCH, "Watching", AccountState.Dot.OK)
+        else -> st(AccountState.Kind.WATCH, "Ready", AccountState.Dot.OK)
     }
 }
 
@@ -464,12 +470,14 @@ val Account.watchIntro: String
     get() = "Google's own agy CLI reads this account's quota on $watchWhere, and the collector sends it here. " +
         "Fusebox has no sign-in for this account and never sends requests to it."
 
-/** The Quota source card's rows: Collector, Last read, and Numbers from when they are older. */
+/** The Quota source card's rows: Collector, optional non-default Instance, Last read, and Numbers from when older. */
 fun Account.watchRows(now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): List<Pair<String, String>> {
     val w = watch ?: return emptyList()
     val read = w.readAt?.let { "${Fmt.whenText(it, now, zone)} · ${Fmt.ago(it, now)}" } ?: "Not yet"
+    val inst = w.accountKey?.trim()?.takeIf { it.isNotEmpty() && it != "antigravity" }
     return listOfNotNull(
         "Collector" to watchWhere,
+        inst?.let { "Instance" to it },
         "Last read" to read,
         w.numbersReadAt?.takeIf { it != w.readAt }?.let { "Numbers from" to Fmt.ago(it, now) },
     )
@@ -500,6 +508,7 @@ object Routing {
         "expiring_reset" to "Expiring reset",
         "new_session" to "New session",
         "session_reused" to "Same session",
+        "observed_via_collector" to "Direct",
         "quota_exhausted" to "Moved: quota used up",
         "account_disabled" to "Moved: account disabled",
         "account_removed" to "Moved: account removed",
@@ -517,12 +526,19 @@ object Routing {
         "fill-first" to "the first available account",
     )
 
-    val clients = mapOf("openai" to "OpenAI", "responses" to "Responses", "claude" to "Anthropic", "gemini" to "Gemini")
+    val clients = mapOf(
+        "openai" to "OpenAI",
+        "responses" to "Responses",
+        "claude" to "Anthropic",
+        "gemini" to "Gemini",
+        "t3_code" to "T3 Code",
+    )
     val endpoints = mapOf(
         "openai" to "/v1/chat/completions",
         "responses" to "/v1/responses",
         "claude" to "/v1/messages",
         "gemini" to "/v1beta/models",
+        "t3_code" to "T3 Code (collector)",
     )
 
     val warnings = mapOf(
@@ -560,6 +576,7 @@ val RequestLog.transportTag: String?
         "ws" -> "ws"
         "images" -> "image"
         "video" -> "video"
+        "collector" -> "live"
         else -> null
     }
 val RequestLog.endpoint: String
@@ -625,6 +642,7 @@ val RequestLog.whySentence: String
             "missing_session" -> "The client sent no session id, so this request went to $pick on its own."
             "affinity_disabled" -> "Session affinity is off, so each request goes to $pick."
             "retry_same" -> "Retried on the same account."
+            "observed_via_collector" -> "Ran directly in T3 Code and was reported by a collector. Fusebox did not route this request."
             else -> if (!account.isNullOrEmpty()) "It went to $pick." else "No account could take this request."
         }
         val words = listOf("zero", "one", "two", "three", "four", "five")

@@ -338,6 +338,7 @@ data class BankedResetPlan(
 @Serializable
 data class AccountWatch(
     @SerialName("collector_id") val collectorID: String? = null,
+    @SerialName("account_key") val accountKey: String? = null,
     @SerialName("collector_label") val collectorLabel: String? = null,
     val revoked: Boolean = false,
     /** "ok", "signed_out" or "unavailable"; null until the collector has read it once. */

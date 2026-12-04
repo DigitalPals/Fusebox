@@ -382,7 +382,7 @@ struct StatusLabel: View {
         TimelineView(.periodic(from: .now, by: 30)) { ctx in
             let st = account.state(now: ctx.date)
             HStack(spacing: 7) {
-                StatusDot(inFlight > 0 && st.kind == .ready ? Palette.ok : st.color)
+                StatusDot(inFlight > 0 && (st.kind == .ready || st.kind == .watch) ? Palette.ok : st.color)
                 Text(account.statusWord(inFlight: inFlight, now: ctx.date))
                     .font(font)
                     .lineLimit(1)

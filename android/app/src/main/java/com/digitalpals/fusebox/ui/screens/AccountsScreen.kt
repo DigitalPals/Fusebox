@@ -62,6 +62,7 @@ import com.digitalpals.fusebox.data.bankedPolicyText
 import com.digitalpals.fusebox.data.canRefreshQuota
 import com.digitalpals.fusebox.data.cooldownReason
 import com.digitalpals.fusebox.data.hasBankedResets
+import com.digitalpals.fusebox.data.isHealthyReady
 import com.digitalpals.fusebox.data.isWatch
 import com.digitalpals.fusebox.data.logo
 import com.digitalpals.fusebox.data.metered
@@ -190,7 +191,7 @@ private fun AccountsListPane(
                 )
             }
         } else {
-            val ready = state.accounts.count { it.state(now).kind == AccountState.Kind.READY }
+            val ready = state.accounts.count { it.isHealthyReady(now) }
             val cooling = state.accounts.count { it.state(now).kind == AccountState.Kind.COOLING }
             val meta = "$ready ready" + if (cooling > 0) " · $cooling cooling" else ""
 
@@ -948,7 +949,7 @@ private fun WatchSourceCard(account: Account, now: Instant) {
         )
         account.watchRows(now).forEach { (k, v) ->
             Hairline()
-            KeyValueRow(k, v)
+            KeyValueRow(k, v, mono = k == "Instance")
         }
         account.watchNotes(now).forEach { note ->
             Text(
@@ -977,7 +978,7 @@ private fun SignInCard(account: Account, now: Instant) {
         PanelHead("Sign-in")
         Spacer(Modifier.height(4.dp))
         Hairline()
-        KeyValueRow("Method", account.authName)
+        KeyValueRow("Method", if (account.isWatch) "Watch only (agy)" else account.authName)
         account.planName?.let { plan ->
             Hairline()
             KeyValueRow("Plan", "${account.providerName} $plan")

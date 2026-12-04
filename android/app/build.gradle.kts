@@ -38,8 +38,8 @@ android {
         applicationId = "com.digitalpals.fusebox"
         minSdk = 31
         targetSdk = 36
-        versionCode = (project.findProperty("fuseboxVersionCode") as String?)?.toIntOrNull() ?: 7
-        versionName = (project.findProperty("fuseboxVersionName") as String?) ?: "1.0.6"
+        versionCode = (project.findProperty("fuseboxVersionCode") as String?)?.toIntOrNull() ?: 8
+        versionName = (project.findProperty("fuseboxVersionName") as String?) ?: "1.0.7"
         buildConfigField("boolean", "SELF_UPDATE_ENABLED", (!isPlayStore).toString())
         // Where the app looks for new versions; a test build can point at a local server.
         val releasesUrl = (project.findProperty("fuseboxReleasesUrl") as String?)

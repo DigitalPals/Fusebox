@@ -23,20 +23,21 @@ struct WatchOnlyTests {
         let json = #"""
         {"id":"antigravity-user@example.com.json","provider":"antigravity","label":"user@example.com","kind":"oauth",
          "disabled":false,"quota":{"windows":[{"name":"5h","used":12,"resets_at":"2026-12-01T14:00:00Z"}],"plan_name":"Google AI Ultra"},
-         "watch":{"collector_id":"5f0c7a52-3c1e-4f43-9d55-0d6a3f1c2b10","collector_label":"The Dragon","revoked":false,
+         "watch":{"collector_id":"5f0c7a52-3c1e-4f43-9d55-0d6a3f1c2b10","account_key":"antigravity_work","collector_label":"The Dragon","revoked":false,
                   "state":"signed_out","read_at":"2026-12-01T11:57:00Z","received_at":"2026-12-01T11:57:02.123456789Z",
                   "numbers_read_at":"2026-12-01T09:00:00+00:00"}}
         """#
         let a = try JSONDecoder.fusebox.decode(Account.self, from: Data(json.utf8))
         let w = try #require(a.watch)
         #expect(w.collectorID == "5f0c7a52-3c1e-4f43-9d55-0d6a3f1c2b10")
+        #expect(w.accountKey == "antigravity_work")
         #expect(w.collectorLabel == "The Dragon")
         #expect(w.revoked == false)
         #expect(w.state == "signed_out")
         #expect(w.readAt == ago(3))
         #expect(w.receivedAt != nil)
         #expect(w.numbersReadAt == ago(180))
-        #expect(a.authName == "Watch only")
+        #expect(a.authName == "OAuth")
         #expect(a.metered, "its quota keeps its meters")
         #expect(a.planName == "Ultra")
     }
@@ -87,11 +88,12 @@ struct WatchOnlyTests {
         a.watch?.readAt = ago(25)
         #expect(a.state(now: now) == AccountState(kind: .watch, word: "Stale", tone: .warn))
         a.watch?.readAt = ago(3)
-        #expect(a.state(now: now) == AccountState(kind: .watch, word: "Watching", tone: .ok))
-        #expect(a.statusWord(inFlight: 2, now: now) == "Watching", "never Serving")
+        #expect(a.state(now: now) == AccountState(kind: .watch, word: "Ready", tone: .ok))
+        #expect(a.statusWord(inFlight: 2, now: now) == "Serving 2", "active collector runs show Serving N")
+        #expect(a.statusWord(inFlight: 0, now: now) == "Ready")
     }
 
-    @Test func neverDisabledCoolingOrReady() {
+    @Test func neverDisabledCoolingOrErrorWhileHealthy() {
         var a = watched(AccountWatch(state: "ok", readAt: ago(3)))
         a.disabled = true
         a.cooldowns = ["*": "2026-12-01T13:00:00Z"]
@@ -99,18 +101,18 @@ struct WatchOnlyTests {
         a.lastError = "invalid_grant"
         let st = a.state(now: now)
         #expect(st.kind == .watch)
-        #expect(st.word == "Watching")
+        #expect(st.word == "Ready")
     }
 
     // MARK: The line under the name (account page header)
 
     @Test func subLine() {
         var a = watched(AccountWatch(collectorLabel: "The Dragon", state: "ok", readAt: ago(3)))
-        #expect(a.watchSubtitle(now: now) == "Antigravity · Watch only · read by The Dragon 3m ago")
+        #expect(a.watchSubtitle(now: now) == "Antigravity · OAuth · read by The Dragon 3m ago")
         a.watch = AccountWatch(collectorLabel: "The Dragon", state: nil)
-        #expect(a.watchSubtitle(now: now) == "Antigravity · Watch only · waiting for The Dragon")
+        #expect(a.watchSubtitle(now: now) == "Antigravity · OAuth · waiting for The Dragon")
         a.watch = AccountWatch(collectorLabel: nil, state: nil)
-        #expect(a.watchSubtitle(now: now) == "Antigravity · Watch only · waiting for its collector")
+        #expect(a.watchSubtitle(now: now) == "Antigravity · OAuth · waiting for its collector")
         #expect(Account(id: "c", provider: "claude", label: "u").watchSubtitle(now: now) == nil)
     }
 
@@ -118,7 +120,7 @@ struct WatchOnlyTests {
         // Overview and Accounts rows: provider · plan, else the auth name; the long line is
         // only in the account page's header.
         var a = watched(AccountWatch(collectorLabel: "The Dragon", state: "ok", readAt: ago(3)))
-        #expect(a.subtitle == "Antigravity · Watch only")
+        #expect(a.subtitle == "Antigravity · OAuth")
         a.quota = Quota(planName: "Google AI Ultra")
         #expect(a.subtitle == "Antigravity · Ultra")
     }
@@ -155,15 +157,35 @@ struct WatchOnlyTests {
 
     // MARK: The overview's count
 
-    @Test func readyCountLeavesWatchAccountsOut() {
+    @Test func readyCountIncludesHealthyWatchAccounts() {
         let week = QuotaWindow(name: "week", used: 20, resetsAt: now.addingTimeInterval(86400))
         let ready = Account(id: "c", provider: "claude", label: "a", quota: Quota(windows: [week]))
         let cooling = Account(id: "x", provider: "codex", label: "b", cooldowns: ["*": "2026-12-01T13:00:00Z"], cooldownKinds: ["*": "quota"])
         var watching = watched(AccountWatch(state: "ok", readAt: ago(3)))
         watching.quota = Quota(windows: [week])
-        let r = [ready, cooling, watching].readiness(now: now)
-        #expect(r.ready.map(\.id) == ["c"])
-        #expect(r.total == 2, "5 of 6 ready never counts a watch-only account")
-        #expect([watching].readiness(now: now).total == 0)
+        var signedOut = watched(AccountWatch(state: "signed_out", readAt: ago(3)))
+        signedOut.id = "w2"
+        signedOut.quota = Quota(windows: [week])
+        let r = [ready, cooling, watching, signedOut].readiness(now: now)
+        #expect(r.ready.map(\.id) == ["c", watching.id])
+        #expect(r.total == 4)
+        #expect([watching].readiness(now: now).ready.count == 1)
+        #expect([signedOut].readiness(now: now).ready.isEmpty)
+    }
+
+    // MARK: Direct collector requests (T3 Code)
+
+    @Test func t3CodeDirectRequestFormattingMatchesDashboard() throws {
+        let json = #"""
+        {"id":42,"ts":"2026-12-01T12:00:00Z","client":"t3_code","client_app":"T3 Code","provider":"antigravity",
+         "model":"gemini-4-neon-xhigh","account":"digitaljohnpals@gmail.com","routing_reason":"observed_via_collector",
+         "transport":"collector","status":200}
+        """#
+        let r = try JSONDecoder.fusebox.decode(RequestLog.self, from: Data(json.utf8))
+        #expect(r.clientName == "T3 Code")
+        #expect(r.endpoint == "T3 Code (collector)")
+        #expect(r.transportTag == "live")
+        #expect(r.reasonText == "Direct")
+        #expect(r.whySentence == "Ran directly in T3 Code and was reported by a collector. Fusebox did not route this request.")
     }
 }
