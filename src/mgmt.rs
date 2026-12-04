@@ -837,6 +837,7 @@ async fn account_activity(State(app): State<Arc<App>>, Path(id): Path<String>) -
     struct Seen {
         session: String,
         since: Option<chrono::DateTime<chrono::Utc>>,
+        last_seen: Option<chrono::DateTime<chrono::Utc>>,
         client: &'static str,
         client_app: Option<&'static str>,
         source: Option<crate::source::Source>,
@@ -853,6 +854,7 @@ async fn account_activity(State(app): State<Arc<App>>, Path(id): Path<String>) -
         let s = seen.entry(crate::affinity::owner_of(session)).or_default();
         s.session.clone_from(session);
         s.since = Some(s.since.map_or(log.ts, |t| t.min(log.ts)));
+        s.last_seen = Some(s.last_seen.map_or(log.ts, |t| t.max(log.ts)));
         (s.client, s.client_app) = (log.client, log.client_app);
         if log.source.is_some() {
             s.source.clone_from(&log.source);
@@ -864,9 +866,10 @@ async fn account_activity(State(app): State<Arc<App>>, Path(id): Path<String>) -
         s.usage_missing += u64::from(log.usage_completeness == "missing");
         s.usage_partial += u64::from(log.usage_completeness == "partial");
     }
-    let sessions: Vec<Value> = app
+    let idle_secs = app.cfg().session_affinity_idle_seconds;
+    let mut sessions: Vec<Value> = app
         .sessions
-        .pinned(&id, app.cfg().session_affinity_idle_seconds)
+        .pinned(&id, idle_secs)
         .into_iter()
         .map(|p| {
             let s = seen.remove(&p.owner).unwrap_or_default();
@@ -890,6 +893,66 @@ async fn account_activity(State(app): State<Arc<App>>, Path(id): Path<String>) -
             })
         })
         .collect();
+    if let Some(cid) = &account.watch {
+        let now = chrono::Utc::now();
+        let active_runs =
+            app.collector_live.active_runs_for(cid, account.provider.as_str(), account.watch_account.as_deref());
+        let active_owners: std::collections::HashSet<String> =
+            active_runs.iter().map(|r| crate::affinity::owner_of(&r.session_id)).collect();
+        for run in active_runs {
+            let owner = crate::affinity::owner_of(&run.session_id);
+            let s = seen.entry(owner).or_default();
+            if s.session.is_empty() {
+                s.session = run.session_id;
+            }
+            if let Some(started) = chrono::DateTime::from_timestamp_millis(run.started_at_ms) {
+                s.since = Some(s.since.map_or(started, |t| t.min(started)));
+            }
+            s.last_seen = Some(now);
+            if s.client.is_empty() {
+                s.client = "t3_code";
+                s.client_app = Some("T3 Code");
+            }
+            if s.model.is_empty()
+                && let Some(m) = run.model
+            {
+                s.model = m;
+            }
+        }
+        let cutoff = now - chrono::Duration::seconds(idle_secs as i64);
+        let mut watch_sessions: Vec<(chrono::DateTime<chrono::Utc>, Value)> = seen
+            .into_iter()
+            .filter_map(|(owner, s)| {
+                let is_active = active_owners.contains(&owner);
+                let last_seen = s.last_seen?;
+                if !is_active && last_seen < cutoff {
+                    return None;
+                }
+                let quota = account.state.lock().attribution.session(&s.session);
+                Some((
+                    last_seen,
+                    json!({
+                        "quota": quota,
+                        "session": Some(s.session).filter(|s| !s.is_empty()),
+                        "last_seen": last_seen.to_rfc3339(),
+                        "active": is_active,
+                        "since": s.since.map(|t| t.to_rfc3339()),
+                        "client": Some(s.client).filter(|c| !c.is_empty()),
+                        "client_app": s.client_app,
+                        "source": s.source,
+                        "key_label": s.key_label,
+                        "model": Some(s.model).filter(|m| !m.is_empty()),
+                        "requests": s.requests,
+                        "cache_tokens": s.cache_tokens,
+                        "usage_missing": s.usage_missing,
+                        "usage_partial": s.usage_partial,
+                    }),
+                ))
+            })
+            .collect();
+        watch_sessions.sort_by_key(|a| std::cmp::Reverse(a.0));
+        sessions.extend(watch_sessions.into_iter().map(|(_, v)| v));
+    }
     Json(json!({ "series": app.stats.account_series(&id), "sessions": sessions })).into_response()
 }
 
@@ -1652,7 +1715,8 @@ fn account_load(app: &App) -> Value {
         let mut in_flight = a.state.lock().active_requests.load(Ordering::Relaxed);
         let (mut sessions, mut ongoing) = counts.get(&a.id).copied().unwrap_or_default();
         if let Some(cid) = &a.watch {
-            let (obs_active, obs_5m, obs_30m) = app.collector_live.account_activity(cid, a.provider.as_str());
+            let (obs_active, obs_5m, obs_30m) =
+                app.collector_live.account_activity(cid, a.provider.as_str(), a.watch_account.as_deref());
             in_flight = in_flight.saturating_add(obs_active);
             sessions = sessions.saturating_add(obs_5m);
             ongoing = ongoing.saturating_add(obs_30m);

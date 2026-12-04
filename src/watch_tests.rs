@@ -51,6 +51,8 @@ fn reading(read_at_ms: i64, gemini_left: f64) -> QuotaReport {
     let resets = Utc::now().timestamp_millis() + 2 * 86_400_000;
     QuotaReport {
         source: QuotaSource::Antigravity,
+        account_key: None,
+        account_label: None,
         state: QuotaState::Ok,
         read_at_ms,
         groups: vec![
@@ -81,7 +83,15 @@ fn reading(read_at_ms: i64, gemini_left: f64) -> QuotaReport {
 }
 
 fn failed(read_at_ms: i64, state: QuotaState) -> QuotaReport {
-    QuotaReport { source: QuotaSource::Antigravity, state, read_at_ms, groups: vec![], credits: None }
+    QuotaReport {
+        source: QuotaSource::Antigravity,
+        account_key: None,
+        account_label: None,
+        state,
+        read_at_ms,
+        groups: vec![],
+        credits: None,
+    }
 }
 
 /// Sends a reading the way a collector does, through the ingest endpoint.
@@ -212,7 +222,7 @@ async fn linking_removes_the_sign_in_and_blocks_everything_that_would_use_it() {
     let link_to = |id: &str, collector: Option<&str>| {
         let app = app.clone();
         let id = id.to_string();
-        let body = LinkBody { collector_id: collector.map(String::from) };
+        let body = LinkBody { collector_id: collector.map(String::from), account_key: None };
         async move { link(State(app), Path(id), Json(body)).await }
     };
 
@@ -262,7 +272,7 @@ async fn a_collector_gets_a_new_watch_only_account_once() {
     let app = app(&temp);
     let (collector, credential) = enroll(&app, "The Dragon").await;
     assert_eq!(send(&app, &credential, reading(Utc::now().timestamp_millis(), 0.25)).await, StatusCode::OK);
-    let created = create(State(app.clone()), Path(collector.clone())).await;
+    let created = create(State(app.clone()), Path(collector.clone()), None).await;
     assert_eq!(created.status(), StatusCode::OK);
     let name = format!("antigravity-watch-{}.json", &collector[..8]);
     let saved = file(&temp, &name);
@@ -272,11 +282,11 @@ async fn a_collector_gets_a_new_watch_only_account_once() {
     let acct = app.pool.get(&format!("file:{name}")).unwrap();
     assert_eq!(acct.label, "Antigravity (The Dragon)");
     assert!((used(&acct, WEEKLY).unwrap() - 75.0).abs() < 0.01);
-    assert_eq!(create(State(app.clone()), Path(collector.clone())).await.status(), StatusCode::CONFLICT);
+    assert_eq!(create(State(app.clone()), Path(collector.clone()), None).await.status(), StatusCode::CONFLICT);
     collector::revoke(app.usage.as_ref().unwrap(), collector.clone()).await.unwrap();
     let (fresh, _) = enroll(&app, "Other").await;
     collector::revoke(app.usage.as_ref().unwrap(), fresh.clone()).await.unwrap();
-    assert_eq!(create(State(app.clone()), Path(fresh)).await.status(), StatusCode::CONFLICT, "revoked");
+    assert_eq!(create(State(app.clone()), Path(fresh), None).await.status(), StatusCode::CONFLICT, "revoked");
 }
 
 #[tokio::test]
@@ -286,7 +296,7 @@ async fn t3_live_telemetry_updates_active_load_requests_watch_account_and_expire
     let temp = Temp::new();
     let app = app(&temp);
     let (collector, credential) = enroll(&app, "The Dragon").await;
-    assert_eq!(create(State(app.clone()), Path(collector.clone())).await.status(), StatusCode::OK);
+    assert_eq!(create(State(app.clone()), Path(collector.clone()), None).await.status(), StatusCode::OK);
     let watch_id = format!("file:antigravity-watch-{}.json", &collector[..8]);
 
     let now = Utc::now().timestamp_millis();
@@ -297,14 +307,21 @@ async fn t3_live_telemetry_updates_active_load_requests_watch_account_and_expire
         reported_at_ms: now,
         active: vec![LiveActiveRun {
             provider: "antigravity".into(),
+            account_key: None,
             model: Some("gemini-4-neon".into()),
             session_id: sid.clone(),
             started_at_ms: now - 3_000,
         }],
-        sessions: vec![LiveProviderSessions { provider: "antigravity".into(), sessions_5m: 2, ongoing_30m: 3 }],
+        sessions: vec![LiveProviderSessions {
+            provider: "antigravity".into(),
+            account_key: None,
+            sessions_5m: 2,
+            ongoing_30m: 3,
+        }],
         turns: vec![LiveTurn {
             turn_id: turn_id.clone(),
             provider: "antigravity".into(),
+            account_key: None,
             model: "gemini-4-neon-xhigh".into(),
             session_id: sid,
             completed_at_ms: now - 1_000,
@@ -335,7 +352,7 @@ async fn t3_live_telemetry_updates_active_load_requests_watch_account_and_expire
 
     // Overview active count and account activity reflect the live run.
     assert_eq!(crate::mgmt::active_in_flight(&app), 1);
-    assert_eq!(app.collector_live.account_activity(&collector, "antigravity"), (1, 2, 3));
+    assert_eq!(app.collector_live.account_activity(&collector, "antigravity", None), (1, 2, 3));
 
     // Recent request log, 60m series, and watch-only account counters record the completed turn.
     {
@@ -364,11 +381,175 @@ async fn t3_live_telemetry_updates_active_load_requests_watch_account_and_expire
     // Stale live state expires automatically after LIVE_TTL.
     app.collector_live.expire_for_test(&collector);
     assert_eq!(crate::mgmt::active_in_flight(&app), 0);
-    assert_eq!(app.collector_live.account_activity(&collector, "antigravity"), (0, 0, 0));
+    assert_eq!(app.collector_live.account_activity(&collector, "antigravity", None), (0, 0, 0));
 
     // Fresh report brings it back, and revoking clears it immediately.
     assert_eq!(send_live(&report).await.status(), StatusCode::OK);
     assert_eq!(crate::mgmt::active_in_flight(&app), 1);
     app.collector_live.clear_collector(&collector);
     assert_eq!(crate::mgmt::active_in_flight(&app), 0);
+}
+
+#[tokio::test]
+async fn multi_account_t3_antigravity_auto_creates_syncs_emails_routes_live_and_attributes_usage() {
+    use crate::usage::t3::{LiveActiveRun, LiveProviderSessions, LiveReport, LiveSource, LiveTurn};
+    use crate::usage::types::{Observation, Tokens};
+    let temp = Temp::new();
+    let app = app(&temp);
+    let (collector, credential) = enroll(&app, "The Dragon").await;
+    // Start with one existing watch account (legacy placeholder name).
+    assert_eq!(create(State(app.clone()), Path(collector.clone()), None).await.status(), StatusCode::OK);
+    let first_id = format!("file:antigravity-watch-{}.json", &collector[..8]);
+    assert_eq!(app.pool.get(&first_id).unwrap().label, "Antigravity (The Dragon)");
+
+    let now = Utc::now().timestamp_millis();
+    let mut r1 = reading(now, 0.80);
+    r1.account_key = Some("antigravity".into());
+    r1.account_label = Some("alice@gmail.com".into());
+    let mut r2 = reading(now, 0.30);
+    r2.account_key = Some("antigravity_work".into());
+    r2.account_label = Some("bob@company.com".into());
+
+    let post_batch = |batch: Value| {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {credential}").parse().unwrap());
+        let body = Bytes::from(serde_json::to_vec(&batch).unwrap());
+        crate::usage::api::ingest(State(app.clone()), headers, body)
+    };
+    assert_eq!(
+        post_batch(json!({"version":1,"observations":[],"pending":0,"quota":[r1.clone(), r2.clone()]})).await.status(),
+        StatusCode::OK
+    );
+
+    // 1. Default watch account was automatically renamed to its Google email; 2nd account was auto-created.
+    let a1 = app.pool.get(&first_id).unwrap();
+    assert_eq!(a1.label, "alice@gmail.com");
+    assert!((used(&a1, WEEKLY).unwrap() - 20.0).abs() < 0.01);
+
+    let second_file = watch_file_name(&collector, "antigravity_work");
+    let second_id = format!("file:{second_file}");
+    let a2 = app.pool.get(&second_id).expect("second Antigravity account auto-created");
+    assert_eq!(a2.label, "bob@company.com");
+    assert_eq!(a2.watch_account.as_deref(), Some("antigravity_work"));
+    assert!((used(&a2, WEEKLY).unwrap() - 70.0).abs() < 0.01);
+
+    // 2. Live runs and completed turns route independently to each Antigravity account.
+    let live = LiveReport {
+        source: LiveSource::T3Code,
+        reported_at_ms: now,
+        active: vec![
+            LiveActiveRun {
+                provider: "antigravity".into(),
+                account_key: Some("antigravity".into()),
+                model: Some("gemini-4-neon".into()),
+                session_id: "a".repeat(64),
+                started_at_ms: now - 4_000,
+            },
+            LiveActiveRun {
+                provider: "antigravity".into(),
+                account_key: Some("antigravity_work".into()),
+                model: Some("gemini-4-carbon".into()),
+                session_id: "b".repeat(64),
+                started_at_ms: now - 2_000,
+            },
+        ],
+        sessions: vec![
+            LiveProviderSessions {
+                provider: "antigravity".into(),
+                account_key: Some("antigravity".into()),
+                sessions_5m: 1,
+                ongoing_30m: 2,
+            },
+            LiveProviderSessions {
+                provider: "antigravity".into(),
+                account_key: Some("antigravity_work".into()),
+                sessions_5m: 3,
+                ongoing_30m: 4,
+            },
+        ],
+        turns: vec![LiveTurn {
+            turn_id: format!("turn:{}", "c".repeat(64)),
+            provider: "antigravity".into(),
+            account_key: Some("antigravity_work".into()),
+            model: "gemini-4-carbon-high".into(),
+            session_id: "b".repeat(64),
+            completed_at_ms: now - 500,
+            latency_ms: 5_000,
+            ttft_ms: Some(800),
+            stream_ms: Some(3_000),
+            status: 200,
+            speed: Some("standard".into()),
+            tokens: Tokens {
+                input: Some(100),
+                cache_read: Some(0),
+                cache_write: Some(0),
+                output: Some(200),
+                ..Tokens::default()
+            },
+            completeness: "complete".into(),
+        }],
+    };
+    assert_eq!(
+        post_batch(json!({"version":1,"observations":[],"pending":0,"live":live})).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(app.collector_live.account_activity(&collector, "antigravity", None), (1, 1, 2));
+    assert_eq!(app.collector_live.account_activity(&collector, "antigravity", Some("antigravity_work")), (1, 3, 4));
+    assert_eq!(a1.state.lock().counters.requests, 0);
+    assert_eq!(a2.state.lock().counters.requests, 1);
+    assert_eq!(app.stats.recent.lock()[0].account_id, second_id);
+    assert_eq!(app.stats.recent.lock()[0].account, "bob@company.com");
+
+    // 3. Collector observations tagged with watch:<key> resolve ONLY to this collector's watch accounts.
+    let mut o1 = Observation::new("antigravity", "step:1".into(), "antigravity", now - 2_000);
+    o1.account_id = Some("watch:antigravity".into());
+    o1.tokens.input = Some(10);
+    o1.tokens.output = Some(5);
+    let mut o2 = Observation::new("antigravity", "step:2".into(), "antigravity", now - 1_500);
+    o2.account_id = Some("watch:antigravity_work".into());
+    o2.tokens.input = Some(20);
+    o2.tokens.output = Some(10);
+    let mut spoof = Observation::new("antigravity", "step:3".into(), "antigravity", now - 1_000);
+    spoof.account_id = Some("file:claude-other.json".into());
+    spoof.tokens.input = Some(30);
+    spoof.tokens.output = Some(15);
+    assert_eq!(
+        post_batch(json!({"version":1,"observations":[o1, o2, spoof],"pending":3})).await.status(),
+        StatusCode::OK
+    );
+    let stored_accounts: Vec<(String, Option<String>)> = app
+        .usage
+        .as_ref()
+        .unwrap()
+        .call(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT source_event_id, account_id FROM usage_observations WHERE source='antigravity' ORDER BY source_event_id",
+            )?;
+            Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_accounts,
+        vec![("step:1".into(), Some(first_id)), ("step:2".into(), Some(second_id.clone())), ("step:3".into(), None),]
+    );
+
+    // 4. Removing the 2nd account is NOT resurrected on later ticks, but manual create works.
+    std::fs::remove_file(temp.0.join("auth").join(&second_file)).unwrap();
+    app.reload_accounts();
+    assert!(app.pool.get(&second_id).is_none());
+    r2.read_at_ms = now + 5_000;
+    assert_eq!(
+        post_batch(json!({"version":1,"observations":[],"pending":0,"quota":[r2]})).await.status(),
+        StatusCode::OK
+    );
+    assert!(app.pool.get(&second_id).is_none(), "deleted watch account stays removed");
+    let recreated = create(
+        State(app.clone()),
+        Path(collector.clone()),
+        Some(Json(CreateBody { account_key: Some("antigravity_work".into()) })),
+    )
+    .await;
+    assert_eq!(recreated.status(), StatusCode::OK);
+    assert_eq!(app.pool.get(&second_id).unwrap().label, "bob@company.com");
 }
