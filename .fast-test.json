@@ -7,6 +7,7 @@
         "*.rs"
       ],
       "run": "cargo fmt --check",
+      "retry": false,
       "inFull": true
     },
     {
@@ -17,6 +18,7 @@
       ],
       "where": "beast",
       "run": "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-target}/clippy\" cargo clippy --locked --all-targets -- -D warnings",
+      "retry": false,
       "inFull": true
     },
     {
