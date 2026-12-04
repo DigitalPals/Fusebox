@@ -16,8 +16,9 @@ A watch-only account:
 
 - has no sign-in in Fusebox. Any tokens in its file are never loaded, and linking an account
   removes them from its file;
-- never serves requests, is left out of routing, pools and pace warnings, and doesn't count
-  as **ready**;
+- never enters Fusebox's request routing, pools, or pace warnings, while healthy readings still
+  show as **Ready** (or **Serving N** when T3 Code runs are active) and are included in the
+  Overview's readiness total alongside subscribed accounts;
 - refuses everything that would reach Google (token refresh, quota and plan reads, tests,
   window starts, banked resets) with a 409;
 - keeps its last good numbers when `agy` loses its sign-in or doesn't answer, also after a
@@ -89,14 +90,23 @@ for newly discovered instances on collectors that already show at least one watc
 
 ## API
 
-- `POST /api/accounts/{id}/watch` with `{"collector_id": "<uuid>"}` links an Antigravity
-  account kept in the auth folder; `{"collector_id": null}` unlinks it. 404 for an unknown
-  collector, 409 for a revoked one, 503 when usage analytics are off.
-- `POST /api/usage/collectors/{id}/watch-account` makes a new watch-only account; 409 when an
-  account already watches that collector.
-- Account JSON gains `watch`: `collector_id`, `collector_label`, `revoked`, `state` (null until
-  a reading), `read_at`, `received_at` and `numbers_read_at` (when the numbers shown were
-  read). `GET /api/usage/status` lists each collector's last `quota` read.
+- `POST /api/accounts/{id}/watch` with `{"collector_id": "<uuid>", "account_key": "<optional instance id>"}`
+  links an Antigravity account kept in the auth folder to that collector and instance (default
+  `"antigravity"`); `{"collector_id": null}` unlinks it. Returns 400 when the collector has
+  stored readings and none match `account_key`, 404 for an unknown collector, 409 for a revoked
+  collector or when another account already watches that `(collector_id, account_key)`, and 503
+  when usage analytics are off.
+- `POST /api/usage/collectors/{id}/watch-account` with `{}` (or an empty body for legacy
+  clients) or `{"account_key": "<instance id>"}` makes a new watch-only account for that
+  collector instance; 409 when an account already watches that `(collector_id, account_key)` or
+  the collector is revoked.
+- Account JSON gains `watch`: `collector_id`, `account_key`, `collector_label`, `revoked`,
+  `state` (null until a reading), `read_at`, `received_at` and `numbers_read_at` (when the
+  numbers shown were read). `GET /api/usage/status` lists each collector's last `quota` reads
+  (including `account_key` and `account_label` when present).
 
 A credential file is watch-only when it has `"type": "antigravity"` and
-`"quota_collector": "<collector uuid>"`.
+`"quota_collector": "<collector uuid>"`. Non-default instances also store
+`"quota_account": "<instance id>"`, and reported identities (such as the Google email read from
+`agy`'s log) are stored separately in `"quota_label"` so explicit `user_name` overrides stay
+intact and quota state is keyed by `(collector, account_key)`.

@@ -436,6 +436,7 @@
       "Google forbids using an Antigravity sign-in outside its own apps. A collector can read this account's quota with Google's agy CLI instead. Switching removes the Google sign-in from Fusebox, and the account stops serving requests.": "Google 禁止在其自家应用之外使用 Antigravity 登录。采集器可以改用 Google 的 agy CLI 读取此账号的额度。切换后会从 Fusebox 删除该 Google 登录，此账号也不再处理请求。",
       "Collector that reads this account's quota": "读取此账号额度的采集器",
       "Watch only · skipped": "仅查看 · 跳过",
+      "Watch only (agy)": "仅查看 (agy)",
       "Antigravity quota": "Antigravity 额度",
       "Observed in T3 Code": "来自 T3 Code 观测",
       "T3 Code thread": "T3 Code 会话",

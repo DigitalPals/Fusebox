@@ -25,6 +25,7 @@ pub const MAX_LIVE_ACTIVE: usize = 64;
 pub const MAX_LIVE_TURNS: usize = 64;
 pub const MAX_LIVE_PROVIDERS: usize = 32;
 pub const MAX_T3_INSTANCES: usize = 16;
+pub const MAX_ACCOUNT_LABEL: usize = 128;
 /// How far back live turn recovery looks (matches the Overview's 60-minute load chart).
 const LIVE_WINDOW_MS: i64 = 60 * 60 * 1000;
 const SESSION_ACTIVE_MS: i64 = 5 * 60 * 1000;
@@ -108,9 +109,128 @@ pub fn valid_account_key(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
 }
 
+/// Validates a bounded, printable account label (Google email or T3 Code `displayName`).
+pub fn valid_account_label(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty() && trimmed.len() <= MAX_ACCOUNT_LABEL && valid_label(trimmed).is_ok()
+}
+
+/// Truncates a label to at most `MAX_ACCOUNT_LABEL` UTF-8 bytes without splitting characters.
+pub fn clip_account_label(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut end = trimmed.len().min(MAX_ACCOUNT_LABEL);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clipped = trimmed[..end].trim();
+    valid_account_label(clipped).then(|| clipped.to_string())
+}
+
 /// Canonical watch-account key: legacy omitted (`None`) and default `"antigravity"` map together.
 pub fn canonical_watch_key(key: Option<&str>) -> &str {
     key.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("antigravity")
+}
+
+fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Rejects relative paths and symlinks/reparse points in any normal path component.
+pub fn validate_no_symlinks(path: &Path) -> Result<()> {
+    if !path.is_absolute() {
+        bail!("path must be absolute");
+    }
+    let mut part = PathBuf::new();
+    for component in path.components() {
+        part.push(component);
+        if matches!(component, std::path::Component::Normal(_)) {
+            let meta = fs::symlink_metadata(&part).map_err(|_| anyhow!("path unavailable"))?;
+            if is_link_or_reparse(&meta) {
+                bail!("symlink path is unsupported");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Outcome of validating a directory path and every ancestor component against symlinks/reparse points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirCheck {
+    Ok,
+    Missing,
+    Invalid,
+}
+
+/// Checks `dir` and all of its existing ancestors without following symlinks or Windows reparse points.
+pub fn check_no_symlink_dir(dir: &Path) -> DirCheck {
+    if !dir.is_absolute() {
+        return DirCheck::Invalid;
+    }
+    let mut part = PathBuf::new();
+    for component in dir.components() {
+        part.push(component.as_os_str());
+        if matches!(component, std::path::Component::Normal(_)) {
+            match fs::symlink_metadata(&part) {
+                Ok(meta) => {
+                    if is_link_or_reparse(&meta) || !meta.file_type().is_dir() {
+                        return DirCheck::Invalid;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DirCheck::Missing,
+                Err(_) => return DirCheck::Invalid,
+            }
+        }
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() && !is_link_or_reparse(&meta) => DirCheck::Ok,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirCheck::Missing,
+        _ => DirCheck::Invalid,
+    }
+}
+
+/// Validates that `dir` is an absolute, real directory with no symlink/reparse components.
+pub fn validate_no_symlink_dir(dir: &Path) -> Result<()> {
+    match check_no_symlink_dir(dir) {
+        DirCheck::Ok => Ok(()),
+        DirCheck::Missing => bail!("directory unavailable"),
+        DirCheck::Invalid => bail!("path must name a real directory, not a symlink"),
+    }
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64, tail_only: bool) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    validate_no_symlinks(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_link_or_reparse(&meta) || !meta.file_type().is_file() {
+        return None;
+    }
+    if !tail_only && meta.len() > max_bytes {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() {
+        return None;
+    }
+    let len = opened.len();
+    if tail_only && len > max_bytes {
+        let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 /// One enabled Antigravity provider instance discovered in T3 Code's `settings.json`.
@@ -126,12 +246,13 @@ pub struct T3AntigravityInstance {
 /// Discovers enabled Antigravity provider instances from `<t3_dir>/settings.json` (read-only;
 /// never reads secrets or tokens). Returns instances ordered with `"antigravity"` first.
 pub fn discover_antigravity_instances(t3_dir: &Path) -> Vec<T3AntigravityInstance> {
-    let settings = t3_dir.join("settings.json");
-    let Ok(meta) = fs::symlink_metadata(&settings) else { return Vec::new() };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+    if validate_no_symlink_dir(t3_dir).is_err() {
         return Vec::new();
     }
-    let Ok(bytes) = fs::read(&settings) else { return Vec::new() };
+    let settings = t3_dir.join("settings.json");
+    let Some(bytes) = read_regular_file_bounded(&settings, 16 * 1024 * 1024, false) else {
+        return Vec::new();
+    };
     let Ok(root) = serde_json::from_slice::<Value>(&bytes) else { return Vec::new() };
     let Some(instances) = root.get("providerInstances").and_then(Value::as_object) else {
         return Vec::new();
@@ -156,8 +277,8 @@ pub fn discover_antigravity_instances(t3_dir: &Path) -> Vec<T3AntigravityInstanc
             .get("displayName")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("antigravity") && valid_label(s).is_ok())
-            .map(String::from);
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("antigravity"))
+            .and_then(clip_account_label);
         out.push(T3AntigravityInstance {
             instance_id: id.to_string(),
             display_name,
@@ -186,34 +307,57 @@ pub fn t3_instance_hash_map(t3_dir: &Path) -> HashMap<String, String> {
     map
 }
 
-/// Extracts the authenticated Google account email from `agy`'s own `cli.log` inside
-/// `<home>/.gemini/antigravity-cli/cli.log` (read-only tail scan; never reads token files).
-pub fn read_agy_email(home: &Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let log_path = home.join(".gemini").join("antigravity-cli").join("cli.log");
-    let mut file = fs::File::open(&log_path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let max_read = 128 * 1024_u64;
-    if len > max_read {
-        let _ = file.seek(SeekFrom::End(-(max_read as i64)));
-    }
-    let mut buf = Vec::with_capacity(len.min(max_read) as usize);
-    file.take(max_read).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
+fn parse_agy_email_from_bytes(buf: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(buf);
     for line in text.lines().rev() {
         let candidate = line.split_once("authenticated successfully as ").map(|(_, rest)| rest.trim()).or_else(|| {
             line.split_once("applyAuthResult: email=").map(|(_, rest)| rest.split(',').next().unwrap_or("").trim())
         });
         if let Some(email) = candidate
-            && email.len() <= 128
             && email.contains('@')
             && !email.chars().any(|c| c.is_whitespace() || c.is_control())
-            && valid_label(email).is_ok()
+            && valid_account_label(email)
         {
             return Some(email.to_string());
         }
     }
     None
+}
+
+/// Extracts the authenticated Google account email from `agy`'s own CLI logs inside
+/// `<home>/.gemini/antigravity-cli/log/cli-*.log` (or a plain regular `cli.log` file),
+/// rejecting symlinks/reparse points and non-regular files (never reads token files).
+pub fn read_agy_email(home: &Path) -> Option<String> {
+    let cli_dir = home.join(".gemini").join("antigravity-cli");
+    validate_no_symlink_dir(&cli_dir).ok()?;
+    let log_dir = cli_dir.join("log");
+    if validate_no_symlink_dir(&log_dir).is_ok()
+        && let Ok(entries) = fs::read_dir(&log_dir)
+    {
+        let mut logs: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                if !name.starts_with("cli-") || !name.ends_with(".log") {
+                    return None;
+                }
+                let p = e.path();
+                let meta = fs::symlink_metadata(&p).ok()?;
+                (!is_link_or_reparse(&meta) && meta.file_type().is_file()).then_some((name, p))
+            })
+            .collect();
+        logs.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in logs.into_iter().take(4) {
+            if let Some(buf) = read_regular_file_bounded(&path, 128 * 1024, true)
+                && let Some(email) = parse_agy_email_from_bytes(&buf)
+            {
+                return Some(email);
+            }
+        }
+    }
+    let plain_log = cli_dir.join("cli.log");
+    let buf = read_regular_file_bounded(&plain_log, 128 * 1024, true)?;
+    parse_agy_email_from_bytes(&buf)
 }
 
 /// Live activity snapshot sent alongside collector usage batches.
@@ -330,7 +474,7 @@ impl LiveReport {
         let sessions_ok = self.sessions.iter().all(|s| {
             allowed_live_provider(&s.provider)
                 && s.account_key.as_deref().is_none_or(valid_account_key)
-                && seen_providers.insert((s.provider.as_str(), s.account_key.as_deref().unwrap_or("")))
+                && seen_providers.insert((s.provider.as_str(), canonical_watch_key(s.account_key.as_deref())))
                 && s.sessions_5m <= 10_000
                 && s.ongoing_30m <= 10_000
         });
@@ -420,12 +564,23 @@ fn db_stamp(db: &Path) -> FileStamp {
 }
 
 fn open_readonly(path: &Path) -> Result<Connection> {
-    if !path.is_absolute() {
-        bail!("--t3-db must be an absolute path");
-    }
+    validate_no_symlinks(path)?;
     let meta = fs::symlink_metadata(path).map_err(|_| anyhow!("t3 database unavailable"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_link_or_reparse(&meta) || !meta.file_type().is_file() {
         bail!("--t3-db must name a regular file, not a symlink");
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = PathBuf::from(sidecar);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(m) if is_link_or_reparse(&m) || !m.file_type().is_file() => {
+                bail!("symlink or invalid t3 database sidecar is unsupported");
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => bail!("t3 database sidecar unavailable"),
+        }
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags).map_err(|_| anyhow!("t3 database unavailable"))?;
@@ -482,8 +637,8 @@ fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
     rows.flatten().any(|name| name == col)
 }
 
-fn extract_speed(run_payload: Option<&Value>) -> String {
-    let Some(options) = run_payload.and_then(|v| v.pointer("/modelSelection/options")).and_then(Value::as_array) else {
+fn extract_speed(model_selection: Option<&Value>) -> String {
+    let Some(options) = model_selection.and_then(|v| v.get("options")).and_then(Value::as_array) else {
         return "standard".into();
     };
     for opt in options {
@@ -503,18 +658,15 @@ fn extract_speed(run_payload: Option<&Value>) -> String {
     "standard".into()
 }
 
-fn extract_model(turn_payload: &Value, run_payload: Option<&Value>) -> String {
-    let from_turn = turn_payload.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let from_usage = turn_payload
-        .pointer("/turnTokenUsage/models/0")
+fn extract_model(turn_model: Option<&str>, turn_usage: Option<&Value>, model_selection: Option<&Value>) -> String {
+    let from_turn = turn_model.map(str::trim).filter(|s| !s.is_empty());
+    let from_usage = turn_usage
+        .and_then(|v| v.pointer("/models/0"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let from_run = run_payload
-        .and_then(|v| v.pointer("/modelSelection/model"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let from_run =
+        model_selection.and_then(|v| v.get("model")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let candidate = from_turn.or(from_usage).or(from_run).unwrap_or("unknown");
     if valid_label(candidate).is_ok() { candidate.to_string() } else { "unknown".into() }
 }
@@ -526,8 +678,8 @@ fn u64_field(obj: &Value, key: &str) -> Option<u64> {
 /// Parses T3 Code's `turnTokenUsage` object into Fusebox's disjoint `Tokens` categories.
 /// In T3 Code, `inputTokens` is inclusive of `cachedInputTokens + cacheCreationTokens`,
 /// and `outputTokens` is inclusive of `reasoningTokens`.
-fn parse_turn_tokens(turn_payload: &Value) -> (Tokens, String, bool) {
-    let Some(u) = turn_payload.get("turnTokenUsage").filter(|v| v.is_object()) else {
+fn parse_turn_tokens(turn_usage: Option<&Value>) -> (Tokens, String, bool) {
+    let Some(u) = turn_usage.filter(|v| v.is_object()) else {
         return (Tokens::default(), "missing".into(), false);
     };
     let usage_status = u.get("usageStatus").and_then(Value::as_str).unwrap_or("");
@@ -593,37 +745,28 @@ fn compute_turn_timings(
     let (turn_start_ms, turn_end_ms) = span_ms;
     let latency_ms = u64::try_from(turn_end_ms - turn_start_ms).unwrap_or(0).min(86_400_000);
     let Ok(mut stmt) = conn.prepare_cached(
-        "SELECT type, parent_item_id, payload_json \
+        "SELECT json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.completedAt') \
          FROM orchestration_v2_projection_turn_items \
-         WHERE provider_turn_id = ?1",
+         WHERE provider_turn_id = ?1 AND parent_item_id IS NULL AND type IN ('reasoning', 'assistant_message')",
     ) else {
         return (None, None);
     };
-    let Ok(rows) = stmt.query_map([provider_turn_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
-    }) else {
+    let Ok(rows) =
+        stmt.query_map([provider_turn_id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)))
+    else {
         return (None, None);
     };
     let mut first_gen_ms: Option<i64> = None;
     let mut intervals: Vec<(i64, i64)> = Vec::new();
     for row in rows.flatten() {
-        let (kind, parent, payload_text) = row;
-        if !matches!(kind.as_str(), "reasoning" | "assistant_message") || parent.is_some() {
-            continue;
-        }
-        let Ok(payload) = serde_json::from_str::<Value>(&payload_text) else { continue };
-        let Some(start) = payload.get("startedAt").and_then(Value::as_str).and_then(parse_rfc3339_ms) else {
+        let (started_at, completed_at) = row;
+        let Some(start) = started_at.as_deref().and_then(parse_rfc3339_ms) else {
             continue;
         };
         if start >= turn_start_ms && start <= turn_end_ms {
             first_gen_ms = Some(first_gen_ms.map_or(start, |prev| prev.min(start)));
         }
-        let end = payload
-            .get("completedAt")
-            .and_then(Value::as_str)
-            .and_then(parse_rfc3339_ms)
-            .unwrap_or(turn_end_ms)
-            .min(turn_end_ms);
+        let end = completed_at.as_deref().and_then(parse_rfc3339_ms).unwrap_or(turn_end_ms).min(turn_end_ms);
         let clamped_start = start.max(turn_start_ms);
         if end > clamped_start {
             intervals.push((clamped_start, end));
@@ -742,7 +885,7 @@ impl T3Reader {
         let now_inst = Instant::now();
         let stamp = db_stamp(&self.db_path);
         let file_changed = self.last_stamp.as_ref() != Some(&stamp);
-        let heartbeat_due = !self.last_active.is_empty()
+        let heartbeat_due = (!self.last_active.is_empty() || !self.last_sessions.is_empty())
             && self.last_report_at.is_none_or(|at| now_inst.duration_since(at) >= Duration::from_secs(20));
         let sweep_due = self.last_sweep.is_none_or(|at| now_inst.duration_since(at) >= SWEEP_INTERVAL);
 
@@ -767,7 +910,10 @@ impl T3Reader {
             // Look back slightly past the watermark so turns starting earlier and completing
             // concurrently never slip past. On the very first pass, scan the live 60m window
             // (and if persistent usage is enabled for any watched provider, also backfill).
-            let any_usage_enabled = self.providers.iter().any(|p| self.usage_enabled_for(p, covered_native_sources));
+            let any_usage_enabled = self.providers.iter().any(|p| {
+                self.usage_enabled_for(p, None, covered_native_sources)
+                    || (p == "antigravity" && !covered_native_sources.contains("antigravity"))
+            });
             let since_ms = if any_usage_enabled && self.sweep_watermark_ms.is_none() {
                 None
             } else {
@@ -809,7 +955,8 @@ impl T3Reader {
             let want_live = !already_live
                 && !self.emitted_live.contains(&turn_id)
                 && raw.completed_at_ms >= now_ms - LIVE_WINDOW_MS;
-            let want_usage = !already_usage && self.usage_enabled_for(&raw.provider, covered_native_sources);
+            let want_usage = !already_usage
+                && self.usage_enabled_for(&raw.provider, raw.account_key.as_deref(), covered_native_sources);
             if !want_live && !want_usage {
                 continue;
             }
@@ -893,11 +1040,20 @@ impl T3Reader {
         Ok(())
     }
 
-    fn usage_enabled_for(&self, live_provider: &str, covered_native_sources: &HashSet<String>) -> bool {
+    fn usage_enabled_for(
+        &self,
+        live_provider: &str,
+        account_key: Option<&str>,
+        covered_native_sources: &HashSet<String>,
+    ) -> bool {
         if self.force_usage {
             return true;
         }
         match native_history_source(live_provider) {
+            Some("antigravity") => {
+                !covered_native_sources.contains("antigravity")
+                    && !covered_native_sources.contains(&format!("antigravity:{}", canonical_watch_key(account_key)))
+            }
             Some(native) => !covered_native_sources.contains(native),
             None => true,
         }
@@ -905,16 +1061,15 @@ impl T3Reader {
 
     fn read_active_runs(&self, conn: &Connection, now_ms: i64) -> Result<(Vec<LiveActiveRun>, HashSet<String>)> {
         let has_inst = has_column(conn, "orchestration_v2_projection_runs", "provider_instance_id");
-        let sql = if has_inst {
-            "SELECT thread_id, provider, provider_instance_id, requested_at, payload_json \
+        let inst_col = if has_inst { "provider_instance_id" } else { "NULL" };
+        let sql = format!(
+            "SELECT thread_id, provider, {inst_col}, requested_at, \
+                    json_extract(payload_json, '$.startedAt'), \
+                    json_extract(payload_json, '$.modelSelection.model') \
              FROM orchestration_v2_projection_runs \
              WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')"
-        } else {
-            "SELECT thread_id, provider, NULL, requested_at, payload_json \
-             FROM orchestration_v2_projection_runs \
-             WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')"
-        };
-        let mut stmt = conn.prepare(sql).map_err(|_| anyhow!("t3 schema unsupported"))?;
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|_| anyhow!("t3 schema unsupported"))?;
         let mut active = Vec::new();
         let mut threads = HashSet::new();
         let rows = stmt.query_map([], |r| {
@@ -923,11 +1078,12 @@ impl T3Reader {
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?;
         for row in rows {
-            let (thread_id, raw_provider, raw_instance, requested_at, payload_text) = row?;
+            let (thread_id, raw_provider, raw_instance, requested_at, started_at, sel_model) = row?;
             let Some(provider) = normalize_provider(&raw_provider) else { continue };
             if !self.providers.contains(provider) {
                 continue;
@@ -936,17 +1092,13 @@ impl T3Reader {
             if active.len() >= MAX_LIVE_ACTIVE {
                 continue;
             }
-            let payload: Option<Value> = serde_json::from_str(&payload_text).ok();
-            let started_at_ms = payload
-                .as_ref()
-                .and_then(|v| v.get("startedAt").and_then(Value::as_str))
+            let started_at_ms = started_at
+                .as_deref()
                 .and_then(parse_rfc3339_ms)
                 .or_else(|| parse_rfc3339_ms(&requested_at))
                 .unwrap_or(now_ms);
-            let model = payload
-                .as_ref()
-                .and_then(|v| v.pointer("/modelSelection/model"))
-                .and_then(Value::as_str)
+            let model = sel_model
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && valid_label(s).is_ok())
                 .map(String::from);
@@ -971,22 +1123,19 @@ impl T3Reader {
 
     fn read_turns_for_thread(&self, conn: &Connection, thread_id: &str) -> Result<Vec<RawTurn>> {
         let has_inst = has_column(conn, "orchestration_v2_projection_runs", "provider_instance_id");
-        let sql = if has_inst {
+        let inst_col = if has_inst { "r.provider_instance_id" } else { "NULL" };
+        let sql = format!(
             "SELECT t.provider_turn_id, t.thread_id, t.status, t.started_at, t.completed_at, \
-                    t.payload_json, r.provider, r.provider_instance_id, r.payload_json \
+                    json_extract(t.payload_json, '$.model'), \
+                    json_extract(t.payload_json, '$.turnTokenUsage'), \
+                    r.provider, {inst_col}, \
+                    json_extract(r.payload_json, '$.modelSelection') \
              FROM orchestration_v2_projection_provider_turns t \
              LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id \
              LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id \
              WHERE t.thread_id = ?1 AND t.completed_at IS NOT NULL"
-        } else {
-            "SELECT t.provider_turn_id, t.thread_id, t.status, t.started_at, t.completed_at, \
-                    t.payload_json, r.provider, NULL, r.payload_json \
-             FROM orchestration_v2_projection_provider_turns t \
-             LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id \
-             LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id \
-             WHERE t.thread_id = ?1 AND t.completed_at IS NOT NULL"
-        };
-        let mut stmt = conn.prepare_cached(sql).map_err(|_| anyhow!("t3 schema unsupported"))?;
+        );
+        let mut stmt = conn.prepare_cached(&sql).map_err(|_| anyhow!("t3 schema unsupported"))?;
         collect_raw_turns(stmt.query_map([thread_id], map_raw_turn)?, &self.providers, usize::MAX)
     }
 
@@ -997,7 +1146,10 @@ impl T3Reader {
             let since_iso = format_ms_rfc3339(since_ms);
             let sql = format!(
                 "SELECT t.provider_turn_id, t.thread_id, t.status, t.started_at, t.completed_at, \
-                        t.payload_json, r.provider, {inst_col}, r.payload_json \
+                        json_extract(t.payload_json, '$.model'), \
+                        json_extract(t.payload_json, '$.turnTokenUsage'), \
+                        r.provider, {inst_col}, \
+                        json_extract(r.payload_json, '$.modelSelection') \
                  FROM orchestration_v2_projection_provider_turns t \
                  LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id \
                  LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id \
@@ -1009,7 +1161,10 @@ impl T3Reader {
         } else {
             let sql = format!(
                 "SELECT t.provider_turn_id, t.thread_id, t.status, t.started_at, t.completed_at, \
-                        t.payload_json, r.provider, {inst_col}, r.payload_json \
+                        json_extract(t.payload_json, '$.model'), \
+                        json_extract(t.payload_json, '$.turnTokenUsage'), \
+                        r.provider, {inst_col}, \
+                        json_extract(r.payload_json, '$.modelSelection') \
                  FROM orchestration_v2_projection_provider_turns t \
                  LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id \
                  LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id \
@@ -1090,11 +1245,12 @@ impl T3Reader {
 
     fn build_live_turn(&self, conn: &Connection, raw: &RawTurn, turn_id: &str) -> Option<LiveTurn> {
         let status = status_code(&raw.status)?;
-        let turn_payload: Value = serde_json::from_str(&raw.turn_payload).ok()?;
-        let run_payload: Option<Value> = raw.run_payload.as_deref().and_then(|s| serde_json::from_str(s).ok());
-        let model = extract_model(&turn_payload, run_payload.as_ref());
-        let speed = extract_speed(run_payload.as_ref());
-        let (tokens, completeness, has_subagents) = parse_turn_tokens(&turn_payload);
+        let turn_usage: Option<Value> = raw.turn_usage_json.as_deref().and_then(|s| serde_json::from_str(s).ok());
+        let model_selection: Option<Value> =
+            raw.model_selection_json.as_deref().and_then(|s| serde_json::from_str(s).ok());
+        let model = extract_model(raw.turn_model.as_deref(), turn_usage.as_ref(), model_selection.as_ref());
+        let speed = extract_speed(model_selection.as_ref());
+        let (tokens, completeness, has_subagents) = parse_turn_tokens(turn_usage.as_ref());
         let started_at_ms = raw.started_at_ms.unwrap_or(raw.completed_at_ms).min(raw.completed_at_ms);
         let latency_ms = u64::try_from(raw.completed_at_ms - started_at_ms).unwrap_or(0).min(86_400_000);
         let (ttft_ms, stream_ms) = compute_turn_timings(
@@ -1129,17 +1285,28 @@ struct RawTurn {
     status: String,
     started_at_ms: Option<i64>,
     completed_at_ms: i64,
-    turn_payload: String,
+    turn_model: Option<String>,
+    turn_usage_json: Option<String>,
     provider: String,
     account_key: Option<String>,
-    run_payload: Option<String>,
+    model_selection_json: Option<String>,
 }
 
-type RawTurnTuple =
-    (String, String, String, Option<String>, Option<String>, String, Option<String>, Option<String>, Option<String>);
+type RawTurnTuple = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn map_raw_turn(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTurnTuple> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
 }
 
 fn collect_raw_turns<I>(iter: I, providers: &BTreeSet<String>, limit: usize) -> Result<Vec<RawTurn>>
@@ -1154,10 +1321,11 @@ where
             status,
             started_at,
             completed_at,
-            turn_payload,
+            turn_model,
+            turn_usage_json,
             run_provider,
             run_instance,
-            run_payload,
+            model_selection_json,
         ) = row?;
         let Some(completed_at_ms) = completed_at.as_deref().and_then(parse_rfc3339_ms) else {
             continue;
@@ -1179,10 +1347,11 @@ where
             status,
             started_at_ms,
             completed_at_ms,
-            turn_payload,
+            turn_model,
+            turn_usage_json,
             provider: provider.to_string(),
             account_key,
-            run_payload,
+            model_selection_json,
         });
         if out.len() >= limit {
             break;

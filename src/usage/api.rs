@@ -247,14 +247,28 @@ pub async fn ingest(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
         Ok(s) => s,
         Err(r) => return *r,
     };
+    let auth = match collector::authenticate_batch(&s, headers, body).await {
+        Ok(auth) => auth,
+        Err(resp) => return *resp,
+    };
+    // Provision any newly ready watch accounts BEFORE resolving observation attribution so
+    // usage sent alongside the first quota report gets attributed on the very first batch.
+    if !auth.provision_candidates.is_empty() {
+        crate::watch::auto_create_from_reports(
+            &app,
+            &auth.collector_id,
+            &auth.collector_label,
+            &auth.provision_candidates,
+        )
+        .await;
+    }
     let watch_map = crate::watch::account_map(&app.pool);
-    let (response, notice) = collector::ingest_reporting_with_watch(&s, headers, body, &watch_map).await;
+    let (response, notice) = collector::commit_authenticated_batch(&s, auth, &watch_map).await;
     // A stored quota reading shows on the watch-only accounts of its collector at once.
-    if let Some(id) = notice.quota_from {
-        crate::watch::auto_create_new(&app, &id, &notice.new_quota_accounts).await;
-        if let Err(e) = crate::watch::refresh(&app, Some(id)).await {
-            tracing::warn!("showing a collector's quota failed: {e:#}");
-        }
+    if let Some(id) = notice.quota_from
+        && let Err(e) = crate::watch::refresh(&app, Some(id)).await
+    {
+        tracing::warn!("showing a collector's quota failed: {e:#}");
     }
     if let Some(live) = notice.live {
         crate::watch::apply_live(&app, live);

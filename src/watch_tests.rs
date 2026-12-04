@@ -272,7 +272,7 @@ async fn a_collector_gets_a_new_watch_only_account_once() {
     let app = app(&temp);
     let (collector, credential) = enroll(&app, "The Dragon").await;
     assert_eq!(send(&app, &credential, reading(Utc::now().timestamp_millis(), 0.25)).await, StatusCode::OK);
-    let created = create(State(app.clone()), Path(collector.clone()), None).await;
+    let created = create(State(app.clone()), Path(collector.clone()), Bytes::new()).await;
     assert_eq!(created.status(), StatusCode::OK);
     let name = format!("antigravity-watch-{}.json", &collector[..8]);
     let saved = file(&temp, &name);
@@ -282,11 +282,11 @@ async fn a_collector_gets_a_new_watch_only_account_once() {
     let acct = app.pool.get(&format!("file:{name}")).unwrap();
     assert_eq!(acct.label, "Antigravity (The Dragon)");
     assert!((used(&acct, WEEKLY).unwrap() - 75.0).abs() < 0.01);
-    assert_eq!(create(State(app.clone()), Path(collector.clone()), None).await.status(), StatusCode::CONFLICT);
+    assert_eq!(create(State(app.clone()), Path(collector.clone()), Bytes::new()).await.status(), StatusCode::CONFLICT);
     collector::revoke(app.usage.as_ref().unwrap(), collector.clone()).await.unwrap();
     let (fresh, _) = enroll(&app, "Other").await;
     collector::revoke(app.usage.as_ref().unwrap(), fresh.clone()).await.unwrap();
-    assert_eq!(create(State(app.clone()), Path(fresh), None).await.status(), StatusCode::CONFLICT, "revoked");
+    assert_eq!(create(State(app.clone()), Path(fresh), Bytes::new()).await.status(), StatusCode::CONFLICT, "revoked");
 }
 
 #[tokio::test]
@@ -296,7 +296,7 @@ async fn t3_live_telemetry_updates_active_load_requests_watch_account_and_expire
     let temp = Temp::new();
     let app = app(&temp);
     let (collector, credential) = enroll(&app, "The Dragon").await;
-    assert_eq!(create(State(app.clone()), Path(collector.clone()), None).await.status(), StatusCode::OK);
+    assert_eq!(create(State(app.clone()), Path(collector.clone()), Bytes::new()).await.status(), StatusCode::OK);
     let watch_id = format!("file:antigravity-watch-{}.json", &collector[..8]);
 
     let now = Utc::now().timestamp_millis();
@@ -398,7 +398,7 @@ async fn multi_account_t3_antigravity_auto_creates_syncs_emails_routes_live_and_
     let app = app(&temp);
     let (collector, credential) = enroll(&app, "The Dragon").await;
     // Start with one existing watch account (legacy placeholder name).
-    assert_eq!(create(State(app.clone()), Path(collector.clone()), None).await.status(), StatusCode::OK);
+    assert_eq!(create(State(app.clone()), Path(collector.clone()), Bytes::new()).await.status(), StatusCode::OK);
     let first_id = format!("file:antigravity-watch-{}.json", &collector[..8]);
     assert_eq!(app.pool.get(&first_id).unwrap().label, "Antigravity (The Dragon)");
 
@@ -547,9 +547,236 @@ async fn multi_account_t3_antigravity_auto_creates_syncs_emails_routes_live_and_
     let recreated = create(
         State(app.clone()),
         Path(collector.clone()),
-        Some(Json(CreateBody { account_key: Some("antigravity_work".into()) })),
+        Bytes::from(json!({"account_key": "antigravity_work"}).to_string()),
     )
     .await;
     assert_eq!(recreated.status(), StatusCode::OK);
     assert_eq!(app.pool.get(&second_id).unwrap().label, "bob@company.com");
+}
+
+#[tokio::test]
+async fn first_batch_observations_attribute_to_auto_created_watch_account_and_failed_first_read_recovers() {
+    use crate::usage::types::Observation;
+    let temp = Temp::new();
+    let app = app(&temp);
+    let (collector, credential) = enroll(&app, "The Dragon").await;
+    assert_eq!(create(State(app.clone()), Path(collector.clone()), Bytes::new()).await.status(), StatusCode::OK);
+
+    let post_batch = |batch: Value| {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {credential}").parse().unwrap());
+        let body = Bytes::from(serde_json::to_vec(&batch).unwrap());
+        crate::usage::api::ingest(State(app.clone()), headers, body)
+    };
+
+    let now = Utc::now().timestamp_millis();
+    // 1. First read for antigravity_work fails as SignedOut: no watch account created yet.
+    let mut bad = failed(now - 5_000, QuotaState::SignedOut);
+    bad.account_key = Some("antigravity_work".into());
+    assert_eq!(
+        post_batch(json!({"version":1,"observations":[],"pending":0,"quota":[bad]})).await.status(),
+        StatusCode::OK
+    );
+    let work_id = format!("file:{}", watch_file_name(&collector, "antigravity_work"));
+    assert!(app.pool.get(&work_id).is_none(), "signed_out does not auto-create");
+
+    // 2. First Ok read arrives IN THE SAME BATCH as usage observations tagged watch:antigravity_work.
+    let mut ok_report = reading(now, 0.65);
+    ok_report.account_key = Some("antigravity_work".into());
+    ok_report.account_label = Some("work@company.com".into());
+    let mut obs = Observation::new("t3_code", "t3:first-batch-turn".into(), "antigravity", now - 1_000);
+    obs.actual_model = Some("gemini-4-neon".into());
+    obs.account_id = Some("watch:antigravity_work".into());
+    obs.tokens.input = Some(500);
+    obs.tokens.output = Some(100);
+    obs.completeness = "complete".into();
+    assert_eq!(
+        post_batch(json!({"version":1,"observations":[obs],"pending":1,"quota":[ok_report]})).await.status(),
+        StatusCode::OK
+    );
+    // Watch account was auto-created after SignedOut -> Ok transition AND first-batch observation is attributed!
+    assert_eq!(app.pool.get(&work_id).expect("auto-created on first Ok").label, "work@company.com");
+    let stored_acct: Option<String> = app
+        .usage
+        .as_ref()
+        .unwrap()
+        .call(|conn| {
+            Ok(conn.query_row(
+                "SELECT account_id FROM usage_observations WHERE source_event_id='t3:first-batch-turn'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored_acct.as_deref(), Some(work_id.as_str()));
+
+    // 3. Transient disk-write failure (obstacle dir at target filename) retries cleanly once cleared.
+    let retry_file = watch_file_name(&collector, "antigravity_retry");
+    let obstacle = temp.0.join("auth").join(&retry_file);
+    std::fs::create_dir_all(&obstacle).unwrap();
+    let mut retry_rep = reading(now + 1_000, 0.9);
+    retry_rep.account_key = Some("antigravity_retry".into());
+    retry_rep.account_label = Some("retry@company.com".into());
+    assert_eq!(
+        post_batch(json!({"version":1,"observations":[],"pending":0,"quota":[retry_rep.clone()]})).await.status(),
+        StatusCode::OK
+    );
+    let retry_id = format!("file:{retry_file}");
+    assert!(app.pool.get(&retry_id).is_none());
+    std::fs::remove_dir(&obstacle).unwrap();
+    retry_rep.read_at_ms = now + 2_000;
+    assert_eq!(
+        post_batch(json!({"version":1,"observations":[],"pending":0,"quota":[retry_rep]})).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(app.pool.get(&retry_id).expect("retried after write error").label, "retry@company.com");
+}
+
+#[tokio::test]
+async fn link_validates_instance_enforces_one_to_one_and_preserves_custom_name_and_quota_state() {
+    let temp = Temp::new();
+    write(&temp, "ag1.json", signed_in("one@example.com"));
+    write(&temp, "ag2.json", signed_in("two@example.com"));
+    write(&temp, "custom.json", json!({"type":"antigravity","user_name":"My Custom Name","access_token":"tok"}));
+    let app = app(&temp);
+    let (collector, credential) = enroll(&app, "The Dragon").await;
+
+    let now = Utc::now().timestamp_millis();
+    // Collector only reports non-default instance `antigravity_work`.
+    let mut r_work = reading(now, 0.40);
+    r_work.account_key = Some("antigravity_work".into());
+    r_work.account_label = Some("bob@company.com".into());
+    assert_eq!(send(&app, &credential, r_work.clone()).await, StatusCode::OK);
+
+    // 1. Linking with omitted account_key (defaults to "antigravity") MUST fail 400 and keep sign-in tokens!
+    let bad_link = link(
+        State(app.clone()),
+        Path("file:ag1.json".into()),
+        Json(LinkBody { collector_id: Some(collector.clone()), account_key: None }),
+    )
+    .await;
+    assert_eq!(bad_link.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(file(&temp, "ag1.json")["access_token"], "secret-access", "sign-in untouched on rejected link");
+
+    // 2. Linking to the actual reported instance succeeds; a second account linking to the same instance gets 409.
+    let ok_link = link(
+        State(app.clone()),
+        Path("file:custom.json".into()),
+        Json(LinkBody { collector_id: Some(collector.clone()), account_key: Some("antigravity_work".into()) }),
+    )
+    .await;
+    assert_eq!(ok_link.status(), StatusCode::OK);
+    let dup_link = link(
+        State(app.clone()),
+        Path("file:ag2.json".into()),
+        Json(LinkBody { collector_id: Some(collector.clone()), account_key: Some("antigravity_work".into()) }),
+    )
+    .await;
+    assert_eq!(dup_link.status(), StatusCode::CONFLICT, "duplicate watch link rejected");
+
+    // 3. Explicit custom user_name stays visible even after quota_label syncs, and email changes never reset quota.
+    let custom = app.pool.get("file:custom.json").unwrap();
+    assert_eq!(custom.label, "My Custom Name");
+    assert!((used(&custom, WEEKLY).unwrap() - 60.0).abs() < 0.01);
+    let epoch_before = custom.state.lock().identity_epoch;
+    let mut r_renamed = r_work.clone();
+    r_renamed.read_at_ms = now + 5_000;
+    r_renamed.account_label = Some("bob-new@company.com".into());
+    assert_eq!(send(&app, &credential, r_renamed).await, StatusCode::OK);
+    let custom_after = app.pool.get("file:custom.json").unwrap();
+    assert_eq!(custom_after.label, "My Custom Name", "explicit custom display name preserved");
+    assert_eq!(custom_after.state.lock().identity_epoch, epoch_before, "reported label change keeps watch identity");
+    assert!((used(&custom_after, WEEKLY).unwrap() - 60.0).abs() < 0.01);
+}
+
+#[tokio::test]
+async fn watch_account_route_accepts_legacy_empty_json_body_and_keyed_body() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let temp = Temp::new();
+    let app = app(&temp);
+    let (collector, _) = enroll(&app, "The Dragon").await;
+    let router = crate::mgmt::router(app.clone()).with_state(app.clone());
+
+    let local_peer = axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 12345)));
+
+    // Legacy UI sends empty body with Content-Type: application/json.
+    let legacy = router
+        .clone()
+        .oneshot(
+            Request::post(format!("/usage/collectors/{collector}/watch-account"))
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .extension(local_peer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::OK);
+
+    // Keyed JSON body creates a second instance cleanly.
+    let keyed = router
+        .clone()
+        .oneshot(
+            Request::post(format!("/usage/collectors/{collector}/watch-account"))
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .extension(local_peer)
+                .body(Body::from(r#"{"account_key":"antigravity_work"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(keyed.status(), StatusCode::OK);
+
+    // Malformed JSON is rejected with 400.
+    let bad = router
+        .oneshot(
+            Request::post(format!("/usage/collectors/{collector}/watch-account"))
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .extension(local_peer)
+                .body(Body::from("{bad"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn stale_live_snapshot_does_not_overwrite_newer_counts() {
+    use crate::usage::t3::{LiveActiveRun, LiveProviderSessions, LiveReport, LiveSource};
+    let live = CollectorLive::default();
+    let now = Utc::now().timestamp_millis();
+    let newer = LiveReport {
+        source: LiveSource::T3Code,
+        reported_at_ms: now,
+        active: vec![LiveActiveRun {
+            provider: "antigravity".into(),
+            account_key: None,
+            model: Some("gemini-4-neon".into()),
+            session_id: "a".repeat(64),
+            started_at_ms: now - 1_000,
+        }],
+        sessions: vec![LiveProviderSessions {
+            provider: "antigravity".into(),
+            account_key: None,
+            sessions_5m: 3,
+            ongoing_30m: 5,
+        }],
+        turns: vec![],
+    };
+    let older = LiveReport {
+        source: LiveSource::T3Code,
+        reported_at_ms: now - 10_000,
+        active: vec![],
+        sessions: vec![],
+        turns: vec![],
+    };
+    assert!(live.apply("c1", &newer).0);
+    assert_eq!(live.account_activity("c1", "antigravity", None), (1, 3, 5));
+    assert!(!live.apply("c1", &older).0, "stale live snapshot must not alter counts");
+    assert_eq!(live.account_activity("c1", "antigravity", None), (1, 3, 5));
 }

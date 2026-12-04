@@ -88,7 +88,7 @@ fn seek_and_compressed_resume_preserve_fragments_truncation_rewrites_and_line_bo
         };
         let scan = |checkpoint: Option<&Checkpoint>| {
             let mut remaining = MAX_BYTES;
-            read_file(&path, &root, checkpoint, &mut remaining).unwrap()
+            read_file(&path, &root, checkpoint, None, &mut remaining).unwrap()
         };
         let line = format!("{}\n", claude("base", 10));
         let mut bytes = line.repeat(40).into_bytes();

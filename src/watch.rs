@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -44,8 +45,17 @@ pub struct CollectorLive {
     entries: Mutex<HashMap<String, CollectorLiveEntry>>,
 }
 
+/// Serializes watch-account credential file creation, relinking, identity refresh, and deletion.
+/// Lock ordering invariant: always acquire `WATCH_FILE_LOCK` before any `acct.refresh_lock`.
+static WATCH_FILE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) async fn lock_watch_files() -> tokio::sync::MutexGuard<'static, ()> {
+    WATCH_FILE_LOCK.lock().await
+}
+
 struct CollectorLiveEntry {
     received_at: Instant,
+    last_reported_at_ms: i64,
     active: Vec<LiveActiveRun>,
     sessions: Vec<LiveProviderSessions>,
     seen_turns: VecDeque<String>,
@@ -124,18 +134,23 @@ impl CollectorLive {
         let mut entries = self.entries.lock();
         let entry = entries.entry(collector_id.to_string()).or_insert_with(|| CollectorLiveEntry {
             received_at: now - LIVE_TTL - Duration::from_secs(1),
+            last_reported_at_ms: i64::MIN,
             active: Vec::new(),
             sessions: Vec::new(),
             seen_turns: VecDeque::new(),
             seen_set: HashSet::new(),
         });
         let was_expired = entry.received_at.elapsed() > LIVE_TTL;
-        let load_changed = (was_expired && (!report.active.is_empty() || !report.sessions.is_empty()))
-            || entry.active != report.active
-            || entry.sessions != report.sessions;
-        entry.received_at = now;
-        entry.active = report.active.clone();
-        entry.sessions = report.sessions.clone();
+        let mut load_changed = false;
+        if report.reported_at_ms >= entry.last_reported_at_ms {
+            load_changed = (was_expired && (!report.active.is_empty() || !report.sessions.is_empty()))
+                || entry.active != report.active
+                || entry.sessions != report.sessions;
+            entry.received_at = now;
+            entry.last_reported_at_ms = report.reported_at_ms;
+            entry.active = report.active.clone();
+            entry.sessions = report.sessions.clone();
+        }
         let mut fresh = Vec::new();
         for turn in &report.turns {
             if entry.seen_set.insert(turn.turn_id.clone()) {
@@ -353,50 +368,87 @@ fn watch_file_name(collector_id: &str, canonical_key: &str) -> String {
         format!("antigravity-watch-{}.json", &collector_id[..8])
     } else {
         let digest = crate::usage::imports::hash(canonical_key.as_bytes());
-        format!("antigravity-watch-{}-{}.json", &collector_id[..8], &digest[..8])
+        format!("antigravity-watch-{collector_id}-{}.json", &digest[..16])
+    }
+}
+
+/// Picks a collision-free filename in `auth_dir`, keeping the legacy short name for the
+/// default `"antigravity"` instance unless another collector already owns that filename.
+fn watch_file_name_for(auth_dir: &std::path::Path, collector_id: &str, canonical_key: &str) -> String {
+    let preferred = watch_file_name(collector_id, canonical_key);
+    if canonical_key == "antigravity" && std::fs::symlink_metadata(auth_dir.join(&preferred)).is_ok() {
+        format!("antigravity-watch-{collector_id}.json")
+    } else {
+        preferred
     }
 }
 
 /// When a collector that already has at least one watch-only Antigravity account reports a
-/// brand-new Antigravity instance for the first time, create its watch account file so
-/// multi-account T3 Code setups appear automatically without manual setup.
-pub async fn auto_create_new(app: &App, collector_id: &str, new_keys: &[String]) {
-    if new_keys.is_empty() {
-        return;
-    }
-    let existing = app.pool.all();
-    let has_any_for_collector =
-        existing.iter().any(|a| a.provider == Provider::Antigravity && a.watch.as_deref() == Some(collector_id));
-    if !has_any_for_collector {
+/// newly ready Antigravity instance, creates its watch account file before batch commit so
+/// multi-account T3 Code setups appear automatically and attribute their very first batch.
+pub async fn auto_create_from_reports(
+    app: &App,
+    collector_id: &str,
+    collector_label: &str,
+    candidates: &[collector::QuotaReport],
+) {
+    if candidates.is_empty() {
         return;
     }
     let Some(store) = app.usage.clone() else { return };
-    let Ok(reports) = collector::quota_reports(&store, Some(collector_id.to_string())).await else {
+    let _guard = WATCH_FILE_LOCK.lock().await;
+    // Recheck collector is active before touching the auth directory.
+    if !matches!(collector::collector_label(&store, collector_id.to_string()).await, Ok(Some((_, false)))) {
         return;
-    };
+    }
+    let existing = app.pool.all();
+    let mut collector_watches: Vec<String> = existing
+        .iter()
+        .filter(|a| a.provider == Provider::Antigravity && a.watch.as_deref() == Some(collector_id))
+        .map(|a| canonical_watch_key(a.watch_account.as_deref()).to_string())
+        .collect();
+    if collector_watches.is_empty() {
+        return;
+    }
+    let auth_dir = app.cfg().auth_dir();
+    let default_name = format!("Antigravity ({})", collector_label.trim());
     let mut created = 0_usize;
-    for raw_key in new_keys {
-        let canonical = canonical_watch_key(Some(raw_key));
-        if existing.iter().any(|a| {
-            a.provider == Provider::Antigravity
-                && a.watch.as_deref() == Some(collector_id)
-                && canonical_watch_key(a.watch_account.as_deref()) == canonical
-        }) {
+    for report in candidates {
+        if report.state != QuotaState::Ok {
             continue;
         }
-        let report = reports.iter().find(|r| canonical_watch_key(r.report.account_key.as_deref()) == canonical);
-        let initial_name = report
-            .and_then(|r| {
-                r.report.account_label.clone().or_else(|| r.last_good.as_ref().and_then(|g| g.account_label.clone()))
-            })
-            .unwrap_or_else(|| {
-                let clabel = report.map(|r| r.collector_label.trim()).unwrap_or("collector");
-                format!("Antigravity ({clabel})")
-            });
-        let file = watch_file_name(collector_id, canonical);
-        let path = app.cfg().auth_dir().join(&file);
-        if crate::accounts::create_watch_file(&path, collector_id, Some(canonical), &initial_name).is_ok() {
-            created += 1;
+        let canonical = canonical_watch_key(report.account_key.as_deref());
+        if collector_watches.iter().any(|k| k == canonical) {
+            let _ = collector::mark_watch_state(&store, collector_id.to_string(), canonical.to_string(), "provisioned")
+                .await;
+            continue;
+        }
+        if collector_watches.len() >= collector::MAX_QUOTA_REPORTS {
+            break;
+        }
+        let file = watch_file_name_for(&auth_dir, collector_id, canonical);
+        let path = auth_dir.join(&file);
+        match crate::accounts::create_watch_file(
+            &path,
+            collector_id,
+            Some(canonical),
+            &default_name,
+            report.account_label.as_deref(),
+        ) {
+            Ok(()) => {
+                collector_watches.push(canonical.to_string());
+                created += 1;
+                let _ =
+                    collector::mark_watch_state(&store, collector_id.to_string(), canonical.to_string(), "provisioned")
+                        .await;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    collector = collector_id,
+                    account = canonical,
+                    "auto-creating watch account failed (will retry): {e}"
+                );
+            }
         }
     }
     if created > 0 {
@@ -410,32 +462,39 @@ pub async fn refresh(app: &App, collector: Option<String>) -> anyhow::Result<()>
     let Some(store) = app.usage.clone() else { return Ok(()) };
     let reports = collector::quota_reports(&store, collector).await?;
     let mut renamed = false;
-    let accounts = app.pool.all();
-    for stored in &reports {
-        if stored.revoked {
-            continue;
-        }
-        let label = stored
-            .report
-            .account_label
-            .as_deref()
-            .or_else(|| stored.last_good.as_ref().and_then(|g| g.account_label.as_deref()));
-        let Some(label) = label else { continue };
-        let want_key = canonical_watch_key(stored.report.account_key.as_deref());
-        for acct in accounts.iter().filter(|a| {
-            a.provider == Provider::Antigravity
-                && a.watch.as_deref() == Some(stored.collector_id.as_str())
-                && canonical_watch_key(a.watch_account.as_deref()) == want_key
-        }) {
-            if let Some(path) = &acct.path
-                && matches!(crate::accounts::update_watch_identity(path, label), Ok(true))
-            {
-                renamed = true;
+    {
+        let _guard = WATCH_FILE_LOCK.lock().await;
+        let accounts = app.pool.all();
+        for stored in &reports {
+            if stored.revoked {
+                continue;
+            }
+            let label = stored
+                .report
+                .account_label
+                .as_deref()
+                .or_else(|| stored.last_good.as_ref().and_then(|g| g.account_label.as_deref()));
+            let Some(label) = label else { continue };
+            let want_key = canonical_watch_key(stored.report.account_key.as_deref());
+            for acct in accounts.iter().filter(|a| {
+                a.provider == Provider::Antigravity
+                    && a.watch.as_deref() == Some(stored.collector_id.as_str())
+                    && canonical_watch_key(a.watch_account.as_deref()) == want_key
+            }) {
+                if let Some(path) = &acct.path {
+                    let _refreshing = acct.refresh_lock.lock().await;
+                    if matches!(
+                        crate::accounts::update_watch_identity(path, &stored.collector_id, want_key, label),
+                        Ok(true)
+                    ) {
+                        renamed = true;
+                    }
+                }
             }
         }
-    }
-    if renamed {
-        app.reload_accounts();
+        if renamed {
+            app.reload_accounts();
+        }
     }
     let shown: usize = reports.iter().map(|stored| show(&app.pool, stored)).sum();
     if shown > 0 || renamed {
@@ -494,45 +553,79 @@ pub struct LinkBody {
 /// (removing its sign-in from its file), or ends that, leaving it switched off until
 /// someone signs in to it again.
 pub async fn link(State(app): State<Arc<App>>, Path(id): Path<String>, Json(body): Json<LinkBody>) -> Response {
-    let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
-    if acct.provider != Provider::Antigravity {
-        return err(StatusCode::BAD_REQUEST, "Only Antigravity accounts can show a collector's quota");
-    }
-    let Some(path) = acct.path.clone() else {
-        return err(StatusCode::BAD_REQUEST, "Only accounts kept in the auth folder can show a collector's quota");
-    };
     let account_key = match body.account_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(k) if !valid_account_key(k) => return err(StatusCode::BAD_REQUEST, "Invalid watch account key"),
         Some("antigravity") | None => None,
         Some(k) => Some(k.to_string()),
     };
-    let collector = match &body.collector_id {
-        Some(cid) => {
-            if let Err(response) = linkable(&app, cid).await {
-                return *response;
-            }
-            Some(uuid::Uuid::parse_str(cid.trim()).map(|u| u.to_string()).unwrap_or_default())
+    let canonical_key = canonical_watch_key(account_key.as_deref());
+    let collector = {
+        let _watch_guard = WATCH_FILE_LOCK.lock().await;
+        let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+        if acct.provider != Provider::Antigravity {
+            return err(StatusCode::BAD_REQUEST, "Only Antigravity accounts can show a collector's quota");
         }
-        None if acct.watch.is_none() => return account_json(&app, &id),
-        None => None,
+        let Some(path) = acct.path.clone() else {
+            return err(StatusCode::BAD_REQUEST, "Only accounts kept in the auth folder can show a collector's quota");
+        };
+        let collector = match &body.collector_id {
+            Some(cid) => {
+                if let Err(response) = linkable(&app, cid).await {
+                    return *response;
+                }
+                let parsed = uuid::Uuid::parse_str(cid.trim()).map(|u| u.to_string()).unwrap_or_default();
+                if let Some(store) = app.usage.clone() {
+                    match collector::quota_reports(&store, Some(parsed.clone())).await {
+                        Ok(reports)
+                            if !reports.is_empty()
+                                && !reports
+                                    .iter()
+                                    .any(|r| canonical_watch_key(r.report.account_key.as_deref()) == canonical_key) =>
+                        {
+                            return err(
+                                StatusCode::BAD_REQUEST,
+                                "That collector has no reading for that account instance",
+                            );
+                        }
+                        Err(_) => return err(StatusCode::SERVICE_UNAVAILABLE, "Usage storage unavailable"),
+                        _ => {}
+                    }
+                }
+                if app.pool.all().iter().any(|other| {
+                    other.id != id
+                        && other.provider == Provider::Antigravity
+                        && other.watch.as_deref() == Some(parsed.as_str())
+                        && canonical_watch_key(other.watch_account.as_deref()) == canonical_key
+                }) {
+                    return err(StatusCode::CONFLICT, "Another account already shows this collector's quota");
+                }
+                Some(parsed)
+            }
+            None if acct.watch.is_none() => return account_json(&app, &id),
+            None => None,
+        };
+        if collector.is_some() && collector == acct.watch && account_key == acct.watch_account {
+            return account_json(&app, &id);
+        }
+        // A refresh already running could save its tokens after the file loses them: let it
+        // finish first, as deleting an account does, and drop any save it left pending.
+        let refreshing = acct.refresh_lock.lock().await;
+        let written = {
+            let mut pending = acct.pending_oauth_save.lock();
+            *pending = None;
+            crate::accounts::set_file_watch(&path, collector.as_deref(), account_key.as_deref())
+        };
+        drop(refreshing);
+        if let Err(e) = written {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save the account: {e}"));
+        }
+        if let (Some(cid), Some(store)) = (&collector, app.usage.clone()) {
+            let _ = collector::mark_watch_state(&store, cid.clone(), canonical_key.to_string(), "provisioned").await;
+        }
+        forget_reading(&acct);
+        app.reload_accounts();
+        collector
     };
-    if collector.is_some() && collector == acct.watch && account_key == acct.watch_account {
-        return account_json(&app, &id);
-    }
-    // A refresh already running could save its tokens after the file loses them: let it
-    // finish first, as deleting an account does, and drop any save it left pending.
-    let refreshing = acct.refresh_lock.lock().await;
-    let written = {
-        let mut pending = acct.pending_oauth_save.lock();
-        *pending = None;
-        crate::accounts::set_file_watch(&path, collector.as_deref(), account_key.as_deref())
-    };
-    drop(refreshing);
-    if let Err(e) = written {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save the account: {e}"));
-    }
-    forget_reading(&acct);
-    app.reload_accounts();
     if let Some(cid) = collector
         && let Err(e) = refresh(&app, Some(cid)).await
     {
@@ -551,52 +644,66 @@ pub struct CreateBody {
 
 /// `POST /api/usage/collectors/{id}/watch-account`: a new watch-only Antigravity account
 /// for a collector (and optional per-instance `account_key`), for when Fusebox has no
-/// account for that Google sign-in yet.
-pub async fn create(
-    State(app): State<Arc<App>>,
-    Path(collector_id): Path<String>,
-    body: Option<Json<CreateBody>>,
-) -> Response {
-    let label = match linkable(&app, &collector_id).await {
-        Ok(label) => label,
-        Err(response) => return *response,
+/// account for that Google sign-in yet. Accepts either `{}` / `{"account_key": ...}` or an
+/// empty body (for legacy clients).
+pub async fn create(State(app): State<Arc<App>>, Path(collector_id): Path<String>, body: Bytes) -> Response {
+    let parsed: CreateBody = if body.iter().all(u8::is_ascii_whitespace) {
+        CreateBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(b) => b,
+            Err(_) => return err(StatusCode::BAD_REQUEST, "Invalid watch account request body"),
+        }
     };
-    let raw_key = body.and_then(|Json(b)| b.account_key);
-    let canonical = match raw_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let canonical = match parsed.account_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(k) if !valid_account_key(k) => return err(StatusCode::BAD_REQUEST, "Invalid watch account key"),
         Some(k) => k.to_string(),
         None => "antigravity".to_string(),
     };
-    let cid = uuid::Uuid::parse_str(collector_id.trim()).map(|u| u.to_string()).unwrap_or_default();
-    if app.pool.all().iter().any(|a| {
-        a.provider == Provider::Antigravity
-            && a.watch.as_deref() == Some(cid.as_str())
-            && canonical_watch_key(a.watch_account.as_deref()) == canonical
-    }) {
-        return err(StatusCode::CONFLICT, "An account already shows this collector's quota");
-    }
-    let stored_label = if let Some(store) = app.usage.clone() {
-        collector::quota_reports(&store, Some(cid.clone())).await.ok().and_then(|reports| {
-            reports
-                .into_iter()
-                .find(|r| canonical_watch_key(r.report.account_key.as_deref()) == canonical)
-                .and_then(|r| r.report.account_label.or_else(|| r.last_good.and_then(|g| g.account_label)))
-        })
-    } else {
-        None
-    };
-    let initial_name = stored_label.unwrap_or_else(|| format!("Antigravity ({})", label.trim()));
-    let name = watch_file_name(&cid, &canonical);
-    let path = app.cfg().auth_dir().join(&name);
-    if let Err(e) = crate::accounts::create_watch_file(&path, &cid, Some(&canonical), &initial_name) {
-        let status = if e.kind() == std::io::ErrorKind::AlreadyExists {
-            StatusCode::CONFLICT
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
+    let (cid, name) = {
+        let _watch_guard = WATCH_FILE_LOCK.lock().await;
+        let label = match linkable(&app, &collector_id).await {
+            Ok(label) => label,
+            Err(response) => return *response,
         };
-        return err(status, format!("Could not create the account: {e}"));
-    }
-    app.reload_accounts();
+        let cid = uuid::Uuid::parse_str(collector_id.trim()).map(|u| u.to_string()).unwrap_or_default();
+        if app.pool.all().iter().any(|a| {
+            a.provider == Provider::Antigravity
+                && a.watch.as_deref() == Some(cid.as_str())
+                && canonical_watch_key(a.watch_account.as_deref()) == canonical
+        }) {
+            return err(StatusCode::CONFLICT, "An account already shows this collector's quota");
+        }
+        let stored_label = if let Some(store) = app.usage.clone() {
+            collector::quota_reports(&store, Some(cid.clone())).await.ok().and_then(|reports| {
+                reports
+                    .into_iter()
+                    .find(|r| canonical_watch_key(r.report.account_key.as_deref()) == canonical)
+                    .and_then(|r| r.report.account_label.or_else(|| r.last_good.and_then(|g| g.account_label)))
+            })
+        } else {
+            None
+        };
+        let default_name = format!("Antigravity ({})", label.trim());
+        let auth_dir = app.cfg().auth_dir();
+        let name = watch_file_name_for(&auth_dir, &cid, &canonical);
+        let path = auth_dir.join(&name);
+        if let Err(e) =
+            crate::accounts::create_watch_file(&path, &cid, Some(&canonical), &default_name, stored_label.as_deref())
+        {
+            let status = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return err(status, format!("Could not create the account: {e}"));
+        }
+        if let Some(store) = app.usage.clone() {
+            let _ = collector::mark_watch_state(&store, cid.clone(), canonical.clone(), "provisioned").await;
+        }
+        app.reload_accounts();
+        (cid, name)
+    };
     if let Err(e) = refresh(&app, Some(cid)).await {
         tracing::warn!("showing a collector's quota failed: {e:#}");
     }

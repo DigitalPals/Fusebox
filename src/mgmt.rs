@@ -1401,23 +1401,39 @@ async fn refresh_quota(State(app): State<Arc<App>>, Path(id): Path<String>) -> R
 
 async fn delete_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
-    if let Some(path) = &acct.path {
+    if acct.path.is_some() {
+        // Lock ordering invariant: acquire WATCH_FILE_LOCK before acct.refresh_lock.
+        let _watch_guard = if acct.provider == Provider::Antigravity || acct.watch.is_some() {
+            Some(crate::watch::lock_watch_files().await)
+        } else {
+            None
+        };
+        // Re-fetch under the lock in case a concurrent watch link/delete changed the account.
+        let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+        let Some(path) = &acct.path else { return err(StatusCode::NOT_FOUND, "unknown account") };
         // A submitted refresh may rotate and save tokens after its caller leaves.
         // Let it finish before deleting, then invalidate old request allocations so
         // a later save cannot recreate the removed credential file.
         let refreshing = acct.refresh_lock.lock().await;
-        let mut pending = acct.pending_oauth_save.lock();
-        if let Err(e) = std::fs::remove_file(path) {
+        let removed = {
+            let mut pending = acct.pending_oauth_save.lock();
+            let res = std::fs::remove_file(path);
+            if res.is_ok() {
+                *pending = None;
+                let mut state = acct.state.lock();
+                state.disabled = true;
+                state.update_identity(String::new());
+            }
+            res
+        };
+        drop(refreshing);
+        if let Err(e) = removed {
             return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
-        *pending = None;
-        {
-            let mut state = acct.state.lock();
-            state.disabled = true;
-            state.update_identity(String::new());
+        if let (Some(cid), Some(store)) = (&acct.watch, app.usage.clone()) {
+            let key = crate::usage::t3::canonical_watch_key(acct.watch_account.as_deref()).to_string();
+            let _ = crate::usage::collector::mark_watch_state(&store, cid.clone(), key, "removed").await;
         }
-        drop(pending);
-        drop(refreshing);
         app.reload_accounts();
         return ok();
     }

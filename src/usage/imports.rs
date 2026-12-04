@@ -343,6 +343,8 @@ pub(crate) struct Context {
     cumulative: Option<NativeTokens>,
     #[serde(default)]
     modern_totals: Vec<String>,
+    #[serde(default)]
+    watch_tag: Option<String>,
 }
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct NativeTokens {
@@ -1001,7 +1003,13 @@ fn file_fingerprint(prefix: &[u8], signature: &str) -> String {
     bytes.extend_from_slice(signature.as_bytes());
     hash(&bytes)
 }
-fn read_file(path: &Path, root: &Root, checkpoint: Option<&Checkpoint>, remaining: &mut u64) -> Result<ParsedFile> {
+fn read_file(
+    path: &Path,
+    root: &Root,
+    checkpoint: Option<&Checkpoint>,
+    watch_tag: Option<&str>,
+    remaining: &mut u64,
+) -> Result<ParsedFile> {
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         bail!("symlink skipped")
     }
@@ -1014,7 +1022,7 @@ fn read_file(path: &Path, root: &Root, checkpoint: Option<&Checkpoint>, remainin
     let signature = file_signature(&fs::metadata(path)?);
     let mut cp = checkpoint.cloned().unwrap_or_default();
     let expected = checkpoint.map(|c| c.offset);
-    if cp.context.parser_version != PARSER {
+    if cp.context.parser_version != PARSER || (watch_tag.is_some() && cp.context.watch_tag.as_deref() != watch_tag) {
         cp = Checkpoint::default();
     }
     let mut input = BufReader::new(reader(path)?.take(MAX_FILE + 1));
@@ -1047,6 +1055,7 @@ fn read_file(path: &Path, root: &Root, checkpoint: Option<&Checkpoint>, remainin
         }
     }
     cp.context.parser_version = PARSER.into();
+    cp.context.watch_tag = watch_tag.map(str::to_string);
     if root.source == "antigravity" {
         let uuid = antigravity_conversation_uuid(path);
         cp.context.session = uuid.clone();
@@ -1148,38 +1157,42 @@ fn read_file(path: &Path, root: &Root, checkpoint: Option<&Checkpoint>, remainin
 }
 
 pub async fn scan(store: &Store, source: Option<String>) -> Result<Value> {
-    scan_mode(store, source, false, false, &std::collections::HashMap::new()).await
+    scan_mode(store, source, false, false, None).await
 }
 pub(crate) async fn scan_outbox(store: &Store) -> Result<Value> {
-    scan_mode(store, None, true, false, &std::collections::HashMap::new()).await
+    scan_mode(store, None, true, false, None).await
 }
 pub(crate) async fn scan_outbox_with_t3(
     store: &Store,
+    t3_ag_base: &Path,
     t3_antigravity_hashes: &std::collections::HashMap<String, String>,
 ) -> Result<Value> {
-    scan_mode(store, None, true, false, t3_antigravity_hashes).await
+    scan_mode(store, None, true, false, Some((t3_ag_base.to_path_buf(), t3_antigravity_hashes.clone()))).await
 }
-/// Matches `<...>/<sha256(instance_id)>/antigravity-acp/...` to a T3 Code Antigravity instance ID.
-fn t3_antigravity_watch_key(path: &Path, hashes: &std::collections::HashMap<String, String>) -> Option<String> {
+/// Matches `<t3_ag_base>/<sha256(instance_id)>/antigravity-acp/...` to a T3 Code Antigravity instance ID.
+fn t3_antigravity_watch_key(
+    path: &Path,
+    t3_scope: Option<&(PathBuf, std::collections::HashMap<String, String>)>,
+) -> Option<String> {
+    let (base, hashes) = t3_scope?;
     if hashes.is_empty() {
         return None;
     }
-    let parts: Vec<&str> = path.components().filter_map(|c| c.as_os_str().to_str()).collect();
-    for pair in parts.windows(2) {
-        if pair[1] == "antigravity-acp"
-            && let Some(instance_id) = hashes.get(pair[0])
-        {
-            return Some(format!("watch:{instance_id}"));
-        }
+    let rel = path.strip_prefix(base).ok()?;
+    let mut parts = rel.components().filter_map(|c| c.as_os_str().to_str());
+    let hash_dir = parts.next()?;
+    let acp_dir = parts.next()?;
+    if acp_dir != "antigravity-acp" {
+        return None;
     }
-    None
+    hashes.get(hash_dir).map(|instance_id| format!("watch:{instance_id}"))
 }
 async fn scan_mode(
     store: &Store,
     source: Option<String>,
     outbox: bool,
     reimport: bool,
-    t3_antigravity_hashes: &std::collections::HashMap<String, String>,
+    t3_scope: Option<(PathBuf, std::collections::HashMap<String, String>)>,
 ) -> Result<Value> {
     if let Some(source) = &source {
         source_ok(source)?
@@ -1200,7 +1213,7 @@ async fn scan_mode(
             Ok(rows.collect::<rusqlite::Result<BTreeMap<_,_>>>()?)
         }).await?;
         let parse_root = root.clone();
-        let hashes = t3_antigravity_hashes.clone();
+        let scope = t3_scope.clone();
         let parsed = tokio::task::spawn_blocking(move || -> Result<Vec<ParsedFile>> {
             validate_root(&parse_root.path)?;
             let paths = files(&parse_root.source, &parse_root.path)?;
@@ -1216,9 +1229,12 @@ async fn scan_mode(
                     path.clone()
                 };
                 let id = hash(logical.as_os_str().as_encoded_bytes());
-                let watch_tag =
-                    if parse_root.source == "antigravity" { t3_antigravity_watch_key(&path, &hashes) } else { None };
-                match read_file(&path, &parse_root, checkpoints.get(&id), &mut remaining) {
+                let watch_tag = if parse_root.source == "antigravity" {
+                    t3_antigravity_watch_key(&path, scope.as_ref())
+                } else {
+                    None
+                };
+                match read_file(&path, &parse_root, checkpoints.get(&id), watch_tag.as_deref(), &mut remaining) {
                     Ok(mut file) => {
                         if let Some(tag) = &watch_tag {
                             for o in &mut file.observations {
@@ -1296,7 +1312,7 @@ pub async fn backfill(store: &Store, source: Option<String>) -> Result<Value> {
     init(store).await?;
     let filter = source.clone();
     store.call(move |conn|{conn.execute("DELETE FROM usage_import_checkpoints WHERE root_id IN (SELECT id FROM usage_import_roots WHERE enabled=1 AND (?1 IS NULL OR source=?1))",[filter])?;Ok(())}).await?;
-    scan_mode(store, source, false, true, &std::collections::HashMap::new()).await
+    scan_mode(store, source, false, true, None).await
 }
 /// Opening the database already runs the startup step; report both passes together.
 pub async fn reprice(s: &Store) -> Result<Value> {

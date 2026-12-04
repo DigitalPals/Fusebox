@@ -168,3 +168,54 @@ test('multi-account Antigravity quota lines match each watch account by account_
   assert.match(html, /bob@company\.com/);
   assert.match(html, /data-account-key="antigravity_work"/);
 });
+
+test('quota picker encodes non-default single instance and masks labels in privacy mode', () => {
+  const context = {
+    S: {
+      private: false,
+      watchConfirm: null,
+      watchCollectors: [
+        {
+          id: 'c1',
+          label: 'The Dragon',
+          quota: [
+            { source: 'antigravity', account_key: 'antigravity_work', account_label: 'bob@company.com', state: 'ok' },
+          ],
+        },
+      ],
+    },
+    mob: () => false,
+    esc: String,
+    HIDDEN: '••••••',
+    when: String,
+    ago: () => '1m ago',
+    loadWatchCollectors() {},
+    authName: () => 'OAuth',
+    planName: () => '',
+    provName: () => 'Antigravity',
+    billingRowHTML: () => '',
+    storedIn: () => '~/.fusebox/ag.json',
+    canSignIn: () => false,
+  };
+  vm.createContext(context);
+  vm.runInContext([
+    piece('const watchWhere ='),
+    piece('function detWatchHTML(a)'),
+    piece('function detSigninHTML(a)'),
+  ].join('\n'), context);
+
+  const plainAg = { id: 'file:ag.json', provider: 'antigravity', kind: 'oauth', watch: null, models: [] };
+  const openHtml = vm.runInContext(`detWatchHTML(${JSON.stringify(plainAg)})`, context);
+  assert.match(openHtml, /value="c1\|antigravity_work"/, 'single non-default instance encodes account_key');
+  assert.match(openHtml, /The Dragon · bob@company\.com/);
+
+  context.S.private = true;
+  const privateHtml = vm.runInContext(`detWatchHTML(${JSON.stringify(plainAg)})`, context);
+  assert.match(privateHtml, /value="c1\|antigravity_work"/, 'selection value stays usable in privacy mode');
+  assert.doesNotMatch(privateHtml, /bob@company\.com/, 'email masked in privacy mode');
+  assert.doesNotMatch(privateHtml, /The Dragon/, 'collector label masked in privacy mode');
+
+  const watchedAg = { ...plainAg, watch: { collector_id: 'c1', collector_label: 'The Dragon', state: 'ok' } };
+  const signinHtml = vm.runInContext(`detSigninHTML(${JSON.stringify(watchedAg)})`, context);
+  assert.match(signinHtml, /Watch only \(agy\)/, 'Sign-in detail card describes watch-only method');
+});
