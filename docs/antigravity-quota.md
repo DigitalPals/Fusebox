@@ -55,12 +55,15 @@ A watch-only account:
 
    Options: `--agy <path>` (default `agy` on the `PATH`; give the full path in a systemd
    unit, whose `PATH` often lacks `~/.local/bin`), `--agy-home <dir>` (the `HOME` given to
-   `agy`), and `--quota-every <seconds>` (default 300, at least 60). Each read has 45 seconds;
-   a signed-out `agy usage --json` exits immediately and is reported as signed out. `agy`
-   runs in `<state-dir>/agy` with automatic updates off (`AGY_CLI_DISABLE_AUTO_UPDATE=true`),
-   and the collector sends each new reading right away without waiting for the next 30-second
-   sync tick. `collector status` shows the last read. A Fusebox server older than this feature
-   refuses the reading; the collector then sends its usage without it.
+   `agy`), `--t3-dir <dir>` (T3 Code's userdata folder, e.g. `/data/agent-state/t3/userdata`:
+   discovers every enabled Antigravity instance's `usage-home`, `statev2.sqlite`, and
+   `providers/antigravity` history automatically), and `--quota-every <seconds>` (default 300,
+   at least 60). Each read has 45 seconds; a signed-out `agy usage --json` exits immediately
+   and is reported as signed out. `agy` runs in `<state-dir>/agy` with automatic updates off
+   (`AGY_CLI_DISABLE_AUTO_UPDATE=true`), reads the signed-in Google email from `agy`'s own
+   `cli.log` (never from any token file), and sends fresh readings right away without waiting
+   for the next 30-second sync tick. `collector status` shows the last read. A Fusebox server
+   older than this feature refuses the reading; the collector then sends its usage without it.
 3. Show the reading on an account, either way:
    - **Usage → Collection**, under the collector: **Show as a new account** makes a new watch-only account
      (`antigravity-watch-<id>.json` in the auth folder), or
@@ -74,11 +77,15 @@ revoked**. The last two also appear in the faults menu.
 
 ## What is sent
 
-At most one quota report per batch: `source` (`antigravity`), `state` (`ok`, `signed_out`,
-`unavailable`), `read_at_ms`, up to 8 groups of up to 8 buckets (`id`, `window`, `remaining`
-from 0 to 1, `resets_at_ms`), and optional `credits`. Names are at most 64 characters, resets
-at most 400 days ahead. No sign-in, email, project or prompt is sent. The server keeps the
-newest report and the last good one per collector, and ignores reports older than what it has.
+Up to 16 quota reports per batch (one per `(source, account_key)`): `source` (`antigravity`),
+optional `account_key` (T3 Code `providerInstanceId`) and `account_label` (Google email from
+`agy`'s log or T3 Code `displayName`), `state` (`ok`, `signed_out`, `unavailable`),
+`read_at_ms`, up to 8 groups of up to 8 buckets (`id`, `window`, `remaining` from 0 to 1,
+`resets_at_ms`), and optional `credits`. Names are at most 64 characters, resets at most 400
+days ahead. No sign-in token, project or prompt is sent. The server keeps the newest report
+and the last good one per `(collector, source, account_key)`, ignores reports older than what
+it has, syncs the reported email onto matching watch accounts, and auto-creates watch accounts
+for newly discovered instances on collectors that already show at least one watch account.
 
 ## API
 

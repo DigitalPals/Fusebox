@@ -247,12 +247,14 @@ pub async fn ingest(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
         Ok(s) => s,
         Err(r) => return *r,
     };
-    let (response, notice) = collector::ingest_reporting(&s, headers, body).await;
+    let watch_map = crate::watch::account_map(&app.pool);
+    let (response, notice) = collector::ingest_reporting_with_watch(&s, headers, body, &watch_map).await;
     // A stored quota reading shows on the watch-only accounts of its collector at once.
-    if let Some(id) = notice.quota_from
-        && let Err(e) = crate::watch::refresh(&app, Some(id)).await
-    {
-        tracing::warn!("showing a collector's quota failed: {e:#}");
+    if let Some(id) = notice.quota_from {
+        crate::watch::auto_create_new(&app, &id, &notice.new_quota_accounts).await;
+        if let Err(e) = crate::watch::refresh(&app, Some(id)).await {
+            tracing::warn!("showing a collector's quota failed: {e:#}");
+        }
     }
     if let Some(live) = notice.live {
         crate::watch::apply_live(&app, live);

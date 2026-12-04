@@ -29,8 +29,10 @@ use serde_json::{Value, json};
 
 use crate::accounts::{Account, Pool, Provider};
 use crate::state::{App, RequestLog};
-use crate::usage::collector::{self, IngestedLive, QuotaState, StoredQuota};
-use crate::usage::t3::{LiveActiveRun, LiveProviderSessions, LiveReport, LiveTurn};
+use crate::usage::collector::{self, IngestedLive, QuotaState, StoredQuota, WatchAccountMap};
+use crate::usage::t3::{
+    LiveActiveRun, LiveProviderSessions, LiveReport, LiveTurn, canonical_watch_key, valid_account_key,
+};
 
 /// How long a collector's live active/session counts stay valid without a fresh report.
 pub const LIVE_TTL: Duration = Duration::from_secs(60);
@@ -61,20 +63,54 @@ impl CollectorLive {
             .sum()
     }
 
-    /// `(in_flight, sessions_5m, ongoing_30m)` for one collector and provider, or zeroes when expired.
-    pub fn account_activity(&self, collector_id: &str, provider: &str) -> (usize, usize, usize) {
+    /// `(in_flight, sessions_5m, ongoing_30m)` for one collector, provider, and optional
+    /// watch account key, or zeroes when expired.
+    pub fn account_activity(
+        &self,
+        collector_id: &str,
+        provider: &str,
+        watch_account: Option<&str>,
+    ) -> (usize, usize, usize) {
         let entries = self.entries.lock();
         let Some(entry) = entries.get(collector_id).filter(|e| e.received_at.elapsed() <= LIVE_TTL) else {
             return (0, 0, 0);
         };
-        let in_flight = entry.active.iter().filter(|r| r.provider == provider).count();
-        let (s5, s30) = entry
+        let want = canonical_watch_key(watch_account);
+        let in_flight = entry
+            .active
+            .iter()
+            .filter(|r| r.provider == provider && canonical_watch_key(r.account_key.as_deref()) == want)
+            .count();
+        let (mut s5, mut s30) = (0_usize, 0_usize);
+        for s in entry
             .sessions
             .iter()
-            .find(|s| s.provider == provider)
-            .map(|s| (s.sessions_5m as usize, s.ongoing_30m as usize))
-            .unwrap_or((0, 0));
+            .filter(|s| s.provider == provider && canonical_watch_key(s.account_key.as_deref()) == want)
+        {
+            s5 = s5.saturating_add(s.sessions_5m as usize);
+            s30 = s30.saturating_add(s.ongoing_30m as usize);
+        }
         (in_flight, s5, s30)
+    }
+
+    /// Currently active runs for one watch account (used by Account detail's sessions card).
+    pub fn active_runs_for(
+        &self,
+        collector_id: &str,
+        provider: &str,
+        watch_account: Option<&str>,
+    ) -> Vec<LiveActiveRun> {
+        let entries = self.entries.lock();
+        let Some(entry) = entries.get(collector_id).filter(|e| e.received_at.elapsed() <= LIVE_TTL) else {
+            return Vec::new();
+        };
+        let want = canonical_watch_key(watch_account);
+        entry
+            .active
+            .iter()
+            .filter(|r| r.provider == provider && canonical_watch_key(r.account_key.as_deref()) == want)
+            .cloned()
+            .collect()
     }
 
     /// Drops a collector's live state immediately (e.g. when revoked).
@@ -123,18 +159,40 @@ impl CollectorLive {
     }
 }
 
+/// Builds the `(collector_id, canonical_watch_key) -> watch_account_id` map for all
+/// watch-only Antigravity accounts currently loaded in the pool.
+pub fn account_map(pool: &Pool) -> WatchAccountMap {
+    let mut map = WatchAccountMap::new();
+    for acct in pool.all() {
+        if acct.provider == Provider::Antigravity
+            && let Some(cid) = &acct.watch
+        {
+            let key = canonical_watch_key(acct.watch_account.as_deref()).to_string();
+            map.entry((cid.clone(), key)).or_insert_with(|| acct.id.clone());
+        }
+    }
+    map
+}
+
 /// Applies a live T3 Code snapshot from a collector to Fusebox's live dashboard state
 /// (`active`, `account_load`, `Stats`, watch-only account counters, and WebSocket feeds).
 pub fn apply_live(app: &App, ingested: IngestedLive) {
     let (load_changed, new_turns) = app.collector_live.apply(&ingested.collector_id, &ingested.report);
-    let watcher =
-        app.pool.all().into_iter().find(|a| {
-            a.provider == Provider::Antigravity && a.watch.as_deref() == Some(ingested.collector_id.as_str())
-        });
+    let watchers: Vec<Arc<Account>> = app
+        .pool
+        .all()
+        .into_iter()
+        .filter(|a| a.provider == Provider::Antigravity && a.watch.as_deref() == Some(ingested.collector_id.as_str()))
+        .collect();
     let routing_strategy = app.cfg().routing;
     let mut watcher_updated = false;
     for turn in &new_turns {
-        let matched_watcher = watcher.as_ref().filter(|_| turn.provider == "antigravity");
+        let matched_watcher = if turn.provider == "antigravity" {
+            let want = canonical_watch_key(turn.account_key.as_deref());
+            watchers.iter().find(|a| canonical_watch_key(a.watch_account.as_deref()) == want)
+        } else {
+            None
+        };
         let (account_id, account_label) = match matched_watcher {
             Some(acct) => (acct.id.clone(), acct.label.clone()),
             None => (String::new(), format!("{} (T3 Code)", ingested.collector_label.trim())),
@@ -215,6 +273,8 @@ pub const NO_SIGN_IN: &str =
 pub struct View {
     #[serde(skip)]
     pub collector_id: String,
+    #[serde(skip)]
+    pub account_key: String,
     pub collector_label: String,
     pub revoked: bool,
     /// How the latest read went, and when it was taken.
@@ -226,12 +286,14 @@ pub struct View {
     pub numbers_read_at: Option<DateTime<Utc>>,
 }
 
-/// The account's `watch` field in the dashboard JSON: the collector, and how its last
-/// reading went (`state` is null until one arrives).
-pub fn snapshot(collector: &str, view: Option<&View>) -> Value {
-    let view = view.filter(|v| v.collector_id == collector);
+/// The account's `watch` field in the dashboard JSON: the collector, account key, and how
+/// its last reading went (`state` is null until one arrives).
+pub fn snapshot(collector: &str, account_key: Option<&str>, view: Option<&View>) -> Value {
+    let canonical = canonical_watch_key(account_key);
+    let view = view.filter(|v| v.collector_id == collector && v.account_key == canonical);
     json!({
         "collector_id": collector,
+        "account_key": canonical,
         "collector_label": view.map(|v| v.collector_label.clone()),
         "revoked": view.is_some_and(|v| v.revoked),
         "state": view.map(|v| v.state),
@@ -241,23 +303,25 @@ pub fn snapshot(collector: &str, view: Option<&View>) -> Value {
     })
 }
 
-/// Shows a stored reading on every account that watches its collector, unless an account
-/// already shows a newer one. A failed read keeps the last good numbers (shown again after
-/// a restart); a revoked collector's numbers are no longer taken. Returns how many
-/// accounts changed.
+/// Shows a stored reading on every account that watches its collector (and account key),
+/// unless an account already shows a newer one. A failed read keeps the last good numbers
+/// (shown again after a restart); a revoked collector's numbers are no longer taken.
+/// Returns how many accounts changed.
 pub fn show(pool: &Pool, stored: &StoredQuota) -> usize {
     let Some(read_at) = DateTime::from_timestamp_millis(stored.report.read_at_ms) else { return 0 };
     let received_at = DateTime::from_timestamp_millis(stored.received_at_ms).unwrap_or(read_at);
     let good = if stored.report.state == QuotaState::Ok { Some(&stored.report) } else { stored.last_good.as_ref() };
     let good = good.filter(|g| g.state == QuotaState::Ok && !stored.revoked);
+    let want_key = canonical_watch_key(stored.report.account_key.as_deref());
     let mut shown = 0;
-    let watching = pool
-        .all()
-        .into_iter()
-        .filter(|a| a.provider == Provider::Antigravity && a.watch.as_deref() == Some(stored.collector_id.as_str()));
+    let watching = pool.all().into_iter().filter(|a| {
+        a.provider == Provider::Antigravity
+            && a.watch.as_deref() == Some(stored.collector_id.as_str())
+            && canonical_watch_key(a.watch_account.as_deref()) == want_key
+    });
     for acct in watching {
         let mut st = acct.state.lock();
-        let current = st.watch.as_ref().filter(|v| v.collector_id == stored.collector_id);
+        let current = st.watch.as_ref().filter(|v| v.collector_id == stored.collector_id && v.account_key == want_key);
         if current.is_some_and(|v| v.read_at > read_at || (v.read_at == read_at && v.revoked == stored.revoked)) {
             continue;
         }
@@ -271,6 +335,7 @@ pub fn show(pool: &Pool, stored: &StoredQuota) -> usize {
         }
         st.watch = Some(View {
             collector_id: stored.collector_id.clone(),
+            account_key: want_key.to_string(),
             collector_label: stored.collector_label.clone(),
             revoked: stored.revoked,
             state: stored.report.state,
@@ -283,12 +348,97 @@ pub fn show(pool: &Pool, stored: &StoredQuota) -> usize {
     shown
 }
 
-/// Shows the stored readings of one collector, or of all of them (at start-up).
+fn watch_file_name(collector_id: &str, canonical_key: &str) -> String {
+    if canonical_key == "antigravity" {
+        format!("antigravity-watch-{}.json", &collector_id[..8])
+    } else {
+        let digest = crate::usage::imports::hash(canonical_key.as_bytes());
+        format!("antigravity-watch-{}-{}.json", &collector_id[..8], &digest[..8])
+    }
+}
+
+/// When a collector that already has at least one watch-only Antigravity account reports a
+/// brand-new Antigravity instance for the first time, create its watch account file so
+/// multi-account T3 Code setups appear automatically without manual setup.
+pub async fn auto_create_new(app: &App, collector_id: &str, new_keys: &[String]) {
+    if new_keys.is_empty() {
+        return;
+    }
+    let existing = app.pool.all();
+    let has_any_for_collector =
+        existing.iter().any(|a| a.provider == Provider::Antigravity && a.watch.as_deref() == Some(collector_id));
+    if !has_any_for_collector {
+        return;
+    }
+    let Some(store) = app.usage.clone() else { return };
+    let Ok(reports) = collector::quota_reports(&store, Some(collector_id.to_string())).await else {
+        return;
+    };
+    let mut created = 0_usize;
+    for raw_key in new_keys {
+        let canonical = canonical_watch_key(Some(raw_key));
+        if existing.iter().any(|a| {
+            a.provider == Provider::Antigravity
+                && a.watch.as_deref() == Some(collector_id)
+                && canonical_watch_key(a.watch_account.as_deref()) == canonical
+        }) {
+            continue;
+        }
+        let report = reports.iter().find(|r| canonical_watch_key(r.report.account_key.as_deref()) == canonical);
+        let initial_name = report
+            .and_then(|r| {
+                r.report.account_label.clone().or_else(|| r.last_good.as_ref().and_then(|g| g.account_label.clone()))
+            })
+            .unwrap_or_else(|| {
+                let clabel = report.map(|r| r.collector_label.trim()).unwrap_or("collector");
+                format!("Antigravity ({clabel})")
+            });
+        let file = watch_file_name(collector_id, canonical);
+        let path = app.cfg().auth_dir().join(&file);
+        if crate::accounts::create_watch_file(&path, collector_id, Some(canonical), &initial_name).is_ok() {
+            created += 1;
+        }
+    }
+    if created > 0 {
+        app.reload_accounts();
+    }
+}
+
+/// Shows the stored readings of one collector, or of all of them (at start-up), and syncs
+/// reported Google email / display names onto matching watch-only credential files.
 pub async fn refresh(app: &App, collector: Option<String>) -> anyhow::Result<()> {
     let Some(store) = app.usage.clone() else { return Ok(()) };
     let reports = collector::quota_reports(&store, collector).await?;
+    let mut renamed = false;
+    let accounts = app.pool.all();
+    for stored in &reports {
+        if stored.revoked {
+            continue;
+        }
+        let label = stored
+            .report
+            .account_label
+            .as_deref()
+            .or_else(|| stored.last_good.as_ref().and_then(|g| g.account_label.as_deref()));
+        let Some(label) = label else { continue };
+        let want_key = canonical_watch_key(stored.report.account_key.as_deref());
+        for acct in accounts.iter().filter(|a| {
+            a.provider == Provider::Antigravity
+                && a.watch.as_deref() == Some(stored.collector_id.as_str())
+                && canonical_watch_key(a.watch_account.as_deref()) == want_key
+        }) {
+            if let Some(path) = &acct.path
+                && matches!(crate::accounts::update_watch_identity(path, label), Ok(true))
+            {
+                renamed = true;
+            }
+        }
+    }
+    if renamed {
+        app.reload_accounts();
+    }
     let shown: usize = reports.iter().map(|stored| show(&app.pool, stored)).sum();
-    if shown > 0 {
+    if shown > 0 || renamed {
         app.broadcast("accounts", Value::Null);
     }
     Ok(())
@@ -335,6 +485,9 @@ fn account_json(app: &App, id: &str) -> Response {
 pub struct LinkBody {
     /// The collector whose readings the account shows from now on; null ends that.
     collector_id: Option<String>,
+    /// Optional per-instance account key within the collector (default: `"antigravity"`).
+    #[serde(default)]
+    account_key: Option<String>,
 }
 
 /// `POST /api/accounts/{id}/watch`: makes an Antigravity account watch-only for a collector
@@ -348,6 +501,11 @@ pub async fn link(State(app): State<Arc<App>>, Path(id): Path<String>, Json(body
     let Some(path) = acct.path.clone() else {
         return err(StatusCode::BAD_REQUEST, "Only accounts kept in the auth folder can show a collector's quota");
     };
+    let account_key = match body.account_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) if !valid_account_key(k) => return err(StatusCode::BAD_REQUEST, "Invalid watch account key"),
+        Some("antigravity") | None => None,
+        Some(k) => Some(k.to_string()),
+    };
     let collector = match &body.collector_id {
         Some(cid) => {
             if let Err(response) = linkable(&app, cid).await {
@@ -358,7 +516,7 @@ pub async fn link(State(app): State<Arc<App>>, Path(id): Path<String>, Json(body
         None if acct.watch.is_none() => return account_json(&app, &id),
         None => None,
     };
-    if collector.is_some() && collector == acct.watch {
+    if collector.is_some() && collector == acct.watch && account_key == acct.watch_account {
         return account_json(&app, &id);
     }
     // A refresh already running could save its tokens after the file loses them: let it
@@ -367,7 +525,7 @@ pub async fn link(State(app): State<Arc<App>>, Path(id): Path<String>, Json(body
     let written = {
         let mut pending = acct.pending_oauth_save.lock();
         *pending = None;
-        crate::accounts::set_file_watch(&path, collector.as_deref())
+        crate::accounts::set_file_watch(&path, collector.as_deref(), account_key.as_deref())
     };
     drop(refreshing);
     if let Err(e) = written {
@@ -384,20 +542,53 @@ pub async fn link(State(app): State<Arc<App>>, Path(id): Path<String>, Json(body
     account_json(&app, &id)
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CreateBody {
+    #[serde(default)]
+    account_key: Option<String>,
+}
+
 /// `POST /api/usage/collectors/{id}/watch-account`: a new watch-only Antigravity account
-/// for a collector, for when Fusebox has no account for that Google sign-in yet.
-pub async fn create(State(app): State<Arc<App>>, Path(collector_id): Path<String>) -> Response {
+/// for a collector (and optional per-instance `account_key`), for when Fusebox has no
+/// account for that Google sign-in yet.
+pub async fn create(
+    State(app): State<Arc<App>>,
+    Path(collector_id): Path<String>,
+    body: Option<Json<CreateBody>>,
+) -> Response {
     let label = match linkable(&app, &collector_id).await {
         Ok(label) => label,
         Err(response) => return *response,
     };
+    let raw_key = body.and_then(|Json(b)| b.account_key);
+    let canonical = match raw_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) if !valid_account_key(k) => return err(StatusCode::BAD_REQUEST, "Invalid watch account key"),
+        Some(k) => k.to_string(),
+        None => "antigravity".to_string(),
+    };
     let cid = uuid::Uuid::parse_str(collector_id.trim()).map(|u| u.to_string()).unwrap_or_default();
-    if app.pool.all().iter().any(|a| a.watch.as_deref() == Some(cid.as_str())) {
+    if app.pool.all().iter().any(|a| {
+        a.provider == Provider::Antigravity
+            && a.watch.as_deref() == Some(cid.as_str())
+            && canonical_watch_key(a.watch_account.as_deref()) == canonical
+    }) {
         return err(StatusCode::CONFLICT, "An account already shows this collector's quota");
     }
-    let name = format!("antigravity-watch-{}.json", &cid[..8]);
+    let stored_label = if let Some(store) = app.usage.clone() {
+        collector::quota_reports(&store, Some(cid.clone())).await.ok().and_then(|reports| {
+            reports
+                .into_iter()
+                .find(|r| canonical_watch_key(r.report.account_key.as_deref()) == canonical)
+                .and_then(|r| r.report.account_label.or_else(|| r.last_good.and_then(|g| g.account_label)))
+        })
+    } else {
+        None
+    };
+    let initial_name = stored_label.unwrap_or_else(|| format!("Antigravity ({})", label.trim()));
+    let name = watch_file_name(&cid, &canonical);
     let path = app.cfg().auth_dir().join(&name);
-    if let Err(e) = crate::accounts::create_watch_file(&path, &cid, &format!("Antigravity ({})", label.trim())) {
+    if let Err(e) = crate::accounts::create_watch_file(&path, &cid, Some(&canonical), &initial_name) {
         let status = if e.kind() == std::io::ErrorKind::AlreadyExists {
             StatusCode::CONFLICT
         } else {

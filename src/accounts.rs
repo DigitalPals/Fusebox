@@ -841,6 +841,9 @@ pub struct Account {
     /// `quota_collector`): a watch-only account, which never routes and has no sign-in
     /// here. See [`crate::watch`].
     pub watch: Option<String>,
+    /// Optional per-instance account key within the watch collector (`quota_account`, e.g.
+    /// `"antigravity_<uuid>"` from T3 Code). `None` and `"antigravity"` denote the default instance.
+    pub watch_account: Option<String>,
 }
 
 /// `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-6-1-sol` -> `gpt-6.1-sol`
@@ -1296,7 +1299,7 @@ impl Account {
             // A watch-only account is out of rotation by design, not switched off: it
             // shows like any other, with what its collector read.
             "disabled": st.disabled && self.watch.is_none(),
-            "watch": self.watch.as_ref().map(|collector| crate::watch::snapshot(collector, st.watch.as_ref())),
+            "watch": self.watch.as_ref().map(|collector| crate::watch::snapshot(collector, self.watch_account.as_deref(), st.watch.as_ref())),
             "cooldowns": cooldowns,
             "cooldown_kinds": kinds,
             "quota_reset_unknown": st.quota.reset_unknown(""),
@@ -1431,28 +1434,44 @@ pub fn read_oauth_file(path: &Path) -> Option<(Provider, OAuth, bool, Map<String
 /// The credential-file field that makes an account watch-only: the ID of the usage
 /// collector whose reading of the account's quota it shows (see [`crate::watch`]).
 pub const WATCH_FIELD: &str = "quota_collector";
+/// Optional per-instance account key within a collector (e.g. a T3 Code `providerInstanceId`).
+pub const WATCH_ACCOUNT_FIELD: &str = "quota_account";
 
 /// Credential-file fields that carry a sign-in. A watch-only file keeps none.
 pub const TOKEN_FIELDS: &[&str] =
     &["access_token", "refresh_token", "expired", "expires_at", "api_key", "session_token", "id_token"];
 
-/// A credential file's watch-only collector, or why the field can't be used (a problem
-/// that keeps the account off). Only Antigravity accounts can be watch-only.
-fn file_watch(provider: Provider, map: &Map<String, Value>, name: &str) -> (Option<String>, Option<String>) {
-    let Some(value) = map.get(WATCH_FIELD) else { return (None, None) };
+/// A credential file's watch-only collector (and optional account key), or why the field
+/// can't be used (a problem that keeps the account off). Only Antigravity accounts can be watch-only.
+fn file_watch(
+    provider: Provider,
+    map: &Map<String, Value>,
+    name: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(value) = map.get(WATCH_FIELD) else { return (None, None, None) };
     if provider != Provider::Antigravity {
-        return (None, Some(format!("{WATCH_FIELD} in {name} works only for Antigravity accounts")));
+        return (None, None, Some(format!("{WATCH_FIELD} in {name} works only for Antigravity accounts")));
     }
-    match value.as_str().and_then(|s| uuid::Uuid::parse_str(s.trim()).ok()) {
-        Some(id) => (Some(id.to_string()), None),
-        None => (None, Some(format!("{WATCH_FIELD} in {name} is not a collector ID"))),
-    }
+    let Some(id) = value.as_str().and_then(|s| uuid::Uuid::parse_str(s.trim()).ok()) else {
+        return (None, None, Some(format!("{WATCH_FIELD} in {name} is not a collector ID")));
+    };
+    let account_key = match map.get(WATCH_ACCOUNT_FIELD) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if crate::usage::t3::valid_account_key(s.trim()) => {
+            let trimmed = s.trim();
+            (trimmed != "antigravity").then(|| trimmed.to_string())
+        }
+        Some(_) => {
+            return (None, None, Some(format!("{WATCH_ACCOUNT_FIELD} in {name} is not a valid account key")));
+        }
+    };
+    (Some(id.to_string()), account_key, None)
 }
 
-/// Makes a credential file watch-only for a collector, removing its sign-in and its
-/// off switch in the same write; or (`None`) ends that, leaving the account switched off
-/// until someone signs in to it again.
-pub fn set_file_watch(path: &Path, collector: Option<&str>) -> std::io::Result<()> {
+/// Makes a credential file watch-only for a collector (and optional account key), removing its
+/// sign-in and its off switch in the same write; or (`None`) ends that, leaving the account
+/// switched off until someone signs in to it again.
+pub fn set_file_watch(path: &Path, collector: Option<&str>, account_key: Option<&str>) -> std::io::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let mut map: Map<String, Value> = serde_json::from_str(&text).map_err(std::io::Error::other)?;
     match collector {
@@ -1462,9 +1481,18 @@ pub fn set_file_watch(path: &Path, collector: Option<&str>) -> std::io::Result<(
             }
             map.remove("disabled");
             map.insert(WATCH_FIELD.into(), id.into());
+            match account_key.map(str::trim).filter(|k| !k.is_empty() && *k != "antigravity") {
+                Some(key) => {
+                    map.insert(WATCH_ACCOUNT_FIELD.into(), key.into());
+                }
+                None => {
+                    map.remove(WATCH_ACCOUNT_FIELD);
+                }
+            }
         }
         None => {
             map.remove(WATCH_FIELD);
+            map.remove(WATCH_ACCOUNT_FIELD);
             map.insert("disabled".into(), Value::Bool(true));
         }
     }
@@ -1472,15 +1500,58 @@ pub fn set_file_watch(path: &Path, collector: Option<&str>) -> std::io::Result<(
 }
 
 /// Writes a new watch-only Antigravity credential file. It must not exist yet.
-pub fn create_watch_file(path: &Path, collector: &str, name: &str) -> std::io::Result<()> {
+pub fn create_watch_file(path: &Path, collector: &str, account_key: Option<&str>, name: &str) -> std::io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok() {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "that account file already exists"));
     }
     let mut map = Map::new();
     map.insert("type".into(), Provider::Antigravity.as_str().into());
-    map.insert("user_name".into(), name.into());
+    if name.contains('@') {
+        map.insert("email".into(), name.into());
+    } else {
+        map.insert("user_name".into(), name.into());
+    }
     map.insert(WATCH_FIELD.into(), collector.into());
+    if let Some(key) = account_key.map(str::trim).filter(|k| !k.is_empty() && *k != "antigravity") {
+        map.insert(WATCH_ACCOUNT_FIELD.into(), key.into());
+    }
     write_credential(path, &map)
+}
+
+/// Syncs a watch-only credential file's email/display name with the identity reported by
+/// `agy` / T3 Code, returning `true` when the file changed.
+pub fn update_watch_identity(path: &Path, reported_label: &str) -> std::io::Result<bool> {
+    let reported = reported_label.trim();
+    if reported.is_empty() {
+        return Ok(false);
+    }
+    let text = std::fs::read_to_string(path)?;
+    let mut map: Map<String, Value> = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    if !map.contains_key(WATCH_FIELD) {
+        return Ok(false);
+    }
+    let changed = if reported.contains('@') {
+        if map.get("email").and_then(Value::as_str) == Some(reported) {
+            false
+        } else {
+            map.insert("email".into(), reported.into());
+            if map.get("user_name").and_then(Value::as_str).is_some_and(|u| u.starts_with("Antigravity (")) {
+                map.remove("user_name");
+            }
+            true
+        }
+    } else if map.get("email").is_none()
+        && map.get("user_name").and_then(Value::as_str).is_none_or(|u| u.starts_with("Antigravity (") && u != reported)
+    {
+        map.insert("user_name".into(), reported.into());
+        true
+    } else {
+        false
+    };
+    if changed {
+        write_credential(path, &map)?;
+    }
+    Ok(changed)
 }
 
 /// Writes refreshed tokens back into the credential file, keeping unknown fields.
@@ -1598,6 +1669,7 @@ struct Spec {
     problem: Option<String>,
     /// The collector a watch-only account takes its quota from.
     watch: Option<String>,
+    watch_account: Option<String>,
 }
 
 /// Config sections keyed by provider name (`claude`, `codex`, `aistudio`, ...).
@@ -1661,7 +1733,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             tracing::error!("{name}: invalid proxy_url, so the account is off until it is fixed: {e}");
             format!("proxy_url in {name} is invalid: {e}")
         });
-        let (watch, watch_problem) = file_watch(provider, &map, &name);
+        let (watch, watch_account, watch_problem) = file_watch(provider, &map, &name);
         if let Some(problem) = &watch_problem {
             tracing::error!("{problem}, so the account is off until it is fixed");
         }
@@ -1676,6 +1748,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             billing: map.get("billing").and_then(|v| serde_json::from_value(v.clone()).ok()),
             problem,
             watch,
+            watch_account,
             extra: for_provider(&cfg.extra_models, provider),
             id: format!("file:{name}"),
             provider,
@@ -1725,6 +1798,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 billing: None,
                 problem: None,
                 watch: None,
+                watch_account: None,
             });
         }
     }
@@ -1750,6 +1824,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 billing: None,
                 problem: None,
                 watch: None,
+                watch_account: None,
             });
         }
         // Keyless local endpoints (Ollama, LM Studio, ...)
@@ -1774,6 +1849,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 billing: None,
                 problem: None,
                 watch: None,
+                watch_account: None,
             });
         }
     }
@@ -1954,8 +2030,9 @@ impl Pool {
                         s.disabled = disabled;
                         // The file may have become watch-only (or stopped being) since it was collected.
                         let name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                        let (watch, watch_problem) = file_watch(provider, &map, &name);
+                        let (watch, watch_account, watch_problem) = file_watch(provider, &map, &name);
                         s.watch = watch;
+                        s.watch_account = watch_account;
                         if watch_problem.is_some() {
                             s.problem = watch_problem;
                         }
@@ -1998,7 +2075,8 @@ impl Pool {
                     && prev.extra == s.extra
                     && prev.priority == s.priority
                     && prev.billing == s.billing
-                    && prev.watch == s.watch;
+                    && prev.watch == s.watch
+                    && prev.watch_account == s.watch_account;
                 if same_shape {
                     let mut st = prev.state.lock();
                     // Watch-only accounts never route: out of rotation like a disabled one.
@@ -2106,6 +2184,7 @@ impl Pool {
                 priority: s.priority,
                 billing: s.billing,
                 watch: s.watch,
+                watch_account: s.watch_account,
             }));
         }
         // Another program (CLIProxyAPI itself) may be rewriting a credential file
@@ -3665,6 +3744,7 @@ claude-api-key:
             priority: 0,
             billing: None,
             watch: None,
+            watch_account: None,
         };
         let renamed = acct(vec![a(false)]);
         assert_eq!(renamed.resolve("opus").as_deref(), Some("claude-opus-5-5"));

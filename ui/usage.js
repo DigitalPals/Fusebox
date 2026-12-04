@@ -829,16 +829,22 @@ function usageImportHTML(source) {
   if (!roots.length) return `<div class="u-import"><div class="statline"><span class="dot s7 idle"></span><span class="u-strong">${ux(usageSource(source))}</span><span class="grow"></span><span class="fg2">Not set up</span></div>${form}</div>`;
   return `<div class="u-import">${list}${enabled ? '' : form}</div>`;
 }
-// How a collector's last Antigravity quota read went (`fusebox collector run --antigravity-quota`).
+// How a collector's last Antigravity quota reads went (`fusebox collector run --antigravity-quota`).
 const USAGE_QUOTA_STATE = { ok: 'read', signed_out: 'agy needs a sign-in', unavailable: 'no answer from agy' };
+const usageWatchKey = (k) => (k && String(k).trim()) || 'antigravity';
 function usageQuotaHTML(c, i) {
-  const quota = (c.quota || []).find((q) => q.source === 'antigravity');
-  if (!quota) return '';
-  const watcher = (S.accounts || []).find((a) => a.watch && a.watch.collector_id === c.id);
-  const shown = watcher ? `shown on ${usageSensitive(acctLabel(watcher))}` : 'not shown on any account';
-  const line = `<span class="meta${quota.state === 'ok' ? '' : ' warn'}">Antigravity quota · ${ux(USAGE_QUOTA_STATE[quota.state] || quota.state)} · ${ux(usageTime(quota.read_at_ms))} · ${shown}</span>`;
-  if (watcher || c.revoked) return line;
-  return `${line}<div class="u-actions">${usageButton('watch-account', 'Show as a new account', `data-index="${i}"`, false, 'btn sm')}<span class="meta">Or open an Antigravity account and pick this collector under Quota source.</span></div>`;
+  const quotas = (c.quota || []).filter((q) => q.source === 'antigravity');
+  if (!quotas.length) return '';
+  return quotas.map((quota) => {
+    const key = usageWatchKey(quota.account_key);
+    const watcher = (S.accounts || []).find((a) => a.watch && a.watch.collector_id === c.id && usageWatchKey(a.watch.account_key) === key);
+    const shown = watcher ? `shown on ${usageSensitive(acctLabel(watcher))}` : 'not shown on any account';
+    const who = quota.account_label && (!watcher || acctLabel(watcher) !== quota.account_label) ? ` · ${usageSensitive(quota.account_label)}` : '';
+    const line = `<span class="meta${quota.state === 'ok' ? '' : ' warn'}">Antigravity quota${who} · ${ux(USAGE_QUOTA_STATE[quota.state] || quota.state)} · ${ux(usageTime(quota.read_at_ms))} · ${shown}</span>`;
+    if (watcher || c.revoked) return line;
+    const keyAttr = quota.account_key ? ` data-account-key="${ux(quota.account_key)}"` : '';
+    return `${line}<div class="u-actions">${usageButton('watch-account', 'Show as a new account', `data-index="${i}"${keyAttr}`, false, 'btn sm')}<span class="meta">Or open an Antigravity account and pick this collector under Quota source.</span></div>`;
+  }).join('');
 }
 function usageLiveHTML(c) {
   const live = (c.live || []).find((l) => l.source === 't3_code');
@@ -1166,7 +1172,9 @@ if (typeof document !== 'undefined') {
     }
     if (act === 'watch-account') {
       const collector = Usage.status?.collectors?.[index];
-      if (collector) return usageMutate(`/usage/collectors/${encodeURIComponent(collector.id)}/watch-account`, null, () => { toast('Added a watch-only Antigravity account'); if (typeof refreshAccounts === 'function') refreshAccounts(); });
+      const accountKey = el.dataset.accountKey || null;
+      const body = accountKey ? { account_key: accountKey } : null;
+      if (collector) return usageMutate(`/usage/collectors/${encodeURIComponent(collector.id)}/watch-account`, body, () => { toast('Added an Antigravity account'); if (typeof refreshAccounts === 'function') refreshAccounts(); });
     }
     if (act === 'cancel') { Usage.confirm = null; return usageRender('#usage-enroll input'); }
     if (act === 'confirm' && Usage.confirm) {

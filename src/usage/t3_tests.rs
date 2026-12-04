@@ -455,3 +455,95 @@ fn validates_provider_normalization_and_bounds() {
     };
     assert!(!bad.valid());
 }
+
+#[test]
+fn separates_active_runs_sessions_and_turns_by_antigravity_instance_id() {
+    let tmp = TempDir::new();
+    let db_path = tmp.0.join("statev2.sqlite");
+    let t3 = create_t3_db(&db_path);
+    let local = Connection::open_in_memory().unwrap();
+    let now = Utc::now().timestamp_millis();
+
+    insert_run_and_turn(&t3, "r1", "t-a1", "antigravity", "running", now - 3_000, None, None, "gemini-4-neon", None);
+    insert_run_and_turn(
+        &t3,
+        "r2",
+        "t-a2",
+        "antigravity_work",
+        "running",
+        now - 2_000,
+        None,
+        None,
+        "gemini-4-carbon",
+        None,
+    );
+    insert_run_and_turn(
+        &t3,
+        "r3",
+        "t-a2-done",
+        "antigravity_work",
+        "completed",
+        now - 10_000,
+        Some(now - 1_000),
+        Some("gemini-4-carbon-high"),
+        "gemini-4-carbon",
+        Some(
+            json!({"inputTokens": 400, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 50, "usageStatus": "complete"}),
+        ),
+    );
+
+    let mut reader = T3Reader::new(db_path, parse_providers(&["antigravity".into()]).unwrap(), false, 3).unwrap();
+    let out = reader.poll(&local, &HashSet::new(), true).unwrap();
+    let report = out.report.expect("report");
+    assert!(report.valid());
+    assert_eq!(report.active.len(), 2);
+    assert_eq!(report.active[0].account_key.as_deref(), Some("antigravity"));
+    assert_eq!(report.active[1].account_key.as_deref(), Some("antigravity_work"));
+    assert_eq!(report.sessions.len(), 2);
+    assert_eq!(report.sessions[0].account_key.as_deref(), Some("antigravity"));
+    assert_eq!(report.sessions[0].sessions_5m, 1);
+    assert_eq!(report.sessions[1].account_key.as_deref(), Some("antigravity_work"));
+    assert_eq!(report.sessions[1].sessions_5m, 2);
+    assert_eq!(report.turns.len(), 1);
+    assert_eq!(report.turns[0].account_key.as_deref(), Some("antigravity_work"));
+    assert_eq!(out.observations[0].account_id.as_deref(), Some("watch:antigravity_work"));
+}
+
+#[test]
+fn discovers_t3_antigravity_instances_and_reads_agy_email() {
+    let tmp = TempDir::new();
+    let t3_dir = tmp.0.join("userdata");
+    fs::create_dir_all(&t3_dir).unwrap();
+    fs::write(
+        t3_dir.join("settings.json"),
+        json!({
+            "providerInstances": {
+                "antigravity_beta": {"driver": "antigravity", "displayName": "Beta Account", "enabled": true},
+                "antigravity": {"driver": "antigravity", "displayName": "Antigravity", "enabled": true},
+                "antigravity_disabled": {"driver": "antigravity", "displayName": "Off", "enabled": false},
+                "codex": {"driver": "codex", "enabled": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let found = discover_antigravity_instances(&t3_dir);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].instance_id, "antigravity", "default instance comes first");
+    assert_eq!(found[0].display_name, None, "generic 'Antigravity' displayName omitted");
+    assert_eq!(found[1].instance_id, "antigravity_beta");
+    assert_eq!(found[1].display_name.as_deref(), Some("Beta Account"));
+    let hashes = t3_instance_hash_map(&t3_dir);
+    assert_eq!(hashes.get(&found[0].hash).map(String::as_str), Some("antigravity"));
+    assert_eq!(hashes.get(&found[1].hash).map(String::as_str), Some("antigravity_beta"));
+
+    let home = tmp.0.join("usage-home");
+    fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    fs::write(
+        home.join(".gemini/antigravity-cli/cli.log"),
+        "I1204 17:01:45.123 1 server_oauth.go:221] applyAuthResult: email=first@example.com, authMethod=consumer\n\
+         I1204 17:01:45.456 1 server_oauth.go:226] OAuth: authenticated successfully as latest@example.com\n",
+    )
+    .unwrap();
+    assert_eq!(read_agy_email(&home).as_deref(), Some("latest@example.com"));
+}

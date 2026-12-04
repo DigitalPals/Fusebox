@@ -23,7 +23,8 @@ use std::{
 pub const PARSER: &str = "t3-sqlite-2026-12-04-v1";
 pub const MAX_LIVE_ACTIVE: usize = 64;
 pub const MAX_LIVE_TURNS: usize = 64;
-pub const MAX_LIVE_PROVIDERS: usize = 8;
+pub const MAX_LIVE_PROVIDERS: usize = 32;
+pub const MAX_T3_INSTANCES: usize = 16;
 /// How far back live turn recovery looks (matches the Overview's 60-minute load chart).
 const LIVE_WINDOW_MS: i64 = 60 * 60 * 1000;
 const SESSION_ACTIVE_MS: i64 = 5 * 60 * 1000;
@@ -52,17 +53,22 @@ impl LiveSource {
 #[serde(deny_unknown_fields)]
 pub struct LiveActiveRun {
     pub provider: String,
+    /// Stable T3 Code provider instance ID (e.g. `"antigravity"` or `"antigravity_<uuid>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub session_id: String,
     pub started_at_ms: i64,
 }
 
-/// Active (5-minute) and ongoing (30-minute) thread counts for one provider.
+/// Active (5-minute) and ongoing (30-minute) thread counts for one provider (and account instance).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveProviderSessions {
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
     pub sessions_5m: u32,
     pub ongoing_30m: u32,
 }
@@ -75,6 +81,9 @@ pub struct LiveTurn {
     pub turn_id: String,
     /// Fusebox provider name (`antigravity`, `claude`, `codex`, `meta`).
     pub provider: String,
+    /// Stable T3 Code provider instance ID when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
     pub model: String,
     /// Opaque SHA-256 fingerprint of the T3 Code thread ID.
     pub session_id: String,
@@ -90,6 +99,121 @@ pub struct LiveTurn {
     pub speed: Option<String>,
     pub tokens: Tokens,
     pub completeness: String,
+}
+
+/// Validates a stable T3 Code / watch account key (`antigravity`, `antigravity_<uuid>`, ...).
+pub fn valid_account_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+/// Canonical watch-account key: legacy omitted (`None`) and default `"antigravity"` map together.
+pub fn canonical_watch_key(key: Option<&str>) -> &str {
+    key.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("antigravity")
+}
+
+/// One enabled Antigravity provider instance discovered in T3 Code's `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct T3AntigravityInstance {
+    pub instance_id: String,
+    pub display_name: Option<String>,
+    pub hash: String,
+    pub usage_home: PathBuf,
+    pub brain_dir: PathBuf,
+}
+
+/// Discovers enabled Antigravity provider instances from `<t3_dir>/settings.json` (read-only;
+/// never reads secrets or tokens). Returns instances ordered with `"antigravity"` first.
+pub fn discover_antigravity_instances(t3_dir: &Path) -> Vec<T3AntigravityInstance> {
+    let settings = t3_dir.join("settings.json");
+    let Ok(meta) = fs::symlink_metadata(&settings) else { return Vec::new() };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(bytes) = fs::read(&settings) else { return Vec::new() };
+    let Ok(root) = serde_json::from_slice::<Value>(&bytes) else { return Vec::new() };
+    let Some(instances) = root.get("providerInstances").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (id, cfg) in instances {
+        let Some(obj) = cfg.as_object() else { continue };
+        let driver = obj.get("driver").and_then(Value::as_str).unwrap_or("");
+        if !driver.eq_ignore_ascii_case("antigravity") {
+            continue;
+        }
+        if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let id = id.trim();
+        if !valid_account_key(id) {
+            continue;
+        }
+        let hash = imports::hash(id.as_bytes());
+        let base = t3_dir.join("providers").join("antigravity").join(&hash);
+        let display_name = obj
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("antigravity") && valid_label(s).is_ok())
+            .map(String::from);
+        out.push(T3AntigravityInstance {
+            instance_id: id.to_string(),
+            display_name,
+            hash,
+            usage_home: base.join("usage-home"),
+            brain_dir: base.join("antigravity-acp").join("brain"),
+        });
+    }
+    out.sort_by(|a, b| {
+        let a_default = a.instance_id == "antigravity";
+        let b_default = b.instance_id == "antigravity";
+        b_default.cmp(&a_default).then_with(|| a.instance_id.cmp(&b.instance_id))
+    });
+    out.truncate(MAX_T3_INSTANCES);
+    out
+}
+
+/// Maps `sha256(provider_instance_id)` -> `provider_instance_id` for Antigravity instances
+/// under `t3_dir` (always including the default `"antigravity"` instance hash).
+pub fn t3_instance_hash_map(t3_dir: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    map.insert(imports::hash(b"antigravity"), "antigravity".to_string());
+    for inst in discover_antigravity_instances(t3_dir) {
+        map.insert(inst.hash, inst.instance_id);
+    }
+    map
+}
+
+/// Extracts the authenticated Google account email from `agy`'s own `cli.log` inside
+/// `<home>/.gemini/antigravity-cli/cli.log` (read-only tail scan; never reads token files).
+pub fn read_agy_email(home: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let log_path = home.join(".gemini").join("antigravity-cli").join("cli.log");
+    let mut file = fs::File::open(&log_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let max_read = 128 * 1024_u64;
+    if len > max_read {
+        let _ = file.seek(SeekFrom::End(-(max_read as i64)));
+    }
+    let mut buf = Vec::with_capacity(len.min(max_read) as usize);
+    file.take(max_read).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let candidate = line.split_once("authenticated successfully as ").map(|(_, rest)| rest.trim()).or_else(|| {
+            line.split_once("applyAuthResult: email=").map(|(_, rest)| rest.split(',').next().unwrap_or("").trim())
+        });
+        if let Some(email) = candidate
+            && email.len() <= 128
+            && email.contains('@')
+            && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+            && valid_label(email).is_ok()
+        {
+            return Some(email.to_string());
+        }
+    }
+    None
 }
 
 /// Live activity snapshot sent alongside collector usage batches.
@@ -197,6 +321,7 @@ impl LiveReport {
         }
         let active_ok = self.active.iter().all(|a| {
             allowed_live_provider(&a.provider)
+                && a.account_key.as_deref().is_none_or(valid_account_key)
                 && valid_hex_hash(&a.session_id)
                 && time_ok(a.started_at_ms)
                 && a.model.as_deref().is_none_or(|m| !m.is_empty() && valid_label(m).is_ok())
@@ -204,13 +329,15 @@ impl LiveReport {
         let mut seen_providers = HashSet::new();
         let sessions_ok = self.sessions.iter().all(|s| {
             allowed_live_provider(&s.provider)
-                && seen_providers.insert(s.provider.as_str())
+                && s.account_key.as_deref().is_none_or(valid_account_key)
+                && seen_providers.insert((s.provider.as_str(), s.account_key.as_deref().unwrap_or("")))
                 && s.sessions_5m <= 10_000
                 && s.ongoing_30m <= 10_000
         });
         let turns_ok = self.turns.iter().all(|t| {
             valid_turn_id(&t.turn_id)
                 && allowed_live_provider(&t.provider)
+                && t.account_key.as_deref().is_none_or(valid_account_key)
                 && !t.model.is_empty()
                 && valid_label(&t.model).is_ok()
                 && valid_hex_hash(&t.session_id)
@@ -243,6 +370,11 @@ impl LiveTurn {
         o.parser_version = PARSER.into();
         if !self.model.is_empty() && self.model != "unknown" {
             o.actual_model = Some(self.model.clone());
+        }
+        if self.provider == "antigravity"
+            && let Some(key) = self.account_key.as_deref().filter(|k| valid_account_key(k))
+        {
+            o.account_id = Some(format!("watch:{key}"));
         }
         o.session_id = Some(self.session_id.clone());
         let tier = self.speed.as_deref().unwrap_or("standard");
@@ -318,12 +450,36 @@ fn turn_identity(provider_turn_id: &str) -> String {
     format!("turn:{}", hash_id(provider_turn_id))
 }
 
-/// Extracts provider name from `provider_turn_id` when the joined run row is absent
-/// (e.g. `"provider-turn:provider:antigravity:native-turn:..."`).
-fn provider_from_turn_id(turn_id: &str) -> Option<&'static str> {
+/// Extracts the raw provider / instance identifier segment from `provider_turn_id`
+/// (e.g. `"provider-turn:provider:antigravity_2:native-turn:..."` -> `"antigravity_2"`).
+fn raw_provider_from_turn_id(turn_id: &str) -> Option<&str> {
     let rest = turn_id.strip_prefix("provider-turn:provider:")?;
-    let name = rest.split(':').next()?;
-    normalize_provider(name)
+    let name = rest.split(':').next()?.trim();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Extracts normalized provider name from `provider_turn_id` when the joined run row is absent.
+fn provider_from_turn_id(turn_id: &str) -> Option<&'static str> {
+    normalize_provider(raw_provider_from_turn_id(turn_id)?)
+}
+
+fn extract_account_key(
+    raw_instance: Option<&str>,
+    raw_provider: Option<&str>,
+    turn_id: Option<&str>,
+) -> Option<String> {
+    let candidate = raw_instance
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| raw_provider.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| turn_id.and_then(raw_provider_from_turn_id))?;
+    valid_account_key(candidate).then(|| candidate.to_string())
+}
+
+fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else { return false };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else { return false };
+    rows.flatten().any(|name| name == col)
 }
 
 fn extract_speed(run_payload: Option<&Value>) -> String {
@@ -748,20 +904,30 @@ impl T3Reader {
     }
 
     fn read_active_runs(&self, conn: &Connection, now_ms: i64) -> Result<(Vec<LiveActiveRun>, HashSet<String>)> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT thread_id, provider, requested_at, payload_json \
-                 FROM orchestration_v2_projection_runs \
-                 WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')",
-            )
-            .map_err(|_| anyhow!("t3 schema unsupported"))?;
+        let has_inst = has_column(conn, "orchestration_v2_projection_runs", "provider_instance_id");
+        let sql = if has_inst {
+            "SELECT thread_id, provider, provider_instance_id, requested_at, payload_json \
+             FROM orchestration_v2_projection_runs \
+             WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')"
+        } else {
+            "SELECT thread_id, provider, NULL, requested_at, payload_json \
+             FROM orchestration_v2_projection_runs \
+             WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|_| anyhow!("t3 schema unsupported"))?;
         let mut active = Vec::new();
         let mut threads = HashSet::new();
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
         })?;
         for row in rows {
-            let (thread_id, raw_provider, requested_at, payload_text) = row?;
+            let (thread_id, raw_provider, raw_instance, requested_at, payload_text) = row?;
             let Some(provider) = normalize_provider(&raw_provider) else { continue };
             if !self.providers.contains(provider) {
                 continue;
@@ -784,8 +950,10 @@ impl T3Reader {
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && valid_label(s).is_ok())
                 .map(String::from);
+            let account_key = extract_account_key(raw_instance.as_deref(), Some(&raw_provider), None);
             active.push(LiveActiveRun {
                 provider: provider.to_string(),
+                account_key,
                 model,
                 session_id: hash_id(&thread_id),
                 started_at_ms,
@@ -794,6 +962,7 @@ impl T3Reader {
         active.sort_by(|a, b| {
             a.provider
                 .cmp(&b.provider)
+                .then_with(|| a.account_key.cmp(&b.account_key))
                 .then_with(|| a.session_id.cmp(&b.session_id))
                 .then_with(|| a.started_at_ms.cmp(&b.started_at_ms))
         });
@@ -801,46 +970,53 @@ impl T3Reader {
     }
 
     fn read_turns_for_thread(&self, conn: &Connection, thread_id: &str) -> Result<Vec<RawTurn>> {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT t.provider_turn_id, t.thread_id, t.status, t.started_at, t.completed_at, \
-                        t.payload_json, r.provider, r.payload_json \
-                 FROM orchestration_v2_projection_provider_turns t \
-                 LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id \
-                 LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id \
-                 WHERE t.thread_id = ?1 AND t.completed_at IS NOT NULL",
-            )
-            .map_err(|_| anyhow!("t3 schema unsupported"))?;
+        let has_inst = has_column(conn, "orchestration_v2_projection_runs", "provider_instance_id");
+        let sql = if has_inst {
+            "SELECT t.provider_turn_id, t.thread_id, t.status, t.started_at, t.completed_at, \
+                    t.payload_json, r.provider, r.provider_instance_id, r.payload_json \
+             FROM orchestration_v2_projection_provider_turns t \
+             LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id \
+             LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id \
+             WHERE t.thread_id = ?1 AND t.completed_at IS NOT NULL"
+        } else {
+            "SELECT t.provider_turn_id, t.thread_id, t.status, t.started_at, t.completed_at, \
+                    t.payload_json, r.provider, NULL, r.payload_json \
+             FROM orchestration_v2_projection_provider_turns t \
+             LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id \
+             LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id \
+             WHERE t.thread_id = ?1 AND t.completed_at IS NOT NULL"
+        };
+        let mut stmt = conn.prepare_cached(sql).map_err(|_| anyhow!("t3 schema unsupported"))?;
         collect_raw_turns(stmt.query_map([thread_id], map_raw_turn)?, &self.providers, usize::MAX)
     }
 
     fn read_turns_since(&self, conn: &Connection, since_ms: Option<i64>, limit: usize) -> Result<Vec<RawTurn>> {
+        let has_inst = has_column(conn, "orchestration_v2_projection_runs", "provider_instance_id");
+        let inst_col = if has_inst { "r.provider_instance_id" } else { "NULL" };
         if let Some(since_ms) = since_ms {
             let since_iso = format_ms_rfc3339(since_ms);
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT t.provider_turn_id, t.thread_id, t.status, t.started_at, t.completed_at, \
-                            t.payload_json, r.provider, r.payload_json \
-                     FROM orchestration_v2_projection_provider_turns t \
-                     LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id \
-                     LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id \
-                     WHERE t.completed_at IS NOT NULL AND t.completed_at >= ?1 \
-                     ORDER BY t.completed_at DESC",
-                )
-                .map_err(|_| anyhow!("t3 schema unsupported"))?;
+            let sql = format!(
+                "SELECT t.provider_turn_id, t.thread_id, t.status, t.started_at, t.completed_at, \
+                        t.payload_json, r.provider, {inst_col}, r.payload_json \
+                 FROM orchestration_v2_projection_provider_turns t \
+                 LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id \
+                 LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id \
+                 WHERE t.completed_at IS NOT NULL AND t.completed_at >= ?1 \
+                 ORDER BY t.completed_at DESC"
+            );
+            let mut stmt = conn.prepare_cached(&sql).map_err(|_| anyhow!("t3 schema unsupported"))?;
             collect_raw_turns(stmt.query_map([since_iso], map_raw_turn)?, &self.providers, limit)
         } else {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT t.provider_turn_id, t.thread_id, t.status, t.started_at, t.completed_at, \
-                            t.payload_json, r.provider, r.payload_json \
-                     FROM orchestration_v2_projection_provider_turns t \
-                     LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id \
-                     LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id \
-                     WHERE t.completed_at IS NOT NULL \
-                     ORDER BY t.completed_at DESC",
-                )
-                .map_err(|_| anyhow!("t3 schema unsupported"))?;
+            let sql = format!(
+                "SELECT t.provider_turn_id, t.thread_id, t.status, t.started_at, t.completed_at, \
+                        t.payload_json, r.provider, {inst_col}, r.payload_json \
+                 FROM orchestration_v2_projection_provider_turns t \
+                 LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id \
+                 LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id \
+                 WHERE t.completed_at IS NOT NULL \
+                 ORDER BY t.completed_at DESC"
+            );
+            let mut stmt = conn.prepare_cached(&sql).map_err(|_| anyhow!("t3 schema unsupported"))?;
             collect_raw_turns(stmt.query_map([], map_raw_turn)?, &self.providers, limit)
         }
     }
@@ -851,43 +1027,62 @@ impl T3Reader {
         active: &[LiveActiveRun],
         now_ms: i64,
     ) -> Result<Vec<LiveProviderSessions>> {
-        let mut active_5m: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut ongoing_30m: HashMap<String, HashSet<String>> = HashMap::new();
+        type SessionBucket = (String, Option<String>);
+        let mut active_5m: BTreeMap<SessionBucket, HashSet<String>> = BTreeMap::new();
+        let mut ongoing_30m: BTreeMap<SessionBucket, HashSet<String>> = BTreeMap::new();
         for run in active {
-            active_5m.entry(run.provider.clone()).or_default().insert(run.session_id.clone());
-            ongoing_30m.entry(run.provider.clone()).or_default().insert(run.session_id.clone());
+            let bucket = (run.provider.clone(), run.account_key.clone());
+            active_5m.entry(bucket.clone()).or_default().insert(run.session_id.clone());
+            ongoing_30m.entry(bucket).or_default().insert(run.session_id.clone());
         }
         let cutoff_30m = format_ms_rfc3339(now_ms - SESSION_ONGOING_MS);
         let cutoff_5m_ms = now_ms - SESSION_ACTIVE_MS;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT thread_id, provider, completed_at \
-                 FROM orchestration_v2_projection_runs \
-                 WHERE completed_at IS NOT NULL AND completed_at >= ?1",
-            )
-            .map_err(|_| anyhow!("t3 schema unsupported"))?;
+        let has_inst = has_column(conn, "orchestration_v2_projection_runs", "provider_instance_id");
+        let sql = if has_inst {
+            "SELECT thread_id, provider, provider_instance_id, completed_at \
+             FROM orchestration_v2_projection_runs \
+             WHERE completed_at IS NOT NULL AND completed_at >= ?1"
+        } else {
+            "SELECT thread_id, provider, NULL, completed_at \
+             FROM orchestration_v2_projection_runs \
+             WHERE completed_at IS NOT NULL AND completed_at >= ?1"
+        };
+        let mut stmt = conn.prepare_cached(sql).map_err(|_| anyhow!("t3 schema unsupported"))?;
         let rows = stmt.query_map([cutoff_30m], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
         })?;
         for row in rows {
-            let (thread_id, raw_provider, completed_at) = row?;
+            let (thread_id, raw_provider, raw_instance, completed_at) = row?;
             let Some(provider) = normalize_provider(&raw_provider) else { continue };
             if !self.providers.contains(provider) {
                 continue;
             }
             let Some(at_ms) = parse_rfc3339_ms(&completed_at) else { continue };
+            let account_key = extract_account_key(raw_instance.as_deref(), Some(&raw_provider), None);
+            let bucket = (provider.to_string(), account_key);
             let sid = hash_id(&thread_id);
-            ongoing_30m.entry(provider.to_string()).or_default().insert(sid.clone());
+            ongoing_30m.entry(bucket.clone()).or_default().insert(sid.clone());
             if at_ms >= cutoff_5m_ms {
-                active_5m.entry(provider.to_string()).or_default().insert(sid);
+                active_5m.entry(bucket).or_default().insert(sid);
             }
         }
+        let mut buckets: BTreeSet<SessionBucket> = BTreeSet::new();
+        buckets.extend(active_5m.keys().cloned());
+        buckets.extend(ongoing_30m.keys().cloned());
         let mut out = Vec::new();
-        for provider in &self.providers {
-            let s5 = active_5m.get(provider).map_or(0, HashSet::len) as u32;
-            let s30 = ongoing_30m.get(provider).map_or(0, HashSet::len) as u32;
+        for bucket in buckets {
+            if out.len() >= MAX_LIVE_PROVIDERS {
+                break;
+            }
+            let s5 = active_5m.get(&bucket).map_or(0, HashSet::len) as u32;
+            let s30 = ongoing_30m.get(&bucket).map_or(0, HashSet::len) as u32;
             if s5 > 0 || s30 > 0 {
-                out.push(LiveProviderSessions { provider: provider.clone(), sessions_5m: s5, ongoing_30m: s30 });
+                out.push(LiveProviderSessions {
+                    provider: bucket.0,
+                    account_key: bucket.1,
+                    sessions_5m: s5,
+                    ongoing_30m: s30,
+                });
             }
         }
         Ok(out)
@@ -913,6 +1108,7 @@ impl T3Reader {
         Some(LiveTurn {
             turn_id: turn_id.to_string(),
             provider: raw.provider.clone(),
+            account_key: raw.account_key.clone(),
             model,
             session_id: hash_id(&raw.thread_id),
             completed_at_ms: raw.completed_at_ms,
@@ -935,13 +1131,15 @@ struct RawTurn {
     completed_at_ms: i64,
     turn_payload: String,
     provider: String,
+    account_key: Option<String>,
     run_payload: Option<String>,
 }
 
-type RawTurnTuple = (String, String, String, Option<String>, Option<String>, String, Option<String>, Option<String>);
+type RawTurnTuple =
+    (String, String, String, Option<String>, Option<String>, String, Option<String>, Option<String>, Option<String>);
 
 fn map_raw_turn(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTurnTuple> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
 }
 
 fn collect_raw_turns<I>(iter: I, providers: &BTreeSet<String>, limit: usize) -> Result<Vec<RawTurn>>
@@ -950,8 +1148,17 @@ where
 {
     let mut out = Vec::new();
     for row in iter {
-        let (provider_turn_id, thread_id, status, started_at, completed_at, turn_payload, run_provider, run_payload) =
-            row?;
+        let (
+            provider_turn_id,
+            thread_id,
+            status,
+            started_at,
+            completed_at,
+            turn_payload,
+            run_provider,
+            run_instance,
+            run_payload,
+        ) = row?;
         let Some(completed_at_ms) = completed_at.as_deref().and_then(parse_rfc3339_ms) else {
             continue;
         };
@@ -963,6 +1170,8 @@ where
         if !providers.contains(provider) {
             continue;
         }
+        let account_key =
+            extract_account_key(run_instance.as_deref(), run_provider.as_deref(), Some(&provider_turn_id));
         let started_at_ms = started_at.as_deref().and_then(parse_rfc3339_ms);
         out.push(RawTurn {
             provider_turn_id,
@@ -972,6 +1181,7 @@ where
             completed_at_ms,
             turn_payload,
             provider: provider.to_string(),
+            account_key,
             run_payload,
         });
         if out.len() >= limit {
