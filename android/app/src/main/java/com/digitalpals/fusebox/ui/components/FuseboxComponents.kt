@@ -604,12 +604,17 @@ fun StatusLabel(
         AccountState.Kind.DISABLED -> colors.fg3
         AccountState.Kind.WATCH -> if (st.dot == AccountState.Dot.WARN) colors.warn else colors.fg2
     }
+    val dotColor = if (inFlight > 0 && (st.kind == AccountState.Kind.READY || st.kind == AccountState.Kind.WATCH)) {
+        colors.ok
+    } else {
+        colors.accountState(st)
+    }
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        StatusDot(colors.accountState(st), size = 7.dp)
+        StatusDot(dotColor, size = 7.dp)
         Text(
             text = account.statusWord(inFlight, now),
             style = Typeface.meta,

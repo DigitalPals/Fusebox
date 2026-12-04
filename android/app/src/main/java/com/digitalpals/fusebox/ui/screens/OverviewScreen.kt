@@ -44,6 +44,7 @@ import com.digitalpals.fusebox.data.bankedCount
 import com.digitalpals.fusebox.data.bankedLabel
 import com.digitalpals.fusebox.data.bankedNeedsReview
 import com.digitalpals.fusebox.data.hasBankedResets
+import com.digitalpals.fusebox.data.isHealthyReady
 import com.digitalpals.fusebox.data.logo
 import com.digitalpals.fusebox.data.metered
 import com.digitalpals.fusebox.data.providerName
@@ -131,9 +132,8 @@ fun OverviewScreen(
             }
 
             if (subs.isNotEmpty()) {
-                // A watch-only account shows its quota but never takes requests: it isn't counted.
                 val (ready, counted) = state.readyOf(now)
-                val servingCount = state.routedSubscriptions.count { it.state(now).kind == AccountState.Kind.READY && state.inFlight(it.id) > 0 }
+                val servingCount = subs.count { it.isHealthyReady(now) && state.inFlight(it.id) > 0 }
                 val serving = if (state.live == LiveState.LIVE) "$servingCount serving · " else ""
                 val routing = Routing.sentence(state.overview, short = true)
                 val meta = "$serving$ready of $counted ready" + if (routing.isNotEmpty()) " · $routing" else ""
