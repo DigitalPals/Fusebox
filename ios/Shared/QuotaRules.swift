@@ -210,7 +210,6 @@ extension Account {
     }
 
     public var authName: String {
-        if watch != nil { return "Watch only" }
         if kind == "service-account" { return "Service account" }
         if kind == "api-key" { return "API key" }
         return Provider.deviceCode.contains(provider) ? "Device code" : "OAuth"
@@ -298,7 +297,7 @@ extension Account {
                 if let read = w.readAt, now.timeIntervalSince(read) > 20 * 60 {
                     return AccountState(kind: .watch, word: "Stale", tone: .warn)
                 }
-                return AccountState(kind: .watch, word: "Watching", tone: .ok)
+                return AccountState(kind: .watch, word: "Ready", tone: .ok)
             }
         }
         if disabled { return AccountState(kind: .disabled, word: "Disabled") }
@@ -320,11 +319,16 @@ extension Account {
         return AccountState(kind: .ready, word: "Ready")
     }
 
+    public func isHealthyReady(now: Date = .now) -> Bool {
+        let st = state(now: now)
+        return st.kind == .ready || (st.kind == .watch && st.tone == .ok)
+    }
+
     /// "Ready", "Cooling 1h 41m", "Serving 2".
     public func statusWord(inFlight: Int = 0, now: Date = .now) -> String {
         let st = state(now: now)
         if st.kind == .cooling { return st.resetUnknown ? st.word : "Cooling \(Fmt.left(st.until ?? now, now: now))" }
-        if st.kind == .ready && inFlight > 0 { return "Serving \(Fmt.count(inFlight))" }
+        if (st.kind == .ready || st.kind == .watch) && inFlight > 0 { return "Serving \(Fmt.count(inFlight))" }
         return st.word
     }
 
@@ -374,7 +378,7 @@ extension Account {
     }
 
     /// The account page's line under a watch-only account's name, as the dashboard's
-    /// ("Antigravity · Watch only · read by The Dragon 3m ago"); nil for other accounts. List
+    /// ("Antigravity · OAuth · read by The Dragon 3m ago"); nil for other accounts. List
     /// rows keep the short `subtitle` ("Antigravity · Ultra"), which fits a phone's width.
     public func watchSubtitle(now: Date = .now) -> String? {
         watch == nil ? nil : "\(providerName) · \(authName) · \(watchReadText(now: now))"
@@ -439,11 +443,11 @@ extension Account {
 }
 
 extension Sequence where Element == Account {
-    /// The overview's "5 of 6 ready" (ui/app.js `subsMeta`): a watch-only account shows its
-    /// quota but never takes requests, so neither number counts it.
+    /// The overview's "5 of 6 ready" (ui/app.js `subsMeta`): includes healthy watch-only
+    /// accounts alongside subscribed accounts.
     public func readiness(now: Date = .now) -> (ready: [Account], total: Int) {
-        let counted = filter { $0.watch == nil }
-        return (counted.filter { $0.state(now: now).kind == .ready }, counted.count)
+        let all = Array(self)
+        return (all.filter { $0.isHealthyReady(now: now) }, all.count)
     }
 }
 
@@ -452,6 +456,7 @@ extension Sequence where Element == Account {
 public enum Routing {
     public static let reasons: [String: String] = [
         "expiring_reset": "Expiring reset", "new_session": "New session", "session_reused": "Same session",
+        "observed_via_collector": "Direct",
         "quota_exhausted": "Moved: quota used up", "account_disabled": "Moved: account disabled",
         "account_removed": "Moved: account removed", "model_unavailable": "Moved: model not served",
         "temporary_detour": "Detour: account busy", "missing_session": "No session id", "affinity_disabled": "Affinity off",
@@ -463,8 +468,8 @@ public enum Routing {
         "round-robin": "the next account in turn",
         "fill-first": "the first available account",
     ]
-    public static let clients = ["openai": "OpenAI", "responses": "Responses", "claude": "Anthropic", "gemini": "Gemini"]
-    static let endpoints = ["openai": "/v1/chat/completions", "responses": "/v1/responses", "claude": "/v1/messages", "gemini": "/v1beta/models"]
+    public static let clients = ["openai": "OpenAI", "responses": "Responses", "claude": "Anthropic", "gemini": "Gemini", "t3_code": "T3 Code"]
+    static let endpoints = ["openai": "/v1/chat/completions", "responses": "/v1/responses", "claude": "/v1/messages", "gemini": "/v1beta/models", "t3_code": "T3 Code (collector)"]
     static let warnings: [String: (String, String)] = [
         "missing_session_id": ("No session ID", "The client supplied no stable session identifier. Later requests may use another account and lose cache reuse."),
         "connection_only": ("Connection only", "This assignment lasts for the WebSocket connection. A reconnect without a stable session identifier may use another account."),
@@ -498,7 +503,7 @@ extension RequestLog {
     public var clientName: String { Routing.clients[client ?? ""] ?? client ?? "—" }
     public var clientDescription: String { clientApp ?? "\(clientName) format" }
     public var transportTag: String? {
-        switch transport { case "ws": "ws"; case "images": "image"; case "video": "video"; default: nil }
+        switch transport { case "ws": "ws"; case "images": "image"; case "video": "video"; case "collector": "live"; default: nil }
     }
     public var endpoint: String {
         let base = transport == "images" ? "/v1/images" : transport == "video" ? "/v1/videos" : Routing.endpoints[client ?? ""] ?? ""
@@ -556,6 +561,7 @@ extension RequestLog {
             "missing_session": "The client sent no session id, so this request went to \(pick) on its own.",
             "affinity_disabled": "Session affinity is off, so each request goes to \(pick).",
             "retry_same": "Retried on the same account.",
+            "observed_via_collector": "Ran directly in T3 Code and was reported by a collector. Fusebox did not route this request.",
         ]
         let base = bases[routingReason ?? ""] ?? ((account?.isEmpty == false) ? "It went to \(pick)." : "No account could take this request.")
         let words = ["zero", "one", "two", "three", "four", "five"]

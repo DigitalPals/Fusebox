@@ -365,6 +365,8 @@ public struct Account: Codable, Sendable, Equatable, Identifiable, Hashable {
 /// sign-in for the account and never sends requests to it.
 public struct AccountWatch: Codable, Sendable, Equatable {
     public var collectorID: String?
+    /// Per-instance account key within a collector (default `"antigravity"`).
+    public var accountKey: String?
     /// Nil until the collector's first reading.
     public var collectorLabel: String?
     public var revoked: Bool?
@@ -378,13 +380,14 @@ public struct AccountWatch: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case revoked, state
-        case collectorID = "collector_id", collectorLabel = "collector_label", readAt = "read_at"
-        case receivedAt = "received_at", numbersReadAt = "numbers_read_at"
+        case collectorID = "collector_id", accountKey = "account_key", collectorLabel = "collector_label"
+        case readAt = "read_at", receivedAt = "received_at", numbersReadAt = "numbers_read_at"
     }
 
-    public init(collectorID: String? = nil, collectorLabel: String? = nil, revoked: Bool? = false, state: String? = nil,
+    public init(collectorID: String? = nil, accountKey: String? = nil, collectorLabel: String? = nil, revoked: Bool? = false, state: String? = nil,
                 readAt: Date? = nil, receivedAt: Date? = nil, numbersReadAt: Date? = nil) {
-        self.collectorID = collectorID; self.collectorLabel = collectorLabel; self.revoked = revoked; self.state = state
+        self.collectorID = collectorID; self.accountKey = accountKey; self.collectorLabel = collectorLabel
+        self.revoked = revoked; self.state = state
         self.readAt = readAt; self.receivedAt = receivedAt; self.numbersReadAt = numbersReadAt
     }
 }

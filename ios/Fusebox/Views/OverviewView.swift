@@ -52,7 +52,7 @@ struct OverviewView: View {
         }
     }
 
-    /// "2 serving · 5 of 6 ready · …": watch-only accounts show their meters but aren't counted.
+    /// "2 serving · 5 of 6 ready · …": includes healthy watch-only accounts alongside subscribed accounts.
     private var subsMeta: String {
         let (ready, total) = store.subscriptions.readiness()
         let serving = store.live == .live ? "\(ready.filter { store.inFlight($0.id) > 0 }.count) serving · " : ""
