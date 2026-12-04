@@ -278,3 +278,97 @@ async fn a_collector_gets_a_new_watch_only_account_once() {
     collector::revoke(app.usage.as_ref().unwrap(), fresh.clone()).await.unwrap();
     assert_eq!(create(State(app.clone()), Path(fresh)).await.status(), StatusCode::CONFLICT, "revoked");
 }
+
+#[tokio::test]
+async fn t3_live_telemetry_updates_active_load_requests_watch_account_and_expires() {
+    use crate::usage::t3::{LiveActiveRun, LiveProviderSessions, LiveReport, LiveSource, LiveTurn};
+    use crate::usage::types::Tokens;
+    let temp = Temp::new();
+    let app = app(&temp);
+    let (collector, credential) = enroll(&app, "The Dragon").await;
+    assert_eq!(create(State(app.clone()), Path(collector.clone())).await.status(), StatusCode::OK);
+    let watch_id = format!("file:antigravity-watch-{}.json", &collector[..8]);
+
+    let now = Utc::now().timestamp_millis();
+    let sid = "1".repeat(64);
+    let turn_id = format!("turn:{}", "2".repeat(64));
+    let report = LiveReport {
+        source: LiveSource::T3Code,
+        reported_at_ms: now,
+        active: vec![LiveActiveRun {
+            provider: "antigravity".into(),
+            model: Some("gemini-4-neon".into()),
+            session_id: sid.clone(),
+            started_at_ms: now - 3_000,
+        }],
+        sessions: vec![LiveProviderSessions { provider: "antigravity".into(), sessions_5m: 2, ongoing_30m: 3 }],
+        turns: vec![LiveTurn {
+            turn_id: turn_id.clone(),
+            provider: "antigravity".into(),
+            model: "gemini-4-neon-xhigh".into(),
+            session_id: sid,
+            completed_at_ms: now - 1_000,
+            latency_ms: 14_000,
+            ttft_ms: Some(2_000),
+            stream_ms: Some(10_000),
+            status: 200,
+            speed: Some("standard".into()),
+            tokens: Tokens {
+                input: Some(2500),
+                cache_read: Some(100_000),
+                cache_write: Some(0),
+                output: Some(1200),
+                reasoning: Some(700),
+                ..Tokens::default()
+            },
+            completeness: "complete".into(),
+        }],
+    };
+    let send_live = |r: &LiveReport| {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {credential}").parse().unwrap());
+        let batch = json!({"version":1,"observations":[],"pending":0,"live":r});
+        let body = Bytes::from(serde_json::to_vec(&batch).unwrap());
+        crate::usage::api::ingest(State(app.clone()), headers, body)
+    };
+    assert_eq!(send_live(&report).await.status(), StatusCode::OK);
+
+    // Overview active count and account activity reflect the live run.
+    assert_eq!(crate::mgmt::active_in_flight(&app), 1);
+    assert_eq!(app.collector_live.account_activity(&collector, "antigravity"), (1, 2, 3));
+
+    // Recent request log, 60m series, and watch-only account counters record the completed turn.
+    {
+        let recent = app.stats.recent.lock();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].client, "t3_code");
+        assert_eq!(recent[0].provider, "antigravity");
+        assert_eq!(recent[0].account_id, watch_id);
+        assert_eq!(recent[0].input_tokens, 2500);
+        assert_eq!(recent[0].output_tokens, 1200);
+        assert_eq!(recent[0].cache_tokens, 100_000);
+        assert_eq!(recent[0].ttft_ms, Some(2_000));
+        assert_eq!(recent[0].stream_ms, Some(10_000));
+        assert_eq!(recent[0].routing_reason, Some("observed_via_collector"));
+    }
+    let acct = app.pool.get(&watch_id).unwrap();
+    assert_eq!(acct.state.lock().counters.requests, 1);
+    assert!(acct.state.lock().last_used.is_some());
+    assert!(app.stats.account_series(&watch_id).iter().any(|b| b.requests == 1 && b.timed_output == 1200));
+
+    // Re-sending the same turn_id must not duplicate RequestLog or double-increment counters.
+    assert_eq!(send_live(&report).await.status(), StatusCode::OK);
+    assert_eq!(app.stats.recent.lock().len(), 1);
+    assert_eq!(acct.state.lock().counters.requests, 1);
+
+    // Stale live state expires automatically after LIVE_TTL.
+    app.collector_live.expire_for_test(&collector);
+    assert_eq!(crate::mgmt::active_in_flight(&app), 0);
+    assert_eq!(app.collector_live.account_activity(&collector, "antigravity"), (0, 0, 0));
+
+    // Fresh report brings it back, and revoking clears it immediately.
+    assert_eq!(send_live(&report).await.status(), StatusCode::OK);
+    assert_eq!(crate::mgmt::active_in_flight(&app), 1);
+    app.collector_live.clear_collector(&collector);
+    assert_eq!(crate::mgmt::active_in_flight(&app), 0);
+}

@@ -697,7 +697,7 @@ async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
         "request_retry": cfg.request_retry.max(1),
         "management_key": !cfg.management_key.is_empty(),
         "totals": *app.stats.totals.lock(),
-        "active": app.stats.active.load(Ordering::Relaxed),
+        "active": active_in_flight(&app),
         "series": app.stats.series(),
         "accounts": { "total": accounts.len(), "active": active, "cooling": cooling, "disabled": disabled, "signin": signin, "providers": providers },
         // Each provider's subscriptions together, per window, as the pace faults see them.
@@ -1630,6 +1630,18 @@ async fn login_code(State(app): State<Arc<App>>, Path(target): Path<String>, Jso
     }
 }
 
+pub(crate) fn active_in_flight(app: &App) -> u64 {
+    app.stats.active.load(Ordering::Relaxed).saturating_add(app.collector_live.active_total())
+}
+
+/// Pushes current live load and totals immediately (e.g. when a collector reports active runs).
+pub(crate) fn broadcast_live_state(app: &App) {
+    if app.live.receiver_count() > 0 {
+        let _ = app.live.send(live_load(app));
+        let _ = app.live.send(live_tick(app));
+    }
+}
+
 /// What each busy account is doing right now: requests in flight (including
 /// streams that have not finished), coding sessions seen in the last few minutes,
 /// and those seen in the last half hour, which are still going on between turns.
@@ -1637,8 +1649,14 @@ fn account_load(app: &App) -> Value {
     let counts = app.sessions.session_counts(app.cfg().session_affinity_idle_seconds);
     let mut load = serde_json::Map::new();
     for a in app.pool.all() {
-        let in_flight = a.state.lock().active_requests.load(Ordering::Relaxed);
-        let (sessions, ongoing) = counts.get(&a.id).copied().unwrap_or_default();
+        let mut in_flight = a.state.lock().active_requests.load(Ordering::Relaxed);
+        let (mut sessions, mut ongoing) = counts.get(&a.id).copied().unwrap_or_default();
+        if let Some(cid) = &a.watch {
+            let (obs_active, obs_5m, obs_30m) = app.collector_live.account_activity(cid, a.provider.as_str());
+            in_flight = in_flight.saturating_add(obs_active);
+            sessions = sessions.saturating_add(obs_5m);
+            ongoing = ongoing.saturating_add(obs_30m);
+        }
         if in_flight > 0 || ongoing > 0 {
             load.insert(
                 a.id.clone(),
@@ -1651,7 +1669,7 @@ fn account_load(app: &App) -> Value {
 
 fn live_tick(app: &App) -> String {
     json!({ "type": "tick", "data": {
-        "active": app.stats.active.load(Ordering::Relaxed),
+        "active": active_in_flight(app),
         "totals": *app.stats.totals.lock(),
     }})
     .to_string()

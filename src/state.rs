@@ -57,6 +57,8 @@ pub struct App {
     pub key_guesses: crate::mgmt::Guesses,
     /// Where client keys are used from, and what is connected now.
     pub addresses: Arc<crate::addresses::Addresses>,
+    /// Live activity reported by collectors (e.g. T3 Code active runs and turns).
+    pub collector_live: crate::watch::CollectorLive,
 }
 
 impl App {
@@ -132,6 +134,7 @@ impl App {
             admission: Default::default(),
             key_guesses: Default::default(),
             addresses,
+            collector_live: Default::default(),
         })
     }
 

@@ -214,7 +214,14 @@ async fn revoke(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response
         Ok(s) => s,
         Err(r) => return *r,
     };
-    result(collector::revoke(&s, id).await)
+    let cleared = id.clone();
+    let res = collector::revoke(&s, id).await;
+    if res.is_ok() {
+        app.collector_live.clear_collector(&cleared);
+        crate::mgmt::broadcast_live_state(&app);
+        let _ = crate::watch::refresh(&app, Some(cleared)).await;
+    }
+    result(res)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -240,12 +247,15 @@ pub async fn ingest(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
         Ok(s) => s,
         Err(r) => return *r,
     };
-    let (response, quota_from) = collector::ingest_reporting(&s, headers, body).await;
+    let (response, notice) = collector::ingest_reporting(&s, headers, body).await;
     // A stored quota reading shows on the watch-only accounts of its collector at once.
-    if let Some(id) = quota_from
+    if let Some(id) = notice.quota_from
         && let Err(e) = crate::watch::refresh(&app, Some(id)).await
     {
         tracing::warn!("showing a collector's quota failed: {e:#}");
+    }
+    if let Some(live) = notice.live {
+        crate::watch::apply_live(&app, live);
     }
     response
 }

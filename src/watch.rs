@@ -12,7 +12,9 @@
 //! path that would reach Google for it (refreshes, quota and plan reads, model lists,
 //! tests) refuses.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::{
     Json,
@@ -21,12 +23,188 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::accounts::{Account, Pool, Provider};
-use crate::state::App;
-use crate::usage::collector::{self, QuotaState, StoredQuota};
+use crate::state::{App, RequestLog};
+use crate::usage::collector::{self, IngestedLive, QuotaState, StoredQuota};
+use crate::usage::t3::{LiveActiveRun, LiveProviderSessions, LiveReport, LiveTurn};
+
+/// How long a collector's live active/session counts stay valid without a fresh report.
+pub const LIVE_TTL: Duration = Duration::from_secs(60);
+const SEEN_TURN_LIMIT: usize = 512;
+
+/// In-memory live telemetry reported by collectors (e.g. T3 Code active runs and turns).
+#[derive(Default)]
+pub struct CollectorLive {
+    entries: Mutex<HashMap<String, CollectorLiveEntry>>,
+}
+
+struct CollectorLiveEntry {
+    received_at: Instant,
+    active: Vec<LiveActiveRun>,
+    sessions: Vec<LiveProviderSessions>,
+    seen_turns: VecDeque<String>,
+    seen_set: HashSet<String>,
+}
+
+impl CollectorLive {
+    /// Total in-flight runs across all non-expired collectors.
+    pub fn active_total(&self) -> u64 {
+        self.entries
+            .lock()
+            .values()
+            .filter(|e| e.received_at.elapsed() <= LIVE_TTL)
+            .map(|e| e.active.len() as u64)
+            .sum()
+    }
+
+    /// `(in_flight, sessions_5m, ongoing_30m)` for one collector and provider, or zeroes when expired.
+    pub fn account_activity(&self, collector_id: &str, provider: &str) -> (usize, usize, usize) {
+        let entries = self.entries.lock();
+        let Some(entry) = entries.get(collector_id).filter(|e| e.received_at.elapsed() <= LIVE_TTL) else {
+            return (0, 0, 0);
+        };
+        let in_flight = entry.active.iter().filter(|r| r.provider == provider).count();
+        let (s5, s30) = entry
+            .sessions
+            .iter()
+            .find(|s| s.provider == provider)
+            .map(|s| (s.sessions_5m as usize, s.ongoing_30m as usize))
+            .unwrap_or((0, 0));
+        (in_flight, s5, s30)
+    }
+
+    /// Drops a collector's live state immediately (e.g. when revoked).
+    pub fn clear_collector(&self, collector_id: &str) {
+        self.entries.lock().remove(collector_id);
+    }
+
+    /// Records a fresh live snapshot, returning `(load_changed, new_unique_turns)`.
+    pub fn apply(&self, collector_id: &str, report: &LiveReport) -> (bool, Vec<LiveTurn>) {
+        let now = Instant::now();
+        let mut entries = self.entries.lock();
+        let entry = entries.entry(collector_id.to_string()).or_insert_with(|| CollectorLiveEntry {
+            received_at: now - LIVE_TTL - Duration::from_secs(1),
+            active: Vec::new(),
+            sessions: Vec::new(),
+            seen_turns: VecDeque::new(),
+            seen_set: HashSet::new(),
+        });
+        let was_expired = entry.received_at.elapsed() > LIVE_TTL;
+        let load_changed = (was_expired && (!report.active.is_empty() || !report.sessions.is_empty()))
+            || entry.active != report.active
+            || entry.sessions != report.sessions;
+        entry.received_at = now;
+        entry.active = report.active.clone();
+        entry.sessions = report.sessions.clone();
+        let mut fresh = Vec::new();
+        for turn in &report.turns {
+            if entry.seen_set.insert(turn.turn_id.clone()) {
+                entry.seen_turns.push_back(turn.turn_id.clone());
+                while entry.seen_turns.len() > SEEN_TURN_LIMIT {
+                    if let Some(old) = entry.seen_turns.pop_front() {
+                        entry.seen_set.remove(&old);
+                    }
+                }
+                fresh.push(turn.clone());
+            }
+        }
+        (load_changed, fresh)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&self, collector_id: &str) {
+        if let Some(entry) = self.entries.lock().get_mut(collector_id) {
+            entry.received_at = Instant::now() - LIVE_TTL - Duration::from_secs(5);
+        }
+    }
+}
+
+/// Applies a live T3 Code snapshot from a collector to Fusebox's live dashboard state
+/// (`active`, `account_load`, `Stats`, watch-only account counters, and WebSocket feeds).
+pub fn apply_live(app: &App, ingested: IngestedLive) {
+    let (load_changed, new_turns) = app.collector_live.apply(&ingested.collector_id, &ingested.report);
+    let watcher =
+        app.pool.all().into_iter().find(|a| {
+            a.provider == Provider::Antigravity && a.watch.as_deref() == Some(ingested.collector_id.as_str())
+        });
+    let routing_strategy = app.cfg().routing;
+    let mut watcher_updated = false;
+    for turn in &new_turns {
+        let matched_watcher = watcher.as_ref().filter(|_| turn.provider == "antigravity");
+        let (account_id, account_label) = match matched_watcher {
+            Some(acct) => (acct.id.clone(), acct.label.clone()),
+            None => (String::new(), format!("{} (T3 Code)", ingested.collector_label.trim())),
+        };
+        let ts = DateTime::from_timestamp_millis(turn.completed_at_ms).unwrap_or_else(Utc::now);
+        let speed: &'static str = match turn.speed.as_deref() {
+            Some("fast") => "fast",
+            Some("ultrafast") => "ultrafast",
+            _ => "standard",
+        };
+        let usage_completeness: &'static str = match turn.completeness.as_str() {
+            "complete" => "complete",
+            "partial" => "partial",
+            _ => "missing",
+        };
+        let log = RequestLog {
+            id: app.stats.next_id(),
+            ts,
+            client: "t3_code",
+            client_app: Some("T3 Code"),
+            source: None,
+            key: Some(format!("collector:{}", ingested.collector_id)),
+            key_label: Some(ingested.collector_label.clone()),
+            provider: turn.provider.clone(),
+            model: turn.model.clone(),
+            account: account_label,
+            account_id,
+            session_id: Some(turn.session_id.clone()),
+            session_source: Some("t3_code"),
+            routing_strategy,
+            routing_reason: Some("observed_via_collector"),
+            routing_warning: None,
+            routing_attempts: Vec::new(),
+            cache_policy: None,
+            cache_diagnostics: None,
+            control_downgrades: Vec::new(),
+            status: turn.status,
+            latency_ms: turn.latency_ms,
+            ttft_ms: turn.ttft_ms,
+            speed,
+            stream_ms: turn.stream_ms,
+            input_tokens: turn.tokens.input.unwrap_or(0).saturating_add(turn.tokens.cache_write.unwrap_or(0)),
+            output_tokens: turn.tokens.output.unwrap_or(0),
+            cache_tokens: turn.tokens.cache_read.unwrap_or(0),
+            usage_completeness,
+            failure_kind: if turn.status == 499 { Some("downstream_disconnect") } else { None },
+            stream: true,
+            transport: "collector",
+            attempts: 1,
+            chunks: 0,
+            error: if turn.status >= 500 { Some("Turn failed in T3 Code".into()) } else { None },
+        };
+        if let Some(acct) = matched_watcher {
+            let mut st = acct.state.lock();
+            st.counters.record(&log);
+            if st.last_used.is_none_or(|prev| ts > prev) {
+                st.last_used = Some(ts);
+            }
+            watcher_updated = true;
+        }
+        app.stats.record(&log);
+        app.broadcast("request", &log);
+    }
+    if load_changed || !new_turns.is_empty() {
+        crate::mgmt::broadcast_live_state(app);
+    }
+    if watcher_updated {
+        app.broadcast("accounts", Value::Null);
+    }
+}
 
 /// Why nothing that needs a sign-in can be done for a watch-only account.
 pub const NO_SIGN_IN: &str =
