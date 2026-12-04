@@ -964,7 +964,7 @@ function watchState(a) {
   if (w.state === 'signed_out') return { cls: 'error', dot: 'err', word: 'agy signed out' };
   if (w.state === 'unavailable') return { cls: 'watch stale', dot: 'warn', word: 'No reading' };
   if (Date.now() - Date.parse(w.read_at) > WATCH_STALE_MS) return { cls: 'watch stale', dot: 'warn', word: 'Stale' };
-  return { cls: 'watch', dot: 'ok', word: 'Watching' };
+  return { cls: 'watch', dot: 'ok', word: 'Ready' };
 }
 
 // What state an account is in, and the word the dashboard uses for it.
@@ -989,21 +989,22 @@ const inFlight = (a) => (S.load && S.load[a.id] ? S.load[a.id].in_flight : 0);
 const liveSessions = (a) => (S.load && S.load[a.id] ? S.load[a.id].sessions : 0);
 
 // A ready account carrying requests lights its lamp and reads Serving; a watch-only
-// account with active collector runs lights its lamp and reads Watching N.
+// account with active collector runs does the same.
 function statusHTML(a, size = '') {
   const st = acctState(a);
   const n = st.cls === 'ready' || st.cls === 'watch' ? inFlight(a) : 0;
   const attrs = `data-status="${esc(a.id)}"${size ? ` data-size="${size}"` : ''}`;
   const dot = (cls) => `<span class="dot ${cls}${size ? ` s${size}` : ''}"></span>`;
-  if (n && st.cls === 'watch') return `<span class="status serving" ${attrs} title="${plural(n, 'run')} active in T3 Code">${dot('ok lamp')}<span>Watching ${fmt(n)}</span></span>`;
-  if (n) return `<span class="status serving" ${attrs} title="${plural(n, 'request')} in flight">${dot('ok lamp')}<span>Serving ${fmt(n)}</span></span>`;
+  if (n) {
+    const tip = st.cls === 'watch' ? `${plural(n, 'run')} active in T3 Code` : `${plural(n, 'request')} in flight`;
+    return `<span class="status serving" ${attrs} title="${tip}">${dot('ok lamp')}<span>Serving ${fmt(n)}</span></span>`;
+  }
   return `<span class="status ${st.cls}" ${attrs}>${dot(st.dot)}<span>${st.html || st.word}</span></span>`;
 }
 const statusWord = (a) => {
   const st = acctState(a);
   if (st.cls === 'cooling') return st.resetUnknown ? st.word : `Cooling ${left(st.until)}`;
-  if (st.cls === 'watch' && inFlight(a)) return `Watching ${fmt(inFlight(a))}`;
-  return st.cls === 'ready' && inFlight(a) ? `Serving ${fmt(inFlight(a))}` : st.word;
+  return (st.cls === 'ready' || st.cls === 'watch') && inFlight(a) ? `Serving ${fmt(inFlight(a))}` : st.word;
 };
 
 // When an account was last busy, and how many coding sessions are on it.

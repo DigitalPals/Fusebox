@@ -68,7 +68,7 @@ A watch-only account:
      picked. This deletes the account's Google sign-in from its file. **Stop watching** turns
      the account off again until someone signs in to it.
 
-The account reads **Watching**, **Waiting** (before the first reading), **Stale** (no reading
+The account reads **Ready** (or **Serving N** while T3 Code runs are active), **Waiting** (before the first reading), **Stale** (no reading
 for 20 minutes), **No reading** (`agy` didn't answer), **agy signed out** or **Collector
 revoked**. The last two also appear in the faults menu.
 

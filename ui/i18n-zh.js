@@ -1415,7 +1415,7 @@
       [/^It would run out before it renews\. (.+) used (\d+)% of it\.$/, (m, who, p) => `按当前速度，它会在重置前用完。${who} 用掉了其中的 ${p}%。`],
       [/^([\d,.]+ MB) left where the usage database is; usage recording stops when the disk is full\.$/, '用量数据库所在磁盘仅剩 $1；磁盘写满后将停止记录用量。'],
       [/^It is ([\d,.]+ MB) and grows about ([\d,.]+ MB) a day\. Lower usage\.retention-days, or raise usage\.warn-database-mb\.$/, '数据库已有 $1，每天约增长 $2。请调低 usage.retention-days，或调高 usage.warn-database-mb。'],
-      [/^Watching (\d+)$/, '查看中 $1'],
+      [/^Serving ([\d,]+)$/, '服务中 $1'],
       [/^([\d,]+) active$/, '$1 个进行中'],
       [/^([\d,]+) turns$/, '$1 轮对话'],
     ],

@@ -47,7 +47,7 @@ test('each reading state reads plainly', () => {
     const run = load([watcher(watch)]);
     return run('acctState(S.accounts[0])');
   };
-  assert.deepEqual({ ...state({}) }, { cls: 'watch', dot: 'ok', word: 'Watching' });
+  assert.deepEqual({ ...state({}) }, { cls: 'watch', dot: 'ok', word: 'Ready' });
   assert.equal(state({ read_at: minutesAgo(30) }).word, 'Stale', 'no reading for 20 minutes');
   assert.equal(state({ state: 'unavailable' }).word, 'No reading');
   assert.equal(state({ state: 'signed_out' }).cls, 'error');
@@ -103,7 +103,7 @@ test('the new text has Chinese', () => {
   assert.equal(tr('agy on The Dragon gave no quota on its last try. The collector tries again every few minutes.'), 'The Dragon 上的 agy 上次没有给出额度。采集器每隔几分钟会重试。');
   assert.equal(tr('Watch only · skipped'), '仅查看 · 跳过');
   assert.equal(tr('Antigravity quota · agy needs a sign-in · not shown on any account'), 'Antigravity 额度 · agy 需要登录 · 未显示在任何账号上');
-  assert.equal(tr('Watching 2'), '查看中 2');
+  assert.equal(tr('Serving 2'), '服务中 2');
   assert.equal(tr('Observed in T3 Code'), '来自 T3 Code 观测');
   assert.equal(tr('Ran directly in T3 Code and was reported by a collector. Fusebox did not route this request.'), '直接在 T3 Code 中运行并由采集器上报。Fusebox 未路由此请求。');
   assert.equal(tr('T3 Code live · 2 active · 14 turns'), 'T3 Code 实时统计 · 2 个进行中 · 14 轮对话');
@@ -125,8 +125,8 @@ test('a watch-only account lights its lamp while T3 Code runs are active', () =>
   ].join('\n'), context);
   const html = vm.runInContext('statusHTML(S.accounts[0])', context);
   assert.match(html, /class="dot ok lamp"/);
-  assert.match(html, /Watching 2/);
-  assert.equal(vm.runInContext('statusWord(S.accounts[0])', context), 'Watching 2');
+  assert.match(html, /Serving 2/);
+  assert.equal(vm.runInContext('statusWord(S.accounts[0])', context), 'Serving 2');
   context.S.load = {};
-  assert.equal(vm.runInContext('statusWord(S.accounts[0])', context), 'Watching');
+  assert.equal(vm.runInContext('statusWord(S.accounts[0])', context), 'Ready');
 });
