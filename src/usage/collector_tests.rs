@@ -47,6 +47,7 @@ fn batch(o: Vec<Observation>) -> Bytes {
             superseded: Vec::new(),
             progress: Vec::new(),
             quota: Vec::new(),
+            live: None,
         })
         .unwrap(),
     )
@@ -57,10 +58,10 @@ async fn body(response: Response) -> Value {
 async fn endpoint(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
     ingest(&store, headers, body).await
 }
-// A server from before quota readings: its batch refuses the unknown `quota` field.
+// A server from before quota and live snapshots: its batch refuses unknown `quota`/`live` fields.
 async fn older_endpoint(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
     let batch: Value = serde_json::from_slice(&body).unwrap();
-    if batch.get("quota").is_some() {
+    if batch.get("quota").is_some() || batch.get("live").is_some() {
         return (axum::http::StatusCode::BAD_REQUEST, "invalid metadata batch").into_response();
     }
     ingest(&store, headers, body).await
@@ -230,13 +231,13 @@ async fn two_collectors_durable_offline_restart_and_replay() {
         .collect();
     let mut offline = states[0].clone();
     offline.destination = "http://127.0.0.1:1/api/usage-ingest".into();
-    assert!(synchronize(&stores[0], &offline, None).await.is_err());
+    assert!(synchronize(&stores[0], &offline, None, None).await.is_err());
     assert_eq!(local_status(&stores[0], &states[0]).await.unwrap()["collector"]["outbox"]["pending"], 1);
     let reopened = local_store(a.0.clone()).await.unwrap();
-    synchronize(&reopened, &states[0], None).await.unwrap();
-    synchronize(&stores[1], &states[1], None).await.unwrap();
+    synchronize(&reopened, &states[0], None, None).await.unwrap();
+    synchronize(&stores[1], &states[1], None, None).await.unwrap();
     for state in &states {
-        synchronize(&reopened, state, None).await.unwrap();
+        synchronize(&reopened, state, None, None).await.unwrap();
     }
     let rows = server_store
         .call(|c| {
@@ -299,7 +300,7 @@ async fn acknowledgement_does_not_delete_new_unsent_revision() {
         credential: credential(),
     };
     let cloned_store = store.clone();
-    let task = tokio::spawn(async move { synchronize(&cloned_store, &state, None).await });
+    let task = tokio::spawn(async move { synchronize(&cloned_store, &state, None, None).await });
     blocking.seen.notified().await;
     let mut revised = observation("revision");
     revised.tokens.output = Some(5);
@@ -346,6 +347,7 @@ async fn collector_supersession_cannot_suppress_another_identity() {
         superseded: vec![CounterSupersession { source_event_id: id.clone() }],
         progress: Vec::new(),
         quota: Vec::new(),
+        live: None,
     };
     assert_eq!(
         ingest(&store, headers(b["credential"].as_str().unwrap()), Bytes::from(serde_json::to_vec(&claim).unwrap()))
@@ -413,6 +415,7 @@ async fn standalone_commands_close_writer_even_when_offline() {
             state_dir: dir.0.clone(),
             once: true,
             quota: QuotaArgs { antigravity_quota: false, agy: "agy".into(), agy_home: None, quota_every: 300 },
+            t3: T3Args { t3_db: None, t3_providers: vec!["antigravity".into()], t3_usage: false, t3_every: 3 },
         },
     ] {
         let succeeds = matches!(&command, CollectorCommand::Status { .. });
@@ -447,6 +450,7 @@ fn progress_aggregation_is_allowlisted_and_never_invents_scan_evidence() {
         superseded: vec![],
         progress: report,
         quota: vec![],
+        live: None,
     })
     .unwrap();
     assert!(!wire.contains("PRIVATE"));
@@ -652,6 +656,7 @@ fn sizing_fixture(count: usize) -> (Batch, Vec<(u64, String)>) {
             last_scan_at_ms: Some(1_800_000_000_000),
         }],
         quota: Vec::new(),
+        live: None,
     };
     (batch, records)
 }
@@ -667,6 +672,7 @@ fn fill_reference(batch: &mut Batch, records: Vec<(u64, String)>, limit: usize) 
             superseded: batch.superseded.clone(),
             progress: batch.progress.clone(),
             quota: batch.quota.clone(),
+            live: batch.live.clone(),
         };
         if serde_json::to_vec(&tentative)?.len() > limit {
             break;
@@ -829,7 +835,7 @@ async fn an_older_server_still_gets_the_usage_without_the_reading() {
     };
     let slot = QuotaSlot::default();
     *slot.lock() = Some(good_reading(chrono::Utc::now().timestamp_millis()));
-    synchronize(&local, &state, Some(&slot)).await.expect("the usage still syncs");
+    synchronize(&local, &state, Some(&slot), None).await.expect("the usage still syncs");
     let status = local_status(&local, &state).await.unwrap();
     assert_eq!(status["collector"]["state"], "ready", "{status}");
     assert!(quota_reports(&store, None).await.unwrap().is_empty());
@@ -909,19 +915,19 @@ async fn ingest_keeps_the_newest_reading_and_the_last_good_one() {
         ingest_reporting(&store, headers(token), Bytes::from(serde_json::to_vec(&raw).unwrap()))
     };
     let now = chrono::Utc::now().timestamp_millis();
-    let (response, from) = send(vec![good_reading(now - 10_000)]).await;
+    let (response, notice) = send(vec![good_reading(now - 10_000)]).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body(response).await["acknowledged_quota"], 1);
-    assert_eq!(from.as_deref(), Some(id.as_str()));
+    assert_eq!(notice.quota_from.as_deref(), Some(id.as_str()));
     // Two readings, or a bad one, are refused whole.
-    let (response, from) = send(vec![good_reading(now), good_reading(now)]).await;
-    assert_eq!((response.status(), from), (StatusCode::BAD_REQUEST, None));
+    let (response, notice) = send(vec![good_reading(now), good_reading(now)]).await;
+    assert_eq!((response.status(), notice.quota_from), (StatusCode::BAD_REQUEST, None));
     let mut wild = good_reading(now);
     wild.groups[0].buckets[0].remaining = 2.0;
     assert_eq!(send(vec![wild]).await.0.status(), StatusCode::BAD_REQUEST);
     // No reading, no account update.
-    let (response, from) = send(vec![]).await;
-    assert_eq!((response.status(), from), (StatusCode::OK, None));
+    let (response, notice) = send(vec![]).await;
+    assert_eq!((response.status(), notice.quota_from), (StatusCode::OK, None));
 
     let signed_out = QuotaReport { state: QuotaState::SignedOut, groups: vec![], credits: None, ..good_reading(now) };
     assert_eq!(send(vec![signed_out]).await.0.status(), StatusCode::OK);
@@ -997,17 +1003,17 @@ async fn the_collector_reads_quota_with_agy_usage_and_sends_it_once() {
     };
     let slot = QuotaSlot::default();
     *slot.lock() = Some(report.clone());
-    synchronize(&local, &state, Some(&slot)).await.unwrap();
+    synchronize(&local, &state, Some(&slot), None).await.unwrap();
     assert!(slot.lock().is_none(), "delivered");
     let stored = quota_reports(&store, None).await.unwrap();
     assert_eq!(stored[0].report, report);
-    synchronize(&local, &state, Some(&slot)).await.unwrap();
+    synchronize(&local, &state, Some(&slot), None).await.unwrap();
     record_quota(&local, &report).await.unwrap();
     let shown = local_status(&local, &state).await.unwrap();
     assert_eq!(shown["collector"]["outbox"]["metadata"]["quota_state"], "ok");
 
     // `run_loop` with `once: true` reads automatically and delivers the reading before returning.
-    run_loop(&local, &state, true, Some(agy)).await.unwrap();
+    run_loop(&local, &state, true, Some(agy), None).await.unwrap();
     assert_eq!(fs::read_to_string(d.0.join("calls")).unwrap().lines().count(), 2);
     let stored = quota_reports(&store, None).await.unwrap();
     assert_eq!(stored.len(), 1);
@@ -1066,4 +1072,112 @@ fn quota_options_are_checked() {
     assert!(agy.work.is_dir());
     assert_eq!(agy.every, Duration::from_secs(300));
     assert_eq!(agy.timeout, AGY_TIMEOUT);
+}
+
+#[tokio::test]
+async fn ingest_accepts_t3_live_report_and_t3_code_observations_and_rejects_bad_live() {
+    use super::t3::{LiveActiveRun, LiveProviderSessions, LiveReport, LiveSource, LiveTurn};
+    use crate::usage::types::Tokens;
+    let d = TestDir::new();
+    let store = d.store();
+    let enrolled = enroll(&store, "The Dragon".into()).await.unwrap();
+    let token = enrolled["credential"].as_str().unwrap();
+    let id = enrolled["collector"]["id"].as_str().unwrap().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+    let sid = "a".repeat(64);
+    let tid = format!("turn:{}", "b".repeat(64));
+    let live_turn = LiveTurn {
+        turn_id: tid.clone(),
+        provider: "antigravity".into(),
+        model: "gemini-4-neon-xhigh".into(),
+        session_id: sid.clone(),
+        completed_at_ms: now - 1_000,
+        latency_ms: 12_000,
+        ttft_ms: Some(1_500),
+        stream_ms: Some(9_000),
+        status: 200,
+        speed: Some("standard".into()),
+        tokens: Tokens {
+            input: Some(2500),
+            cache_read: Some(100_000),
+            cache_write: Some(0),
+            output: Some(1000),
+            reasoning: Some(600),
+            ..Tokens::default()
+        },
+        completeness: "complete".into(),
+    };
+    let obs = live_turn.to_observation().unwrap();
+    let live = LiveReport {
+        source: LiveSource::T3Code,
+        reported_at_ms: now,
+        active: vec![LiveActiveRun {
+            provider: "antigravity".into(),
+            model: Some("gemini-4-neon".into()),
+            session_id: sid,
+            started_at_ms: now - 3_000,
+        }],
+        sessions: vec![LiveProviderSessions { provider: "antigravity".into(), sessions_5m: 2, ongoing_30m: 3 }],
+        turns: vec![live_turn],
+    };
+    let payload = json!({
+        "version": 1,
+        "observations": [obs],
+        "pending": 1,
+        "live": live
+    });
+    let (resp, notice) =
+        ingest_reporting(&store, headers(token), Bytes::from(serde_json::to_vec(&payload).unwrap())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ack = body(resp).await;
+    assert_eq!(ack["acknowledged"], 1);
+    assert_eq!(ack["acknowledged_live"], 1);
+    let ingested_live = notice.live.expect("live notice");
+    assert_eq!(ingested_live.collector_id, id);
+    assert_eq!(ingested_live.collector_label, "The Dragon");
+    assert_eq!(ingested_live.report.active.len(), 1);
+    assert_eq!(ingested_live.report.turns.len(), 1);
+
+    let listed = status(&store).await.unwrap();
+    assert_eq!(listed["collectors"][0]["live"][0]["source"], "t3_code");
+    assert_eq!(listed["collectors"][0]["live"][0]["active"], 1);
+    assert_eq!(listed["collectors"][0]["live"][0]["turns"], 1);
+
+    // Invalid live report (bad timestamp) is rejected.
+    let bad = json!({"version":1,"observations":[],"live":{"source":"t3_code","reported_at_ms":1}});
+    let (resp, notice) = ingest_reporting(&store, headers(token), Bytes::from(serde_json::to_vec(&bad).unwrap())).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(notice.live.is_none());
+}
+
+#[tokio::test]
+async fn collector_retries_without_live_against_an_older_server() {
+    use super::t3::{LiveReport, LiveSource};
+    let d = TestDir::new();
+    let store = d.store();
+    let enrolled = enroll(&store, "old-server-live".into()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/usage-ingest", listener.local_addr().unwrap());
+    let app = Router::new().route("/api/usage-ingest", post(older_endpoint)).with_state(store.clone());
+    let _server = AbortOnDrop(tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }));
+    let local = local_store(d.0.join("collector")).await.unwrap();
+    let state = LocalState {
+        version: 1,
+        id: Uuid::new_v4().to_string(),
+        destination: url,
+        credential: enrolled["credential"].as_str().unwrap().into(),
+    };
+    let live_slot = LiveSlot::default();
+    merge_live_slot(
+        &live_slot,
+        LiveReport {
+            source: LiveSource::T3Code,
+            reported_at_ms: chrono::Utc::now().timestamp_millis(),
+            active: vec![],
+            sessions: vec![],
+            turns: vec![],
+        },
+    );
+    synchronize(&local, &state, None, Some(&live_slot)).await.expect("usage still syncs without live");
+    assert!(live_slot.lock().is_some(), "kept unsent for a newer server");
 }

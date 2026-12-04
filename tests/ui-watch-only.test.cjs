@@ -103,4 +103,30 @@ test('the new text has Chinese', () => {
   assert.equal(tr('agy on The Dragon gave no quota on its last try. The collector tries again every few minutes.'), 'The Dragon 上的 agy 上次没有给出额度。采集器每隔几分钟会重试。');
   assert.equal(tr('Watch only · skipped'), '仅查看 · 跳过');
   assert.equal(tr('Antigravity quota · agy needs a sign-in · not shown on any account'), 'Antigravity 额度 · agy 需要登录 · 未显示在任何账号上');
+  assert.equal(tr('Watching 2'), '查看中 2');
+  assert.equal(tr('Observed in T3 Code'), '来自 T3 Code 观测');
+  assert.equal(tr('Ran directly in T3 Code and was reported by a collector. Fusebox did not route this request.'), '直接在 T3 Code 中运行并由采集器上报。Fusebox 未路由此请求。');
+  assert.equal(tr('T3 Code live · 2 active · 14 turns'), 'T3 Code 实时统计 · 2 个进行中 · 14 轮对话');
+});
+
+test('a watch-only account lights its lamp while T3 Code runs are active', () => {
+  const swStart = app.indexOf('const statusWord =');
+  const swEnd = app.indexOf('\n};\n', swStart) + 3;
+  const context = {
+    S: { accounts: [watcher({})], load: { 'file:antigravity-watch-e7b2a50e.json': { in_flight: 2, sessions: 1 } } },
+    fmt: String, esc: String, plural: (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`,
+    provName: () => 'Antigravity', left: () => '',
+  };
+  vm.createContext(context);
+  vm.runInContext([
+    piece('const WATCH_STALE_MS ='), piece('const watchWhere ='), piece('function watchState(a)'),
+    piece('function acctState(a)'), piece('const inFlight ='), piece('function statusHTML(a'),
+    app.slice(swStart, swEnd),
+  ].join('\n'), context);
+  const html = vm.runInContext('statusHTML(S.accounts[0])', context);
+  assert.match(html, /class="dot ok lamp"/);
+  assert.match(html, /Watching 2/);
+  assert.equal(vm.runInContext('statusWord(S.accounts[0])', context), 'Watching 2');
+  context.S.load = {};
+  assert.equal(vm.runInContext('statusWord(S.accounts[0])', context), 'Watching');
 });

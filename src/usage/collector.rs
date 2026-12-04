@@ -2,6 +2,7 @@
 use super::{
     imports,
     store::{self, Store},
+    t3::{self, LiveReport, T3Reader},
     types::{Observation, valid_label},
 };
 use anyhow::{Result, anyhow, bail};
@@ -56,6 +57,8 @@ pub enum CollectorCommand {
         once: bool,
         #[command(flatten)]
         quota: QuotaArgs,
+        #[command(flatten)]
+        t3: T3Args,
     },
     Status {
         #[arg(long)]
@@ -86,6 +89,27 @@ pub struct QuotaArgs {
     pub quota_every: u64,
 }
 
+/// Live activity and optional token usage from T3 Code's local `statev2.sqlite`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct T3Args {
+    /// Read live activity (and token usage when no native history root covers the provider,
+    /// or when --t3-usage is set) from T3 Code's local `statev2.sqlite` (read-only; never
+    /// reads prompts or secrets).
+    #[arg(long)]
+    pub t3_db: Option<PathBuf>,
+    /// Comma-separated T3 Code providers to watch (default: antigravity). Other providers
+    /// usually route through Fusebox already; list them here only when they bypass Fusebox.
+    #[arg(long, default_value = "antigravity", value_delimiter = ',')]
+    pub t3_providers: Vec<String>,
+    /// Also send T3 Code turn token usage to the Usage page ledger even when a native
+    /// history root already covers the provider.
+    #[arg(long)]
+    pub t3_usage: bool,
+    /// Seconds between T3 Code live polls (2 at least).
+    #[arg(long, default_value_t = 3)]
+    pub t3_every: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalState {
@@ -109,6 +133,10 @@ pub struct Batch {
     /// that reads no quota still talks to servers that predate them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quota: Vec<QuotaReport>,
+    /// Live activity snapshot (e.g. from T3 Code); omitted when absent so older servers
+    /// keep accepting usage batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveReport>,
 }
 
 /// Where a quota reading comes from. Only Google's Antigravity CLI so far.
@@ -353,7 +381,8 @@ fn id_ok(id: &str) -> Result<()> {
 async fn init(store: &Store) -> Result<()> {
     store.call(|conn| {conn.execute_batch("CREATE TABLE IF NOT EXISTS usage_collectors(id TEXT PRIMARY KEY,label TEXT NOT NULL,credential_hash TEXT NOT NULL UNIQUE,revoked INTEGER NOT NULL DEFAULT 0,last_contact_at_ms INTEGER,last_sync_at_ms INTEGER,pending INTEGER NOT NULL DEFAULT 0,covered_sources TEXT NOT NULL DEFAULT '[]',time_start_ms INTEGER,time_end_ms INTEGER,rate_minute INTEGER NOT NULL DEFAULT 0,rate_count INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS usage_collector_progress(collector_id TEXT NOT NULL,source TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(collector_id,source));
-    CREATE TABLE IF NOT EXISTS usage_collector_quota(collector_id TEXT NOT NULL,source TEXT NOT NULL,payload TEXT NOT NULL,read_at_ms INTEGER NOT NULL,received_at_ms INTEGER NOT NULL,good_payload TEXT,PRIMARY KEY(collector_id,source));")?;Ok(())}).await
+    CREATE TABLE IF NOT EXISTS usage_collector_quota(collector_id TEXT NOT NULL,source TEXT NOT NULL,payload TEXT NOT NULL,read_at_ms INTEGER NOT NULL,received_at_ms INTEGER NOT NULL,good_payload TEXT,PRIMARY KEY(collector_id,source));
+    CREATE TABLE IF NOT EXISTS usage_collector_live(collector_id TEXT NOT NULL,source TEXT NOT NULL,reported_at_ms INTEGER NOT NULL,received_at_ms INTEGER NOT NULL,active_count INTEGER NOT NULL DEFAULT 0,turns_total INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(collector_id,source));")?;Ok(())}).await
 }
 pub async fn enroll(store: &Store, label: String) -> Result<Value> {
     valid_label(&label).map_err(|_| anyhow!("invalid collector label"))?;
@@ -426,6 +455,12 @@ pub async fn status(store: &Store) -> Result<Value> {
                 Some(json!({"source":report.source,"state":report.state,"read_at_ms":report.read_at_ms,"received_at_ms":received}))
             }).collect());
         }
+        // Latest live telemetry (e.g. from T3 Code) seen from each collector.
+        let mut live=conn.prepare("SELECT source,reported_at_ms,received_at_ms,active_count,turns_total FROM usage_collector_live WHERE collector_id=?1 ORDER BY source")?;
+        for collector in &mut rows {
+            let reports=live.query_map([collector["id"].as_str().unwrap_or("")],|r|Ok(json!({"source":r.get::<_,String>(0)?,"reported_at_ms":r.get::<_,i64>(1)?,"received_at_ms":r.get::<_,i64>(2)?,"active":r.get::<_,u64>(3)?,"turns":r.get::<_,u64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            collector["live"]=Value::Array(reports);
+        }
         Ok(rows)
     }).await?;
     Ok(json!({"collectors":collectors}))
@@ -488,19 +523,34 @@ pub async fn collector_label(store: &Store, id: String) -> Result<Option<(String
         .await
 }
 
+/// Live telemetry committed with a collector batch, ready to update live dashboard state.
+#[derive(Debug, Clone)]
+pub struct IngestedLive {
+    pub collector_id: String,
+    pub collector_label: String,
+    pub report: LiveReport,
+}
+
+/// Side-effects that `api::ingest` should apply after a collector batch commits.
+#[derive(Debug, Default)]
+pub struct IngestNotice {
+    pub quota_from: Option<String>,
+    pub live: Option<IngestedLive>,
+}
+
 #[cfg(test)]
 pub async fn ingest(store: &Store, headers: HeaderMap, body: Bytes) -> Response {
     ingest_reporting(store, headers, body).await.0
 }
 
-/// [`ingest`], also naming the collector when its batch stored a quota reading.
-pub async fn ingest_reporting(store: &Store, headers: HeaderMap, body: Bytes) -> (Response, Option<String>) {
-    let mut quota_from = None;
-    let response = ingest_batch(store, headers, body, &mut quota_from).await;
-    (response, quota_from)
+/// [`ingest`], also reporting stored quota readings and live snapshots to the caller.
+pub async fn ingest_reporting(store: &Store, headers: HeaderMap, body: Bytes) -> (Response, IngestNotice) {
+    let mut notice = IngestNotice::default();
+    let response = ingest_batch(store, headers, body, &mut notice).await;
+    (response, notice)
 }
 
-async fn ingest_batch(store: &Store, headers: HeaderMap, body: Bytes, quota_from: &mut Option<String>) -> Response {
+async fn ingest_batch(store: &Store, headers: HeaderMap, body: Bytes, notice: &mut IngestNotice) -> Response {
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -558,17 +608,21 @@ async fn ingest_batch(store: &Store, headers: HeaderMap, body: Bytes, quota_from
         || batch.progress.iter().enumerate().any(|(i, a)| batch.progress[i + 1..].iter().any(|b| a.source == b.source))
         || batch.quota.len() > 1
         || batch.quota.iter().any(|q| !q.valid())
+        || batch.live.as_ref().is_some_and(|l| !l.valid())
     {
         return response(StatusCode::BAD_REQUEST, "unsupported batch or bounds");
     }
     for o in &mut batch.observations {
-        if !matches!(o.source.as_str(), "claude_code" | "codex" | "antigravity") {
+        if !matches!(o.source.as_str(), "claude_code" | "codex" | "antigravity" | "t3_code") {
             return response(StatusCode::BAD_REQUEST, "collector source not allowed");
         }
         if o.source == "claude_code" && o.provider != "anthropic" {
             return response(StatusCode::BAD_REQUEST, "collector provider mismatch");
         }
         if o.source == "antigravity" && o.provider != "antigravity" {
+            return response(StatusCode::BAD_REQUEST, "collector provider mismatch");
+        }
+        if o.source == "t3_code" && !matches!(o.provider.as_str(), "antigravity" | "anthropic" | "openai" | "meta") {
             return response(StatusCode::BAD_REQUEST, "collector provider mismatch");
         }
         if o.validate().is_err() {
@@ -589,38 +643,47 @@ async fn ingest_batch(store: &Store, headers: HeaderMap, body: Bytes, quota_from
     let count = batch.observations.len();
     let superseded_count = batch.superseded.len();
     let quota_count = batch.quota.len();
+    let live_report = batch.live.clone();
+    let live_count = usize::from(live_report.is_some());
     let collector_id = id.clone();
     let result=store.call(move|conn|{
         // Recheck inside the serialized commit: rotate/revoke may have raced authentication.
-        let active:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM usage_collectors WHERE id=?1 AND credential_hash=?2 AND revoked=0)",params![collector_id,digest],|r|r.get(0))?;
-        if !active{bail!("collector revoked")}
+        let label:Option<String>=conn.query_row("SELECT label FROM usage_collectors WHERE id=?1 AND credential_hash=?2 AND revoked=0",params![collector_id,digest],|r|r.get(0)).optional()?;
+        let Some(label) = label else {bail!("collector revoked")};
         conn.execute_batch("SAVEPOINT usage_collector_ingest")?;
-        let result=(||->Result<Value>{
+        let result=(||->Result<(Value,String)>{
             let result=store::insert_batch(conn,&batch.observations)?;
             for superseded in &batch.superseded{store::suppress_origin_event(conn,"codex",&superseded.source_event_id,&format!("collector:{collector_id}"),"superseded native response evidence")?;}
             for progress in &batch.progress {
                 conn.execute("INSERT INTO usage_collector_progress(collector_id,source,payload) VALUES(?1,?2,?3) ON CONFLICT(collector_id,source) DO UPDATE SET payload=excluded.payload",params![collector_id,progress.source.name(),serde_json::to_string(progress)?])?;
             }
             // Only the newest reading counts: a delayed batch must not bring back an older one.
+            let now_ms=chrono::Utc::now().timestamp_millis();
             for report in &batch.quota {
                 let payload=serde_json::to_string(report)?;
                 let good=(report.state==QuotaState::Ok).then(|| payload.clone());
-                conn.execute("INSERT INTO usage_collector_quota(collector_id,source,payload,read_at_ms,received_at_ms,good_payload) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(collector_id,source) DO UPDATE SET payload=excluded.payload,read_at_ms=excluded.read_at_ms,received_at_ms=excluded.received_at_ms,good_payload=COALESCE(excluded.good_payload,usage_collector_quota.good_payload) WHERE excluded.read_at_ms>=usage_collector_quota.read_at_ms",params![collector_id,report.source.name(),payload,report.read_at_ms,chrono::Utc::now().timestamp_millis(),good])?;
+                conn.execute("INSERT INTO usage_collector_quota(collector_id,source,payload,read_at_ms,received_at_ms,good_payload) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(collector_id,source) DO UPDATE SET payload=excluded.payload,read_at_ms=excluded.read_at_ms,received_at_ms=excluded.received_at_ms,good_payload=COALESCE(excluded.good_payload,usage_collector_quota.good_payload) WHERE excluded.read_at_ms>=usage_collector_quota.read_at_ms",params![collector_id,report.source.name(),payload,report.read_at_ms,now_ms,good])?;
+            }
+            if let Some(live) = &batch.live {
+                conn.execute("INSERT INTO usage_collector_live(collector_id,source,reported_at_ms,received_at_ms,active_count,turns_total) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(collector_id,source) DO UPDATE SET reported_at_ms=excluded.reported_at_ms,received_at_ms=excluded.received_at_ms,active_count=excluded.active_count,turns_total=usage_collector_live.turns_total+excluded.turns_total WHERE excluded.reported_at_ms>=usage_collector_live.reported_at_ms",params![collector_id,live.source.name(),live.reported_at_ms,now_ms,live.active.len() as i64,live.turns.len() as i64])?;
             }
             let old_sources:String=conn.query_row("SELECT covered_sources FROM usage_collectors WHERE id=?1",[&collector_id],|r|r.get(0))?;
             let mut sources:std::collections::BTreeSet<String>=serde_json::from_str(&old_sources).unwrap_or_default();sources.extend(batch.observations.iter().map(|o|o.source.clone()));
             let start=batch.observations.iter().map(|o|o.event_at_ms).min();let end=batch.observations.iter().map(|o|o.event_at_ms).max();
-            conn.execute("UPDATE usage_collectors SET last_sync_at_ms=?2,pending=?3,covered_sources=?4,time_start_ms=CASE WHEN ?5 IS NULL THEN time_start_ms WHEN time_start_ms IS NULL THEN ?5 ELSE MIN(time_start_ms,?5) END,time_end_ms=CASE WHEN ?6 IS NULL THEN time_end_ms WHEN time_end_ms IS NULL THEN ?6 ELSE MAX(time_end_ms,?6) END WHERE id=?1",params![collector_id,chrono::Utc::now().timestamp_millis(),batch.pending.saturating_sub((count+superseded_count) as u64),serde_json::to_string(&sources)?,start,end])?;
-            Ok(result)
+            conn.execute("UPDATE usage_collectors SET last_sync_at_ms=?2,pending=?3,covered_sources=?4,time_start_ms=CASE WHEN ?5 IS NULL THEN time_start_ms WHEN time_start_ms IS NULL THEN ?5 ELSE MIN(time_start_ms,?5) END,time_end_ms=CASE WHEN ?6 IS NULL THEN time_end_ms WHEN time_end_ms IS NULL THEN ?6 ELSE MAX(time_end_ms,?6) END WHERE id=?1",params![collector_id,now_ms,batch.pending.saturating_sub((count+superseded_count) as u64),serde_json::to_string(&sources)?,start,end])?;
+            Ok((result,label))
         })();
         match result{Ok(result)=>{conn.execute_batch("RELEASE usage_collector_ingest")?;Ok(result)},Err(e)=>{conn.execute_batch("ROLLBACK TO usage_collector_ingest; RELEASE usage_collector_ingest")?;Err(e)}}
     }).await;
     match result {
-        Ok(result) => {
+        Ok((result, label)) => {
             if quota_count > 0 {
-                *quota_from = Some(id.clone());
+                notice.quota_from = Some(id.clone());
             }
-            Json(json!({"version":1,"durable":true,"collector_id":id,"acknowledged":count,"acknowledged_superseded":superseded_count,"acknowledged_quota":quota_count,"result":result})).into_response()
+            if let Some(report) = live_report {
+                notice.live = Some(IngestedLive { collector_id: id.clone(), collector_label: label, report });
+            }
+            Json(json!({"version":1,"durable":true,"collector_id":id,"acknowledged":count,"acknowledged_superseded":superseded_count,"acknowledged_quota":quota_count,"acknowledged_live":live_count,"result":result})).into_response()
         }
         Err(_) => response(StatusCode::SERVICE_UNAVAILABLE, "batch not committed"),
     }
@@ -774,7 +837,7 @@ async fn local_status(store: &Store, state: &LocalState) -> Result<Value> {
     let queue=store.call(|conn|{
         let (pending,bytes):(u64,u64)=conn.query_row("SELECT COUNT(*),COALESCE(SUM(length(payload)),0) FROM usage_collector_outbox",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let superseded:u64=conn.query_row("SELECT COUNT(*) FROM usage_collector_supersessions",[],|r|r.get(0))?;
-        let mut stmt=conn.prepare("SELECT key,value FROM usage_collector_local_meta WHERE key IN ('last_contact_at_ms','last_sync_at_ms','last_error','server_id','quota_state','quota_read_at_ms')")?;
+        let mut stmt=conn.prepare("SELECT key,value FROM usage_collector_local_meta WHERE key IN ('last_contact_at_ms','last_sync_at_ms','last_error','server_id','quota_state','quota_read_at_ms','t3_state','t3_read_at_ms','t3_active')")?;
         let meta=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>()?;
         let page_size:u64=conn.query_row("PRAGMA page_size",[],|r|r.get(0))?;
         let pages:u64=conn.query_row("PRAGMA page_count",[],|r|r.get(0))?;
@@ -818,8 +881,13 @@ fn fill_batch(batch: &mut Batch, records: Vec<(u64, String)>, limit: usize) -> R
     Ok(sequences)
 }
 
-/// Sends the outbox, with the newest quota reading when `quota` holds one.
-async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot>) -> Result<Value> {
+/// Sends the outbox, with the newest quota reading and T3 Code live snapshot when held.
+async fn synchronize(
+    store: &Store,
+    state: &LocalState,
+    quota: Option<&QuotaSlot>,
+    live: Option<&LiveSlot>,
+) -> Result<Value> {
     let url = validate_destination(&state.destination)?;
     // Same roots as every other outbound client: the Mozilla set plus the system store,
     // so a destination behind a locally installed CA verifies too.
@@ -829,8 +897,9 @@ async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot
         .timeout(Duration::from_secs(30))
         .build()?;
     let mut sent = 0_u64;
-    // The newest quota reading rides with the first batch; it is a snapshot, not a record.
+    // The newest quota reading and live snapshot ride with the first batch.
     let mut reading = quota.and_then(|slot| slot.lock().clone());
+    let mut live_snapshot = live.and_then(|slot| slot.lock().clone());
     for _ in 0..50 {
         let progress = source_progress(&imports::status(store).await?)?;
         let (records, pending, superseded) = store
@@ -858,8 +927,10 @@ async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot
             superseded: superseded.clone(),
             progress,
             quota: reading.clone().into_iter().collect(),
+            live: live_snapshot.clone(),
         };
         let quota_count = batch.quota.len();
+        let live_count = usize::from(batch.live.is_some());
         let sequences = fill_batch(&mut batch, records, MAX_BODY)?;
         let count = batch.observations.len();
         let superseded_count = superseded.len();
@@ -872,8 +943,14 @@ async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot
         };
         // Keep contact distinct from durable acknowledgement.
         store.call(|conn|{conn.execute("INSERT INTO usage_collector_local_meta(key,value) VALUES('last_contact_at_ms',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[chrono::Utc::now().timestamp_millis().to_string()])?;Ok(())}).await?;
-        // A server older than quota readings refuses the unknown field, and would refuse
-        // every batch: the usage goes again without the reading.
+        // A server older than live/quota snapshots refuses unknown fields: strip and retry.
+        if reply.status() == reqwest::StatusCode::BAD_REQUEST && live_count > 0 {
+            tracing::warn!(
+                "the server refused the T3 Code live snapshot (is it older than this collector?); sending usage without it"
+            );
+            live_snapshot = None;
+            continue;
+        }
         if reply.status() == reqwest::StatusCode::BAD_REQUEST && quota_count > 0 {
             tracing::warn!(
                 "the server refused the Antigravity quota reading (is it older than this collector?); sending usage without it"
@@ -902,6 +979,7 @@ async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot
             || (superseded_count > 0
                 && reply.get("acknowledged_superseded").and_then(Value::as_u64) != Some(superseded_count as u64))
             || (quota_count > 0 && reply.get("acknowledged_quota").and_then(Value::as_u64) != Some(quota_count as u64))
+            || (live_count > 0 && reply.get("acknowledged_live").and_then(Value::as_u64) != Some(live_count as u64))
         {
             bail!("batch was not durably acknowledged; outbox retained")
         }
@@ -928,6 +1006,17 @@ async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot
                 *latest = None;
             }
         }
+        if let (Some(slot), Some(delivered)) = (live, live_snapshot.take()) {
+            let mut latest = slot.lock();
+            if let Some(current) = latest.as_mut() {
+                let sent_ids: std::collections::HashSet<&str> =
+                    delivered.turns.iter().map(|t| t.turn_id.as_str()).collect();
+                current.turns.retain(|t| !sent_ids.contains(t.turn_id.as_str()));
+                if current.reported_at_ms <= delivered.reported_at_ms && current.turns.is_empty() {
+                    *latest = None;
+                }
+            }
+        }
         if pending <= (count + superseded_count) as u64 || (count == 0 && superseded_count == 0) {
             break;
         }
@@ -936,6 +1025,28 @@ async fn synchronize(store: &Store, state: &LocalState, quota: Option<&QuotaSlot
 }
 /// The newest quota reading not yet delivered.
 type QuotaSlot = std::sync::Arc<parking_lot::Mutex<Option<QuotaReport>>>;
+/// The newest T3 Code live snapshot (plus any undelivered turns) not yet acknowledged.
+type LiveSlot = std::sync::Arc<parking_lot::Mutex<Option<LiveReport>>>;
+
+fn merge_live_slot(slot: &LiveSlot, incoming: LiveReport) {
+    let mut guard = slot.lock();
+    if let Some(prev) = guard.take() {
+        let mut turns = prev.turns;
+        let existing: std::collections::HashSet<String> = turns.iter().map(|t| t.turn_id.clone()).collect();
+        for t in incoming.turns {
+            if !existing.contains(&t.turn_id) {
+                turns.push(t);
+            }
+        }
+        if turns.len() > t3::MAX_LIVE_TURNS {
+            let drop_n = turns.len() - t3::MAX_LIVE_TURNS;
+            turns.drain(..drop_n);
+        }
+        *guard = Some(LiveReport { turns, ..incoming });
+    } else {
+        *guard = Some(incoming);
+    }
+}
 
 /// A spawned task that ends with whatever owns it.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -1140,6 +1251,116 @@ async fn quota_loop(store: Store, agy: Agy, slot: QuotaSlot, done: std::sync::Ar
     }
 }
 
+/// Runs one read-only poll of T3 Code's `statev2.sqlite`, atomically enqueuing any
+/// persistent `t3_code` observations into `usage_collector_outbox` alongside seen markers.
+async fn poll_t3_once(
+    store: &Store,
+    reader: std::sync::Arc<parking_lot::Mutex<T3Reader>>,
+    force: bool,
+) -> Result<Option<LiveReport>> {
+    store
+        .call(move |conn| {
+            let mut stmt = conn.prepare("SELECT DISTINCT source FROM usage_import_roots WHERE enabled=1")?;
+            let covered: std::collections::HashSet<String> =
+                stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
+            let outcome = {
+                let mut guard = reader.lock();
+                guard.poll(conn, &covered, force)
+            };
+            let now_ms = chrono::Utc::now().timestamp_millis().to_string();
+            match outcome {
+                Ok(out) => {
+                    conn.execute_batch("SAVEPOINT collector_t3_commit")?;
+                    let commit = (|| -> Result<()> {
+                        if !out.observations.is_empty() {
+                            let (n, bytes): (usize, usize) = conn.query_row(
+                                "SELECT COUNT(*),COALESCE(SUM(length(payload)),0) FROM usage_collector_outbox",
+                                [],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )?;
+                            let tombstones: usize =
+                                conn.query_row("SELECT COUNT(*) FROM usage_collector_supersessions", [], |r| r.get(0))?;
+                            let payloads = out
+                                .observations
+                                .iter()
+                                .map(serde_json::to_string)
+                                .collect::<serde_json::Result<Vec<_>>>()?;
+                            let add_bytes: usize = payloads.iter().map(String::len).sum();
+                            if n + tombstones + payloads.len() > imports::OUTBOX_LIMIT
+                                || bytes + tombstones * 72 + add_bytes > imports::OUTBOX_BYTES
+                            {
+                                bail!("outbox bound reached");
+                            }
+                            let ts = chrono::Utc::now().timestamp_millis();
+                            for (o, payload) in out.observations.iter().zip(payloads) {
+                                conn.execute(
+                                    "INSERT INTO usage_collector_outbox(event_key,payload,created_at_ms) \
+                                     VALUES(?1,?2,?3) \
+                                     ON CONFLICT(event_key) DO UPDATE SET payload=excluded.payload",
+                                    params![format!("{}:{}", o.source, o.source_event_id), payload, ts],
+                                )?;
+                            }
+                        }
+                        T3Reader::record_seen(conn, &out.seen_updates)?;
+                        for (key, value) in [
+                            ("t3_state", "ok".to_string()),
+                            ("t3_read_at_ms", now_ms),
+                            ("t3_active", out.active_count.to_string()),
+                        ] {
+                            conn.execute(
+                                "INSERT INTO usage_collector_local_meta(key,value) VALUES(?1,?2) \
+                                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                params![key, value],
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    match commit {
+                        Ok(()) => {
+                            conn.execute_batch("RELEASE collector_t3_commit")?;
+                            Ok(out.report)
+                        }
+                        Err(e) => {
+                            conn.execute_batch("ROLLBACK TO collector_t3_commit; RELEASE collector_t3_commit")?;
+                            Err(e)
+                        }
+                    }
+                }
+                Err(e) => {
+                    for (key, value) in [("t3_state", "unavailable"), ("t3_read_at_ms", now_ms.as_str())] {
+                        let _ = conn.execute(
+                            "INSERT INTO usage_collector_local_meta(key,value) VALUES(?1,?2) \
+                             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            params![key, value],
+                        );
+                    }
+                    Err(e)
+                }
+            }
+        })
+        .await
+}
+
+/// Polls T3 Code's `statev2.sqlite` on `reader.interval()` (3s by default) and wakes the
+/// sync loop whenever active runs change, turns finish, or a keepalive heartbeat is due.
+async fn t3_loop(store: Store, reader: T3Reader, slot: LiveSlot, done: std::sync::Arc<tokio::sync::Notify>) {
+    let every = reader.interval();
+    let reader = std::sync::Arc::new(parking_lot::Mutex::new(reader));
+    loop {
+        match poll_t3_once(&store, reader.clone(), false).await {
+            Ok(Some(report)) => {
+                merge_live_slot(&slot, report);
+                done.notify_one();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("T3 Code live read unavailable: {e:#}");
+            }
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
 async fn print_and_shutdown(store: &Store, result: Result<Value>) -> Result<()> {
     let shutdown = store.shutdown().await;
     let result = result?;
@@ -1162,10 +1383,18 @@ async fn stop_signal() -> Result<()> {
     Ok(())
 }
 
-async fn run_loop(store: &Store, state: &LocalState, once: bool, quota: Option<Agy>) -> Result<()> {
+async fn run_loop(
+    store: &Store,
+    state: &LocalState,
+    once: bool,
+    quota: Option<Agy>,
+    t3: Option<T3Reader>,
+) -> Result<()> {
     let slot = QuotaSlot::default();
+    let live_slot = LiveSlot::default();
     let done = std::sync::Arc::new(tokio::sync::Notify::new());
     let has_quota = quota.is_some();
+    let has_t3 = t3.is_some();
     // Reads run beside the sync loop so a slow CLI launch never holds up usage delivery.
     let _reader = match quota {
         Some(agy) if once => {
@@ -1177,13 +1406,32 @@ async fn run_loop(store: &Store, state: &LocalState, once: bool, quota: Option<A
         Some(agy) => Some(AbortOnDrop(tokio::spawn(quota_loop(store.clone(), agy, slot.clone(), done.clone())))),
         None => None,
     };
-    let mut delay = 1;
-    loop {
-        let scanned = imports::scan_outbox(store).await;
-        if scanned.is_err() {
-            record_failure(store, "native scan unavailable").await?
+    let _t3_reader = match t3 {
+        Some(reader) if once => {
+            let shared = std::sync::Arc::new(parking_lot::Mutex::new(reader));
+            if let Some(report) = poll_t3_once(store, shared, true).await? {
+                merge_live_slot(&live_slot, report);
+            }
+            None
         }
-        match synchronize(store, state, has_quota.then_some(&slot)).await {
+        Some(reader) => {
+            Some(AbortOnDrop(tokio::spawn(t3_loop(store.clone(), reader, live_slot.clone(), done.clone()))))
+        }
+        None => None,
+    };
+    let mut delay = 1;
+    let mut last_fs_scan: Option<std::time::Instant> = None;
+    loop {
+        // Keep filesystem history scans on the 30-second cadence even when fast T3 live
+        // notifications wake the sync loop every few seconds.
+        if once || last_fs_scan.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+            let scanned = imports::scan_outbox(store).await;
+            if scanned.is_err() {
+                record_failure(store, "native scan unavailable").await?
+            }
+            last_fs_scan = Some(std::time::Instant::now());
+        }
+        match synchronize(store, state, has_quota.then_some(&slot), has_t3.then_some(&live_slot)).await {
             Ok(result) => {
                 delay = 1;
                 if once {
@@ -1199,7 +1447,7 @@ async fn run_loop(store: &Store, state: &LocalState, once: bool, quota: Option<A
             }
         }
         let wait = tokio::time::sleep(Duration::from_secs(if delay == 1 { 30 } else { delay }));
-        if has_quota {
+        if has_quota || has_t3 {
             tokio::select! {
                 _ = wait => {},
                 _ = done.notified() => {},
@@ -1271,18 +1519,25 @@ pub async fn run_command(command: CollectorCommand) -> Result<()> {
             let directory = state_dir.clone();
             let state = tokio::task::spawn_blocking(move || local_state(&directory)).await??;
             let store = local_store(state_dir).await?;
-            print_and_shutdown(&store, synchronize(&store, &state, None).await).await?;
+            print_and_shutdown(&store, synchronize(&store, &state, None, None).await).await?;
         }
-        CollectorCommand::Run { state_dir, once, quota } => {
+        CollectorCommand::Run { state_dir, once, quota, t3 } => {
             let directory = state_dir.clone();
             let state = tokio::task::spawn_blocking(move || local_state(&directory)).await??;
             let agy = match quota.antigravity_quota {
                 true => Some(Agy::new(&state_dir, quota)?),
                 false => None,
             };
+            let t3_reader = match t3.t3_db {
+                Some(path) => {
+                    let providers = t3::parse_providers(&t3.t3_providers)?;
+                    Some(T3Reader::new(path, providers, t3.t3_usage, t3.t3_every)?)
+                }
+                None => None,
+            };
             let store = local_store(state_dir).await?;
             let result = tokio::select! {
-                result = run_loop(&store, &state, once, agy) => result,
+                result = run_loop(&store, &state, once, agy, t3_reader) => result,
                 result = stop_signal() => result,
             };
             let shutdown = store.shutdown().await;

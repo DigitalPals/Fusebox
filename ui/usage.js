@@ -156,7 +156,7 @@ const Usage = {
 const ux = UsageTools.escape;
 const usageCount = UsageTools.count;
 const usageSensitive = (value) => ux(UsageTools.privateLabel(value, S.private));
-const usageSource = (source) => ({ proxy: 'Proxy', claude_code: 'Claude Code history', codex: 'Codex history', antigravity: 'Antigravity history' }[source] || source || 'Unknown source');
+const usageSource = (source) => ({ proxy: 'Proxy', claude_code: 'Claude Code history', codex: 'Codex history', antigravity: 'Antigravity history', t3_code: 'T3 Code' }[source] || source || 'Unknown source');
 const usageTime = (value) => value == null || value === 0 ? 'Not reported' : UsageTools.timeText(value, Usage.timezone, 'timestamp', 'Not reported');
 const usageClock = (value) => value == null || value === 0 ? 'Not reported' : UsageTools.timeText(value, Usage.timezone, 'clock');
 const usageButton = (act, label, extra = '', disabled = false, cls = 'btn') => `<button class="${cls}" type="button" data-usage-act="${act}" ${extra}${disabled || Usage.busy ? ' disabled' : ''}>${label}</button>`;
@@ -840,6 +840,12 @@ function usageQuotaHTML(c, i) {
   if (watcher || c.revoked) return line;
   return `${line}<div class="u-actions">${usageButton('watch-account', 'Show as a new account', `data-index="${i}"`, false, 'btn sm')}<span class="meta">Or open an Antigravity account and pick this collector under Quota source.</span></div>`;
 }
+function usageLiveHTML(c) {
+  const live = (c.live || []).find((l) => l.source === 't3_code');
+  if (!live) return '';
+  const state = live.active > 0 ? `${usageCount(live.active)} active` : 'idle';
+  return `<span class="meta">T3 Code live · ${state} · ${usageCount(live.turns)} turns · ${ux(usageTime(live.reported_at_ms))}</span>`;
+}
 function usageCollectorHTML(c, i) {
   const confirming = Usage.confirm && Usage.confirm.id === c.id ? Usage.confirm : null;
   const state = c.revoked ? ['Revoked', 'idle', 'fg2'] : ({ synced: ['Connected', 'ok', 'fg2'], contacted: ['Contacted, not synced', 'ok', 'fg2'], offline: ['Stale', 'warn', 'warn'], enrolled: ['Not yet contacted', 'idle', 'fg2'] })[c.state] || [c.state || 'Unknown', 'idle', 'fg2'];
@@ -850,6 +856,7 @@ function usageCollectorHTML(c, i) {
     <span class="meta">${(c.covered_sources || []).map(usageSource).map(ux).join(', ') || 'No sources reported yet'}${range}</span>
     ${(c.progress || []).map((p) => `<span class="meta">${ux(usageSource(p.source))} · ${ux(p.state)} · imported ${usageCount(p.imported)} · duplicates ${usageCount(p.duplicate)} · skipped ${usageCount(p.skipped)} · unsupported ${usageCount(p.unsupported)} · failed ${usageCount(p.failed)} · last scan ${ux(usageTime(p.last_scan_at_ms))} · total historical coverage unknown</span>`).join('')}
     ${usageQuotaHTML(c, i)}
+    ${usageLiveHTML(c)}
     ${!c.revoked && !confirming ? `<div class="u-actions">${usageButton('rotate', 'Rotate credential', `data-index="${i}"`, false, 'btn sm')}${usageButton('revoke', 'Revoke', `data-index="${i}"`, false, 'btn sm danger')}</div>` : ''}
     ${confirming ? `<div class="u-confirm" role="alert"><span>${confirming.action === 'revoke' ? `Revoke ${name}? New uploads will be rejected. Stored records stay.` : `Rotate the credential for ${name}? The old one stops working right away. Update the collector with the replacement.`}</span><div class="u-actions">${usageButton('confirm', confirming.action === 'revoke' ? 'Confirm revoke' : 'Confirm rotation', '', false, `btn sm${confirming.action === 'revoke' ? ' u-danger' : ''}`)}${usageButton('cancel', 'Cancel', '', false, 'btn sm ghost')}</div></div>` : ''}
   </article>`;

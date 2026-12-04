@@ -34,6 +34,25 @@ A watch-only account:
    fusebox collector run --state-dir "$HOME/.local/state/fusebox-collector" --antigravity-quota
    ```
 
+   To also stream live activity (in-flight runs, active sessions, finished turns, timings, and
+   token counts) from T3 Code's local `statev2.sqlite` onto the Overview, Requests, and
+   watch-only account views, add `--t3-db`:
+
+   ```sh
+   fusebox collector run \
+     --state-dir "$HOME/.local/state/fusebox-collector" \
+     --antigravity-quota \
+     --t3-db "$HOME/.t3/userdata/statev2.sqlite"
+   ```
+
+   `--t3-db` opens T3 Code's database read-only (`query_only = ON`) and never reads prompts,
+   tool payloads, titles, or secrets. By default it watches `antigravity` only (`--t3-providers`)
+   so Claude or Codex calls already going through Fusebox are not counted twice. Persistent
+   `t3_code` token usage is sent to the Usage ledger automatically for any watched provider
+   without an enabled native history root, or always when `--t3-usage` is set. Live poll
+   interval defaults to 3 seconds (`--t3-every`, at least 2), and server-side in-flight counts
+   expire automatically after 60 seconds without a fresh report.
+
    Options: `--agy <path>` (default `agy` on the `PATH`; give the full path in a systemd
    unit, whose `PATH` often lacks `~/.local/bin`), `--agy-home <dir>` (the `HOME` given to
    `agy`), and `--quota-every <seconds>` (default 300, at least 60). Each read has 45 seconds;
