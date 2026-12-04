@@ -136,8 +136,8 @@ const LOGIN = {
   meta: { name: 'Meta', intro: 'Connect a Meta account for Muse models.' },
 };
 const DEVICE_CODE = new Set(['kimi', 'xai', 'meta']);
-const CLIENT = { openai: 'OpenAI', responses: 'Responses', claude: 'Anthropic', gemini: 'Gemini' };
-const ENDPOINT = { openai: '/v1/chat/completions', responses: '/v1/responses', claude: '/v1/messages', gemini: '/v1beta/models' };
+const CLIENT = { openai: 'OpenAI', responses: 'Responses', claude: 'Anthropic', gemini: 'Gemini', t3_code: 'T3 Code' };
+const ENDPOINT = { openai: '/v1/chat/completions', responses: '/v1/responses', claude: '/v1/messages', gemini: '/v1beta/models', t3_code: 'T3 Code (collector)' };
 
 // Real provider logos live in the inline sprite (ui/logos.svg). OpenAI-compatible
 // groups get their vendor's logo when the name gives it away.
@@ -988,18 +988,21 @@ function acctState(a) {
 const inFlight = (a) => (S.load && S.load[a.id] ? S.load[a.id].in_flight : 0);
 const liveSessions = (a) => (S.load && S.load[a.id] ? S.load[a.id].sessions : 0);
 
-// A ready account carrying requests lights its lamp and reads Serving.
+// A ready account carrying requests lights its lamp and reads Serving; a watch-only
+// account with active collector runs lights its lamp and reads Watching N.
 function statusHTML(a, size = '') {
   const st = acctState(a);
-  const n = st.cls === 'ready' ? inFlight(a) : 0;
+  const n = st.cls === 'ready' || st.cls === 'watch' ? inFlight(a) : 0;
   const attrs = `data-status="${esc(a.id)}"${size ? ` data-size="${size}"` : ''}`;
   const dot = (cls) => `<span class="dot ${cls}${size ? ` s${size}` : ''}"></span>`;
+  if (n && st.cls === 'watch') return `<span class="status serving" ${attrs} title="${plural(n, 'run')} active in T3 Code">${dot('ok lamp')}<span>Watching ${fmt(n)}</span></span>`;
   if (n) return `<span class="status serving" ${attrs} title="${plural(n, 'request')} in flight">${dot('ok lamp')}<span>Serving ${fmt(n)}</span></span>`;
   return `<span class="status ${st.cls}" ${attrs}>${dot(st.dot)}<span>${st.html || st.word}</span></span>`;
 }
 const statusWord = (a) => {
   const st = acctState(a);
   if (st.cls === 'cooling') return st.resetUnknown ? st.word : `Cooling ${left(st.until)}`;
+  if (st.cls === 'watch' && inFlight(a)) return `Watching ${fmt(inFlight(a))}`;
   return st.cls === 'ready' && inFlight(a) ? `Serving ${fmt(inFlight(a))}` : st.word;
 };
 
@@ -1776,6 +1779,7 @@ const ROUTING_REASON = {
   expiring_reset: 'Expiring reset',
   new_session: 'New session',
   session_reused: 'Same session',
+  observed_via_collector: 'Observed in T3 Code',
   quota_exhausted: 'Moved: quota used up',
   account_disabled: 'Moved: account disabled',
   account_removed: 'Moved: account removed',
@@ -1799,6 +1803,7 @@ const SESSION_SOURCE = {
   generated_response: 'a generated response ID',
   prompt_cache_key: 'the prompt cache key',
   conversation_start: 'the conversation’s first message, as the client sent no session ID',
+  t3_code: 'T3 Code thread',
 };
 const STRATEGY_PICK = {
   'least-used': 'the account with the most quota left',
@@ -1827,6 +1832,7 @@ function whySentence(r) {
     missing_session: `The client sent no session id, so this request went to ${pick} on its own.`,
     affinity_disabled: `Session affinity is off, so each request goes to ${pick}.`,
     retry_same: 'Retried on the same account.',
+    observed_via_collector: 'Ran directly in T3 Code and was reported by a collector. Fusebox did not route this request.',
   }[r.routing_reason] || (r.account ? `It went to ${pick}.` : 'No account could take this request.');
   const tries = r.attempts > 1 ? ` It took ${COUNT[r.attempts] || r.attempts} tries.` : '';
   let end = '';
@@ -1839,7 +1845,7 @@ function whySentence(r) {
 function routeHTML(r, tags = true, logoSize = 14) {
   const acct = accountOf(r);
   const provider = acct ? provName(acct) : PROVIDER[r.provider] || r.provider || '—';
-  const kind = { ws: 'ws', images: 'image', video: 'video' }[r.transport];
+  const kind = { ws: 'ws', images: 'image', video: 'video', collector: 'live' }[r.transport];
   const extra = tags ? [kind, r.attempts > 1 ? `${r.attempts} tries` : null, r.chunks ? `${r.chunks} chunks` : null].filter(Boolean) : [];
   return `<span class="route">${esc(CLIENT[r.client] || r.client)} <span class="arrow">→</span> ${r.provider ? logo(r.provider, acct ? acct.group : r.account, acct && acct.kind, logoSize) : ''} ${esc(provider)}${extra.map((t) => `<span class="tag">${t}</span>`).join('')}</span>`;
 }
@@ -3237,7 +3243,7 @@ function reqItemHTML(r) {
 function reqMobileHTML(r) {
   const open = S.openReq === r.id;
   const acct = accountOf(r);
-  const kind = { ws: 'ws', images: 'image', video: 'video' }[r.transport] || (r.attempts > 1 ? `${r.attempts} tries` : '');
+  const kind = { ws: 'ws', images: 'image', video: 'video', collector: 'live' }[r.transport] || (r.attempts > 1 ? `${r.attempts} tries` : '');
   const err = errLineText(r);
   const client = r.client_app || `${CLIENT[r.client] || r.client} format`;
   const endpoint = (r.transport === 'images' ? '/v1/images' : r.transport === 'video' ? '/v1/videos' : ENDPOINT[r.client] || '') + (r.transport === 'ws' ? ' (websocket)' : '');

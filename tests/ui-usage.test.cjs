@@ -875,3 +875,27 @@ test('Collection drawer includes Antigravity history import and collector source
   html = d.run('usageHTML()');
   assert.ok(!html.includes('/path/to/antigravity/brain'));
 });
+
+test('Collection drawer displays T3 Code live status and t3_code source label', () => {
+  const d = dashboard();
+  d.seed({
+    loaded: true,
+    drawerOpen: true,
+    summary: { combined: { totals: {}, trend: [], breakdowns: {} }, facets: {} },
+    status: {
+      health: { state: 'healthy' },
+      imports: [],
+      collectors: [{
+        id: 'dragon-id',
+        label: 'The Dragon',
+        state: 'synced',
+        covered_sources: ['t3_code'],
+        progress: [],
+        live: [{ source: 't3_code', active: 2, turns: 14, reported_at_ms: Date.now() - 5000 }],
+      }],
+    },
+  });
+  const html = d.run('usageHTML()');
+  assert.ok(html.includes('T3 Code live · 2 active · 14 turns'));
+  assert.ok(html.includes('>T3 Code<'));
+});
