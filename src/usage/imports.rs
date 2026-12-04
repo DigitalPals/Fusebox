@@ -1148,12 +1148,39 @@ fn read_file(path: &Path, root: &Root, checkpoint: Option<&Checkpoint>, remainin
 }
 
 pub async fn scan(store: &Store, source: Option<String>) -> Result<Value> {
-    scan_mode(store, source, false, false).await
+    scan_mode(store, source, false, false, &std::collections::HashMap::new()).await
 }
 pub(crate) async fn scan_outbox(store: &Store) -> Result<Value> {
-    scan_mode(store, None, true, false).await
+    scan_mode(store, None, true, false, &std::collections::HashMap::new()).await
 }
-async fn scan_mode(store: &Store, source: Option<String>, outbox: bool, reimport: bool) -> Result<Value> {
+pub(crate) async fn scan_outbox_with_t3(
+    store: &Store,
+    t3_antigravity_hashes: &std::collections::HashMap<String, String>,
+) -> Result<Value> {
+    scan_mode(store, None, true, false, t3_antigravity_hashes).await
+}
+/// Matches `<...>/<sha256(instance_id)>/antigravity-acp/...` to a T3 Code Antigravity instance ID.
+fn t3_antigravity_watch_key(path: &Path, hashes: &std::collections::HashMap<String, String>) -> Option<String> {
+    if hashes.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = path.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    for pair in parts.windows(2) {
+        if pair[1] == "antigravity-acp"
+            && let Some(instance_id) = hashes.get(pair[0])
+        {
+            return Some(format!("watch:{instance_id}"));
+        }
+    }
+    None
+}
+async fn scan_mode(
+    store: &Store,
+    source: Option<String>,
+    outbox: bool,
+    reimport: bool,
+    t3_antigravity_hashes: &std::collections::HashMap<String, String>,
+) -> Result<Value> {
     if let Some(source) = &source {
         source_ok(source)?
     }
@@ -1173,6 +1200,7 @@ async fn scan_mode(store: &Store, source: Option<String>, outbox: bool, reimport
             Ok(rows.collect::<rusqlite::Result<BTreeMap<_,_>>>()?)
         }).await?;
         let parse_root = root.clone();
+        let hashes = t3_antigravity_hashes.clone();
         let parsed = tokio::task::spawn_blocking(move || -> Result<Vec<ParsedFile>> {
             validate_root(&parse_root.path)?;
             let paths = files(&parse_root.source, &parse_root.path)?;
@@ -1188,8 +1216,19 @@ async fn scan_mode(store: &Store, source: Option<String>, outbox: bool, reimport
                     path.clone()
                 };
                 let id = hash(logical.as_os_str().as_encoded_bytes());
+                let watch_tag =
+                    if parse_root.source == "antigravity" { t3_antigravity_watch_key(&path, &hashes) } else { None };
                 match read_file(&path, &parse_root, checkpoints.get(&id), &mut remaining) {
-                    Ok(file) => results.push(file),
+                    Ok(mut file) => {
+                        if let Some(tag) = &watch_tag {
+                            for o in &mut file.observations {
+                                if o.account_id.is_none() {
+                                    o.account_id = Some(tag.clone());
+                                }
+                            }
+                        }
+                        results.push(file);
+                    }
                     Err(_) => results.push(ParsedFile {
                         id,
                         expected: None,
@@ -1257,7 +1296,7 @@ pub async fn backfill(store: &Store, source: Option<String>) -> Result<Value> {
     init(store).await?;
     let filter = source.clone();
     store.call(move |conn|{conn.execute("DELETE FROM usage_import_checkpoints WHERE root_id IN (SELECT id FROM usage_import_roots WHERE enabled=1 AND (?1 IS NULL OR source=?1))",[filter])?;Ok(())}).await?;
-    scan_mode(store, source, false, true).await
+    scan_mode(store, source, false, true, &std::collections::HashMap::new()).await
 }
 /// Opening the database already runs the startup step; report both passes together.
 pub async fn reprice(s: &Store) -> Result<Value> {

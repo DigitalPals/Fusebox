@@ -415,7 +415,13 @@ async fn standalone_commands_close_writer_even_when_offline() {
             state_dir: dir.0.clone(),
             once: true,
             quota: QuotaArgs { antigravity_quota: false, agy: "agy".into(), agy_home: None, quota_every: 300 },
-            t3: T3Args { t3_db: None, t3_providers: vec!["antigravity".into()], t3_usage: false, t3_every: 3 },
+            t3: T3Args {
+                t3_dir: None,
+                t3_db: None,
+                t3_providers: vec!["antigravity".into()],
+                t3_usage: false,
+                t3_every: 3,
+            },
         },
     ] {
         let succeeds = matches!(&command, CollectorCommand::Status { .. });
@@ -810,6 +816,8 @@ fn agy_quota_answer() -> Value {
 fn good_reading(read_at_ms: i64) -> QuotaReport {
     QuotaReport {
         source: QuotaSource::Antigravity,
+        account_key: None,
+        account_label: None,
         state: QuotaState::Ok,
         read_at_ms,
         groups: quota_groups(&agy_quota_answer()["command"]["data"]),
@@ -834,12 +842,12 @@ async fn an_older_server_still_gets_the_usage_without_the_reading() {
         credential: enrolled["credential"].as_str().unwrap().into(),
     };
     let slot = QuotaSlot::default();
-    *slot.lock() = Some(good_reading(chrono::Utc::now().timestamp_millis()));
+    merge_quota_slot(&slot, vec![good_reading(chrono::Utc::now().timestamp_millis())]);
     synchronize(&local, &state, Some(&slot), None).await.expect("the usage still syncs");
     let status = local_status(&local, &state).await.unwrap();
     assert_eq!(status["collector"]["state"], "ready", "{status}");
     assert!(quota_reports(&store, None).await.unwrap().is_empty());
-    assert!(slot.lock().is_some(), "kept for a server that takes it");
+    assert!(!slot.lock().is_empty(), "kept for a server that takes it");
 }
 
 #[test]
@@ -959,6 +967,7 @@ fn fake_agy(dir: &Path, script: &str) -> Agy {
     Agy {
         program,
         home: Some(dir.join("home")),
+        t3_dir: None,
         work,
         every: Duration::from_secs(300),
         timeout: Duration::from_secs(3),
@@ -1002,9 +1011,9 @@ async fn the_collector_reads_quota_with_agy_usage_and_sends_it_once() {
         credential: enrolled["credential"].as_str().unwrap().into(),
     };
     let slot = QuotaSlot::default();
-    *slot.lock() = Some(report.clone());
+    merge_quota_slot(&slot, vec![report.clone()]);
     synchronize(&local, &state, Some(&slot), None).await.unwrap();
-    assert!(slot.lock().is_none(), "delivered");
+    assert!(slot.lock().is_empty(), "delivered");
     let stored = quota_reports(&store, None).await.unwrap();
     assert_eq!(stored[0].report, report);
     synchronize(&local, &state, Some(&slot), None).await.unwrap();
@@ -1013,7 +1022,7 @@ async fn the_collector_reads_quota_with_agy_usage_and_sends_it_once() {
     assert_eq!(shown["collector"]["outbox"]["metadata"]["quota_state"], "ok");
 
     // `run_loop` with `once: true` reads automatically and delivers the reading before returning.
-    run_loop(&local, &state, true, Some(agy), None).await.unwrap();
+    run_loop(&local, &state, true, Some(agy), None, None).await.unwrap();
     assert_eq!(fs::read_to_string(d.0.join("calls")).unwrap().lines().count(), 2);
     let stored = quota_reports(&store, None).await.unwrap();
     assert_eq!(stored.len(), 1);
@@ -1065,9 +1074,9 @@ fn quota_options_are_checked() {
         agy_home: None,
         quota_every,
     };
-    assert!(Agy::new(&d.0, args("", 300)).is_err());
-    assert!(Agy::new(&d.0, args("agy", 59)).is_err());
-    let agy = Agy::new(&d.0, args("agy", 300)).unwrap();
+    assert!(Agy::new(&d.0, args("", 300), None).is_err());
+    assert!(Agy::new(&d.0, args("agy", 59), None).is_err());
+    let agy = Agy::new(&d.0, args("agy", 300), None).unwrap();
     assert_eq!(agy.work, d.0.join("agy"));
     assert!(agy.work.is_dir());
     assert_eq!(agy.every, Duration::from_secs(300));
@@ -1089,6 +1098,7 @@ async fn ingest_accepts_t3_live_report_and_t3_code_observations_and_rejects_bad_
     let live_turn = LiveTurn {
         turn_id: tid.clone(),
         provider: "antigravity".into(),
+        account_key: Some("antigravity".into()),
         model: "gemini-4-neon-xhigh".into(),
         session_id: sid.clone(),
         completed_at_ms: now - 1_000,
@@ -1113,11 +1123,17 @@ async fn ingest_accepts_t3_live_report_and_t3_code_observations_and_rejects_bad_
         reported_at_ms: now,
         active: vec![LiveActiveRun {
             provider: "antigravity".into(),
+            account_key: Some("antigravity".into()),
             model: Some("gemini-4-neon".into()),
             session_id: sid,
             started_at_ms: now - 3_000,
         }],
-        sessions: vec![LiveProviderSessions { provider: "antigravity".into(), sessions_5m: 2, ongoing_30m: 3 }],
+        sessions: vec![LiveProviderSessions {
+            provider: "antigravity".into(),
+            account_key: Some("antigravity".into()),
+            sessions_5m: 2,
+            ongoing_30m: 3,
+        }],
         turns: vec![live_turn],
     };
     let payload = json!({
@@ -1180,4 +1196,68 @@ async fn collector_retries_without_live_against_an_older_server() {
     );
     synchronize(&local, &state, None, Some(&live_slot)).await.expect("usage still syncs without live");
     assert!(live_slot.lock().is_some(), "kept unsent for a newer server");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn t3_dir_reads_multiple_antigravity_instances_with_emails_and_rejects_duplicate_keys() {
+    let d = TestDir::new();
+    let t3_dir = d.0.join("t3-userdata");
+    fs::create_dir_all(&t3_dir).unwrap();
+    fs::write(
+        t3_dir.join("settings.json"),
+        json!({
+            "providerInstances": {
+                "antigravity": {"driver": "antigravity", "displayName": "Antigravity", "enabled": true},
+                "antigravity_work": {"driver": "antigravity", "displayName": "Work AG", "enabled": true},
+                "antigravity_off": {"driver": "antigravity", "displayName": "Disabled", "enabled": false},
+                "claudeAgent": {"driver": "claudeAgent", "enabled": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let h1 = imports::hash(b"antigravity");
+    let h2 = imports::hash(b"antigravity_work");
+    let uh1 = t3_dir.join("providers/antigravity").join(&h1).join("usage-home");
+    let uh2 = t3_dir.join("providers/antigravity").join(&h2).join("usage-home");
+    fs::create_dir_all(uh1.join(".gemini/antigravity-cli")).unwrap();
+    fs::create_dir_all(uh2.join(".gemini/antigravity-cli")).unwrap();
+    fs::write(
+        uh1.join(".gemini/antigravity-cli/cli.log"),
+        "I1204 17:01:45.497563 1 server_oauth.go:226] OAuth: authenticated successfully as alice@gmail.com\n",
+    )
+    .unwrap();
+    // Second instance has no cli.log email, so it falls back to displayName ("Work AG").
+    let answer = agy_quota_answer().to_string();
+    let mut agy =
+        fake_agy(&d.0, &format!("echo \"$HOME\" >> \"{}\"\nprintf '%s\\n' '{answer}'", d.0.join("homes").display()));
+    agy.t3_dir = Some(t3_dir);
+    let reports = read_all_quotas(&agy).await;
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0].account_key.as_deref(), Some("antigravity"));
+    assert_eq!(reports[0].account_label.as_deref(), Some("alice@gmail.com"));
+    assert_eq!(reports[1].account_key.as_deref(), Some("antigravity_work"));
+    assert_eq!(reports[1].account_label.as_deref(), Some("Work AG"));
+
+    let store = d.store();
+    let enrolled = enroll(&store, "The Dragon".into()).await.unwrap();
+    let token = enrolled["credential"].as_str().unwrap();
+    let id = enrolled["collector"]["id"].as_str().unwrap().to_string();
+    let raw = json!({"version":1,"observations":[],"pending":0,"quota":reports});
+    let (resp, notice) = ingest_reporting(&store, headers(token), Bytes::from(serde_json::to_vec(&raw).unwrap())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body(resp).await["acknowledged_quota"], 2);
+    assert_eq!(notice.new_quota_accounts, vec!["antigravity".to_string(), "antigravity_work".to_string()]);
+    let stored = quota_reports(&store, Some(id)).await.unwrap();
+    assert_eq!(stored.len(), 2);
+    let listed = status(&store).await.unwrap();
+    assert_eq!(listed["collectors"][0]["quota"].as_array().unwrap().len(), 2);
+
+    // Duplicate account_key in the same batch is rejected.
+    let dup = json!({"version":1,"observations":[],"pending":0,"quota":[reports[1].clone(), reports[1].clone()]});
+    assert_eq!(
+        ingest_reporting(&store, headers(token), Bytes::from(serde_json::to_vec(&dup).unwrap())).await.0.status(),
+        StatusCode::BAD_REQUEST
+    );
 }
