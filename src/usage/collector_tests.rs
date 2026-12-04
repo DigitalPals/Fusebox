@@ -1245,10 +1245,15 @@ async fn t3_dir_reads_multiple_antigravity_instances_with_emails_and_rejects_dup
     let token = enrolled["credential"].as_str().unwrap();
     let id = enrolled["collector"]["id"].as_str().unwrap().to_string();
     let raw = json!({"version":1,"observations":[],"pending":0,"quota":reports});
-    let (resp, notice) = ingest_reporting(&store, headers(token), Bytes::from(serde_json::to_vec(&raw).unwrap())).await;
+    let auth = authenticate_batch(&store, headers(token), Bytes::from(serde_json::to_vec(&raw).unwrap()))
+        .await
+        .expect("authenticated");
+    let candidate_keys: Vec<String> =
+        auth.provision_candidates.iter().map(|q| t3::canonical_watch_key(q.account_key.as_deref()).into()).collect();
+    assert_eq!(candidate_keys, vec!["antigravity".to_string(), "antigravity_work".to_string()]);
+    let (resp, _notice) = commit_authenticated_batch(&store, auth, &WatchAccountMap::new()).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(body(resp).await["acknowledged_quota"], 2);
-    assert_eq!(notice.new_quota_accounts, vec!["antigravity".to_string(), "antigravity_work".to_string()]);
     let stored = quota_reports(&store, Some(id)).await.unwrap();
     assert_eq!(stored.len(), 2);
     let listed = status(&store).await.unwrap();
@@ -1260,4 +1265,284 @@ async fn t3_dir_reads_multiple_antigravity_instances_with_emails_and_rejects_dup
         ingest_reporting(&store, headers(token), Bytes::from(serde_json::to_vec(&dup).unwrap())).await.0.status(),
         StatusCode::BAD_REQUEST
     );
+}
+
+#[tokio::test]
+async fn per_collector_quota_instance_limit_is_enforced_across_batches() {
+    let d = TestDir::new();
+    let store = d.store();
+    let enrolled = enroll(&store, "The Dragon".into()).await.unwrap();
+    let token = enrolled["credential"].as_str().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let make_report = |i: usize| QuotaReport {
+        source: QuotaSource::Antigravity,
+        account_key: Some(format!("antigravity_{i}")),
+        account_label: Some(format!("user{i}@example.com")),
+        state: QuotaState::Ok,
+        read_at_ms: now,
+        groups: vec![QuotaGroup {
+            name: "Gemini Models".into(),
+            buckets: vec![QuotaBucket {
+                id: "gemini-weekly".into(),
+                window: "weekly".into(),
+                remaining: 0.9,
+                resets_at_ms: None,
+            }],
+        }],
+        credits: None,
+    };
+    // Fill up to MAX_QUOTA_REPORTS across separate batches.
+    for i in 0..MAX_QUOTA_REPORTS {
+        let raw = json!({"version":1,"observations":[],"pending":0,"quota":[make_report(i)]});
+        let resp = ingest(&store, headers(token), Bytes::from(serde_json::to_vec(&raw).unwrap())).await;
+        assert_eq!(resp.status(), StatusCode::OK, "instance {i} within cap");
+    }
+    // Updating an existing key still succeeds, while a 17th distinct key is rejected.
+    let mut updated = make_report(0);
+    updated.read_at_ms = now + 1000;
+    let ok_update = json!({"version":1,"observations":[],"pending":0,"quota":[updated]});
+    assert_eq!(
+        ingest(&store, headers(token), Bytes::from(serde_json::to_vec(&ok_update).unwrap())).await.status(),
+        StatusCode::OK
+    );
+    let overflow = json!({"version":1,"observations":[],"pending":0,"quota":[make_report(MAX_QUOTA_REPORTS)]});
+    assert_eq!(
+        ingest(&store, headers(token), Bytes::from(serde_json::to_vec(&overflow).unwrap())).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn pre_t3_server_delivers_supported_sources_and_legacy_quota_while_retaining_t3_code_rows() {
+    // Simulates a Fusebox server that supports legacy single-account quota (no account_key/account_label),
+    // rejects `live`, and rejects `t3_code` observations.
+    async fn pre_t3_endpoint(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
+        let batch: Value = serde_json::from_slice(&body).unwrap();
+        if batch.get("live").is_some() {
+            return (StatusCode::BAD_REQUEST, "unknown field live").into_response();
+        }
+        if batch["observations"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|o| o["source"].as_str() == Some("t3_code")))
+        {
+            return (StatusCode::BAD_REQUEST, "collector source not allowed").into_response();
+        }
+        if let Some(quotas) = batch.get("quota").and_then(Value::as_array)
+            && quotas.iter().any(|q| q.get("account_key").is_some() || q.get("account_label").is_some())
+        {
+            return (StatusCode::BAD_REQUEST, "unknown field account_key").into_response();
+        }
+        ingest(&store, headers, body).await
+    }
+
+    let d = TestDir::new();
+    let server_store = d.store();
+    let enrolled = enroll(&server_store, "The Dragon".into()).await.unwrap();
+    let token = enrolled["credential"].as_str().unwrap().to_string();
+    let collector_id = enrolled["collector"]["id"].as_str().unwrap().to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/usage-ingest", listener.local_addr().unwrap());
+    let app = Router::new().route("/api/usage-ingest", post(pre_t3_endpoint)).with_state(server_store.clone());
+    let _handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let state_dir = d.0.join("collector");
+    secure_dir(&state_dir).unwrap();
+    let local = local_store(state_dir.clone()).await.unwrap();
+    let state = LocalState { version: 1, id: collector_id.clone(), destination: url, credential: token };
+
+    // Enqueue both a supported codex observation and a t3_code observation into the outbox.
+    let now = chrono::Utc::now().timestamp_millis();
+    let codex_obs = observation("resp-codex-1");
+    let mut t3_obs = Observation::new("t3_code", "t3:turn-1".into(), "antigravity", now);
+    t3_obs.actual_model = Some("gemini-4-neon".into());
+    t3_obs.tokens.input = Some(100);
+    t3_obs.tokens.output = Some(50);
+    t3_obs.completeness = "complete".into();
+    local
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO usage_collector_outbox(event_key,payload,created_at_ms) VALUES(?1,?2,?3)",
+                params!["codex:response:resp-codex-1", serde_json::to_string(&codex_obs)?, now],
+            )?;
+            conn.execute(
+                "INSERT INTO usage_collector_outbox(event_key,payload,created_at_ms) VALUES(?1,?2,?3)",
+                params!["t3_code:t3:turn-1", serde_json::to_string(&t3_obs)?, now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Queue multi-account quota (default + secondary) and a live snapshot.
+    let make_quota = |key: &str, label: &str, rem: f64| QuotaReport {
+        source: QuotaSource::Antigravity,
+        account_key: Some(key.into()),
+        account_label: Some(label.into()),
+        state: QuotaState::Ok,
+        read_at_ms: now,
+        groups: vec![QuotaGroup {
+            name: "Gemini Models".into(),
+            buckets: vec![QuotaBucket {
+                id: "gemini-weekly".into(),
+                window: "weekly".into(),
+                remaining: rem,
+                resets_at_ms: None,
+            }],
+        }],
+        credits: None,
+    };
+    let quota_slot = QuotaSlot::default();
+    merge_quota_slot(
+        &quota_slot,
+        vec![
+            make_quota("antigravity", "alice@gmail.com", 0.75),
+            make_quota("antigravity_work", "bob@company.com", 0.50),
+        ],
+    );
+    let live_slot = LiveSlot::default();
+    merge_live_slot(
+        &live_slot,
+        t3::LiveReport {
+            source: t3::LiveSource::T3Code,
+            reported_at_ms: now,
+            active: vec![],
+            sessions: vec![],
+            turns: vec![],
+        },
+    );
+
+    let synced = synchronize(&local, &state, Some(&quota_slot), Some(&live_slot))
+        .await
+        .expect("supported rows and legacy default quota deliver");
+    assert_eq!(synced["sent"], 1, "codex observation delivered");
+
+    // Codex row was removed from outbox; t3_code row remains safely queued for server upgrade.
+    let remaining_keys: Vec<String> = local
+        .call(|conn| {
+            let mut s = conn.prepare("SELECT event_key FROM usage_collector_outbox ORDER BY sequence")?;
+            Ok(s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(remaining_keys, vec!["t3_code:t3:turn-1".to_string()]);
+
+    // Legacy default quota reading landed on the pre-T3 server, and default reading was cleared from slot.
+    let stored = quota_reports(&server_store, Some(collector_id)).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].report.account_key, None);
+    assert_eq!(stored[0].report.groups[0].buckets[0].remaining, 0.75);
+    assert_eq!(quota_slot.lock().len(), 1, "secondary report stayed in slot while default was cleared");
+    assert_eq!(quota_slot.lock()[0].account_key.as_deref(), Some("antigravity_work"));
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn symlinked_usage_home_returns_unavailable_without_launching_agy() {
+    let d = TestDir::new();
+    let t3_dir = d.0.join("t3-userdata");
+    let outside = d.0.join("outside-home");
+    fs::create_dir_all(&t3_dir).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        t3_dir.join("settings.json"),
+        json!({
+            "providerInstances": {
+                "antigravity_evil": {"driver": "antigravity", "displayName": "Evil", "enabled": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let h = imports::hash(b"antigravity_evil");
+    let inst_dir = t3_dir.join("providers/antigravity").join(&h);
+    fs::create_dir_all(&inst_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, inst_dir.join("usage-home")).unwrap();
+
+    let marker = d.0.join("agy-launched");
+    let mut agy = fake_agy(&d.0, &format!("touch \"{}\"\nexit 0", marker.display()));
+    agy.t3_dir = Some(t3_dir);
+    let reports = read_all_quotas(&agy).await;
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].state, QuotaState::Unavailable);
+    assert!(!marker.exists(), "agy must never be launched against a symlinked usage-home");
+}
+
+#[tokio::test]
+async fn t3_antigravity_scan_is_scoped_to_t3_dir_and_retags_existing_checkpoints() {
+    let d = TestDir::new();
+    let state_dir = d.0.join("collector");
+    secure_dir(&state_dir).unwrap();
+    let local = local_store(state_dir).await.unwrap();
+
+    let t3_dir = d.0.join("t3-userdata");
+    let h_work = imports::hash(b"antigravity_work");
+    let ag_base = t3_dir.join("providers/antigravity");
+    let in_t3 =
+        ag_base.join(&h_work).join("antigravity-acp/brain/11111111-1111-1111-1111-111111111111/.system_generated/logs");
+    fs::create_dir_all(&in_t3).unwrap();
+    let unrelated =
+        d.0.join("other-root/providers/antigravity")
+            .join(&h_work)
+            .join("antigravity-acp/brain/22222222-2222-2222-2222-222222222222/.system_generated/logs");
+    fs::create_dir_all(&unrelated).unwrap();
+
+    let now_rfc = chrono::Utc::now().to_rfc3339();
+    let step_line = |step: u64| {
+        json!({
+            "step_index": step,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": now_rfc,
+            "model": "gemini-4-neon-xhigh",
+            "input_tokens": 120,
+            "cache_read_tokens": 0,
+            "output_tokens": 40
+        })
+        .to_string()
+    };
+    fs::write(in_t3.join("transcript.jsonl"), format!("{}\n", step_line(1))).unwrap();
+    fs::write(unrelated.join("transcript.jsonl"), format!("{}\n", step_line(1))).unwrap();
+
+    imports::configure(&local, "antigravity", &ag_base.to_string_lossy(), true).await.unwrap();
+    imports::configure(&local, "antigravity", &d.0.join("other-root").to_string_lossy(), true).await.unwrap();
+
+    // First scan WITHOUT t3_dir scope creates untagged checkpoints and untagged outbox rows.
+    imports::scan_outbox(&local).await.unwrap();
+    let before: Vec<(String, Option<String>)> = local
+        .call(|conn| {
+            let mut s = conn.prepare("SELECT event_key, payload FROM usage_collector_outbox ORDER BY event_key")?;
+            let rows = s.query_map([], |r| {
+                let k: String = r.get(0)?;
+                let o: Observation = serde_json::from_str(&r.get::<_, String>(1)?).unwrap();
+                Ok((k, o.account_id))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|(_, acct)| acct.is_none()));
+
+    // Second scan WITH t3_dir scope re-reads ONLY the file inside ag_base and tags it with watch:antigravity_work;
+    // the file under other-root stays untagged even though its directory name matches the same hash.
+    let mut hashes = std::collections::HashMap::new();
+    hashes.insert(h_work, "antigravity_work".to_string());
+    imports::scan_outbox_with_t3(&local, &ag_base, &hashes).await.unwrap();
+    let after: Vec<(String, Option<String>)> = local
+        .call(|conn| {
+            let mut s = conn.prepare("SELECT event_key, payload FROM usage_collector_outbox ORDER BY event_key")?;
+            let rows = s.query_map([], |r| {
+                let k: String = r.get(0)?;
+                let o: Observation = serde_json::from_str(&r.get::<_, String>(1)?).unwrap();
+                Ok((k, o.account_id))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap();
+    let in_row = after.iter().find(|(k, _)| k.contains("11111111")).unwrap();
+    let out_row = after.iter().find(|(k, _)| k.contains("22222222")).unwrap();
+    assert_eq!(in_row.1.as_deref(), Some("watch:antigravity_work"), "re-scanned with watch tag");
+    assert_eq!(out_row.1, None, "file outside selected t3_dir must never be tagged");
 }

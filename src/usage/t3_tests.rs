@@ -6,7 +6,8 @@ impl TempDir {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("fusebox-t3-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        // Canonicalize so macOS /var -> /private/var satisfies no-symlink checks.
+        Self(fs::canonicalize(&dir).unwrap_or(dir))
     }
 }
 impl Drop for TempDir {
@@ -546,4 +547,163 @@ fn discovers_t3_antigravity_instances_and_reads_agy_email() {
     )
     .unwrap();
     assert_eq!(read_agy_email(&home).as_deref(), Some("latest@example.com"));
+}
+
+#[test]
+fn clips_long_display_names_and_reads_real_agy_log_directory() {
+    let tmp = TempDir::new();
+    let t3_dir = tmp.0.join("userdata");
+    fs::create_dir_all(&t3_dir).unwrap();
+    let long_name = "A".repeat(220);
+    fs::write(
+        t3_dir.join("settings.json"),
+        json!({
+            "providerInstances": {
+                "antigravity_long": {"driver": "antigravity", "displayName": long_name, "enabled": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let found = discover_antigravity_instances(&t3_dir);
+    assert_eq!(found.len(), 1);
+    let label = found[0].display_name.as_deref().expect("clipped label present");
+    assert!(label.len() <= MAX_ACCOUNT_LABEL);
+    assert!(valid_account_label(label));
+
+    // Real agy puts rotated files in log/cli-*.log and points cli.log -> log/cli-*.log.
+    let home = tmp.0.join("usage-home");
+    let log_dir = home.join(".gemini/antigravity-cli/log");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("cli-20261204_100000.log"),
+        "I1204 10:00:00.000 1 server_oauth.go:226] OAuth: authenticated successfully as older@example.com\n",
+    )
+    .unwrap();
+    fs::write(
+        log_dir.join("cli-20261204_170000.log"),
+        "I1204 17:00:00.000 1 server_oauth.go:226] OAuth: authenticated successfully as newer@example.com\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(log_dir.join("cli-20261204_170000.log"), home.join(".gemini/antigravity-cli/cli.log"))
+        .unwrap();
+    assert_eq!(read_agy_email(&home).as_deref(), Some("newer@example.com"));
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinks_for_t3_dir_settings_logs_and_sqlite_sidecars() {
+    let tmp = TempDir::new();
+    let outside = tmp.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_settings = outside.join("settings.json");
+    fs::write(
+        &outside_settings,
+        json!({"providerInstances": {"antigravity": {"driver": "antigravity", "enabled": true}}}).to_string(),
+    )
+    .unwrap();
+
+    // Symlinked t3_dir is rejected.
+    let link_dir = tmp.0.join("link-userdata");
+    std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+    assert!(validate_no_symlink_dir(&link_dir).is_err());
+    assert!(discover_antigravity_instances(&link_dir).is_empty());
+
+    // Symlinked settings.json inside a real t3_dir is rejected.
+    let real_dir = tmp.0.join("real-userdata");
+    fs::create_dir_all(&real_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_settings, real_dir.join("settings.json")).unwrap();
+    assert!(discover_antigravity_instances(&real_dir).is_empty());
+
+    // Symlinked cli.log pointing outside usage-home is ignored (does not spoof email).
+    let outside_log = outside.join("spoof.log");
+    fs::write(
+        &outside_log,
+        "I1204 17:00:00.000 1 server_oauth.go:226] OAuth: authenticated successfully as spoof@evil.example\n",
+    )
+    .unwrap();
+    let home = tmp.0.join("usage-home");
+    fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    std::os::unix::fs::symlink(&outside_log, home.join(".gemini/antigravity-cli/cli.log")).unwrap();
+    assert_eq!(read_agy_email(&home), None);
+
+    // Symlinked SQLite -wal sidecar is rejected before opening SQLite.
+    let db = real_dir.join("statev2.sqlite");
+    drop(create_t3_db(&db));
+    let fake_wal = outside.join("fake.wal");
+    fs::write(&fake_wal, b"").unwrap();
+    std::os::unix::fs::symlink(&fake_wal, format!("{}-wal", db.display())).unwrap();
+    let providers: BTreeSet<String> = ["antigravity".to_string()].into_iter().collect();
+    let mut reader = T3Reader::new(db, providers, false, 3).unwrap();
+    let local = Connection::open_in_memory().unwrap();
+    assert!(reader.poll(&local, &HashSet::new(), true).is_err());
+}
+
+#[test]
+fn canonical_session_dedup_heartbeat_while_sessions_exist_and_per_instance_coverage() {
+    let now = Utc::now().timestamp_millis();
+    // Canonical session keys: None and Some("antigravity") collide and must be rejected.
+    let dup_sessions = LiveReport {
+        source: LiveSource::T3Code,
+        reported_at_ms: now,
+        active: vec![],
+        sessions: vec![
+            LiveProviderSessions { provider: "antigravity".into(), account_key: None, sessions_5m: 1, ongoing_30m: 1 },
+            LiveProviderSessions {
+                provider: "antigravity".into(),
+                account_key: Some("antigravity".into()),
+                sessions_5m: 2,
+                ongoing_30m: 2,
+            },
+        ],
+        turns: vec![],
+    };
+    assert!(!dup_sessions.valid());
+
+    // Per-instance native coverage: covering "antigravity:antigravity" leaves "antigravity_work" enabled,
+    // and heartbeat keeps firing while recent sessions exist even after active runs finish.
+    let tmp = TempDir::new();
+    let db = tmp.0.join("statev2.sqlite");
+    let conn = create_t3_db(&db);
+    insert_run_and_turn(
+        &conn,
+        "r-def",
+        "t-def",
+        "antigravity",
+        "completed",
+        now - 10_000,
+        Some(now - 5_000),
+        Some("gemini-4-neon"),
+        "gemini-4-neon",
+        Some(json!({"inputTokens": 100, "outputTokens": 50})),
+    );
+    insert_run_and_turn(
+        &conn,
+        "r-work",
+        "t-work",
+        "antigravity_work",
+        "completed",
+        now - 9_000,
+        Some(now - 4_000),
+        Some("gemini-4-neon"),
+        "gemini-4-neon",
+        Some(json!({"inputTokens": 200, "outputTokens": 80})),
+    );
+    drop(conn);
+
+    let local = Connection::open_in_memory().unwrap();
+    let providers: BTreeSet<String> = ["antigravity".to_string()].into_iter().collect();
+    let mut reader = T3Reader::new(db, providers, false, 3).unwrap();
+    let covered: HashSet<String> = ["antigravity:antigravity".to_string()].into_iter().collect();
+    let first = reader.poll(&local, &covered, true).unwrap();
+    assert_eq!(first.observations.len(), 1, "only uncovered antigravity_work emits t3_code usage");
+    assert_eq!(first.observations[0].account_id.as_deref(), Some("watch:antigravity_work"));
+    assert!(first.report.as_ref().is_some_and(|r| r.active.is_empty() && !r.sessions.is_empty()));
+    T3Reader::record_seen(&local, &first.seen_updates).unwrap();
+
+    // Simulate >20s passing with unchanged DB file: heartbeat must still fire because sessions are non-empty.
+    reader.last_report_at = Some(Instant::now() - Duration::from_secs(25));
+    let hb = reader.poll(&local, &covered, false).unwrap();
+    assert!(hb.report.is_some(), "heartbeat must keep recent 5m/30m session counts alive");
 }

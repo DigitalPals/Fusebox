@@ -332,7 +332,15 @@ impl Credential {
     pub(crate) fn identity(&self, provider: Provider) -> String {
         use sha2::{Digest, Sha256};
         let (kind, owner, base_url) = match self {
-            Self::OAuth(o) => ("oauth", o.account_id.as_deref().or(o.email.as_deref()), o.base_url.as_deref()),
+            Self::OAuth(o) => {
+                if let Some(collector) = o.field(WATCH_FIELD) {
+                    let key = crate::usage::t3::canonical_watch_key(o.field(WATCH_ACCOUNT_FIELD));
+                    let watch_owner = format!("{collector}:{key}");
+                    let bytes = serde_json::to_vec(&(provider, "watch", watch_owner, o.base_url.as_deref())).unwrap();
+                    return hex::encode(Sha256::digest(bytes));
+                }
+                ("oauth", o.account_id.as_deref().or(o.email.as_deref()), o.base_url.as_deref())
+            }
             Self::ApiKey { key, base_url } => ("api-key", Some(key.as_str()), base_url.as_deref()),
         };
         let bytes = serde_json::to_vec(&(provider, kind, owner, base_url)).unwrap();
@@ -1436,6 +1444,9 @@ pub fn read_oauth_file(path: &Path) -> Option<(Provider, OAuth, bool, Map<String
 pub const WATCH_FIELD: &str = "quota_collector";
 /// Optional per-instance account key within a collector (e.g. a T3 Code `providerInstanceId`).
 pub const WATCH_ACCOUNT_FIELD: &str = "quota_account";
+/// Reported identity (e.g. Google email from `agy`'s log or T3 Code `displayName`), stored
+/// separately so explicit operator display names are preserved and identity stays stable.
+pub const WATCH_LABEL_FIELD: &str = "quota_label";
 
 /// Credential-file fields that carry a sign-in. A watch-only file keeps none.
 pub const TOKEN_FIELDS: &[&str] =
@@ -1480,6 +1491,7 @@ pub fn set_file_watch(path: &Path, collector: Option<&str>, account_key: Option<
                 map.remove(*key);
             }
             map.remove("disabled");
+            map.remove(WATCH_LABEL_FIELD);
             map.insert(WATCH_FIELD.into(), id.into());
             match account_key.map(str::trim).filter(|k| !k.is_empty() && *k != "antigravity") {
                 Some(key) => {
@@ -1493,65 +1505,66 @@ pub fn set_file_watch(path: &Path, collector: Option<&str>, account_key: Option<
         None => {
             map.remove(WATCH_FIELD);
             map.remove(WATCH_ACCOUNT_FIELD);
+            map.remove(WATCH_LABEL_FIELD);
             map.insert("disabled".into(), Value::Bool(true));
         }
     }
     write_credential(path, &map)
 }
 
-/// Writes a new watch-only Antigravity credential file. It must not exist yet.
-pub fn create_watch_file(path: &Path, collector: &str, account_key: Option<&str>, name: &str) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(path).is_ok() {
-        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "that account file already exists"));
-    }
+/// Writes a new watch-only Antigravity credential file atomically without replacing an existing target.
+pub fn create_watch_file(
+    path: &Path,
+    collector: &str,
+    account_key: Option<&str>,
+    default_name: &str,
+    reported_label: Option<&str>,
+) -> std::io::Result<()> {
     let mut map = Map::new();
     map.insert("type".into(), Provider::Antigravity.as_str().into());
-    if name.contains('@') {
-        map.insert("email".into(), name.into());
+    if let Some(label) = reported_label.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert(WATCH_LABEL_FIELD.into(), label.into());
     } else {
-        map.insert("user_name".into(), name.into());
+        map.insert("user_name".into(), default_name.into());
     }
     map.insert(WATCH_FIELD.into(), collector.into());
     if let Some(key) = account_key.map(str::trim).filter(|k| !k.is_empty() && *k != "antigravity") {
         map.insert(WATCH_ACCOUNT_FIELD.into(), key.into());
     }
-    write_credential(path, &map)
+    let bytes = serde_json::to_vec_pretty(&map)?;
+    crate::files::write_private_new(path, &bytes)
 }
 
-/// Syncs a watch-only credential file's email/display name with the identity reported by
-/// `agy` / T3 Code, returning `true` when the file changed.
-pub fn update_watch_identity(path: &Path, reported_label: &str) -> std::io::Result<bool> {
+/// Syncs a watch-only credential file's reported identity (`quota_label`) only if the file
+/// still exists and still watches `(expected_collector, expected_key)`. Never overwrites
+/// explicit operator display names (`user_name`) or `email`. Returns `true` when changed.
+pub fn update_watch_identity(
+    path: &Path,
+    expected_collector: &str,
+    expected_key: &str,
+    reported_label: &str,
+) -> std::io::Result<bool> {
     let reported = reported_label.trim();
     if reported.is_empty() {
         return Ok(false);
     }
-    let text = std::fs::read_to_string(path)?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
     let mut map: Map<String, Value> = serde_json::from_str(&text).map_err(std::io::Error::other)?;
-    if !map.contains_key(WATCH_FIELD) {
+    let actual_collector = map.get(WATCH_FIELD).and_then(Value::as_str).map(str::trim);
+    let actual_key = crate::usage::t3::canonical_watch_key(map.get(WATCH_ACCOUNT_FIELD).and_then(Value::as_str));
+    if actual_collector != Some(expected_collector) || actual_key != expected_key {
         return Ok(false);
     }
-    let changed = if reported.contains('@') {
-        if map.get("email").and_then(Value::as_str) == Some(reported) {
-            false
-        } else {
-            map.insert("email".into(), reported.into());
-            if map.get("user_name").and_then(Value::as_str).is_some_and(|u| u.starts_with("Antigravity (")) {
-                map.remove("user_name");
-            }
-            true
-        }
-    } else if map.get("email").is_none()
-        && map.get("user_name").and_then(Value::as_str).is_none_or(|u| u.starts_with("Antigravity (") && u != reported)
-    {
-        map.insert("user_name".into(), reported.into());
-        true
-    } else {
-        false
-    };
-    if changed {
-        write_credential(path, &map)?;
+    if map.get(WATCH_LABEL_FIELD).and_then(Value::as_str) == Some(reported) {
+        return Ok(false);
     }
-    Ok(changed)
+    map.insert(WATCH_LABEL_FIELD.into(), reported.into());
+    write_credential(path, &map)?;
+    Ok(true)
 }
 
 /// Writes refreshed tokens back into the credential file, keeping unknown fields.
@@ -1740,6 +1753,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
         let problem = problem.or(watch_problem);
         let priority =
             map.get("priority").and_then(Value::as_i64).map(|p| p.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        let is_watch = watch.is_some();
         specs.push(Spec {
             prefix,
             excluded,
@@ -1752,11 +1766,22 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             extra: for_provider(&cfg.extra_models, provider),
             id: format!("file:{name}"),
             provider,
-            label: oauth
-                .email
-                .clone()
-                .or_else(|| oauth.field("user_name").map(String::from))
-                .unwrap_or_else(|| name.trim_end_matches(".json").to_string()),
+            label: if is_watch {
+                let user_name = oauth.field("user_name");
+                let explicit_name = user_name.filter(|u| !u.starts_with("Antigravity ("));
+                explicit_name
+                    .or_else(|| oauth.field(WATCH_LABEL_FIELD))
+                    .or(oauth.email.as_deref())
+                    .or(user_name)
+                    .map(String::from)
+                    .unwrap_or_else(|| name.trim_end_matches(".json").to_string())
+            } else {
+                oauth
+                    .email
+                    .clone()
+                    .or_else(|| oauth.field("user_name").map(String::from))
+                    .unwrap_or_else(|| name.trim_end_matches(".json").to_string())
+            },
             path: Some(path),
             group: None,
             models: vec![],
