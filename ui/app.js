@@ -941,7 +941,7 @@ const SIGNIN_ERR = /invalid_grant|refresh token|sign in again|re-?authenticat|un
 // automatically with Google's own agy CLI. Fusebox has no sign-in for them and never
 // sends requests to them.
 const WATCH_STALE_MS = 20 * 60 * 1000;
-const watchWhere = (a) => a.watch?.collector_label || 'its collector';
+const watchWhere = (a) => (S.private && a.watch?.collector_label ? HIDDEN : a.watch?.collector_label || 'its collector');
 // "read by The Dragon 3m ago", or why there is no reading.
 function watchReadText(a) {
   const w = a.watch;
@@ -2714,18 +2714,20 @@ function detWatchHTML(a) {
   }
   if (!S.watchCollectors) { loadWatchCollectors(); return ''; }
   if (!S.watchCollectors.length) return '';
-  const options = S.watchCollectors.flatMap((c) => {
+  const options = S.watchCollectors.flatMap((c, ci) => {
+    const cName = S.private ? `Collector ${ci + 1}` : (c.label || c.id);
     const quotas = (c.quota || []).filter((q) => q.source === 'antigravity');
-    if (quotas.length > 1) {
-      return quotas.map((q) => {
+    if (quotas.length) {
+      return quotas.map((q, qi) => {
         const key = q.account_key || 'antigravity';
-        const val = key === 'antigravity' ? c.id : `${c.id}|${key}`;
-        const suffix = q.account_label || key;
-        return `<option value="${esc(val)}">${esc(c.label || c.id)} · ${esc(suffix)}</option>`;
+        const val = `${c.id}|${key}`;
+        const suffix = S.private
+          ? (quotas.length > 1 ? `Account ${qi + 1}` : 'reads quota')
+          : (q.account_label || (quotas.length > 1 ? key : 'reads quota'));
+        return `<option value="${esc(val)}">${esc(cName)} · ${esc(suffix)}</option>`;
       });
     }
-    const label = quotas[0]?.account_label ? ` · ${quotas[0].account_label}` : quotas.length ? ' · reads quota' : '';
-    return [`<option value="${esc(c.id)}">${esc(c.label || c.id)}${esc(label)}</option>`];
+    return [`<option value="${esc(`${c.id}|antigravity`)}">${esc(cName)}</option>`];
   }).join('');
   return `<section class="card" style="padding:${pad}" aria-label="Quota source"><span class="label">Quota source</span>
     <p class="meta" style="font-size:12.5px;margin:8px 0">Google forbids using an Antigravity sign-in outside its own apps. A collector can read this account's quota with Google's agy CLI instead. Switching removes the Google sign-in from Fusebox, and the account stops serving requests.</p>
@@ -2745,7 +2747,7 @@ async function watchLink(id, picked) {
 
 function detSigninHTML(a) {
   const pad = mob() ? '12px 14px 4px' : '18px 20px 8px';
-  const rows = [['Method', authName(a)]];
+  const rows = [['Method', a.watch ? 'Watch only (agy)' : authName(a)]];
   if (planName(a)) rows.push(['Plan', `${provName(a)} ${planName(a)}`]);
   const after = [];
   if (a.kind === 'oauth' && a.expires_at) {

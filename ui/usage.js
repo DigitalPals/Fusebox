@@ -1173,7 +1173,7 @@ if (typeof document !== 'undefined') {
     if (act === 'watch-account') {
       const collector = Usage.status?.collectors?.[index];
       const accountKey = el.dataset.accountKey || null;
-      const body = accountKey ? { account_key: accountKey } : null;
+      const body = accountKey ? { account_key: accountKey } : {};
       if (collector) return usageMutate(`/usage/collectors/${encodeURIComponent(collector.id)}/watch-account`, body, () => { toast('Added an Antigravity account'); if (typeof refreshAccounts === 'function') refreshAccounts(); });
     }
     if (act === 'cancel') { Usage.confirm = null; return usageRender('#usage-enroll input'); }
