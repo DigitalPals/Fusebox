@@ -1308,6 +1308,7 @@ fn sessions(dir: &Path) -> usize {
 }
 
 /// One round as `quota_loop` runs it: the readings it hands on, then the plans that are due.
+#[cfg(unix)]
 async fn round(agy: &Agy, book: &mut PlanBook, now: i64) -> Vec<QuotaReport> {
     let mut reads = read_all_quotas(agy).await;
     book.attach(&mut reads, now);
