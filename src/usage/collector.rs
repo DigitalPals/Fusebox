@@ -190,6 +190,20 @@ pub struct QuotaReport {
     /// Google AI credits left, when the CLI reported them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<f64>,
+    /// The account's plan, as `agy acp` last named it (read about once a day, see
+    /// [`PlanBook`]). Left out when unknown, so servers that predate it still take the reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<QuotaPlan>,
+}
+
+/// An Antigravity plan as Google's own `agy acp` names it when a session opens
+/// (`_meta.antigravity.tier`): `{"id": "g1-ultra-tier", "name": "Google AI Ultra"}`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaPlan {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Models that share limits ("Gemini Models", "Claude and GPT models").
@@ -255,12 +269,16 @@ impl QuotaReport {
                     })
             });
         let credits = self.credits.is_none_or(|c| c.is_finite() && (0.0..=1e12).contains(&c));
-        // Only a good read carries numbers, and a good read has some.
+        let plan =
+            self.plan.as_ref().is_none_or(|p| quota_text_ok(&p.id) && p.name.as_deref().is_none_or(quota_text_ok));
+        // Only a good read carries numbers and a plan, and a good read has some numbers.
         let shape = match self.state {
             QuotaState::Ok => !self.groups.is_empty(),
-            QuotaState::SignedOut | QuotaState::Unavailable => self.groups.is_empty() && self.credits.is_none(),
+            QuotaState::SignedOut | QuotaState::Unavailable => {
+                self.groups.is_empty() && self.credits.is_none() && self.plan.is_none()
+            }
         };
-        read && key_ok && label_ok && groups && credits && shape
+        read && key_ok && label_ok && groups && credits && plan && shape
     }
 
     /// The reading in the shape of Google's `retrieveUserQuotaSummary`, which
@@ -1182,7 +1200,8 @@ async fn synchronize(
         store.call(|conn|{conn.execute("INSERT INTO usage_collector_local_meta(key,value) VALUES('last_contact_at_ms',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[chrono::Utc::now().timestamp_millis().to_string()])?;Ok(())}).await?;
         // Negotiate compatibility with older servers or isolate an individual rejected quota report:
         // strip `live`, then hold back `t3_code` observations so older sources still sync, then
-        // split multi-account quota and try a legacy single-account default reading before dropping.
+        // strip plans, then split multi-account quota and try a legacy single-account default
+        // reading before dropping.
         if reply.status() == reqwest::StatusCode::BAD_REQUEST && live_count > 0 {
             tracing::warn!(
                 "the server refused the T3 Code live snapshot (is it older than this collector?); sending usage without it"
@@ -1201,6 +1220,14 @@ async fn synchronize(
             continue;
         }
         if reply.status() == reqwest::StatusCode::BAD_REQUEST && quota_count > 0 {
+            // A server that predates plans refuses the whole reading for that one field.
+            if readings.iter().any(|r| r.plan.is_some()) {
+                tracing::warn!(
+                    "the server refused the Antigravity plan (is it older than this collector?); sending the readings without it"
+                );
+                readings.iter_mut().for_each(|r| r.plan = None);
+                continue;
+            }
             if readings.len() > 1 {
                 deferred_quota.extend(readings.drain(1..));
                 continue;
@@ -1404,6 +1431,98 @@ impl Agy {
         })
     }
 
+    /// `agy` in the collector's own empty folder, with automatic updates off, and `HOME`
+    /// set to `effective_home` when given.
+    fn command(&self, effective_home: Option<&Path>) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(&self.program);
+        cmd.current_dir(&self.work)
+            // A background read must not update the person's CLI behind their back.
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .kill_on_drop(true);
+        if let Some(home) = effective_home {
+            cmd.env("HOME", home);
+            #[cfg(windows)]
+            cmd.env("USERPROFILE", home);
+        }
+        cmd
+    }
+
+    /// The plan Google's own `agy acp` names when a session opens
+    /// (`_meta.antigravity.tier`), against `home_override` (or `self.home`). Opening a
+    /// session sends no prompt and spends no quota, but agy saves it as an empty
+    /// conversation, which is deleted again right after (see [`Agy::forget_session`]).
+    /// `Ok(None)`: a session opened without naming a plan; `Err`: none opened.
+    async fn plan_for(&self, home_override: Option<&Path>) -> std::result::Result<Option<QuotaPlan>, ()> {
+        let effective_home = home_override.or(self.home.as_deref());
+        let cwd = std::path::absolute(&self.work).ok().and_then(|cwd| cwd.to_str().map(String::from)).ok_or(())?;
+        let mut cmd = self.command(effective_home);
+        cmd.arg("acp")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().map_err(|_| ())?;
+        let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill().await;
+            return Err(());
+        };
+        let mut output = tokio::io::BufReader::new(output);
+        let opened = tokio::time::timeout(self.timeout, async {
+            let hello = json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                "clientInfo": {"name": "fusebox-collector", "version": env!("CARGO_PKG_VERSION")},
+            });
+            acp_call(&mut input, &mut output, 1, "initialize", hello).await?;
+            acp_call(&mut input, &mut output, 2, "session/new", json!({"cwd": cwd, "mcpServers": []})).await
+        })
+        .await
+        .ok()
+        .flatten();
+        // `agy acp` ends when its input does; it must be gone before its session is deleted.
+        drop(input);
+        if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+        let session = opened.ok_or(())?;
+        if let Some(id) = session["sessionId"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
+            self.forget_session(effective_home, id).await;
+        }
+        Ok(acp_plan(&session))
+    }
+
+    /// Deletes the empty conversation a plan read leaves behind with agy's own
+    /// `conversations clean`, then the folder of empty folders it keeps under `brain/`.
+    async fn forget_session(&self, effective_home: Option<&Path>, id: Uuid) {
+        let id = id.hyphenated().to_string();
+        let mut cmd = self.command(effective_home);
+        cmd.args(["conversations", "clean", "--yes", &id])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let cleaned = match cmd.spawn() {
+            Ok(mut child) => match tokio::time::timeout(self.timeout, child.wait()).await {
+                Ok(Ok(status)) => status.success(),
+                _ => {
+                    let _ = child.kill().await;
+                    false
+                }
+            },
+            Err(_) => false,
+        };
+        if !cleaned {
+            tracing::warn!(session = %id, "agy did not delete the empty conversation a plan read opened");
+            return;
+        }
+        let Some(home) = agy_home(effective_home) else { return };
+        let brain = home.join(".gemini").join("antigravity-cli").join("brain");
+        if t3::check_no_symlink_dir(&brain) == t3::DirCheck::Ok {
+            let folder = brain.join(&id);
+            if only_folders(&folder, 0) {
+                remove_folders(&folder);
+            }
+        }
+    }
+
     /// The `data` (and optional authenticated Google email from `cli.log`) of one
     /// `agy usage --json` call against `home_override` (or `self.home`), or how it failed.
     async fn usage_for(
@@ -1411,20 +1530,11 @@ impl Agy {
         home_override: Option<&Path>,
     ) -> std::result::Result<(Value, Option<String>), QuotaState> {
         let effective_home = home_override.or(self.home.as_deref());
-        let mut cmd = tokio::process::Command::new(&self.program);
+        let mut cmd = self.command(effective_home);
         cmd.args(["usage", "--json"])
-            .current_dir(&self.work)
-            // A background read must not update the person's CLI behind their back.
-            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(home) = effective_home {
-            cmd.env("HOME", home);
-            #[cfg(windows)]
-            cmd.env("USERPROFILE", home);
-        }
+            .stderr(std::process::Stdio::piped());
         let Ok(mut child) = cmd.spawn() else { return Err(QuotaState::Unavailable) };
         let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1444,17 +1554,7 @@ impl Agy {
             && value["status"] == "SUCCESS"
             && value["command"]["data"].is_object()
         {
-            let log_home = effective_home.map(PathBuf::from).or_else(|| {
-                #[cfg(windows)]
-                {
-                    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
-                }
-                #[cfg(not(windows))]
-                {
-                    std::env::var_os("HOME").map(PathBuf::from)
-                }
-            });
-            let email = log_home.as_deref().and_then(t3::read_agy_email);
+            let email = agy_home(effective_home).as_deref().and_then(t3::read_agy_email);
             return Ok((value["command"]["data"].clone(), email));
         }
         let stderr_text = String::from_utf8_lossy(&err);
@@ -1491,6 +1591,81 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(reader: Option<&mut R>, i
             }
         }
     }
+}
+
+/// The home `agy` runs with: the given one, else this process's own.
+fn agy_home(effective_home: Option<&Path>) -> Option<PathBuf> {
+    effective_home.map(PathBuf::from).or_else(|| {
+        #[cfg(windows)]
+        {
+            std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::var_os("HOME").map(PathBuf::from)
+        }
+    })
+}
+
+/// How much `agy acp` may print while answering one request.
+const ACP_OUTPUT_MAX: usize = 1024 * 1024;
+
+/// Sends one JSON-RPC request to `agy acp` and waits for its answer's `result`: `None`
+/// for an error answer, the end of its output, or more than [`ACP_OUTPUT_MAX`] bytes.
+/// Notifications and the agent's own requests in between are skipped.
+async fn acp_call<W, R>(input: &mut W, output: &mut R, id: u64, method: &str, params: Value) -> Option<Value>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let mut line = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).ok()?;
+    line.push(b'\n');
+    input.write_all(&line).await.ok()?;
+    input.flush().await.ok()?;
+    let mut budget = ACP_OUTPUT_MAX;
+    loop {
+        let mut buf = Vec::new();
+        let n = (&mut *output).take(budget as u64).read_until(b'\n', &mut buf).await.ok()?;
+        if n == 0 || n >= budget {
+            return None;
+        }
+        budget -= n;
+        let Ok(message) = serde_json::from_slice::<Value>(&buf) else { continue };
+        if message.get("method").is_none() && message["id"] == id {
+            return message.get("result").filter(|r| r.is_object()).cloned();
+        }
+    }
+}
+
+/// `_meta.antigravity.tier` of a `session/new` answer, held to a reading's text bounds.
+fn acp_plan(session: &Value) -> Option<QuotaPlan> {
+    let tier = &session["_meta"]["antigravity"]["tier"];
+    Some(QuotaPlan { id: quota_clip(&tier["id"])?, name: quota_clip(&tier["name"]) })
+}
+
+/// Whether `dir` is a real folder holding nothing but real, empty-but-for-folders folders
+/// (never following links), at most a few levels deep.
+fn only_folders(dir: &Path, depth: usize) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else { return false };
+    if depth > 4 || !meta.file_type().is_dir() || t3::is_link_or_reparse(&meta) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return false };
+    entries.into_iter().all(|entry| entry.is_ok_and(|entry| only_folders(&entry.path(), depth + 1)))
+}
+
+/// Removes a tree [`only_folders`] approved, deepest first. `remove_dir` refuses a folder
+/// that is no longer empty, so anything written there meanwhile stays.
+fn remove_folders(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_folders(&entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
 }
 
 fn quota_clip(value: &Value) -> Option<String> {
@@ -1550,6 +1725,7 @@ async fn read_quota_for(
         read_at_ms,
         groups: vec![],
         credits: None,
+        plan: None,
     };
     let (data, email) = match agy.usage_for(home_override).await {
         Ok(pair) => pair,
@@ -1569,6 +1745,7 @@ async fn read_quota_for(
         read_at_ms,
         groups,
         credits,
+        plan: None,
     }
 }
 
@@ -1578,9 +1755,116 @@ async fn read_quota(agy: &Agy) -> QuotaReport {
     read_quota_for(agy, None, None, None).await
 }
 
-/// Reads quota for every discovered T3 Code Antigravity instance (when `--t3-dir` is set),
-/// or the single default `agy` home otherwise.
-async fn read_all_quotas(agy: &Agy) -> Vec<QuotaReport> {
+/// How long a plan read stays good: plans rarely change, and each read opens (and deletes)
+/// a session in agy.
+const PLAN_EVERY_MS: i64 = 24 * 3_600_000;
+/// The wait after a plan read that opened no session.
+const PLAN_RETRY_MS: i64 = 3_600_000;
+/// The least wait before reading again for another Google account in the same home.
+const PLAN_NEW_ACCOUNT_MS: i64 = 600_000;
+/// Where the [`PlanBook`] is kept in `usage_collector_local_meta`.
+const PLAN_BOOK_KEY: &str = "antigravity_plans";
+
+/// The plan last read for each account (by [`QuotaReport::storage_key`]), kept in the
+/// collector's own database so a restart or a `--once` run doesn't read it again.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+struct PlanBook(std::collections::BTreeMap<String, PlanEntry>);
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+struct PlanEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<QuotaPlan>,
+    /// The Google account (`account_label`) the plan was read for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    checked_at_ms: i64,
+    /// Whether that read opened a session (one that didn't is tried again sooner).
+    answered: bool,
+}
+
+impl PlanEntry {
+    /// Whether `label` may be the account this plan was read for: only two known,
+    /// different labels say the home signed in to another account.
+    fn same_account(&self, label: Option<&str>) -> bool {
+        self.label.as_deref().zip(label).is_none_or(|(old, new)| old == new)
+    }
+
+    fn due(&self, label: Option<&str>, now: i64) -> bool {
+        let since = now - self.checked_at_ms;
+        let wait = if !self.same_account(label) {
+            PLAN_NEW_ACCOUNT_MS
+        } else if self.answered {
+            PLAN_EVERY_MS
+        } else {
+            PLAN_RETRY_MS
+        };
+        since < 0 || since >= wait
+    }
+}
+
+async fn load_plans(store: &Store) -> PlanBook {
+    let saved = store
+        .call(|conn| {
+            Ok(conn
+                .query_row("SELECT value FROM usage_collector_local_meta WHERE key=?1", [PLAN_BOOK_KEY], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?)
+        })
+        .await;
+    saved.ok().flatten().and_then(|saved| serde_json::from_str(&saved).ok()).unwrap_or_default()
+}
+
+async fn save_plans(store: &Store, book: &PlanBook) -> Result<()> {
+    let value = serde_json::to_string(book)?;
+    store
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO usage_collector_local_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![PLAN_BOOK_KEY, value],
+            )?;
+            Ok(())
+        })
+        .await
+}
+
+/// Puts the account's plan on a good reading: the one in `book`, or a new one from
+/// `agy acp` when it is due (a day after the last, an hour after a read that opened no
+/// session, or soon when the home signed in to another Google account).
+async fn attach_plan(agy: &Agy, home: Option<&Path>, report: &mut QuotaReport, book: &mut PlanBook, now: i64) {
+    if report.state != QuotaState::Ok {
+        return;
+    }
+    let key = report.storage_key();
+    let label = report.account_label.clone();
+    let entry = book.0.get(&key);
+    if entry.is_none_or(|e| e.due(label.as_deref(), now)) {
+        let kept = entry.filter(|e| e.same_account(label.as_deref())).cloned();
+        let read = agy.plan_for(home).await;
+        let answered = read.is_ok();
+        let plan = read.unwrap_or_else(|()| kept.as_ref().and_then(|e| e.plan.clone()));
+        let label = label.clone().or_else(|| kept.and_then(|e| e.label));
+        book.0.insert(key.clone(), PlanEntry { plan, label, checked_at_ms: now, answered });
+    } else if let Some(entry) = book.0.get_mut(&key)
+        && entry.label.is_none()
+    {
+        // Read before the account was known: it is this one, so another sign-in shows later.
+        entry.label = label.clone();
+    }
+    report.plan = book.0.get(&key).filter(|e| e.same_account(label.as_deref())).and_then(|e| e.plan.clone());
+}
+
+/// Reads quota (and, when due, the plan) for every discovered T3 Code Antigravity instance
+/// (when `--t3-dir` is set), or the single default `agy` home otherwise. Plans of accounts
+/// no longer read leave the book.
+async fn read_all_quotas(agy: &Agy, book: &mut PlanBook) -> Vec<QuotaReport> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let reports = read_all_quotas_with(agy, book, now).await;
+    book.0.retain(|key, _| reports.iter().any(|r| &r.storage_key() == key));
+    reports
+}
+
+async fn read_all_quotas_with(agy: &Agy, book: &mut PlanBook, now: i64) -> Vec<QuotaReport> {
     if let Some(t3_dir) = &agy.t3_dir {
         let instances = t3::discover_antigravity_instances(t3_dir);
         if !instances.is_empty() {
@@ -1598,6 +1882,7 @@ async fn read_all_quotas(agy: &Agy) -> Vec<QuotaReport> {
                             read_at_ms: chrono::Utc::now().timestamp_millis(),
                             groups: vec![],
                             credits: None,
+                            plan: None,
                         });
                         continue;
                     }
@@ -1611,16 +1896,21 @@ async fn read_all_quotas(agy: &Agy) -> Vec<QuotaReport> {
                             read_at_ms: chrono::Utc::now().timestamp_millis(),
                             groups: vec![],
                             credits: None,
+                            plan: None,
                         });
                         continue;
                     }
                 };
-                out.push(read_quota_for(agy, home, Some(inst.instance_id), inst.display_name).await);
+                let mut report = read_quota_for(agy, home, Some(inst.instance_id), inst.display_name).await;
+                attach_plan(agy, home, &mut report, book, now).await;
+                out.push(report);
             }
             return out;
         }
     }
-    vec![read_quota_for(agy, None, None, None).await]
+    let mut report = read_quota_for(agy, None, None, None).await;
+    attach_plan(agy, None, &mut report, book, now).await;
+    vec![report]
 }
 
 /// The last read's outcome, for `collector status`.
@@ -1651,8 +1941,13 @@ async fn record_quota(store: &Store, report: &QuotaReport) -> Result<()> {
 /// Reads quota automatically on `agy.every` (5 minutes by default, as each `agy` launch
 /// unpacks ~1 GB), waking the sync loop as soon as fresh readings land.
 async fn quota_loop(store: Store, agy: Agy, slot: QuotaSlot, done: std::sync::Arc<tokio::sync::Notify>) {
+    let mut book = load_plans(&store).await;
     loop {
-        let reports = read_all_quotas(&agy).await;
+        let before = book.clone();
+        let reports = read_all_quotas(&agy, &mut book).await;
+        if book != before {
+            let _ = save_plans(&store, &book).await;
+        }
         for report in &reports {
             if report.state != QuotaState::Ok {
                 tracing::warn!(
@@ -1842,7 +2137,12 @@ async fn run_loop(
     // Reads run beside the sync loop so a slow CLI launch never holds up usage delivery.
     let _reader = match quota {
         Some(agy) if once => {
-            let reports = read_all_quotas(&agy).await;
+            let mut book = load_plans(store).await;
+            let before = book.clone();
+            let reports = read_all_quotas(&agy, &mut book).await;
+            if book != before {
+                save_plans(store, &book).await?;
+            }
             record_quotas(store, &reports).await?;
             merge_quota_slot(&slot, reports);
             None

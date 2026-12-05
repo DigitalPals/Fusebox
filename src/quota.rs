@@ -985,10 +985,22 @@ fn google_credits(balance: f64) -> Limit {
 }
 
 /// A watch-only account's quota as Google's own CLI read it on a collector's machine (see
-/// [`crate::watch`]): a summary in `retrieveUserQuotaSummary`'s shape, and the credit
-/// balance when the CLI gave one (otherwise the last one stays).
-pub fn reported(st: &mut crate::accounts::AccountState, summary: &Value, credits: Option<f64>) {
-    apply_reading(st, readings::antigravity(summary));
+/// [`crate::watch`]): a summary in `retrieveUserQuotaSummary`'s shape, the credit
+/// balance when the CLI gave one, and the plan when `agy acp` named one (otherwise the last
+/// ones stay).
+pub fn reported(
+    st: &mut crate::accounts::AccountState,
+    summary: &Value,
+    credits: Option<f64>,
+    plan: Option<&crate::usage::collector::QuotaPlan>,
+) {
+    let mut reading = readings::antigravity(summary);
+    // The plan as the collector's `agy acp` named it; a reading without one keeps the last.
+    if let Some(plan) = plan {
+        reading.plan = Some(plan.id.clone());
+        reading.plan_name = plan.name.clone();
+    }
+    apply_reading(st, reading);
     if let Some(balance) = credits {
         st.quota.limits.retain(|l| l.id != GOOGLE_CREDITS);
         st.quota.limits.push(google_credits(balance));

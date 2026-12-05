@@ -345,7 +345,7 @@ pub fn show(pool: &Pool, stored: &StoredQuota) -> usize {
             && let Some(at) = DateTime::from_timestamp_millis(good.read_at_ms)
             && numbers_read_at.is_none_or(|shown| at > shown)
         {
-            crate::quota::reported(&mut st, &good.summary(), good.credits);
+            crate::quota::reported(&mut st, &good.summary(), good.credits, good.plan.as_ref());
             numbers_read_at = Some(at);
         }
         st.watch = Some(View {
