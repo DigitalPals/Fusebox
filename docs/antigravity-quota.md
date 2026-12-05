@@ -12,6 +12,18 @@ The collector reads **automatically** every 5 minutes by default (`--quota-every
 60 seconds; each `agy` launch unpacks about 1 GB). Because reads happen on a schedule,
 watch-only accounts have no **Refresh** button.
 
+The account's **plan** (Google AI Ultra, Pro, ...) is not in `agy usage --json`. Google's
+own `agy acp` server, the interface T3 Code uses, names it when a session opens
+(`_meta.antigravity.tier`). So about once a day per account, after a good quota read, the
+collector starts `agy acp`, opens one session without sending a prompt (no quota spent),
+reads the plan, and ends it. agy saves that session as an empty conversation, so the
+collector deletes it again with agy's own `agy conversations clean --yes <id>`, and then
+removes the session's folder under `brain/` if it holds only empty folders. A read that
+opens no session is tried again after an hour; a different Google email in the same `agy`
+home is read again after 10 minutes, and until then its reading carries no plan. The last
+plan read is kept in the collector's own database, so restarts don't read it again. The
+dashboard and the apps show it as **Antigravity · Ultra**.
+
 A watch-only account:
 
 - has no sign-in in Fusebox. Any tokens in its file are never loaded, and linking an account
@@ -65,6 +77,7 @@ A watch-only account:
    `cli.log` (never from any token file), and sends fresh readings right away without waiting
    for the next 30-second sync tick. `collector status` shows the last read. A Fusebox server
    older than this feature refuses the reading; the collector then sends its usage without it.
+   A server that takes readings but predates plans gets them without the plan.
 3. Show the reading on an account, either way:
    - **Usage → Collection**, under the collector: **Show as a new account** makes a new watch-only account
      (`antigravity-watch-<id>.json` in the auth folder), or
@@ -82,7 +95,8 @@ Up to 16 quota reports per batch (one per `(source, account_key)`): `source` (`a
 optional `account_key` (T3 Code `providerInstanceId`) and `account_label` (Google email from
 `agy`'s log or T3 Code `displayName`), `state` (`ok`, `signed_out`, `unavailable`),
 `read_at_ms`, up to 8 groups of up to 8 buckets (`id`, `window`, `remaining` from 0 to 1,
-`resets_at_ms`), and optional `credits`. Names are at most 64 characters, resets at most 400
+`resets_at_ms`), optional `credits`, and on a good reading an optional `plan` (`id` such as
+`g1-ultra-tier`, optional `name` such as `Google AI Ultra`). Names are at most 64 characters, resets at most 400
 days ahead. No sign-in token, project or prompt is sent. The server keeps the newest report
 and the last good one per `(collector, source, account_key)`, ignores reports older than what
 it has, syncs the reported email onto matching watch accounts, and auto-creates watch accounts
@@ -102,7 +116,8 @@ for newly discovered instances on collectors that already show at least one watc
   the collector is revoked.
 - Account JSON gains `watch`: `collector_id`, `account_key`, `collector_label`, `revoked`,
   `state` (null until a reading), `read_at`, `received_at` and `numbers_read_at` (when the
-  numbers shown were read). `GET /api/usage/status` lists each collector's last `quota` reads
+  numbers shown were read). `quota.plan` and `quota.plan_name` come from the newest good
+  reading that carried a plan. `GET /api/usage/status` lists each collector's last `quota` reads
   (including `account_key` and `account_label` when present).
 
 A credential file is watch-only when it has `"type": "antigravity"` and
