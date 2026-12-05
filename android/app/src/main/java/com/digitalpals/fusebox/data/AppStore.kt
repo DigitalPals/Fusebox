@@ -496,14 +496,6 @@ class AppStore(
     @Serializable
     private data class PriorityBody(val priority: Int)
 
-    @Serializable
-    private data class RedeemBody(
-        val action: String = "redeem",
-        @SerialName("request_id") val requestId: String,
-        @SerialName("grant_id") val grantId: String,
-        val confirmed: Boolean = true,
-    )
-
     suspend fun refreshQuota(id: String) {
         val currentApi = api ?: return
         val gen = generation
@@ -586,7 +578,7 @@ class AppStore(
             "POST",
             "/accounts/${ConnectionHelper.encodePathSegment(id)}/banked-resets",
             RedeemBody.serializer(),
-            RedeemBody(requestId = requestId, grantId = grantId),
+            RedeemBody.redeem(requestId = requestId, grantId = grantId),
         )
         if (gen == generation) {
             val banked = runCatching { FuseboxJson.decodeFromString(BankedResets.serializer(), raw) }.getOrNull()

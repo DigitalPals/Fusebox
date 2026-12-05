@@ -574,6 +574,23 @@ data class RelayRegistration(
     )
 }
 
+/**
+ * Body for `POST /accounts/{id}/banked-resets`. The server requires every field, and
+ * kotlinx.serialization leaves out fields that keep their default value, so none have one.
+ */
+@Serializable
+data class RedeemBody(
+    val action: String,
+    @SerialName("request_id") val requestId: String,
+    @SerialName("grant_id") val grantId: String,
+    val confirmed: Boolean,
+) {
+    companion object {
+        fun redeem(requestId: String, grantId: String) =
+            RedeemBody(action = "redeem", requestId = requestId, grantId = grantId, confirmed = true)
+    }
+}
+
 @Serializable
 data class IdResponse(val id: String)
 
