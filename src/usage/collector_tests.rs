@@ -822,6 +822,7 @@ fn good_reading(read_at_ms: i64) -> QuotaReport {
         read_at_ms,
         groups: quota_groups(&agy_quota_answer()["command"]["data"]),
         credits: Some(0.0),
+        plan: None,
     }
 }
 
@@ -850,6 +851,188 @@ async fn an_older_server_still_gets_the_usage_without_the_reading() {
     assert!(!slot.lock().is_empty(), "kept for a server that takes it");
 }
 
+/// Like [`older_endpoint`], for a server that takes readings but predates plans.
+async fn planless_endpoint(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
+    let batch: Value = serde_json::from_slice(&body).unwrap();
+    if batch["quota"].as_array().is_some_and(|q| q.iter().any(|r| r.get("plan").is_some())) {
+        // As a server's own refusal of a field it doesn't know reads.
+        return response(axum::http::StatusCode::BAD_REQUEST, "invalid metadata batch");
+    }
+    ingest(&store, headers, body).await
+}
+
+/// A current server that takes one reading per batch, refusing more the way it refuses
+/// too many accounts.
+async fn one_reading_endpoint(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
+    let batch: Value = serde_json::from_slice(&body).unwrap();
+    if batch["quota"].as_array().is_some_and(|q| q.len() > 1) {
+        return response(axum::http::StatusCode::BAD_REQUEST, "collector quota instance limit exceeded");
+    }
+    ingest(&store, headers, body).await
+}
+
+fn ultra() -> QuotaPlan {
+    QuotaPlan { id: "g1-ultra-tier".into(), name: Some("Google AI Ultra".into()) }
+}
+
+#[tokio::test]
+async fn a_server_that_predates_plans_still_gets_the_reading_and_the_live_snapshot() {
+    use super::t3::{LiveReport, LiveSource};
+    let d = TestDir::new();
+    let store = d.store();
+    let enrolled = enroll(&store, "fake".into()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/usage-ingest", listener.local_addr().unwrap());
+    let app = Router::new().route("/api/usage-ingest", post(planless_endpoint)).with_state(store.clone());
+    let _server = AbortOnDrop(tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }));
+    let local = local_store(d.0.join("collector")).await.unwrap();
+    let state = LocalState {
+        version: 1,
+        id: Uuid::new_v4().to_string(),
+        destination: url,
+        credential: enrolled["credential"].as_str().unwrap().into(),
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let slot = QuotaSlot::default();
+    let reading = QuotaReport { plan: Some(ultra()), ..good_reading(now) };
+    merge_quota_slot(&slot, vec![reading.clone()]);
+    let live_slot = LiveSlot::default();
+    let live =
+        LiveReport { source: LiveSource::T3Code, reported_at_ms: now, active: vec![], sessions: vec![], turns: vec![] };
+    merge_live_slot(&live_slot, live);
+    synchronize(&local, &state, Some(&slot), Some(&live_slot)).await.expect("syncs");
+    let stored = quota_reports(&store, None).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    // Compared after the same JSON round trip the stored copy took (floats parse lossily).
+    let expected: QuotaReport =
+        serde_json::from_str(&serde_json::to_string(&QuotaReport { plan: None, ..reading }).unwrap()).unwrap();
+    assert_eq!(stored[0].report, expected, "the numbers arrive, without the plan");
+    assert!(slot.lock().is_empty(), "delivered: not sent again with every sync");
+    assert!(live_slot.lock().is_none(), "the live snapshot that server takes went too");
+    assert_eq!(status(&store).await.unwrap()["collectors"][0]["live"][0]["source"], "t3_code");
+}
+
+#[tokio::test]
+async fn another_refusal_keeps_the_plans() {
+    let d = TestDir::new();
+    let store = d.store();
+    let enrolled = enroll(&store, "fake".into()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/usage-ingest", listener.local_addr().unwrap());
+    let app = Router::new().route("/api/usage-ingest", post(one_reading_endpoint)).with_state(store.clone());
+    let _server = AbortOnDrop(tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }));
+    let local = local_store(d.0.join("collector")).await.unwrap();
+    let state = LocalState {
+        version: 1,
+        id: Uuid::new_v4().to_string(),
+        destination: url,
+        credential: enrolled["credential"].as_str().unwrap().into(),
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let keyed = |key: &str| QuotaReport { account_key: Some(key.into()), plan: Some(ultra()), ..good_reading(now) };
+    let slot = QuotaSlot::default();
+    merge_quota_slot(&slot, vec![keyed("antigravity"), keyed("antigravity_2")]);
+    synchronize(&local, &state, Some(&slot), None).await.expect("syncs");
+    let stored = quota_reports(&store, None).await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|q| q.report.plan == Some(ultra())), "split, plans and all");
+    assert!(slot.lock().is_empty());
+}
+
+#[tokio::test]
+async fn plans_are_kept_beside_the_readings_a_previous_server_reads() {
+    let d = TestDir::new();
+    let store = d.store();
+    let enrolled = enroll(&store, "The Dragon".into()).await.unwrap();
+    let token = enrolled["credential"].as_str().unwrap();
+    let send = |reports: Vec<QuotaReport>| {
+        let raw = json!({"version":1,"observations":[],"pending":0,"quota":reports});
+        ingest_reporting(&store, headers(token), Bytes::from(serde_json::to_vec(&raw).unwrap()))
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    assert_eq!(
+        send(vec![QuotaReport { plan: Some(ultra()), ..good_reading(now - 30_000) }]).await.0.status(),
+        StatusCode::OK
+    );
+    // A previous server parses the stored readings as they are: no `plan` in them.
+    let (payload, good) = store
+        .call(|conn| {
+            Ok(conn.query_row("SELECT payload,good_payload FROM usage_collector_quota", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?)
+        })
+        .await
+        .unwrap();
+    assert!(!payload.contains("plan") && !good.contains("plan"), "{payload}");
+    let stored = quota_reports(&store, None).await.unwrap();
+    assert_eq!(
+        (stored[0].report.plan.clone(), stored[0].last_good.as_ref().unwrap().plan.clone()),
+        (Some(ultra()), Some(ultra()))
+    );
+    // A failed read keeps the last good reading's plan; it isn't its own.
+    let signed_out =
+        QuotaReport { state: QuotaState::SignedOut, groups: vec![], credits: None, ..good_reading(now - 20_000) };
+    assert_eq!(send(vec![signed_out]).await.0.status(), StatusCode::OK);
+    let stored = quota_reports(&store, None).await.unwrap();
+    assert_eq!(
+        (stored[0].report.plan.clone(), stored[0].last_good.as_ref().unwrap().plan.clone()),
+        (None, Some(ultra()))
+    );
+    // An older reading changes neither; a newer good one without a plan has none.
+    assert_eq!(send(vec![good_reading(now - 40_000)]).await.0.status(), StatusCode::OK);
+    assert_eq!(quota_reports(&store, None).await.unwrap()[0].last_good.as_ref().unwrap().plan, Some(ultra()));
+    assert_eq!(send(vec![good_reading(now - 10_000)]).await.0.status(), StatusCode::OK);
+    let stored = quota_reports(&store, None).await.unwrap();
+    assert_eq!((stored[0].report.plan.clone(), stored[0].last_good.as_ref().unwrap().plan.clone()), (None, None));
+
+    // A server without plans, run for a while after a rollback, stores newer readings
+    // beside an older plan: that plan is not theirs.
+    assert_eq!(
+        send(vec![QuotaReport { plan: Some(ultra()), ..good_reading(now - 5_000) }]).await.0.status(),
+        StatusCode::OK
+    );
+    let newer = serde_json::to_string(&good_reading(now)).unwrap();
+    store
+        .call(move |conn| {
+            conn.execute(
+                "UPDATE usage_collector_quota SET payload=?1,good_payload=?1,read_at_ms=?2",
+                params![newer, now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let stored = quota_reports(&store, None).await.unwrap();
+    assert_eq!(stored[0].report.read_at_ms, now);
+    assert_eq!((stored[0].report.plan.clone(), stored[0].last_good.as_ref().unwrap().plan.clone()), (None, None));
+}
+
+#[test]
+fn plans_are_bounded_and_only_ride_good_readings() {
+    let ok = QuotaReport { plan: Some(ultra()), ..good_reading(chrono::Utc::now().timestamp_millis()) };
+    assert!(ok.valid());
+    let unnamed = QuotaReport { plan: Some(QuotaPlan { id: "standard-tier".into(), name: None }), ..ok.clone() };
+    assert!(unnamed.valid());
+    for odd in [
+        QuotaPlan { id: "".into(), name: None },
+        QuotaPlan { id: "x".repeat(65), name: None },
+        QuotaPlan { id: "g1-ultra-tier".into(), name: Some("Ultra\n".into()) },
+    ] {
+        assert!(!QuotaReport { plan: Some(odd), ..ok.clone() }.valid());
+    }
+    let signed_out = QuotaReport { state: QuotaState::SignedOut, groups: vec![], credits: None, ..ok.clone() };
+    assert!(!signed_out.valid(), "a failed read names no plan");
+    let mut raw = serde_json::to_value(&ok).unwrap();
+    assert_eq!(raw["plan"], json!({"id": "g1-ultra-tier", "name": "Google AI Ultra"}));
+    raw["plan"]["upgrade_uri"] = "https://example.com".into();
+    assert!(serde_json::from_value::<QuotaReport>(raw).is_err(), "unknown plan fields are refused");
+    // What `agy acp` answers to `session/new`, read the same way.
+    let session = json!({"sessionId": "x", "_meta": {"antigravity": {"tier": {"name": "Google AI Ultra", "id": "g1-ultra-tier", "upgradeUri": ""}}}});
+    assert_eq!(acp_plan(&session), Some(ultra()));
+    assert_eq!(acp_plan(&json!({"sessionId": "x"})), None);
+    assert_eq!(acp_plan(&json!({"_meta": {"antigravity": {"tier": {"name": "Google AI Ultra", "id": 7}}}})), None);
+}
+
 #[test]
 fn agy_quota_answers_become_bounded_groups() {
     let groups = quota_groups(&agy_quota_answer()["command"]["data"]);
@@ -864,7 +1047,7 @@ fn agy_quota_answers_become_bounded_groups() {
     assert!(report.valid());
     // The server reads the summary into the same limits as Google's own answer.
     let mut st = crate::accounts::AccountState::default();
-    crate::quota::reported(&mut st, &report.summary(), report.credits);
+    crate::quota::reported(&mut st, &report.summary(), report.credits, None);
     let weekly = st.quota.limits.iter().find(|l| l.id == "antigravity:Gemini Models:gemini-weekly").unwrap();
     assert!((weekly.used_percent.unwrap() - 31.487).abs() < 0.01);
     assert_eq!(weekly.scope, crate::quota::Scope::ModelFamilies(vec!["gemini-".into()]));
@@ -1022,8 +1205,19 @@ async fn the_collector_reads_quota_with_agy_usage_and_sends_it_once() {
     assert_eq!(shown["collector"]["outbox"]["metadata"]["quota_state"], "ok");
 
     // `run_loop` with `once: true` reads automatically and delivers the reading before returning.
+    // Its first good reading of a signed-in Google account also asks `agy acp` for the plan
+    // (this stand-in has none to give).
+    let cli = d.0.join("home/.gemini/antigravity-cli");
+    fs::create_dir_all(&cli).unwrap();
+    fs::write(
+        cli.join("cli.log"),
+        "I1205 11:54:59.268465 1 server_oauth.go:226] OAuth: authenticated successfully as alice@example.com\n",
+    )
+    .unwrap();
     run_loop(&local, &state, true, Some(agy), None, None).await.unwrap();
-    assert_eq!(fs::read_to_string(d.0.join("calls")).unwrap().lines().count(), 2);
+    let calls = fs::read_to_string(d.0.join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 3, "{calls}");
+    assert!(calls.lines().nth(2).unwrap().starts_with("acp|"), "{calls}");
     let stored = quota_reports(&store, None).await.unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].report.state, QuotaState::Ok);
@@ -1063,6 +1257,281 @@ async fn agy_without_a_sign_in_or_answer_is_reported_not_retried_forever() {
     let mut missing = fake_agy(&d.0, "true");
     missing.program = d.0.join("not-there");
     assert_eq!(read_quota(&missing).await.state, QuotaState::Unavailable);
+}
+
+/// A stand-in for `agy` 1.5.23: `usage --json` answers, `acp` answers `initialize`
+/// (saying it names the plan, unless `no-tier` exists) and `session/new` (naming Google AI
+/// Ultra) and saves an empty conversation the way agy does, and `conversations clean`
+/// deletes it. Each call is logged to `calls`; `acp` fails while `acp-down` exists, and
+/// signs in to the email in `switch-to` while it opens the session.
+#[cfg(unix)]
+fn fake_agy_with_acp(dir: &Path) -> Agy {
+    let script = r#"echo "$*" >> "DIR/calls"
+case "$1" in
+usage) printf '%s\n' 'ANSWER' ;;
+acp)
+  [ -f "DIR/acp-down" ] && exit 1
+  read -r hello || exit 0
+  if [ -f "DIR/no-tier" ]; then
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+  else
+    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{}}' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"tier":true}}}}}'
+  fi
+  read -r new || exit 0
+  [ -f "DIR/switch-to" ] && echo "I1205 12:00:00.000000 1 server_oauth.go:226] OAuth: authenticated successfully as $(cat "DIR/switch-to")" > "$HOME/.gemini/antigravity-cli/cli.log"
+  n=$(cat "DIR/sessions" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "DIR/sessions"
+  sid="11111111-1111-4111-8111-00000000000$n"
+  printf '%s\n' "$new" > "DIR/session-new"
+  cli="$HOME/.gemini/antigravity-cli"
+  mkdir -p "$cli/conversations" "$cli/brain/$sid/scratch" "$cli/brain/$sid/.user_uploaded"
+  touch "$cli/conversations/$sid.db"
+  printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"$sid\",\"_meta\":{\"antigravity\":{\"tier\":{\"name\":\"Google AI Ultra\",\"id\":\"g1-ultra-tier\",\"upgradeUri\":\"\"}}}}}"
+  cat > /dev/null ;;
+conversations) rm "$HOME/.gemini/antigravity-cli/conversations/$4.db" ;;
+*) exit 9 ;;
+esac"#
+        .replace("DIR", &dir.display().to_string())
+        .replace("ANSWER", &agy_quota_answer().to_string());
+    let agy = fake_agy(dir, &script);
+    fs::create_dir_all(dir.join("home/.gemini/antigravity-cli")).unwrap();
+    agy
+}
+
+#[cfg(unix)]
+fn acp_calls(dir: &Path) -> usize {
+    fs::read_to_string(dir.join("calls")).unwrap_or_default().lines().filter(|l| *l == "acp").count()
+}
+
+#[cfg(unix)]
+fn sessions(dir: &Path) -> usize {
+    fs::read_to_string(dir.join("sessions")).map_or(0, |n| n.trim().parse().unwrap())
+}
+
+/// One round as `quota_loop` runs it: the readings it hands on, then the plans that are due.
+#[cfg(unix)]
+async fn round(agy: &Agy, book: &mut PlanBook, now: i64) -> Vec<QuotaReport> {
+    let mut reads = read_all_quotas(agy).await;
+    book.attach(&mut reads, now);
+    book.refresh(agy, &reads, now).await;
+    reads.into_iter().map(|r| r.report).collect()
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn the_plan_comes_from_agy_acp_once_a_day_and_its_session_is_deleted() {
+    let d = TestDir::new();
+    let agy = fake_agy_with_acp(&d.0);
+    let cli = d.0.join("home/.gemini/antigravity-cli");
+    fs::write(
+        cli.join("cli.log"),
+        "I1205 11:54:59.268465 1 server_oauth.go:226] OAuth: authenticated successfully as alice@example.com\n",
+    )
+    .unwrap();
+    let mut book = PlanBook::default();
+    let now = chrono::Utc::now().timestamp_millis();
+    // The plan is read once the first readings are out, and rides the next ones.
+    let reports = round(&agy, &mut book, now).await;
+    assert_eq!((reports[0].state, &reports[0].plan), (QuotaState::Ok, &None));
+    let reports = round(&agy, &mut book, now + 300_000).await;
+    assert_eq!(reports[0].plan, Some(ultra()));
+    assert!(reports[0].valid());
+    // The session opened in the collector's own empty folder, with no tools.
+    let opened: Value = serde_json::from_str(&fs::read_to_string(d.0.join("session-new")).unwrap()).unwrap();
+    assert_eq!(opened["method"], "session/new");
+    assert_eq!(opened["params"], json!({"cwd": std::path::absolute(d.0.join("work")).unwrap(), "mcpServers": []}));
+    // Its empty conversation is deleted with agy's own command; nothing else is touched.
+    let first = "11111111-1111-4111-8111-000000000001";
+    let calls = fs::read_to_string(d.0.join("calls")).unwrap();
+    let clean = format!("conversations clean --yes {first}");
+    assert_eq!(calls.lines().collect::<Vec<_>>(), ["usage --json", "acp", clean.as_str(), "usage --json"]);
+    assert!(!cli.join(format!("conversations/{first}.db")).exists());
+    assert!(cli.join("brain").join(first).join("scratch").is_dir(), "agy's own folders are left as agy leaves them");
+
+    // A day on it is read again.
+    round(&agy, &mut book, now + 23 * 3_600_000).await;
+    assert_eq!(acp_calls(&d.0), 1);
+    assert_eq!(round(&agy, &mut book, now + 25 * 3_600_000).await[0].plan, Some(ultra()));
+    assert_eq!((acp_calls(&d.0), sessions(&d.0)), (2, 2));
+    // An agy that doesn't say it names the plan opens no session for it.
+    fs::write(d.0.join("no-tier"), "").unwrap();
+    round(&agy, &mut book, now + 50 * 3_600_000).await;
+    assert_eq!((acp_calls(&d.0), sessions(&d.0)), (3, 2));
+    assert_eq!(round(&agy, &mut book, now + 51 * 3_600_000).await[0].plan, None);
+    assert!(book.0["antigravity"].answered, "asked again in a day, not an hour");
+
+    // The book outlives the collector.
+    let local = local_store(d.0.join("collector")).await.unwrap();
+    assert_eq!(load_plans(&local).await, PlanBook::default());
+    save_plans(&local, &book).await.unwrap();
+    assert_eq!(load_plans(&local).await, book);
+    local.shutdown().await.unwrap();
+
+    // A failed quota read asks for no plan and carries none.
+    fs::write(d.0.join("calls"), "").unwrap();
+    let signed_out = fake_agy(&d.0, "echo 'Error: Please sign in to view account usage.' >&2; exit 1");
+    let reports = round(&signed_out, &mut book, now + 80 * 3_600_000).await;
+    assert_eq!((reports[0].state, &reports[0].plan), (QuotaState::SignedOut, &None));
+    assert_eq!(acp_calls(&d.0), 0);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn plans_follow_the_google_account_and_are_retried_hourly() {
+    let d = TestDir::new();
+    let agy = fake_agy_with_acp(&d.0);
+    let signed_in_as = |email: &str| {
+        let line =
+            format!("I1205 11:54:59.268465 1 server_oauth.go:226] OAuth: authenticated successfully as {email}\n");
+        fs::write(d.0.join("home/.gemini/antigravity-cli/cli.log"), line).unwrap();
+    };
+    let mut book = PlanBook::default();
+    let t0 = chrono::Utc::now().timestamp_millis();
+    let minutes = |m: i64| t0 + m * 60_000;
+
+    // agy doesn't answer: asked again an hour later, not sooner.
+    signed_in_as("alice@example.com");
+    fs::write(d.0.join("acp-down"), "").unwrap();
+    round(&agy, &mut book, t0).await;
+    round(&agy, &mut book, minutes(30)).await;
+    assert_eq!(acp_calls(&d.0), 1);
+    fs::remove_file(d.0.join("acp-down")).unwrap();
+    round(&agy, &mut book, minutes(61)).await;
+    assert_eq!(acp_calls(&d.0), 2);
+    let reports = round(&agy, &mut book, minutes(62)).await;
+    assert_eq!((reports[0].account_label.as_deref(), &reports[0].plan), (Some("alice@example.com"), &Some(ultra())));
+
+    // Another Google account in that home never shows Alice's plan: it is read for Bob
+    // once 10 minutes have passed since the last read.
+    signed_in_as("bob@example.com");
+    assert_eq!(round(&agy, &mut book, minutes(65)).await[0].plan, None);
+    assert_eq!(acp_calls(&d.0), 2);
+    assert_eq!(round(&agy, &mut book, minutes(72)).await[0].plan, None);
+    assert_eq!(acp_calls(&d.0), 3);
+    let reports = round(&agy, &mut book, minutes(73)).await;
+    assert_eq!((reports[0].account_label.as_deref(), &reports[0].plan), (Some("bob@example.com"), &Some(ultra())));
+    assert_eq!(book.0["antigravity"].email.as_deref(), Some("bob@example.com"));
+    // A reading whose email agy's log no longer names is not taken for Bob's either.
+    fs::remove_file(d.0.join("home/.gemini/antigravity-cli/cli.log")).unwrap();
+    assert_eq!(round(&agy, &mut book, minutes(74)).await[0].plan, None);
+    signed_in_as("bob@example.com");
+
+    // A failed read for the same account keeps its plan, and is retried within the hour.
+    fs::write(d.0.join("acp-down"), "").unwrap();
+    let day = 24 * 60;
+    round(&agy, &mut book, minutes(day + 90)).await;
+    assert!(!book.0["antigravity"].answered);
+    assert_eq!(round(&agy, &mut book, minutes(day + 91)).await[0].plan, Some(ultra()));
+    // A clock set back reads again rather than trusting a read from the future.
+    let calls = acp_calls(&d.0);
+    round(&agy, &mut book, minutes(-5)).await;
+    assert_eq!(acp_calls(&d.0), calls + 1);
+
+    // A plan read while the home signed in to another account counts for neither: it is
+    // read again for that account 10 minutes on.
+    fs::remove_file(d.0.join("acp-down")).unwrap();
+    fs::write(d.0.join("switch-to"), "carol@example.com").unwrap();
+    let calls = acp_calls(&d.0);
+    round(&agy, &mut book, minutes(day + 200)).await;
+    assert_eq!(acp_calls(&d.0), calls + 1);
+    let kept = &book.0["antigravity"];
+    assert_eq!((kept.email.as_deref(), kept.answered, &kept.plan), (Some("bob@example.com"), false, &Some(ultra())));
+    fs::remove_file(d.0.join("switch-to")).unwrap();
+    let reports = round(&agy, &mut book, minutes(day + 201)).await;
+    assert_eq!((reports[0].account_label.as_deref(), &reports[0].plan), (Some("carol@example.com"), &None));
+    round(&agy, &mut book, minutes(day + 211)).await;
+    let reports = round(&agy, &mut book, minutes(day + 212)).await;
+    assert_eq!((reports[0].account_label.as_deref(), &reports[0].plan), (Some("carol@example.com"), &Some(ultra())));
+    signed_in_as("bob@example.com");
+    assert_eq!(round(&agy, &mut book, minutes(day + 213)).await[0].plan, None, "never Carol's for Bob");
+
+    // A plan agy hasn't answered for in three days isn't shown, also while it is asked
+    // every hour and can't answer.
+    signed_in_as("carol@example.com");
+    fs::write(d.0.join("acp-down"), "").unwrap();
+    let calls = acp_calls(&d.0);
+    let read = day + 211;
+    for (at, plan) in
+        [(read + day + 1, Some(ultra())), (read + 2 * day + 1, Some(ultra())), (read + 3 * day - 1, Some(ultra()))]
+    {
+        assert_eq!(round(&agy, &mut book, minutes(at)).await[0].plan, plan);
+    }
+    assert_eq!(acp_calls(&d.0), calls + 3);
+    assert_eq!(round(&agy, &mut book, minutes(read + 3 * day + 1)).await[0].plan, None);
+    assert_eq!(acp_calls(&d.0), calls + 3, "the last try was within the hour");
+    assert_eq!(round(&agy, &mut book, minutes(read + 3 * day + 70)).await[0].plan, None);
+    assert_eq!(acp_calls(&d.0), calls + 4);
+    fs::remove_file(d.0.join("acp-down")).unwrap();
+
+    // An account not asked about for three days leaves the book; one missed for a while (a
+    // T3 Code settings hiccup) keeps its plan.
+    let later = minutes(5 * day);
+    let entry = |at: i64| PlanEntry {
+        plan: Some(ultra()),
+        email: None,
+        checked_at_ms: at,
+        answered: true,
+        read_at_ms: Some(at),
+    };
+    book.0.insert("antigravity:antigravity_gone".into(), entry(later - 3 * day * 60_000 - 1));
+    book.0.insert("antigravity:antigravity_missed".into(), entry(later - 60 * 60_000));
+    round(&agy, &mut book, later).await;
+    assert_eq!(book.0.keys().collect::<Vec<_>>(), ["antigravity", "antigravity:antigravity_missed"]);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn one_plan_is_read_per_round_the_longest_waiting_first() {
+    let d = TestDir::new();
+    let t3_dir = d.0.join("t3-userdata");
+    fs::create_dir_all(&t3_dir).unwrap();
+    fs::write(
+        t3_dir.join("settings.json"),
+        json!({
+            "providerInstances": {
+                "antigravity": {"driver": "antigravity", "displayName": "Antigravity", "enabled": true},
+                "antigravity_work": {"driver": "antigravity", "displayName": "Work AG", "enabled": true},
+                "antigravity_new": {"driver": "antigravity", "displayName": "New AG", "enabled": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let home = |key: &str| t3_dir.join("providers/antigravity").join(imports::hash(key.as_bytes())).join("usage-home");
+    let cli = |key: &str| home(key).join(".gemini/antigravity-cli");
+    for (key, email) in [
+        ("antigravity", Some("alice@example.com")),
+        ("antigravity_work", Some("bob@example.com")),
+        ("antigravity_new", None),
+    ] {
+        fs::create_dir_all(cli(key)).unwrap();
+        if let Some(email) = email {
+            let line =
+                format!("I1205 11:54:59.268465 1 server_oauth.go:226] OAuth: authenticated successfully as {email}\n");
+            fs::write(cli(key).join("cli.log"), line).unwrap();
+        }
+    }
+    let probed = |key: &str| fs::read_dir(cli(key).join("brain")).map_or(0, |d| d.count());
+    let mut agy = fake_agy_with_acp(&d.0);
+    agy.t3_dir = Some(t3_dir.clone());
+    let mut book = PlanBook::default();
+    let t0 = chrono::Utc::now().timestamp_millis();
+
+    // One account per round; one agy names no Google account for isn't asked.
+    round(&agy, &mut book, t0).await;
+    assert_eq!((probed("antigravity"), probed("antigravity_work"), probed("antigravity_new")), (1, 0, 0));
+    let reports = round(&agy, &mut book, t0 + 300_000).await;
+    assert_eq!((probed("antigravity"), probed("antigravity_work"), probed("antigravity_new")), (1, 1, 0));
+    let plans = reports.iter().map(|r| r.plan.clone()).collect::<Vec<_>>();
+    assert_eq!(plans, [Some(ultra()), None, None], "Alice, New AG, Bob");
+    let reports = round(&agy, &mut book, t0 + 600_000).await;
+    let plans = reports.iter().map(|r| r.plan.clone()).collect::<Vec<_>>();
+    assert_eq!(plans, [Some(ultra()), None, Some(ultra())]);
+    assert_eq!(acp_calls(&d.0), 2);
+    // A day on, the one asked first is asked first again.
+    round(&agy, &mut book, t0 + 25 * 3_600_000).await;
+    assert_eq!((probed("antigravity"), probed("antigravity_work")), (2, 1));
+    round(&agy, &mut book, t0 + 25 * 3_600_000 + 300_000).await;
+    assert_eq!((probed("antigravity"), probed("antigravity_work")), (2, 2));
 }
 
 #[test]
@@ -1233,7 +1702,7 @@ async fn t3_dir_reads_multiple_antigravity_instances_with_emails_and_rejects_dup
     let mut agy =
         fake_agy(&d.0, &format!("echo \"$HOME\" >> \"{}\"\nprintf '%s\\n' '{answer}'", d.0.join("homes").display()));
     agy.t3_dir = Some(t3_dir);
-    let reports = read_all_quotas(&agy).await;
+    let reports: Vec<QuotaReport> = read_all_quotas(&agy).await.into_iter().map(|r| r.report).collect();
     assert_eq!(reports.len(), 2);
     assert_eq!(reports[0].account_key.as_deref(), Some("antigravity"));
     assert_eq!(reports[0].account_label.as_deref(), Some("alice@gmail.com"));
@@ -1290,6 +1759,7 @@ async fn per_collector_quota_instance_limit_is_enforced_across_batches() {
             }],
         }],
         credits: None,
+        plan: None,
     };
     // Fill up to MAX_QUOTA_REPORTS across separate batches.
     for i in 0..MAX_QUOTA_REPORTS {
@@ -1391,6 +1861,7 @@ async fn pre_t3_server_delivers_supported_sources_and_legacy_quota_while_retaini
             }],
         }],
         credits: None,
+        plan: None,
     };
     let quota_slot = QuotaSlot::default();
     merge_quota_slot(
@@ -1462,7 +1933,7 @@ async fn symlinked_usage_home_returns_unavailable_without_launching_agy() {
     let marker = d.0.join("agy-launched");
     let mut agy = fake_agy(&d.0, &format!("touch \"{}\"\nexit 0", marker.display()));
     agy.t3_dir = Some(t3_dir);
-    let reports = read_all_quotas(&agy).await;
+    let reports: Vec<QuotaReport> = read_all_quotas(&agy).await.into_iter().map(|r| r.report).collect();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].state, QuotaState::Unavailable);
     assert!(!marker.exists(), "agy must never be launched against a symlinked usage-home");

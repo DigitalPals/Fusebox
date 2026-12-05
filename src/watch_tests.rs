@@ -79,6 +79,7 @@ fn reading(read_at_ms: i64, gemini_left: f64) -> QuotaReport {
             },
         ],
         credits: Some(12.0),
+        plan: None,
     }
 }
 
@@ -91,6 +92,7 @@ fn failed(read_at_ms: i64, state: QuotaState) -> QuotaReport {
         read_at_ms,
         groups: vec![],
         credits: None,
+        plan: None,
     }
 }
 
@@ -204,6 +206,90 @@ async fn a_collector_reading_shows_on_the_account_watching_it_and_survives_a_res
     // A revoked collector's readings are no longer taken.
     collector::revoke(app.usage.as_ref().unwrap(), collector.clone()).await.unwrap();
     assert_eq!(send(&app, &credential, reading(now + 1000, 0.2)).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_plan_a_collector_reads_shows_on_the_watch_account() {
+    let temp = Temp::new();
+    let pre = app(&temp);
+    let (collector, credential) = enroll(&pre, "The Dragon").await;
+    drop(pre);
+    let mut watched = signed_in("watch@example.com");
+    watched["quota_collector"] = collector.clone().into();
+    write(&temp, "watch.json", watched);
+    let app = app(&temp);
+    let watch = app.pool.get("file:watch.json").unwrap();
+    let plan = |a: &Account| {
+        let q = a.snapshot()["quota"].clone();
+        (q["plan"].as_str().map(String::from), q["plan_name"].as_str().map(String::from))
+    };
+    let ultra = Some(collector::QuotaPlan { id: "g1-ultra-tier".into(), name: Some("Google AI Ultra".into()) });
+    let shown = (Some("g1-ultra-tier".to_string()), Some("Google AI Ultra".to_string()));
+
+    // Readings from a collector that reads no plan show none.
+    let now = Utc::now().timestamp_millis();
+    assert_eq!(send(&app, &credential, reading(now - 60_000, 0.5)).await, StatusCode::OK);
+    assert_eq!(plan(&watch), (None, None));
+    // Google's own name for it, as `agy acp` gave it; the dashboard shortens it to "Ultra".
+    assert_eq!(
+        send(&app, &credential, QuotaReport { plan: ultra.clone(), ..reading(now - 50_000, 0.5) }).await,
+        StatusCode::OK
+    );
+    assert_eq!(plan(&watch), shown);
+    // A failed read keeps it.
+    assert_eq!(send(&app, &credential, failed(now - 45_000, QuotaState::SignedOut)).await, StatusCode::OK);
+    assert_eq!(plan(&watch), shown);
+    // Another plan replaces it, name and all.
+    let pro = Some(collector::QuotaPlan { id: "g1-pro-tier".into(), name: None });
+    assert_eq!(send(&app, &credential, QuotaReport { plan: pro, ..reading(now - 40_000, 0.5) }).await, StatusCode::OK);
+    assert_eq!(plan(&watch), (Some("g1-pro-tier".into()), None));
+    // Its name too: a reading of the same plan without one has none.
+    let unnamed = Some(collector::QuotaPlan { id: "g1-ultra-tier".into(), name: None });
+    assert_eq!(
+        send(&app, &credential, QuotaReport { plan: unnamed, ..reading(now - 35_000, 0.5) }).await,
+        StatusCode::OK
+    );
+    assert_eq!(plan(&watch), (Some("g1-ultra-tier".into()), None));
+    // A good reading without one (another Google account, not read yet) has none.
+    assert_eq!(send(&app, &credential, reading(now - 30_000, 0.5)).await, StatusCode::OK);
+    assert_eq!(plan(&watch), (None, None));
+    // A failed read for another Google account than the last good one's shows none either.
+    let as_alice = |r: QuotaReport| QuotaReport { account_label: Some("alice@example.com".into()), ..r };
+    let alice_ultra = QuotaReport { plan: ultra.clone(), ..as_alice(reading(now - 29_000, 0.5)) };
+    assert_eq!(send(&app, &credential, alice_ultra).await, StatusCode::OK);
+    assert_eq!(send(&app, &credential, as_alice(failed(now - 28_000, QuotaState::SignedOut))).await, StatusCode::OK);
+    assert_eq!(plan(&watch), shown);
+    let as_bob =
+        QuotaReport { account_label: Some("bob@example.com".into()), ..failed(now - 27_000, QuotaState::SignedOut) };
+    assert_eq!(send(&app, &credential, as_bob).await, StatusCode::OK);
+    assert_eq!(plan(&watch), (None, None));
+
+    // After a restart it is what the last good reading said, also with a failed read since.
+    drop(watch);
+    drop(app);
+    let app = self::app(&temp);
+    refresh(&app, None).await.unwrap();
+    assert_eq!(plan(&app.pool.get("file:watch.json").unwrap()), (None, None));
+    assert_eq!(
+        send(&app, &credential, QuotaReport { plan: ultra, ..reading(now - 20_000, 0.5) }).await,
+        StatusCode::OK
+    );
+    assert_eq!(send(&app, &credential, failed(now - 10_000, QuotaState::Unavailable)).await, StatusCode::OK);
+    drop(app);
+    let app = self::app(&temp);
+    refresh(&app, None).await.unwrap();
+    assert_eq!(plan(&app.pool.get("file:watch.json").unwrap()), shown);
+
+    // Moved to a collector with no reading yet, it shows none of the old one's.
+    let (other, _) = enroll(&app, "Laptop").await;
+    let moved = link(
+        State(app.clone()),
+        Path("file:watch.json".into()),
+        Json(LinkBody { collector_id: Some(other), account_key: None }),
+    )
+    .await;
+    assert_eq!(moved.status(), StatusCode::OK);
+    assert_eq!(plan(&app.pool.get("file:watch.json").unwrap()), (None, None));
 }
 
 #[tokio::test]

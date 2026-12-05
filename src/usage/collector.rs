@@ -190,6 +190,20 @@ pub struct QuotaReport {
     /// Google AI credits left, when the CLI reported them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<f64>,
+    /// The account's plan, as `agy acp` last named it (read about once a day, see
+    /// [`PlanBook`]). Left out when unknown, so servers that predate it still take the reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<QuotaPlan>,
+}
+
+/// An Antigravity plan as Google's own `agy acp` names it when a session opens
+/// (`_meta.antigravity.tier`): `{"id": "g1-ultra-tier", "name": "Google AI Ultra"}`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaPlan {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Models that share limits ("Gemini Models", "Claude and GPT models").
@@ -255,12 +269,16 @@ impl QuotaReport {
                     })
             });
         let credits = self.credits.is_none_or(|c| c.is_finite() && (0.0..=1e12).contains(&c));
-        // Only a good read carries numbers, and a good read has some.
+        let plan =
+            self.plan.as_ref().is_none_or(|p| quota_text_ok(&p.id) && p.name.as_deref().is_none_or(quota_text_ok));
+        // Only a good read carries numbers and a plan, and a good read has some numbers.
         let shape = match self.state {
             QuotaState::Ok => !self.groups.is_empty(),
-            QuotaState::SignedOut | QuotaState::Unavailable => self.groups.is_empty() && self.credits.is_none(),
+            QuotaState::SignedOut | QuotaState::Unavailable => {
+                self.groups.is_empty() && self.credits.is_none() && self.plan.is_none()
+            }
         };
-        read && key_ok && label_ok && groups && credits && shape
+        read && key_ok && label_ok && groups && credits && plan && shape
     }
 
     /// The reading in the shape of Google's `retrieveUserQuotaSummary`, which
@@ -409,7 +427,8 @@ async fn init(store: &Store) -> Result<()> {
     CREATE TABLE IF NOT EXISTS usage_collector_progress(collector_id TEXT NOT NULL,source TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(collector_id,source));
     CREATE TABLE IF NOT EXISTS usage_collector_quota(collector_id TEXT NOT NULL,source TEXT NOT NULL,payload TEXT NOT NULL,read_at_ms INTEGER NOT NULL,received_at_ms INTEGER NOT NULL,good_payload TEXT,PRIMARY KEY(collector_id,source));
     CREATE TABLE IF NOT EXISTS usage_collector_live(collector_id TEXT NOT NULL,source TEXT NOT NULL,reported_at_ms INTEGER NOT NULL,received_at_ms INTEGER NOT NULL,active_count INTEGER NOT NULL DEFAULT 0,turns_total INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(collector_id,source));
-    CREATE TABLE IF NOT EXISTS usage_collector_watch_state(collector_id TEXT NOT NULL,account_key TEXT NOT NULL,state TEXT NOT NULL,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(collector_id,account_key));")?;Ok(())}).await
+    CREATE TABLE IF NOT EXISTS usage_collector_watch_state(collector_id TEXT NOT NULL,account_key TEXT NOT NULL,state TEXT NOT NULL,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(collector_id,account_key));
+    CREATE TABLE IF NOT EXISTS usage_collector_quota_plan(collector_id TEXT NOT NULL,source TEXT NOT NULL,plan TEXT,read_at_ms INTEGER NOT NULL,PRIMARY KEY(collector_id,source));")?;Ok(())}).await
 }
 pub async fn enroll(store: &Store, label: String) -> Result<Value> {
     valid_label(&label).map_err(|_| anyhow!("invalid collector label"))?;
@@ -521,20 +540,32 @@ pub async fn quota_reports(store: &Store, collector: Option<String>) -> Result<V
     store
         .call(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT q.collector_id,c.label,c.revoked,q.payload,q.received_at_ms,q.good_payload FROM usage_collector_quota q \
-                 JOIN usage_collectors c ON c.id=q.collector_id WHERE ?1 IS NULL OR q.collector_id=?1 ORDER BY q.collector_id,q.source",
+                "SELECT q.collector_id,c.label,c.revoked,q.payload,q.received_at_ms,q.good_payload,p.plan,p.read_at_ms FROM usage_collector_quota q \
+                 JOIN usage_collectors c ON c.id=q.collector_id \
+                 LEFT JOIN usage_collector_quota_plan p ON p.collector_id=q.collector_id AND p.source=q.source \
+                 WHERE ?1 IS NULL OR q.collector_id=?1 ORDER BY q.collector_id,q.source",
             )?;
-            type Row = (String, String, bool, String, i64, Option<String>);
+            type Row = (String, String, bool, String, i64, Option<String>, Option<String>, Option<i64>);
             let rows = stmt
                 .query_map([collector], |r| -> rusqlite::Result<Row> {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows
                 .into_iter()
-                .filter_map(|(collector_id, collector_label, revoked, payload, received_at_ms, good)| {
-                    let report: QuotaReport = serde_json::from_str(&payload).ok()?;
-                    let last_good = good.and_then(|good| serde_json::from_str(&good).ok());
+                .filter_map(|(collector_id, collector_label, revoked, payload, received_at_ms, good, plan, plan_read_at)| {
+                    let mut report: QuotaReport = serde_json::from_str(&payload).ok()?;
+                    let mut last_good: Option<QuotaReport> = good.and_then(|good| serde_json::from_str(&good).ok());
+                    // The plan belongs to the last good reading (the latest one, when good): only
+                    // to the very one it came with, not to one a server without plans stored since.
+                    if let Some(good) = &mut last_good
+                        && plan_read_at == Some(good.read_at_ms)
+                    {
+                        good.plan = plan.and_then(|plan| serde_json::from_str(&plan).ok());
+                        if report.state == QuotaState::Ok {
+                            report.plan = good.plan.clone();
+                        }
+                    }
                     Some(StoredQuota { collector_id, collector_label, revoked, report, last_good, received_at_ms })
                 })
                 .collect())
@@ -845,12 +876,22 @@ pub async fn commit_authenticated_batch(
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 for report in &batch.quota {
                     let storage_key = report.storage_key();
-                    let payload = serde_json::to_string(report)?;
+                    // The plan is kept beside the reading, so a server that predates plans
+                    // still reads every stored reading after a rollback.
+                    let payload = serde_json::to_string(&QuotaReport { plan: None, ..report.clone() })?;
                     let good = (report.state == QuotaState::Ok).then(|| payload.clone());
-                    conn.execute(
+                    let stored = conn.execute(
                         "INSERT INTO usage_collector_quota(collector_id,source,payload,read_at_ms,received_at_ms,good_payload) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(collector_id,source) DO UPDATE SET payload=excluded.payload,read_at_ms=excluded.read_at_ms,received_at_ms=excluded.received_at_ms,good_payload=COALESCE(excluded.good_payload,usage_collector_quota.good_payload) WHERE excluded.read_at_ms>=usage_collector_quota.read_at_ms",
                         params![collector_id, storage_key, payload, report.read_at_ms, now_ms, good],
                     )?;
+                    // The plan of the last good reading, or none when it carried none.
+                    if stored > 0 && report.state == QuotaState::Ok {
+                        let plan = report.plan.as_ref().map(serde_json::to_string).transpose()?;
+                        conn.execute(
+                            "INSERT INTO usage_collector_quota_plan(collector_id,source,plan,read_at_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(collector_id,source) DO UPDATE SET plan=excluded.plan,read_at_ms=excluded.read_at_ms",
+                            params![collector_id, storage_key, plan, report.read_at_ms],
+                        )?;
+                    }
                 }
                 if let Some(live) = &batch.live {
                     conn.execute(
@@ -1180,17 +1221,39 @@ async fn synchronize(
         };
         // Keep contact distinct from durable acknowledgement.
         store.call(|conn|{conn.execute("INSERT INTO usage_collector_local_meta(key,value) VALUES('last_contact_at_ms',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[chrono::Utc::now().timestamp_millis().to_string()])?;Ok(())}).await?;
+        let status = reply.status();
+        // What a refusal says: every server answers a field it doesn't know with
+        // "invalid metadata batch".
+        let (reply, refusal) = if status == reqwest::StatusCode::BAD_REQUEST {
+            let said = bounded_body(reply, 8192).await.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            (None, said.and_then(|v| v["error"].as_str().map(String::from)))
+        } else {
+            (Some(reply), None)
+        };
         // Negotiate compatibility with older servers or isolate an individual rejected quota report:
-        // strip `live`, then hold back `t3_code` observations so older sources still sync, then
-        // split multi-account quota and try a legacy single-account default reading before dropping.
-        if reply.status() == reqwest::StatusCode::BAD_REQUEST && live_count > 0 {
+        // strip plans, then `live`, then hold back `t3_code` observations so older sources still
+        // sync, then split multi-account quota and try a legacy single-account default reading
+        // before dropping.
+        // A server that predates plans refuses the whole batch for that one field: drop it
+        // first, before anything that server does take.
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && refusal.as_deref() == Some("invalid metadata batch")
+            && batch.quota.iter().any(|r| r.plan.is_some())
+        {
+            tracing::warn!(
+                "the server refused the Antigravity plan (is it older than this collector?); sending the readings without it"
+            );
+            readings.iter_mut().for_each(|r| r.plan = None);
+            continue;
+        }
+        if status == reqwest::StatusCode::BAD_REQUEST && live_count > 0 {
             tracing::warn!(
                 "the server refused the T3 Code live snapshot (is it older than this collector?); sending usage without it"
             );
             live_snapshot = None;
             continue;
         }
-        if reply.status() == reqwest::StatusCode::BAD_REQUEST
+        if status == reqwest::StatusCode::BAD_REQUEST
             && !skip_t3_observations
             && batch.observations.iter().any(|o| o.source == "t3_code")
         {
@@ -1200,7 +1263,7 @@ async fn synchronize(
             skip_t3_observations = true;
             continue;
         }
-        if reply.status() == reqwest::StatusCode::BAD_REQUEST && quota_count > 0 {
+        if status == reqwest::StatusCode::BAD_REQUEST && quota_count > 0 {
             if readings.len() > 1 {
                 deferred_quota.extend(readings.drain(1..));
                 continue;
@@ -1234,10 +1297,10 @@ async fn synchronize(
             }
             continue;
         }
-        if !reply.status().is_success() {
+        let Some(reply) = reply.filter(|_| status.is_success()) else {
             record_failure(store, "destination rejected batch").await?;
             bail!("collector destination rejected batch; outbox retained")
-        }
+        };
         let mut stream = reply.bytes_stream();
         let mut body = Vec::new();
         use futures::StreamExt;
@@ -1286,7 +1349,10 @@ async fn synchronize(
             if let Some((orig_key, orig_read_at)) = downgraded {
                 latest.retain(|item| !(item.storage_key() == orig_key && item.read_at_ms == orig_read_at));
             } else {
-                latest.retain(|item| !delivered.iter().any(|d| d == item));
+                // By account and read time: a copy sent without its plan is still that reading.
+                latest.retain(|item| {
+                    !delivered.iter().any(|d| d.storage_key() == item.storage_key() && d.read_at_ms == item.read_at_ms)
+                });
             }
         }
         if let Some(next) = deferred_quota.pop_front() {
@@ -1311,6 +1377,21 @@ async fn synchronize(
     }
     Ok(json!({"sent":sent,"status":local_status(store,state).await?}))
 }
+/// A reply's body, when it is at most `limit` bytes.
+async fn bounded_body(reply: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    use futures::StreamExt;
+    let mut stream = reply.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        if body.len() + chunk.len() > limit {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+
 /// The newest quota readings (one per account key) not yet delivered.
 type QuotaSlot = std::sync::Arc<parking_lot::Mutex<Vec<QuotaReport>>>;
 /// The newest T3 Code live snapshot (plus any undelivered turns) not yet acknowledged.
@@ -1404,6 +1485,118 @@ impl Agy {
         })
     }
 
+    /// `agy` in the collector's own empty folder, with automatic updates off, and `HOME`
+    /// set to `effective_home` when given.
+    fn command(&self, effective_home: Option<&Path>) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(&self.program);
+        cmd.current_dir(&self.work)
+            // A background read must not update the person's CLI behind their back.
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .kill_on_drop(true);
+        if let Some(home) = effective_home {
+            cmd.env("HOME", home);
+            #[cfg(windows)]
+            cmd.env("USERPROFILE", home);
+        }
+        cmd
+    }
+
+    /// The plan Google's own `agy acp` names when a session opens
+    /// (`_meta.antigravity.tier`), against `home_override` (or `self.home`). Opening a
+    /// session sends no prompt and spends no quota, but agy saves it as an empty
+    /// conversation, which is deleted again right after (see [`Agy::forget_session`]).
+    /// `Ok(None)`: agy doesn't say it names plans, or opened a session without one;
+    /// `Err`: no answer.
+    async fn plan_for(&self, home_override: Option<&Path>) -> std::result::Result<Option<QuotaPlan>, ()> {
+        let effective_home = home_override.or(self.home.as_deref());
+        let cwd = std::path::absolute(&self.work).ok().and_then(|cwd| cwd.to_str().map(String::from)).ok_or(())?;
+        let mut cmd = self.command(effective_home);
+        cmd.arg("acp")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().map_err(|_| ())?;
+        let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill().await;
+            return Err(());
+        };
+        let mut output = tokio::io::BufReader::new(output);
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let session = {
+            // None: no answer; Some(None): agy doesn't name plans; Some(Some(_)): a session.
+            let exchange = async {
+                let hello = json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                    "clientInfo": {"name": "fusebox-collector", "version": env!("CARGO_PKG_VERSION")},
+                });
+                acp_send(&mut input, 1, "initialize", hello).await?;
+                let hello = acp_wait(&mut output, 1).await?;
+                // An agy that doesn't say it names the plan gets no session to open for nothing.
+                if hello["agentCapabilities"]["_meta"]["antigravity"]["tier"] != true {
+                    return Some(None);
+                }
+                asked.store(true, std::sync::atomic::Ordering::Relaxed);
+                acp_send(&mut input, 2, "session/new", json!({"cwd": cwd, "mcpServers": []})).await?;
+                acp_wait(&mut output, 2).await.map(Some)
+            };
+            tokio::pin!(exchange);
+            match tokio::time::timeout(self.timeout, &mut exchange).await {
+                Ok(answer) => answer,
+                // A session may have opened just as time ran out: the same read goes on a
+                // little longer, so its answer (and the session to delete) isn't lost.
+                Err(_) if asked.load(std::sync::atomic::Ordering::Relaxed) => {
+                    tokio::time::timeout(Duration::from_secs(5), &mut exchange).await.ok().flatten()
+                }
+                Err(_) => None,
+            }
+        };
+        // `agy acp` ends when its input does.
+        drop(input);
+        let session = match session {
+            Some(Some(session)) => Some(session),
+            Some(None) => {
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                return Ok(None);
+            }
+            None => None,
+        };
+        // It must be gone before its session is deleted.
+        if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+        let session = session.ok_or(())?;
+        if let Some(id) = session["sessionId"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
+            self.forget_session(effective_home, id).await;
+        }
+        Ok(acp_plan(&session))
+    }
+
+    /// Deletes the empty conversation a plan read leaves behind, with agy's own
+    /// `conversations clean`. Like that command, it leaves the session's empty folders
+    /// under `brain/` alone: the collector deletes nothing in agy's home itself.
+    async fn forget_session(&self, effective_home: Option<&Path>, id: Uuid) {
+        let id = id.hyphenated().to_string();
+        let mut cmd = self.command(effective_home);
+        cmd.args(["conversations", "clean", "--yes", &id])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let cleaned = match cmd.spawn() {
+            Ok(mut child) => match tokio::time::timeout(self.timeout, child.wait()).await {
+                Ok(Ok(status)) => status.success(),
+                _ => {
+                    let _ = child.kill().await;
+                    false
+                }
+            },
+            Err(_) => false,
+        };
+        if !cleaned {
+            tracing::warn!(session = %id, "agy did not delete the empty conversation a plan read opened");
+        }
+    }
+
     /// The `data` (and optional authenticated Google email from `cli.log`) of one
     /// `agy usage --json` call against `home_override` (or `self.home`), or how it failed.
     async fn usage_for(
@@ -1411,20 +1604,11 @@ impl Agy {
         home_override: Option<&Path>,
     ) -> std::result::Result<(Value, Option<String>), QuotaState> {
         let effective_home = home_override.or(self.home.as_deref());
-        let mut cmd = tokio::process::Command::new(&self.program);
+        let mut cmd = self.command(effective_home);
         cmd.args(["usage", "--json"])
-            .current_dir(&self.work)
-            // A background read must not update the person's CLI behind their back.
-            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(home) = effective_home {
-            cmd.env("HOME", home);
-            #[cfg(windows)]
-            cmd.env("USERPROFILE", home);
-        }
+            .stderr(std::process::Stdio::piped());
         let Ok(mut child) = cmd.spawn() else { return Err(QuotaState::Unavailable) };
         let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1444,17 +1628,7 @@ impl Agy {
             && value["status"] == "SUCCESS"
             && value["command"]["data"].is_object()
         {
-            let log_home = effective_home.map(PathBuf::from).or_else(|| {
-                #[cfg(windows)]
-                {
-                    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
-                }
-                #[cfg(not(windows))]
-                {
-                    std::env::var_os("HOME").map(PathBuf::from)
-                }
-            });
-            let email = log_home.as_deref().and_then(t3::read_agy_email);
+            let email = agy_home(effective_home).as_deref().and_then(t3::read_agy_email);
             return Ok((value["command"]["data"].clone(), email));
         }
         let stderr_text = String::from_utf8_lossy(&err);
@@ -1491,6 +1665,58 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(reader: Option<&mut R>, i
             }
         }
     }
+}
+
+/// The home `agy` runs with: the given one, else this process's own.
+fn agy_home(effective_home: Option<&Path>) -> Option<PathBuf> {
+    effective_home.map(PathBuf::from).or_else(|| {
+        #[cfg(windows)]
+        {
+            std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::var_os("HOME").map(PathBuf::from)
+        }
+    })
+}
+
+/// How much `agy acp` may print while answering one request.
+const ACP_OUTPUT_MAX: usize = 1024 * 1024;
+
+/// Sends one JSON-RPC request to `agy acp`.
+async fn acp_send<W: tokio::io::AsyncWrite + Unpin>(input: &mut W, id: u64, method: &str, params: Value) -> Option<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut line = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).ok()?;
+    line.push(b'\n');
+    input.write_all(&line).await.ok()?;
+    input.flush().await.ok()
+}
+
+/// Waits for the `result` of `agy acp`'s answer to request `id`: `None` for an error
+/// answer, the end of its output, or more than [`ACP_OUTPUT_MAX`] bytes. Notifications and
+/// the agent's own requests in between are skipped.
+async fn acp_wait<R: tokio::io::AsyncBufRead + Unpin>(output: &mut R, id: u64) -> Option<Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let mut budget = ACP_OUTPUT_MAX;
+    loop {
+        let mut buf = Vec::new();
+        let n = (&mut *output).take(budget as u64).read_until(b'\n', &mut buf).await.ok()?;
+        if n == 0 || n >= budget {
+            return None;
+        }
+        budget -= n;
+        let Ok(message) = serde_json::from_slice::<Value>(&buf) else { continue };
+        if message.get("method").is_none() && message["id"] == id {
+            return message.get("result").filter(|r| r.is_object()).cloned();
+        }
+    }
+}
+
+/// `_meta.antigravity.tier` of a `session/new` answer, held to a reading's text bounds.
+fn acp_plan(session: &Value) -> Option<QuotaPlan> {
+    let tier = &session["_meta"]["antigravity"]["tier"];
+    Some(QuotaPlan { id: quota_clip(&tier["id"])?, name: quota_clip(&tier["name"]) })
 }
 
 fn quota_clip(value: &Value) -> Option<String> {
@@ -1533,13 +1759,14 @@ pub fn quota_groups(data: &Value) -> Vec<QuotaGroup> {
         .collect()
 }
 
-/// One reading from `agy usage --json` against an optional `home_override`.
+/// One reading from `agy usage --json` against an optional `home_override`, and the
+/// Google email agy's own log names for it.
 async fn read_quota_for(
     agy: &Agy,
     home_override: Option<&Path>,
     account_key: Option<String>,
     fallback_label: Option<String>,
-) -> QuotaReport {
+) -> (QuotaReport, Option<String>) {
     let read_at_ms = chrono::Utc::now().timestamp_millis();
     let fallback_label = fallback_label.and_then(|s| t3::clip_account_label(&s));
     let failed = |state, account_label: Option<String>| QuotaReport {
@@ -1550,18 +1777,20 @@ async fn read_quota_for(
         read_at_ms,
         groups: vec![],
         credits: None,
+        plan: None,
     };
     let (data, email) = match agy.usage_for(home_override).await {
         Ok(pair) => pair,
-        Err(state) => return failed(state, fallback_label),
+        Err(state) => return (failed(state, fallback_label), None),
     };
-    let account_label = email.and_then(|s| t3::clip_account_label(&s)).or(fallback_label);
+    let email = email.and_then(|s| t3::clip_account_label(&s));
+    let account_label = email.clone().or(fallback_label);
     let groups = quota_groups(&data);
     if groups.is_empty() {
-        return failed(QuotaState::Unavailable, account_label);
+        return (failed(QuotaState::Unavailable, account_label), email);
     }
     let credits = data["remaining_credits"].as_f64().filter(|c| c.is_finite() && (0.0..=1e12).contains(c));
-    QuotaReport {
+    let report = QuotaReport {
         source: QuotaSource::Antigravity,
         account_key,
         account_label,
@@ -1569,18 +1798,164 @@ async fn read_quota_for(
         read_at_ms,
         groups,
         credits,
-    }
+        plan: None,
+    };
+    (report, email)
 }
 
 /// One default reading from `agy usage --json`.
 #[cfg(test)]
 async fn read_quota(agy: &Agy) -> QuotaReport {
-    read_quota_for(agy, None, None, None).await
+    read_quota_for(agy, None, None, None).await.0
+}
+
+/// One account's reading, with what reading its plan needs.
+struct AccountRead {
+    report: QuotaReport,
+    /// The `HOME` agy ran with (`None`: `--agy-home`, else the collector's own).
+    home: Option<PathBuf>,
+    /// The Google email agy's own log names: whose plan it is.
+    email: Option<String>,
+}
+
+/// How long a plan read stays good: plans rarely change, and each read opens (and deletes)
+/// a session in agy.
+const PLAN_EVERY_MS: i64 = 24 * 3_600_000;
+/// The wait after a plan read that got no answer.
+const PLAN_RETRY_MS: i64 = 3_600_000;
+/// The least wait before reading again for another Google account in the same home.
+const PLAN_NEW_ACCOUNT_MS: i64 = 600_000;
+/// A plan not read again for this long (its account gone or signed out) leaves the book.
+const PLAN_FORGET_MS: i64 = 3 * 24 * 3_600_000;
+/// Where the [`PlanBook`] is kept in `usage_collector_local_meta`.
+const PLAN_BOOK_KEY: &str = "antigravity_plans";
+
+/// The plan last read for each account (by [`QuotaReport::storage_key`]), kept in the
+/// collector's own database so a restart or a `--once` run doesn't read it again.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+struct PlanBook(std::collections::BTreeMap<String, PlanEntry>);
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+struct PlanEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<QuotaPlan>,
+    /// The Google email agy named when the plan was read; only a reading with the same one
+    /// carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    /// The last time agy was asked.
+    checked_at_ms: i64,
+    /// Whether agy answered then (one it didn't is tried again sooner).
+    answered: bool,
+    /// The last time agy answered: a plan that old is no longer shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_at_ms: Option<i64>,
+}
+
+impl PlanEntry {
+    fn due(&self, email: Option<&str>, now: i64) -> bool {
+        let since = now - self.checked_at_ms;
+        let wait = if self.email.as_deref() != email {
+            PLAN_NEW_ACCOUNT_MS
+        } else if self.answered {
+            PLAN_EVERY_MS
+        } else {
+            PLAN_RETRY_MS
+        };
+        since < 0 || since >= wait
+    }
+}
+
+impl PlanBook {
+    /// Forgets accounts not asked about for [`PLAN_FORGET_MS`] (gone or signed out), then
+    /// puts on each good reading the plan agy last named for its Google account, unless
+    /// that answer is as old.
+    fn attach(&mut self, reads: &mut [AccountRead], now: i64) {
+        self.0.retain(|_, e| now - e.checked_at_ms < PLAN_FORGET_MS);
+        for read in reads.iter_mut().filter(|r| r.report.state == QuotaState::Ok) {
+            read.report.plan = self
+                .0
+                .get(&read.report.storage_key())
+                .filter(|e| read.email.is_some() && e.email == read.email)
+                .filter(|e| e.read_at_ms.is_some_and(|at| now - at < PLAN_FORGET_MS))
+                .and_then(|e| e.plan.clone());
+        }
+    }
+
+    /// Reads the plan with `agy acp` for one signed-in account whose entry is due (a day
+    /// after the last read, an hour after one agy didn't answer, 10 minutes after the home
+    /// signed in to another Google account), the longest-waiting first. Run after the
+    /// readings went out; the plan rides the next ones. One per round, so a slow agy never
+    /// holds the next quota read up by more than one read.
+    async fn refresh(&mut self, agy: &Agy, reads: &[AccountRead], now: i64) {
+        let due = reads
+            .iter()
+            .filter(|r| r.report.state == QuotaState::Ok && r.email.is_some())
+            .filter(|r| self.0.get(&r.report.storage_key()).is_none_or(|e| e.due(r.email.as_deref(), now)))
+            .min_by_key(|r| self.0.get(&r.report.storage_key()).map_or(i64::MIN, |e| e.checked_at_ms));
+        let Some(read) = due else { return };
+        let key = read.report.storage_key();
+        let answer = agy.plan_for(read.home.as_deref()).await;
+        // Only an answer for the account the quota came from counts: when agy's log names
+        // another one after the read, the home signed in to it meanwhile.
+        let home = agy_home(read.home.as_deref().or(agy.home.as_deref()));
+        let email = home.as_deref().and_then(t3::read_agy_email).and_then(|s| t3::clip_account_label(&s));
+        let answer = answer.ok().filter(|_| email == read.email);
+        let kept = self.0.get(&key).filter(|e| e.email == read.email);
+        let entry = PlanEntry {
+            answered: answer.is_some(),
+            plan: answer.clone().unwrap_or_else(|| kept.and_then(|e| e.plan.clone())),
+            read_at_ms: if answer.is_some() { Some(now) } else { kept.and_then(|e| e.read_at_ms) },
+            email: read.email.clone(),
+            checked_at_ms: now,
+        };
+        self.0.insert(key, entry);
+    }
+}
+
+async fn load_plans(store: &Store) -> PlanBook {
+    let saved = store
+        .call(|conn| {
+            Ok(conn
+                .query_row("SELECT value FROM usage_collector_local_meta WHERE key=?1", [PLAN_BOOK_KEY], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?)
+        })
+        .await;
+    saved.ok().flatten().and_then(|saved| serde_json::from_str(&saved).ok()).unwrap_or_default()
+}
+
+async fn save_plans(store: &Store, book: &PlanBook) -> Result<()> {
+    let value = serde_json::to_string(book)?;
+    store
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO usage_collector_local_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![PLAN_BOOK_KEY, value],
+            )?;
+            Ok(())
+        })
+        .await
 }
 
 /// Reads quota for every discovered T3 Code Antigravity instance (when `--t3-dir` is set),
 /// or the single default `agy` home otherwise.
-async fn read_all_quotas(agy: &Agy) -> Vec<QuotaReport> {
+async fn read_all_quotas(agy: &Agy) -> Vec<AccountRead> {
+    let unread = |account_key: String, display_name: Option<String>, state| AccountRead {
+        report: QuotaReport {
+            source: QuotaSource::Antigravity,
+            account_key: Some(account_key),
+            account_label: display_name.and_then(|s| t3::clip_account_label(&s)),
+            state,
+            read_at_ms: chrono::Utc::now().timestamp_millis(),
+            groups: vec![],
+            credits: None,
+            plan: None,
+        },
+        home: None,
+        email: None,
+    };
     if let Some(t3_dir) = &agy.t3_dir {
         let instances = t3::discover_antigravity_instances(t3_dir);
         if !instances.is_empty() {
@@ -1590,37 +1965,23 @@ async fn read_all_quotas(agy: &Agy) -> Vec<QuotaReport> {
                     t3::DirCheck::Ok => Some(inst.usage_home.as_path()),
                     t3::DirCheck::Invalid => {
                         // Symlink / reparse point / non-directory anywhere in chain: refuse to launch `agy`.
-                        out.push(QuotaReport {
-                            source: QuotaSource::Antigravity,
-                            account_key: Some(inst.instance_id),
-                            account_label: inst.display_name.and_then(|s| t3::clip_account_label(&s)),
-                            state: QuotaState::Unavailable,
-                            read_at_ms: chrono::Utc::now().timestamp_millis(),
-                            groups: vec![],
-                            credits: None,
-                        });
+                        out.push(unread(inst.instance_id, inst.display_name, QuotaState::Unavailable));
                         continue;
                     }
                     t3::DirCheck::Missing if inst.instance_id == "antigravity" => agy.home.as_deref(),
                     t3::DirCheck::Missing => {
-                        out.push(QuotaReport {
-                            source: QuotaSource::Antigravity,
-                            account_key: Some(inst.instance_id),
-                            account_label: inst.display_name.and_then(|s| t3::clip_account_label(&s)),
-                            state: QuotaState::SignedOut,
-                            read_at_ms: chrono::Utc::now().timestamp_millis(),
-                            groups: vec![],
-                            credits: None,
-                        });
+                        out.push(unread(inst.instance_id, inst.display_name, QuotaState::SignedOut));
                         continue;
                     }
                 };
-                out.push(read_quota_for(agy, home, Some(inst.instance_id), inst.display_name).await);
+                let (report, email) = read_quota_for(agy, home, Some(inst.instance_id), inst.display_name).await;
+                out.push(AccountRead { report, home: home.map(PathBuf::from), email });
             }
             return out;
         }
     }
-    vec![read_quota_for(agy, None, None, None).await]
+    let (report, email) = read_quota_for(agy, None, None, None).await;
+    vec![AccountRead { report, home: None, email }]
 }
 
 /// The last read's outcome, for `collector status`.
@@ -1648,11 +2009,37 @@ async fn record_quota(store: &Store, report: &QuotaReport) -> Result<()> {
     record_quotas(store, std::slice::from_ref(report)).await
 }
 
+/// What a `--once` run still has to do once its readings went out: read the plans that
+/// are due (they ride the next run's readings).
+struct OncePlans {
+    agy: Agy,
+    reads: Vec<AccountRead>,
+    book: PlanBook,
+    before: PlanBook,
+}
+
+impl OncePlans {
+    async fn read(mut self, store: &Store) {
+        self.book.refresh(&self.agy, &self.reads, chrono::Utc::now().timestamp_millis()).await;
+        if self.book != self.before
+            && let Err(e) = save_plans(store, &self.book).await
+        {
+            // The run's own outcome is the sync's; this read is tried again next run.
+            tracing::warn!("could not keep the Antigravity plans read: {e:#}");
+        }
+    }
+}
+
 /// Reads quota automatically on `agy.every` (5 minutes by default, as each `agy` launch
 /// unpacks ~1 GB), waking the sync loop as soon as fresh readings land.
 async fn quota_loop(store: Store, agy: Agy, slot: QuotaSlot, done: std::sync::Arc<tokio::sync::Notify>) {
+    let mut book = load_plans(&store).await;
     loop {
-        let reports = read_all_quotas(&agy).await;
+        let next = tokio::time::Instant::now() + agy.every;
+        let before = book.clone();
+        let mut reads = read_all_quotas(&agy).await;
+        book.attach(&mut reads, chrono::Utc::now().timestamp_millis());
+        let reports: Vec<QuotaReport> = reads.iter().map(|r| r.report.clone()).collect();
         for report in &reports {
             if report.state != QuotaState::Ok {
                 tracing::warn!(
@@ -1665,7 +2052,13 @@ async fn quota_loop(store: Store, agy: Agy, slot: QuotaSlot, done: std::sync::Ar
         let _ = record_quotas(&store, &reports).await;
         merge_quota_slot(&slot, reports);
         done.notify_one();
-        tokio::time::sleep(agy.every).await;
+        // Plans that are due are read once the readings are out: they ride the next ones.
+        // The next quota read keeps its time however long that takes.
+        book.refresh(&agy, &reads, chrono::Utc::now().timestamp_millis()).await;
+        if book != before {
+            let _ = save_plans(&store, &book).await;
+        }
+        tokio::time::sleep_until(next).await;
     }
 }
 
@@ -1839,12 +2232,19 @@ async fn run_loop(
     let done = std::sync::Arc::new(tokio::sync::Notify::new());
     let has_quota = quota.is_some();
     let has_t3 = t3.is_some();
+    // A `--once` run reads the plans that are due after its readings went out.
+    let mut plans_after_sync: Option<OncePlans> = None;
     // Reads run beside the sync loop so a slow CLI launch never holds up usage delivery.
     let _reader = match quota {
         Some(agy) if once => {
-            let reports = read_all_quotas(&agy).await;
+            let mut book = load_plans(store).await;
+            let before = book.clone();
+            let mut reads = read_all_quotas(&agy).await;
+            book.attach(&mut reads, chrono::Utc::now().timestamp_millis());
+            let reports: Vec<QuotaReport> = reads.iter().map(|r| r.report.clone()).collect();
             record_quotas(store, &reports).await?;
             merge_quota_slot(&slot, reports);
+            plans_after_sync = Some(OncePlans { agy, reads, book, before });
             None
         }
         Some(agy) => Some(AbortOnDrop(tokio::spawn(quota_loop(store.clone(), agy, slot.clone(), done.clone())))),
@@ -1881,7 +2281,11 @@ async fn run_loop(
             }
             last_fs_scan = Some(std::time::Instant::now());
         }
-        match synchronize(store, state, has_quota.then_some(&slot), has_t3.then_some(&live_slot)).await {
+        let synced = synchronize(store, state, has_quota.then_some(&slot), has_t3.then_some(&live_slot)).await;
+        if let Some(plans) = plans_after_sync.take() {
+            plans.read(store).await;
+        }
+        match synced {
             Ok(result) => {
                 delay = 1;
                 if once {
