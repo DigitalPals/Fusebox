@@ -134,7 +134,7 @@ pub fn canonical_watch_key(key: Option<&str>) -> &str {
     key.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("antigravity")
 }
 
-pub(crate) fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

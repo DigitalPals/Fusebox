@@ -236,21 +236,28 @@ async fn the_plan_a_collector_reads_shows_on_the_watch_account() {
         StatusCode::OK
     );
     assert_eq!(plan(&watch), shown);
-    // A reading without one, or a failed read, keeps it.
-    assert_eq!(send(&app, &credential, reading(now - 40_000, 0.5)).await, StatusCode::OK);
-    assert_eq!(send(&app, &credential, failed(now - 30_000, QuotaState::SignedOut)).await, StatusCode::OK);
+    // A failed read keeps it.
+    assert_eq!(send(&app, &credential, failed(now - 45_000, QuotaState::SignedOut)).await, StatusCode::OK);
     assert_eq!(plan(&watch), shown);
     // Another plan replaces it, name and all.
     let pro = Some(collector::QuotaPlan { id: "g1-pro-tier".into(), name: None });
-    assert_eq!(send(&app, &credential, QuotaReport { plan: pro, ..reading(now - 20_000, 0.5) }).await, StatusCode::OK);
+    assert_eq!(send(&app, &credential, QuotaReport { plan: pro, ..reading(now - 40_000, 0.5) }).await, StatusCode::OK);
     assert_eq!(plan(&watch), (Some("g1-pro-tier".into()), None));
+    // A good reading without one (another Google account, not read yet) has none.
+    assert_eq!(send(&app, &credential, reading(now - 30_000, 0.5)).await, StatusCode::OK);
+    assert_eq!(plan(&watch), (None, None));
 
-    // After a restart it comes back with the last good reading.
+    // After a restart it is what the last good reading said, also with a failed read since.
+    drop(watch);
+    drop(app);
+    let app = self::app(&temp);
+    refresh(&app, None).await.unwrap();
+    assert_eq!(plan(&app.pool.get("file:watch.json").unwrap()), (None, None));
     assert_eq!(
-        send(&app, &credential, QuotaReport { plan: ultra, ..reading(now - 10_000, 0.5) }).await,
+        send(&app, &credential, QuotaReport { plan: ultra, ..reading(now - 20_000, 0.5) }).await,
         StatusCode::OK
     );
-    drop(watch);
+    assert_eq!(send(&app, &credential, failed(now - 10_000, QuotaState::Unavailable)).await, StatusCode::OK);
     drop(app);
     let app = self::app(&temp);
     refresh(&app, None).await.unwrap();
