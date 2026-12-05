@@ -530,6 +530,8 @@ fn forget_reading(acct: &Account) {
     st.watch = None;
     st.quota.limits.retain(|l| !l.id.starts_with("antigravity:"));
     st.quota.windows.clear();
+    st.quota.plan = None;
+    st.quota.plan_name = None;
 }
 
 fn account_json(app: &App, id: &str) -> Response {

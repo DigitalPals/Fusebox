@@ -993,21 +993,12 @@ pub fn reported(
     credits: Option<f64>,
     plan: Option<&crate::usage::collector::QuotaPlan>,
 ) {
-    let mut reading = readings::antigravity(summary);
-    // The plan as the collector's `agy acp` named it for this Google account. The
-    // collector sends it with every good reading it knows it for, so one without it (a new
-    // sign-in, or a collector that reads no plans) has none to show.
-    match plan {
-        Some(plan) => {
-            reading.plan = Some(plan.id.clone());
-            reading.plan_name = plan.name.clone();
-        }
-        None => {
-            st.quota.plan = None;
-            st.quota.plan_name = None;
-        }
-    }
-    apply_reading(st, reading);
+    apply_reading(st, readings::antigravity(summary));
+    // The plan as the collector's `agy acp` named it for this Google account, name and all.
+    // The collector sends it with every good reading it knows it for, so one without it (a
+    // new sign-in, or a collector that reads no plans) has none to show.
+    st.quota.plan = plan.map(|p| p.id.clone());
+    st.quota.plan_name = plan.and_then(|p| p.name.clone());
     if let Some(balance) = credits {
         st.quota.limits.retain(|l| l.id != GOOGLE_CREDITS);
         st.quota.limits.push(google_credits(balance));

@@ -855,7 +855,18 @@ async fn an_older_server_still_gets_the_usage_without_the_reading() {
 async fn planless_endpoint(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
     let batch: Value = serde_json::from_slice(&body).unwrap();
     if batch["quota"].as_array().is_some_and(|q| q.iter().any(|r| r.get("plan").is_some())) {
-        return (axum::http::StatusCode::BAD_REQUEST, "invalid metadata batch").into_response();
+        // As a server's own refusal of a field it doesn't know reads.
+        return response(axum::http::StatusCode::BAD_REQUEST, "invalid metadata batch");
+    }
+    ingest(&store, headers, body).await
+}
+
+/// A current server that takes one reading per batch, refusing more the way it refuses
+/// too many accounts.
+async fn one_reading_endpoint(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
+    let batch: Value = serde_json::from_slice(&body).unwrap();
+    if batch["quota"].as_array().is_some_and(|q| q.len() > 1) {
+        return response(axum::http::StatusCode::BAD_REQUEST, "collector quota instance limit exceeded");
     }
     ingest(&store, headers, body).await
 }
@@ -902,6 +913,33 @@ async fn a_server_that_predates_plans_still_gets_the_reading_and_the_live_snapsh
 }
 
 #[tokio::test]
+async fn another_refusal_keeps_the_plans() {
+    let d = TestDir::new();
+    let store = d.store();
+    let enrolled = enroll(&store, "fake".into()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/usage-ingest", listener.local_addr().unwrap());
+    let app = Router::new().route("/api/usage-ingest", post(one_reading_endpoint)).with_state(store.clone());
+    let _server = AbortOnDrop(tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }));
+    let local = local_store(d.0.join("collector")).await.unwrap();
+    let state = LocalState {
+        version: 1,
+        id: Uuid::new_v4().to_string(),
+        destination: url,
+        credential: enrolled["credential"].as_str().unwrap().into(),
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let keyed = |key: &str| QuotaReport { account_key: Some(key.into()), plan: Some(ultra()), ..good_reading(now) };
+    let slot = QuotaSlot::default();
+    merge_quota_slot(&slot, vec![keyed("antigravity"), keyed("antigravity_2")]);
+    synchronize(&local, &state, Some(&slot), None).await.expect("syncs");
+    let stored = quota_reports(&store, None).await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|q| q.report.plan == Some(ultra())), "split, plans and all");
+    assert!(slot.lock().is_empty());
+}
+
+#[tokio::test]
 async fn plans_are_kept_beside_the_readings_a_previous_server_reads() {
     let d = TestDir::new();
     let store = d.store();
@@ -945,6 +983,27 @@ async fn plans_are_kept_beside_the_readings_a_previous_server_reads() {
     assert_eq!(quota_reports(&store, None).await.unwrap()[0].last_good.as_ref().unwrap().plan, Some(ultra()));
     assert_eq!(send(vec![good_reading(now - 10_000)]).await.0.status(), StatusCode::OK);
     let stored = quota_reports(&store, None).await.unwrap();
+    assert_eq!((stored[0].report.plan.clone(), stored[0].last_good.as_ref().unwrap().plan.clone()), (None, None));
+
+    // A server without plans, run for a while after a rollback, stores newer readings
+    // beside an older plan: that plan is not theirs.
+    assert_eq!(
+        send(vec![QuotaReport { plan: Some(ultra()), ..good_reading(now - 5_000) }]).await.0.status(),
+        StatusCode::OK
+    );
+    let newer = serde_json::to_string(&good_reading(now)).unwrap();
+    store
+        .call(move |conn| {
+            conn.execute(
+                "UPDATE usage_collector_quota SET payload=?1,good_payload=?1,read_at_ms=?2",
+                params![newer, now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let stored = quota_reports(&store, None).await.unwrap();
+    assert_eq!(stored[0].report.read_at_ms, now);
     assert_eq!((stored[0].report.plan.clone(), stored[0].last_good.as_ref().unwrap().plan.clone()), (None, None));
 }
 
@@ -1195,7 +1254,8 @@ async fn agy_without_a_sign_in_or_answer_is_reported_not_retried_forever() {
 /// A stand-in for `agy` 1.5.23: `usage --json` answers, `acp` answers `initialize`
 /// (saying it names the plan, unless `no-tier` exists) and `session/new` (naming Google AI
 /// Ultra) and saves an empty conversation the way agy does, and `conversations clean`
-/// deletes it. Each call is logged to `calls`; `acp` fails while `acp-down` exists.
+/// deletes it. Each call is logged to `calls`; `acp` fails while `acp-down` exists, and
+/// signs in to the email in `switch-to` while it opens the session.
 #[cfg(unix)]
 fn fake_agy_with_acp(dir: &Path) -> Agy {
     let script = r#"echo "$*" >> "DIR/calls"
@@ -1210,6 +1270,7 @@ acp)
     printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{}}' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"tier":true}}}}}'
   fi
   read -r new || exit 0
+  [ -f "DIR/switch-to" ] && echo "I1205 12:00:00.000000 1 server_oauth.go:226] OAuth: authenticated successfully as $(cat "DIR/switch-to")" > "$HOME/.gemini/antigravity-cli/cli.log"
   n=$(cat "DIR/sessions" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "DIR/sessions"
   sid="11111111-1111-4111-8111-00000000000$n"
   printf '%s\n' "$new" > "DIR/session-new"
@@ -1241,7 +1302,7 @@ fn sessions(dir: &Path) -> usize {
 /// One round as `quota_loop` runs it: the readings it hands on, then the plans that are due.
 async fn round(agy: &Agy, book: &mut PlanBook, now: i64) -> Vec<QuotaReport> {
     let mut reads = read_all_quotas(agy).await;
-    book.attach(&mut reads);
+    book.attach(&mut reads, now);
     book.refresh(agy, &reads, now).await;
     reads.into_iter().map(|r| r.report).collect()
 }
@@ -1351,13 +1412,32 @@ async fn plans_follow_the_google_account_and_are_retried_hourly() {
     round(&agy, &mut book, minutes(-5)).await;
     assert_eq!(acp_calls(&d.0), calls + 1);
 
+    // A plan read while the home signed in to another account is that account's.
+    fs::remove_file(d.0.join("acp-down")).unwrap();
+    fs::write(d.0.join("switch-to"), "carol@example.com").unwrap();
+    round(&agy, &mut book, minutes(day + 200)).await;
+    assert_eq!(book.0["antigravity"].email.as_deref(), Some("carol@example.com"));
+    fs::remove_file(d.0.join("switch-to")).unwrap();
+    let reports = round(&agy, &mut book, minutes(day + 201)).await;
+    assert_eq!((reports[0].account_label.as_deref(), &reports[0].plan), (Some("carol@example.com"), &Some(ultra())));
+    signed_in_as("bob@example.com");
+    assert_eq!(round(&agy, &mut book, minutes(day + 202)).await[0].plan, None, "never Carol's for Bob");
+
+    // A plan not read again for three days isn't shown, also when agy can't be asked then.
+    fs::write(d.0.join("acp-down"), "").unwrap();
+    let calls = acp_calls(&d.0);
+    assert_eq!(round(&agy, &mut book, minutes(day + 202 + 3 * day + 1)).await[0].plan, None);
+    assert_eq!(acp_calls(&d.0), calls + 1);
+    assert_eq!(book.0["antigravity"].plan, None);
+    fs::remove_file(d.0.join("acp-down")).unwrap();
+
     // An account not read for three days leaves the book; one missed for a while (a T3
     // Code settings hiccup) keeps its plan.
+    let later = minutes(5 * day);
     let entry = |at: i64| PlanEntry { plan: Some(ultra()), email: None, checked_at_ms: at, answered: true };
-    book.0.insert("antigravity:antigravity_gone".into(), entry(minutes(-5) - 3 * day * 60_000));
-    book.0.insert("antigravity:antigravity_missed".into(), entry(minutes(-60)));
-    fs::remove_file(d.0.join("acp-down")).unwrap();
-    round(&agy, &mut book, minutes(-4)).await;
+    book.0.insert("antigravity:antigravity_gone".into(), entry(later - 3 * day * 60_000 - 1));
+    book.0.insert("antigravity:antigravity_missed".into(), entry(later - 60 * 60_000));
+    round(&agy, &mut book, later).await;
     assert_eq!(book.0.keys().collect::<Vec<_>>(), ["antigravity", "antigravity:antigravity_missed"]);
 }
 

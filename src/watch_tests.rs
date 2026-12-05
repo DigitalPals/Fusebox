@@ -243,6 +243,13 @@ async fn the_plan_a_collector_reads_shows_on_the_watch_account() {
     let pro = Some(collector::QuotaPlan { id: "g1-pro-tier".into(), name: None });
     assert_eq!(send(&app, &credential, QuotaReport { plan: pro, ..reading(now - 40_000, 0.5) }).await, StatusCode::OK);
     assert_eq!(plan(&watch), (Some("g1-pro-tier".into()), None));
+    // Its name too: a reading of the same plan without one has none.
+    let unnamed = Some(collector::QuotaPlan { id: "g1-ultra-tier".into(), name: None });
+    assert_eq!(
+        send(&app, &credential, QuotaReport { plan: unnamed, ..reading(now - 35_000, 0.5) }).await,
+        StatusCode::OK
+    );
+    assert_eq!(plan(&watch), (Some("g1-ultra-tier".into()), None));
     // A good reading without one (another Google account, not read yet) has none.
     assert_eq!(send(&app, &credential, reading(now - 30_000, 0.5)).await, StatusCode::OK);
     assert_eq!(plan(&watch), (None, None));
@@ -262,6 +269,17 @@ async fn the_plan_a_collector_reads_shows_on_the_watch_account() {
     let app = self::app(&temp);
     refresh(&app, None).await.unwrap();
     assert_eq!(plan(&app.pool.get("file:watch.json").unwrap()), shown);
+
+    // Moved to a collector with no reading yet, it shows none of the old one's.
+    let (other, _) = enroll(&app, "Laptop").await;
+    let moved = link(
+        State(app.clone()),
+        Path("file:watch.json".into()),
+        Json(LinkBody { collector_id: Some(other), account_key: None }),
+    )
+    .await;
+    assert_eq!(moved.status(), StatusCode::OK);
+    assert_eq!(plan(&app.pool.get("file:watch.json").unwrap()), (None, None));
 }
 
 #[tokio::test]

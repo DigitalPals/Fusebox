@@ -21,9 +21,10 @@ asked to open nothing. agy saves that session as an empty conversation, so the c
 deletes it again with agy's own `agy conversations clean --yes <id>` (which, as for any
 conversation, leaves the session's empty folders under `brain/`; the collector deletes
 nothing in agy's home itself). The plan rides the account's next readings. It belongs to the
-Google email agy's log names: when the home signs in to another account, its readings carry
-no plan until it is read for that one (10 minutes after the last read at the soonest). A read
-agy doesn't answer is tried again after an hour. The last plan read per account is kept in
+Google email agy's log names right after the read: when the home signs in to another account,
+its readings carry no plan until it is read for that one (10 minutes after the last read at
+the soonest). A read agy doesn't answer is tried again after an hour, and a plan not read for
+three days is no longer shown. The last plan read per account is kept in
 the collector's own database, so restarts don't read it again. The dashboard and the apps
 show it as **Antigravity · Ultra**.
 
