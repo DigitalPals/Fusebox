@@ -1843,9 +1843,13 @@ struct PlanEntry {
     /// carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     email: Option<String>,
+    /// The last time agy was asked.
     checked_at_ms: i64,
-    /// Whether agy answered that read (one it didn't is tried again sooner).
+    /// Whether agy answered then (one it didn't is tried again sooner).
     answered: bool,
+    /// The last time agy answered: a plan that old is no longer shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_at_ms: Option<i64>,
 }
 
 impl PlanEntry {
@@ -1863,39 +1867,49 @@ impl PlanEntry {
 }
 
 impl PlanBook {
-    /// Forgets plans not read for [`PLAN_FORGET_MS`] (their account gone or signed out),
-    /// then puts the plan read for each good reading's Google account on it.
+    /// Forgets accounts not asked about for [`PLAN_FORGET_MS`] (gone or signed out), then
+    /// puts on each good reading the plan agy last named for its Google account, unless
+    /// that answer is as old.
     fn attach(&mut self, reads: &mut [AccountRead], now: i64) {
         self.0.retain(|_, e| now - e.checked_at_ms < PLAN_FORGET_MS);
         for read in reads.iter_mut().filter(|r| r.report.state == QuotaState::Ok) {
-            read.report.plan =
-                self.0.get(&read.report.storage_key()).filter(|e| e.email == read.email).and_then(|e| e.plan.clone());
+            read.report.plan = self
+                .0
+                .get(&read.report.storage_key())
+                .filter(|e| read.email.is_some() && e.email == read.email)
+                .filter(|e| e.read_at_ms.is_some_and(|at| now - at < PLAN_FORGET_MS))
+                .and_then(|e| e.plan.clone());
         }
     }
 
-    /// Reads the plan with `agy acp` for each signed-in account whose entry is due (a day
+    /// Reads the plan with `agy acp` for one signed-in account whose entry is due (a day
     /// after the last read, an hour after one agy didn't answer, 10 minutes after the home
-    /// signed in to another Google account). Run after the readings went out, so a slow
-    /// read never holds them up; the plan rides the next ones.
+    /// signed in to another Google account), the longest-waiting first. Run after the
+    /// readings went out; the plan rides the next ones. One per round, so a slow agy never
+    /// holds the next quota read up by more than one read.
     async fn refresh(&mut self, agy: &Agy, reads: &[AccountRead], now: i64) {
-        for read in reads.iter().filter(|r| r.report.state == QuotaState::Ok) {
-            let key = read.report.storage_key();
-            if self.0.get(&key).is_some_and(|e| !e.due(read.email.as_deref(), now)) {
-                continue;
-            }
-            let answer = agy.plan_for(read.home.as_deref()).await;
-            // Whose plan it is: the Google account agy's log names now (the home may have
-            // signed in to another one since its quota was read).
-            let home = agy_home(read.home.as_deref().or(agy.home.as_deref()));
-            let email = home
-                .as_deref()
-                .and_then(t3::read_agy_email)
-                .and_then(|s| t3::clip_account_label(&s))
-                .or_else(|| read.email.clone());
-            let kept = self.0.get(&key).filter(|e| e.email == email).and_then(|e| e.plan.clone());
-            let entry = PlanEntry { answered: answer.is_ok(), plan: answer.unwrap_or(kept), email, checked_at_ms: now };
-            self.0.insert(key, entry);
-        }
+        let due = reads
+            .iter()
+            .filter(|r| r.report.state == QuotaState::Ok && r.email.is_some())
+            .filter(|r| self.0.get(&r.report.storage_key()).is_none_or(|e| e.due(r.email.as_deref(), now)))
+            .min_by_key(|r| self.0.get(&r.report.storage_key()).map_or(i64::MIN, |e| e.checked_at_ms));
+        let Some(read) = due else { return };
+        let key = read.report.storage_key();
+        let answer = agy.plan_for(read.home.as_deref()).await;
+        // Only an answer for the account the quota came from counts: when agy's log names
+        // another one after the read, the home signed in to it meanwhile.
+        let home = agy_home(read.home.as_deref().or(agy.home.as_deref()));
+        let email = home.as_deref().and_then(t3::read_agy_email).and_then(|s| t3::clip_account_label(&s));
+        let answer = answer.ok().filter(|_| email == read.email);
+        let kept = self.0.get(&key).filter(|e| e.email == read.email);
+        let entry = PlanEntry {
+            answered: answer.is_some(),
+            plan: answer.clone().unwrap_or_else(|| kept.and_then(|e| e.plan.clone())),
+            read_at_ms: if answer.is_some() { Some(now) } else { kept.and_then(|e| e.read_at_ms) },
+            email: read.email.clone(),
+            checked_at_ms: now,
+        };
+        self.0.insert(key, entry);
     }
 }
 
@@ -2005,12 +2019,14 @@ struct OncePlans {
 }
 
 impl OncePlans {
-    async fn read(mut self, store: &Store) -> Result<()> {
+    async fn read(mut self, store: &Store) {
         self.book.refresh(&self.agy, &self.reads, chrono::Utc::now().timestamp_millis()).await;
-        if self.book != self.before {
-            save_plans(store, &self.book).await?;
+        if self.book != self.before
+            && let Err(e) = save_plans(store, &self.book).await
+        {
+            // The run's own outcome is the sync's; this read is tried again next run.
+            tracing::warn!("could not keep the Antigravity plans read: {e:#}");
         }
-        Ok(())
     }
 }
 
@@ -2267,7 +2283,7 @@ async fn run_loop(
         }
         let synced = synchronize(store, state, has_quota.then_some(&slot), has_t3.then_some(&live_slot)).await;
         if let Some(plans) = plans_after_sync.take() {
-            plans.read(store).await?;
+            plans.read(store).await;
         }
         match synced {
             Ok(result) => {

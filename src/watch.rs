@@ -348,6 +348,17 @@ pub fn show(pool: &Pool, stored: &StoredQuota) -> usize {
             crate::quota::reported(&mut st, &good.summary(), good.credits, good.plan.as_ref());
             numbers_read_at = Some(at);
         }
+        // A failed read naming another Google account than the last good one's: the plan
+        // would be that account's.
+        if stored.report.state != QuotaState::Ok
+            && let Some(good) = good
+            && stored.report.account_label.is_some()
+            && good.account_label.is_some()
+            && stored.report.account_label != good.account_label
+        {
+            st.quota.plan = None;
+            st.quota.plan_name = None;
+        }
         st.watch = Some(View {
             collector_id: stored.collector_id.clone(),
             account_key: want_key.to_string(),

@@ -1205,7 +1205,15 @@ async fn the_collector_reads_quota_with_agy_usage_and_sends_it_once() {
     assert_eq!(shown["collector"]["outbox"]["metadata"]["quota_state"], "ok");
 
     // `run_loop` with `once: true` reads automatically and delivers the reading before returning.
-    // Its first good reading also asks `agy acp` for the plan (this stand-in has none to give).
+    // Its first good reading of a signed-in Google account also asks `agy acp` for the plan
+    // (this stand-in has none to give).
+    let cli = d.0.join("home/.gemini/antigravity-cli");
+    fs::create_dir_all(&cli).unwrap();
+    fs::write(
+        cli.join("cli.log"),
+        "I1205 11:54:59.268465 1 server_oauth.go:226] OAuth: authenticated successfully as alice@example.com\n",
+    )
+    .unwrap();
     run_loop(&local, &state, true, Some(agy), None, None).await.unwrap();
     let calls = fs::read_to_string(d.0.join("calls")).unwrap();
     assert_eq!(calls.lines().count(), 3, "{calls}");
@@ -1313,6 +1321,11 @@ async fn the_plan_comes_from_agy_acp_once_a_day_and_its_session_is_deleted() {
     let d = TestDir::new();
     let agy = fake_agy_with_acp(&d.0);
     let cli = d.0.join("home/.gemini/antigravity-cli");
+    fs::write(
+        cli.join("cli.log"),
+        "I1205 11:54:59.268465 1 server_oauth.go:226] OAuth: authenticated successfully as alice@example.com\n",
+    )
+    .unwrap();
     let mut book = PlanBook::default();
     let now = chrono::Utc::now().timestamp_millis();
     // The plan is read once the first readings are out, and rides the next ones.
@@ -1412,33 +1425,112 @@ async fn plans_follow_the_google_account_and_are_retried_hourly() {
     round(&agy, &mut book, minutes(-5)).await;
     assert_eq!(acp_calls(&d.0), calls + 1);
 
-    // A plan read while the home signed in to another account is that account's.
+    // A plan read while the home signed in to another account counts for neither: it is
+    // read again for that account 10 minutes on.
     fs::remove_file(d.0.join("acp-down")).unwrap();
     fs::write(d.0.join("switch-to"), "carol@example.com").unwrap();
+    let calls = acp_calls(&d.0);
     round(&agy, &mut book, minutes(day + 200)).await;
-    assert_eq!(book.0["antigravity"].email.as_deref(), Some("carol@example.com"));
+    assert_eq!(acp_calls(&d.0), calls + 1);
+    let kept = &book.0["antigravity"];
+    assert_eq!((kept.email.as_deref(), kept.answered, &kept.plan), (Some("bob@example.com"), false, &Some(ultra())));
     fs::remove_file(d.0.join("switch-to")).unwrap();
     let reports = round(&agy, &mut book, minutes(day + 201)).await;
+    assert_eq!((reports[0].account_label.as_deref(), &reports[0].plan), (Some("carol@example.com"), &None));
+    round(&agy, &mut book, minutes(day + 211)).await;
+    let reports = round(&agy, &mut book, minutes(day + 212)).await;
     assert_eq!((reports[0].account_label.as_deref(), &reports[0].plan), (Some("carol@example.com"), &Some(ultra())));
     signed_in_as("bob@example.com");
-    assert_eq!(round(&agy, &mut book, minutes(day + 202)).await[0].plan, None, "never Carol's for Bob");
+    assert_eq!(round(&agy, &mut book, minutes(day + 213)).await[0].plan, None, "never Carol's for Bob");
 
-    // A plan not read again for three days isn't shown, also when agy can't be asked then.
+    // A plan agy hasn't answered for in three days isn't shown, also while it is asked
+    // every hour and can't answer.
+    signed_in_as("carol@example.com");
     fs::write(d.0.join("acp-down"), "").unwrap();
     let calls = acp_calls(&d.0);
-    assert_eq!(round(&agy, &mut book, minutes(day + 202 + 3 * day + 1)).await[0].plan, None);
-    assert_eq!(acp_calls(&d.0), calls + 1);
-    assert_eq!(book.0["antigravity"].plan, None);
+    let read = day + 211;
+    for (at, plan) in
+        [(read + day + 1, Some(ultra())), (read + 2 * day + 1, Some(ultra())), (read + 3 * day - 1, Some(ultra()))]
+    {
+        assert_eq!(round(&agy, &mut book, minutes(at)).await[0].plan, plan);
+    }
+    assert_eq!(acp_calls(&d.0), calls + 3);
+    assert_eq!(round(&agy, &mut book, minutes(read + 3 * day + 1)).await[0].plan, None);
+    assert_eq!(acp_calls(&d.0), calls + 3, "the last try was within the hour");
+    assert_eq!(round(&agy, &mut book, minutes(read + 3 * day + 70)).await[0].plan, None);
+    assert_eq!(acp_calls(&d.0), calls + 4);
     fs::remove_file(d.0.join("acp-down")).unwrap();
 
-    // An account not read for three days leaves the book; one missed for a while (a T3
-    // Code settings hiccup) keeps its plan.
+    // An account not asked about for three days leaves the book; one missed for a while (a
+    // T3 Code settings hiccup) keeps its plan.
     let later = minutes(5 * day);
-    let entry = |at: i64| PlanEntry { plan: Some(ultra()), email: None, checked_at_ms: at, answered: true };
+    let entry = |at: i64| PlanEntry {
+        plan: Some(ultra()),
+        email: None,
+        checked_at_ms: at,
+        answered: true,
+        read_at_ms: Some(at),
+    };
     book.0.insert("antigravity:antigravity_gone".into(), entry(later - 3 * day * 60_000 - 1));
     book.0.insert("antigravity:antigravity_missed".into(), entry(later - 60 * 60_000));
     round(&agy, &mut book, later).await;
     assert_eq!(book.0.keys().collect::<Vec<_>>(), ["antigravity", "antigravity:antigravity_missed"]);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn one_plan_is_read_per_round_the_longest_waiting_first() {
+    let d = TestDir::new();
+    let t3_dir = d.0.join("t3-userdata");
+    fs::create_dir_all(&t3_dir).unwrap();
+    fs::write(
+        t3_dir.join("settings.json"),
+        json!({
+            "providerInstances": {
+                "antigravity": {"driver": "antigravity", "displayName": "Antigravity", "enabled": true},
+                "antigravity_work": {"driver": "antigravity", "displayName": "Work AG", "enabled": true},
+                "antigravity_new": {"driver": "antigravity", "displayName": "New AG", "enabled": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let home = |key: &str| t3_dir.join("providers/antigravity").join(imports::hash(key.as_bytes())).join("usage-home");
+    let cli = |key: &str| home(key).join(".gemini/antigravity-cli");
+    for (key, email) in [
+        ("antigravity", Some("alice@example.com")),
+        ("antigravity_work", Some("bob@example.com")),
+        ("antigravity_new", None),
+    ] {
+        fs::create_dir_all(cli(key)).unwrap();
+        if let Some(email) = email {
+            let line =
+                format!("I1205 11:54:59.268465 1 server_oauth.go:226] OAuth: authenticated successfully as {email}\n");
+            fs::write(cli(key).join("cli.log"), line).unwrap();
+        }
+    }
+    let probed = |key: &str| fs::read_dir(cli(key).join("brain")).map_or(0, |d| d.count());
+    let mut agy = fake_agy_with_acp(&d.0);
+    agy.t3_dir = Some(t3_dir.clone());
+    let mut book = PlanBook::default();
+    let t0 = chrono::Utc::now().timestamp_millis();
+
+    // One account per round; one agy names no Google account for isn't asked.
+    round(&agy, &mut book, t0).await;
+    assert_eq!((probed("antigravity"), probed("antigravity_work"), probed("antigravity_new")), (1, 0, 0));
+    let reports = round(&agy, &mut book, t0 + 300_000).await;
+    assert_eq!((probed("antigravity"), probed("antigravity_work"), probed("antigravity_new")), (1, 1, 0));
+    let plans = reports.iter().map(|r| r.plan.clone()).collect::<Vec<_>>();
+    assert_eq!(plans, [Some(ultra()), None, None], "Alice, New AG, Bob");
+    let reports = round(&agy, &mut book, t0 + 600_000).await;
+    let plans = reports.iter().map(|r| r.plan.clone()).collect::<Vec<_>>();
+    assert_eq!(plans, [Some(ultra()), None, Some(ultra())]);
+    assert_eq!(acp_calls(&d.0), 2);
+    // A day on, the one asked first is asked first again.
+    round(&agy, &mut book, t0 + 25 * 3_600_000).await;
+    assert_eq!((probed("antigravity"), probed("antigravity_work")), (2, 1));
+    round(&agy, &mut book, t0 + 25 * 3_600_000 + 300_000).await;
+    assert_eq!((probed("antigravity"), probed("antigravity_work")), (2, 2));
 }
 
 #[test]

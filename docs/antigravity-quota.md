@@ -20,12 +20,16 @@ quota spent), reads the plan, and ends it; an `agy` that doesn't say it names th
 asked to open nothing. agy saves that session as an empty conversation, so the collector
 deletes it again with agy's own `agy conversations clean --yes <id>` (which, as for any
 conversation, leaves the session's empty folders under `brain/`; the collector deletes
-nothing in agy's home itself). The plan rides the account's next readings. It belongs to the
-Google email agy's log names right after the read: when the home signs in to another account,
-its readings carry no plan until it is read for that one (10 minutes after the last read at
-the soonest). A read agy doesn't answer is tried again after an hour, and a plan not read for
-three days is no longer shown. The last plan read per account is kept in
-the collector's own database, so restarts don't read it again. The dashboard and the apps
+nothing in agy's home itself). It asks for one account per round, the one waiting longest,
+so a slow `agy` holds the next quota read up by one read at most. The plan rides the
+account's next readings. It belongs to the Google email agy's log names: an account whose
+log names none gets no plan, and a read during which the home signed in to another account
+counts for neither. When the home signs in to another account, its readings carry no plan
+until it is read for that one (10 minutes after the last read at the soonest). A read agy
+doesn't answer is tried again after an hour, and a plan agy hasn't named for three days is no
+longer shown. The last plan read per account is kept in the collector's own database, so
+restarts don't read it again. A failed reading that names another Google account than the
+last good one hides the plan on the server too. The dashboard and the apps
 show it as **Antigravity · Ultra**.
 
 ## Set it up

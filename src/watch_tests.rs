@@ -253,6 +253,16 @@ async fn the_plan_a_collector_reads_shows_on_the_watch_account() {
     // A good reading without one (another Google account, not read yet) has none.
     assert_eq!(send(&app, &credential, reading(now - 30_000, 0.5)).await, StatusCode::OK);
     assert_eq!(plan(&watch), (None, None));
+    // A failed read for another Google account than the last good one's shows none either.
+    let as_alice = |r: QuotaReport| QuotaReport { account_label: Some("alice@example.com".into()), ..r };
+    let alice_ultra = QuotaReport { plan: ultra.clone(), ..as_alice(reading(now - 29_000, 0.5)) };
+    assert_eq!(send(&app, &credential, alice_ultra).await, StatusCode::OK);
+    assert_eq!(send(&app, &credential, as_alice(failed(now - 28_000, QuotaState::SignedOut))).await, StatusCode::OK);
+    assert_eq!(plan(&watch), shown);
+    let as_bob =
+        QuotaReport { account_label: Some("bob@example.com".into()), ..failed(now - 27_000, QuotaState::SignedOut) };
+    assert_eq!(send(&app, &credential, as_bob).await, StatusCode::OK);
+    assert_eq!(plan(&watch), (None, None));
 
     // After a restart it is what the last good reading said, also with a failed read since.
     drop(watch);
