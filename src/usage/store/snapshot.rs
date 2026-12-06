@@ -62,6 +62,7 @@ pub(super) const NONE: u32 = u32::MAX;
 /// The interned id of the source `proxy`, always interned first.
 pub(super) const PROXY: u32 = 0;
 const CACHE_ENTRIES: usize = 4;
+const MAX_CACHE_BYTES: usize = 4 << 20;
 const UNKNOWN: i64 = i64::MIN;
 
 fn snapshot_max_bytes() -> usize {
@@ -549,6 +550,12 @@ enum Build {
     TooLarge,
 }
 
+enum Reuse {
+    Use(Arc<Sealed>),
+    SkipRebuild,
+    Rebuild,
+}
+
 fn small(n: i64) -> Result<u32> {
     u32::try_from(n).map_err(|_| anyhow!("usage rollup count out of range for the snapshot"))
 }
@@ -644,16 +651,28 @@ struct Sentinel {
 
 #[derive(Default)]
 struct Cache {
-    entries: Vec<(Key, Value)>,
+    entries: Vec<(Key, Value, usize)>,
+    bytes: usize,
+}
+
+fn estimate_value_bytes(v: &Value) -> usize {
+    let base = std::mem::size_of::<Value>();
+    match v {
+        Value::String(s) => base + s.len(),
+        Value::Array(items) => base + items.iter().map(estimate_value_bytes).sum::<usize>(),
+        Value::Object(map) => base + map.iter().map(|(k, val)| k.len() + 32 + estimate_value_bytes(val)).sum::<usize>(),
+        _ => base,
+    }
 }
 
 impl Cache {
     fn clear(&mut self) {
         self.entries.clear();
+        self.bytes = 0;
     }
 
     fn get(&mut self, key: &Key) -> Option<Value> {
-        let i = self.entries.iter().position(|(k, _)| k == key)?;
+        let i = self.entries.iter().position(|(k, _, _)| k == key)?;
         let entry = self.entries.remove(i);
         let value = entry.1.clone();
         self.entries.push(entry);
@@ -661,18 +680,32 @@ impl Cache {
     }
 
     fn insert(&mut self, key: Key, value: &Value) {
+        let size = estimate_value_bytes(value);
+        if size > MAX_CACHE_BYTES {
+            return;
+        }
         // Never let a slower read overwrite or evict entries for a newer database state.
-        let newer_present = self.entries.iter().any(|(k, _)| {
+        let newer_present = self.entries.iter().any(|(k, _, _)| {
             (k.epoch, k.stamp.generation, k.stamp.version) > (key.epoch, key.stamp.generation, key.stamp.version)
         });
         if newer_present {
             return;
         }
-        self.entries.retain(|(k, _)| k.epoch == key.epoch && k.stamp == key.stamp && k.query != key.query);
-        if self.entries.len() >= CACHE_ENTRIES {
-            self.entries.remove(0);
+        let mut retained_bytes = 0usize;
+        self.entries.retain(|(k, _, sz)| {
+            let keep = k.epoch == key.epoch && k.stamp == key.stamp && k.query != key.query;
+            if keep {
+                retained_bytes += *sz;
+            }
+            keep
+        });
+        self.bytes = retained_bytes;
+        while !self.entries.is_empty() && (self.entries.len() >= CACHE_ENTRIES || self.bytes + size > MAX_CACHE_BYTES) {
+            let (_, _, old_size) = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(old_size);
         }
-        self.entries.push((key, value.clone()));
+        self.bytes += size;
+        self.entries.push((key, value.clone(), size));
     }
 }
 
@@ -839,6 +872,28 @@ impl State {
         self.usable_with_floor(conn, reader_floor)
     }
 
+    fn try_reuse_current(&self, cutoff: i64, epoch_now: u64, reader_floor: Option<SentinelStamp>) -> Reuse {
+        // Clone and drop the `current` mutex guard before calling `trusted()` or
+        // `data_version()`, whose sentinel-reset path also locks `current`.
+        let current = self.current.lock().clone();
+        let Some(sealed) = current.filter(|s| cutoff - s.cutoff < REBUILD_AFTER_BUCKETS && s.epoch == epoch_now) else {
+            return Reuse::Rebuild;
+        };
+        if self.trusted(&sealed) {
+            let not_newer_than_reader = reader_floor
+                .is_some_and(|rf| rf.generation == sealed.built_at.generation && sealed.built_at.version <= rf.version);
+            return if not_newer_than_reader { Reuse::Use(sealed) } else { Reuse::SkipRebuild };
+        }
+        // If the current snapshot matches this epoch/cutoff and sentinel generation,
+        // only the writer's `explain()` hasn't caught up yet; read SQLite rather
+        // than discarding and rebuilding a good snapshot.
+        if self.data_version().is_some_and(|stamp| stamp.generation == sealed.built_at.generation) {
+            Reuse::SkipRebuild
+        } else {
+            Reuse::Rebuild
+        }
+    }
+
     fn usable_with_floor(
         &self,
         conn: &mut Connection,
@@ -852,20 +907,10 @@ impl State {
         let now = Utc::now().timestamp_millis();
         let cutoff = now.div_euclid(rollup::BUCKET_MS) - LIVE_BUCKETS;
         let epoch_now = self.epoch.load(Ordering::SeqCst);
-        let current = self.current.lock().clone();
-        if let Some(sealed) = current.filter(|s| cutoff - s.cutoff < REBUILD_AFTER_BUCKETS && s.epoch == epoch_now) {
-            if self.trusted(&sealed) {
-                let not_newer_than_reader = reader_floor.is_some_and(|rf| {
-                    rf.generation == sealed.built_at.generation && sealed.built_at.version <= rf.version
-                });
-                return Ok(not_newer_than_reader.then_some(sealed));
-            }
-            // If the current snapshot matches this epoch/cutoff and sentinel generation,
-            // only the writer's `explain()` hasn't caught up yet; read SQLite rather
-            // than discarding and rebuilding a good snapshot.
-            if self.data_version().is_some_and(|stamp| stamp.generation == sealed.built_at.generation) {
-                return Ok(None);
-            }
+        match self.try_reuse_current(cutoff, epoch_now, reader_floor) {
+            Reuse::Use(sealed) => return Ok(Some(sealed)),
+            Reuse::SkipRebuild => return Ok(None),
+            Reuse::Rebuild => {}
         }
         if self.oversized.lock().is_some_and(|(at_epoch, until)| at_epoch == epoch_now && now < until) {
             return Ok(None);
@@ -878,14 +923,10 @@ impl State {
         let epoch_now = self.epoch.load(Ordering::SeqCst);
         // Re-check under the build lock so a delayed reader never discards a snapshot
         // that another reader just published.
-        if let Some(sealed) =
-            self.current.lock().clone().filter(|s| cutoff - s.cutoff < REBUILD_AFTER_BUCKETS && s.epoch == epoch_now)
-        {
-            let usable = self.trusted(&sealed)
-                && reader_floor.is_some_and(|rf| {
-                    rf.generation == sealed.built_at.generation && sealed.built_at.version <= rf.version
-                });
-            return Ok(usable.then_some(sealed));
+        match self.try_reuse_current(cutoff, epoch_now, reader_floor) {
+            Reuse::Use(sealed) => return Ok(Some(sealed)),
+            Reuse::SkipRebuild => return Ok(None),
+            Reuse::Rebuild => {}
         }
         if self.oversized.lock().is_some_and(|(at_epoch, until)| at_epoch == epoch_now && now < until) {
             return Ok(None);
