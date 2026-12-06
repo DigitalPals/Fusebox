@@ -49,14 +49,34 @@ const REBUILD_AFTER_BUCKETS: i64 = 4;
 /// The writer's first accounting after startup is not a change and starts no wait,
 /// so a freshly started server builds on its first read.
 const QUIET_MS: i64 = 2_000;
-/// Above this many rows the snapshot would cost too much memory; reads use SQLite.
+/// Above this many rows or bytes the snapshot would cost too much memory; reads use SQLite.
 pub(super) const MAX_ROWS: usize = 1_000_000;
+/// Default byte budget for the in-memory sealed snapshot (96 MiB). Override with
+/// `FUSEBOX_USAGE_SNAPSHOT_MAX_MB` (`0` disables the snapshot and reads SQLite directly).
+const DEFAULT_MAX_BYTES: usize = 96 << 20;
+/// After a build exceeds the row or byte budget, skip rebuilds for this long unless
+/// the epoch moves (e.g. after retention purge).
+const OVERSIZED_COOLDOWN_MS: i64 = 5 * 60 * 1_000;
 /// The interned id of a NULL name.
 pub(super) const NONE: u32 = u32::MAX;
 /// The interned id of the source `proxy`, always interned first.
 pub(super) const PROXY: u32 = 0;
-const CACHE_ENTRIES: usize = 32;
+const CACHE_ENTRIES: usize = 16;
+const MAX_CACHE_BYTES: usize = 4 << 20;
 const UNKNOWN: i64 = i64::MIN;
+
+fn snapshot_max_bytes() -> usize {
+    std::env::var("FUSEBOX_USAGE_SNAPSHOT_MAX_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_MAX_BYTES, |mb| mb.saturating_mul(1 << 20))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct SentinelStamp {
+    pub generation: u64,
+    pub version: i64,
+}
 
 /// Rows kept for each table, before the cutoff.
 #[derive(Clone, Copy)]
@@ -183,6 +203,8 @@ impl Entry {
 /// The sealed past, built from one read transaction.
 pub(super) struct Sealed {
     pub epoch: u64,
+    /// Upper bound on the sentinel data version seen when this snapshot was built.
+    built_at: SentinelStamp,
     /// Bucket number: everything here is from buckets before it.
     pub cutoff: i64,
     names: Vec<Box<str>>,
@@ -364,10 +386,11 @@ impl Sealed {
         self.cutoff * rollup::BUCKET_MS
     }
 
-    fn build(conn: &Connection, epoch: u64, cutoff: i64) -> Result<Option<Self>> {
-        let mut b = Builder::default();
+    fn build(conn: &Connection, epoch: u64, cutoff: i64, max_bytes: usize) -> Result<Build> {
+        let mut b = Builder::new(max_bytes);
         let mut sealed = Self {
             epoch,
+            built_at: SentinelStamp { generation: 0, version: UNKNOWN },
             cutoff,
             names: Vec::new(),
             ids: HashMap::new(),
@@ -391,10 +414,14 @@ impl Sealed {
                 if entrypoint { "entrypoint" } else { "NULL" },
                 if entrypoint { "usage_entrypoint_rollup" } else { "usage_rollup" }
             );
+            let row_bytes =
+                if entrypoint { std::mem::size_of::<EntrypointTotals>() } else { std::mem::size_of::<Totals>() };
             let mut statement = conn.prepare(&sql)?;
             let mut rows = statement.query([cutoff])?;
             while let Some(row) = rows.next()? {
-                b.row()?;
+                if !b.row(row_bytes)? {
+                    return Ok(Build::TooLarge);
+                }
                 let bucket: i64 = row.get(0)?;
                 let dims = [b.get(row, 1)?, b.get(row, 2)?, b.get(row, 3)?, b.get(row, 4)?];
                 let mut counts = [0_u32; 4];
@@ -433,7 +460,9 @@ impl Sealed {
             )?;
             let mut rows = statement.query([cutoff])?;
             while let Some(row) = rows.next()? {
-                b.row()?;
+                if !b.row(std::mem::size_of::<Facet>())? {
+                    return Ok(Build::TooLarge);
+                }
                 let dims = [b.get(row, 1)?, b.get(row, 2)?, b.get(row, 3)?, b.get(row, 4)?, b.get(row, 5)?];
                 let observations = small(row.get(6)?)?;
                 sealed.facets.push(Facet { bucket: row.get(0)?, dims, observations });
@@ -446,7 +475,9 @@ impl Sealed {
             )?;
             let mut rows = statement.query([cutoff])?;
             while let Some(row) = rows.next()? {
-                b.row()?;
+                if !b.row(std::mem::size_of::<Speed>())? {
+                    return Ok(Build::TooLarge);
+                }
                 let dims = [b.get(row, 1)?, b.get(row, 2)?, b.get(row, 3)?, b.get(row, 4)?];
                 let mut sums = [0_i64; 5];
                 for (i, sum) in sums.iter_mut().enumerate() {
@@ -470,7 +501,9 @@ impl Sealed {
             ))?;
             let mut rows = statement.query([cutoff_ms])?;
             while let Some(row) = rows.next()? {
-                b.row()?;
+                if !b.row(std::mem::size_of::<Entry>())? {
+                    return Ok(Build::TooLarge);
+                }
                 let entry = b.entry(row, row.get(1)?, row.get(2)?)?;
                 sealed.imports.push(entry);
             }
@@ -485,13 +518,15 @@ impl Sealed {
             ))?;
             let mut rows = statement.query([cutoff_ms])?;
             while let Some(row) = rows.next()? {
-                b.row()?;
+                if !b.row(std::mem::size_of::<Entry>())? {
+                    return Ok(Build::TooLarge);
+                }
                 let entry = b.entry(row, false, false)?;
                 sealed.unpriced.push(entry);
             }
         }
-        if b.rows > MAX_ROWS {
-            return Ok(None);
+        if b.rows > MAX_ROWS || b.bytes > b.max_bytes {
+            return Ok(Build::TooLarge);
         }
         sealed.names = b.names;
         sealed.ids = b.ids;
@@ -506,31 +541,42 @@ impl Sealed {
         sealed.unpriced.shrink_to_fit();
         sealed.inexact.shrink_to_fit();
         sealed.inexact_entrypoint.shrink_to_fit();
-        Ok(Some(sealed))
+        Ok(Build::Built(Box::new(sealed)))
     }
+}
+
+enum Build {
+    Built(Box<Sealed>),
+    TooLarge,
 }
 
 fn small(n: i64) -> Result<u32> {
     u32::try_from(n).map_err(|_| anyhow!("usage rollup count out of range for the snapshot"))
 }
 
-#[derive(Default)]
 struct Builder {
     names: Vec<Box<str>>,
     ids: HashMap<Box<str>, u32>,
     rows: usize,
+    bytes: usize,
+    max_bytes: usize,
 }
 
 impl Builder {
-    fn row(&mut self) -> Result<()> {
+    fn new(max_bytes: usize) -> Self {
+        Self { names: Vec::new(), ids: HashMap::new(), rows: 0, bytes: 0, max_bytes }
+    }
+
+    fn row(&mut self, row_bytes: usize) -> Result<bool> {
         self.rows += 1;
-        if self.rows > MAX_ROWS {
-            bail!("usage snapshot row limit");
+        self.bytes = self.bytes.saturating_add(row_bytes);
+        if self.rows > MAX_ROWS || self.bytes > self.max_bytes {
+            return Ok(false);
         }
         if self.rows.is_multiple_of(4096) {
             read::check()?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn intern(&mut self, name: Option<&str>) -> u32 {
@@ -541,6 +587,7 @@ impl Builder {
         let id = self.names.len() as u32;
         self.names.push(name.into());
         self.ids.insert(name.into(), id);
+        self.bytes = self.bytes.saturating_add(name.len() * 2 + 64);
         id
     }
 
@@ -591,6 +638,64 @@ impl Builder {
     }
 }
 
+struct Sentinel {
+    conn: Option<Connection>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: Vec<(Key, Box<[u8]>)>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn get(&mut self, key: &Key) -> Option<Value> {
+        let i = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(i);
+        let parsed = serde_json::from_slice(&entry.1).ok();
+        self.entries.push(entry);
+        parsed
+    }
+
+    fn insert(&mut self, key: Key, value: &Value) {
+        let Ok(raw) = serde_json::to_vec(value) else { return };
+        if raw.len() > MAX_CACHE_BYTES {
+            return;
+        }
+        let raw = raw.into_boxed_slice();
+        // Never let a slower read overwrite or evict entries for a newer database state.
+        let newer_present = self.entries.iter().any(|(k, _)| {
+            (k.epoch, k.stamp.generation, k.stamp.version) > (key.epoch, key.stamp.generation, key.stamp.version)
+        });
+        if newer_present {
+            return;
+        }
+        let mut retained_bytes = 0usize;
+        self.entries.retain(|(k, v)| {
+            let keep = k.epoch == key.epoch && k.stamp == key.stamp && k.query != key.query;
+            if keep {
+                retained_bytes += v.len();
+            }
+            keep
+        });
+        self.bytes = retained_bytes;
+        while !self.entries.is_empty()
+            && (self.entries.len() >= CACHE_ENTRIES || self.bytes + raw.len() > MAX_CACHE_BYTES)
+        {
+            let (_, old) = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(old.len());
+        }
+        self.bytes += raw.len();
+        self.entries.push((key, raw));
+    }
+}
+
 /// Snapshot validity, the sentinel connection and the result cache, shared by every
 /// handle of one store and its writer.
 pub(super) struct State {
@@ -598,39 +703,48 @@ pub(super) struct State {
     epoch: AtomicU64,
     /// The highest cutoff (ms) a snapshot uses or is being built at.
     guard: AtomicI64,
-    /// The sentinel data version the writer last accounted for.
-    explained: AtomicI64,
+    /// The sentinel stamp (connection generation + data version) the writer last accounted for.
+    explained: parking_lot::Mutex<Option<SentinelStamp>>,
     /// The writer connection's own data version at its last check.
     writer_version: AtomicI64,
     last_bump_ms: AtomicI64,
     closed: AtomicBool,
-    sentinel: parking_lot::Mutex<Option<Connection>>,
+    max_bytes: usize,
+    sentinel: parking_lot::Mutex<Sentinel>,
     current: parking_lot::Mutex<Option<Arc<Sealed>>>,
     building: parking_lot::Mutex<()>,
-    cache: parking_lot::Mutex<Vec<(Key, Value)>>,
+    /// `(epoch, retry_after_ms)` recorded when a build exceeded `MAX_ROWS` or `max_bytes`.
+    oversized: parking_lot::Mutex<Option<(u64, i64)>>,
+    cache: parking_lot::Mutex<Cache>,
 }
 
 #[derive(PartialEq, Eq)]
 struct Key {
     epoch: u64,
-    version: i64,
+    stamp: SentinelStamp,
     query: String,
 }
 
 impl State {
     pub fn new(path: &Path) -> Self {
+        Self::with_max_bytes(path, snapshot_max_bytes())
+    }
+
+    pub(super) fn with_max_bytes(path: &Path, max_bytes: usize) -> Self {
         Self {
             path: Arc::new(path.to_path_buf()),
             epoch: AtomicU64::new(0),
             guard: AtomicI64::new(i64::MIN),
-            explained: AtomicI64::new(UNKNOWN),
+            explained: parking_lot::Mutex::new(None),
             writer_version: AtomicI64::new(UNKNOWN),
             last_bump_ms: AtomicI64::new(i64::MIN),
             closed: AtomicBool::new(false),
-            sentinel: parking_lot::Mutex::new(None),
+            max_bytes,
+            sentinel: parking_lot::Mutex::new(Sentinel { conn: None, generation: 0 }),
             current: parking_lot::Mutex::new(None),
             building: parking_lot::Mutex::new(()),
-            cache: parking_lot::Mutex::new(Vec::new()),
+            oversized: parking_lot::Mutex::new(None),
+            cache: parking_lot::Mutex::new(Cache::default()),
         }
     }
 
@@ -639,32 +753,46 @@ impl State {
         self.last_bump_ms.store(Utc::now().timestamp_millis(), Ordering::SeqCst);
     }
 
-    /// The sentinel connection's data version; None once closed or on any failure.
-    fn data_version(&self) -> Option<i64> {
+    /// The sentinel connection's generation and data version; None once closed or on any failure.
+    /// Dropping or reopening the sentinel always advances `gen` so a fresh SQLite connection
+    /// restarting `PRAGMA data_version` at `1` can never match an older stamp.
+    fn data_version(&self) -> Option<SentinelStamp> {
         if self.closed.load(Ordering::SeqCst) {
             return None;
         }
-        let mut sentinel = self.sentinel.lock();
-        if self.closed.load(Ordering::SeqCst) {
-            return None;
-        }
-        if sentinel.is_none() {
-            let conn = Connection::open_with_flags(
-                self.path.as_path(),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .ok()?;
-            conn.busy_timeout(Duration::from_millis(100)).ok()?;
-            *sentinel = Some(conn);
-        }
-        let version = sentinel.as_ref()?.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
-        match version {
-            Ok(version) => Some(version),
-            Err(_) => {
-                *sentinel = None;
-                None
+        let mut reset = false;
+        let result = {
+            let mut sentinel = self.sentinel.lock();
+            if self.closed.load(Ordering::SeqCst) {
+                return None;
             }
+            if sentinel.conn.is_none() {
+                let conn = Connection::open_with_flags(
+                    self.path.as_path(),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .ok()?;
+                conn.busy_timeout(Duration::from_millis(100)).ok()?;
+                sentinel.generation = sentinel.generation.wrapping_add(1);
+                sentinel.conn = Some(conn);
+            }
+            let generation = sentinel.generation;
+            let version = sentinel.conn.as_ref()?.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+            match version {
+                Ok(version) => Some(SentinelStamp { generation, version }),
+                Err(_) => {
+                    sentinel.conn = None;
+                    sentinel.generation = sentinel.generation.wrapping_add(1);
+                    reset = true;
+                    None
+                }
+            }
+        };
+        if reset {
+            *self.explained.lock() = None;
+            self.cache.lock().clear();
         }
+        result
     }
 
     /// The writer accounts for its commits so far. `affected_from` is the earliest
@@ -690,32 +818,41 @@ impl State {
         if affected_from.is_some_and(|at| at < self.guard.load(Ordering::SeqCst)) {
             self.bump();
         }
-        self.explained.store(version.unwrap_or(UNKNOWN), Ordering::SeqCst);
+        *self.explained.lock() = version;
     }
 
     /// Drops the sentinel, the snapshot and the cache; nothing is kept afterwards.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        self.explained.store(UNKNOWN, Ordering::SeqCst);
-        *self.sentinel.lock() = None;
+        *self.explained.lock() = None;
+        {
+            let mut sentinel = self.sentinel.lock();
+            sentinel.conn = None;
+            sentinel.generation = sentinel.generation.wrapping_add(1);
+        }
         *self.current.lock() = None;
+        *self.oversized.lock() = None;
         self.cache.lock().clear();
     }
 
     /// After the caller's read transaction began: every commit it can see is
     /// accounted for and none of them changed the sealed past of `sealed`.
     fn trusted(&self, sealed: &Sealed) -> bool {
-        let Some(version) = self.data_version() else { return false };
-        let explained = self.explained.load(Ordering::SeqCst);
-        version != UNKNOWN && version == explained && self.epoch.load(Ordering::SeqCst) == sealed.epoch
+        let Some(stamp) = self.data_version() else { return false };
+        let explained = *self.explained.lock();
+        explained == Some(stamp) && self.epoch.load(Ordering::SeqCst) == sealed.epoch
     }
 
     /// A snapshot this read can use, built now when none is current. The caller's
     /// read transaction is restarted for a build, which then serves the whole read.
     pub(super) fn usable(&self, conn: &mut Connection) -> Result<Option<Arc<Sealed>>> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.load(Ordering::SeqCst) || self.max_bytes == 0 {
             return Ok(None);
         }
+        // Sample before this read's transaction starts: any snapshot whose `built_at`
+        // is `<= reader_floor` (on the same sentinel generation) cannot include writes
+        // newer than this read's SQLite tail.
+        let reader_floor = self.data_version();
         // Start this read's transaction before checking anything.
         conn.query_row("SELECT COUNT(*) FROM usage_meta", [], |r| r.get::<_, i64>(0))?;
         let now = Utc::now().timestamp_millis();
@@ -724,20 +861,36 @@ impl State {
         if let Some(sealed) = current.filter(|s| cutoff - s.cutoff < REBUILD_AFTER_BUCKETS)
             && self.trusted(&sealed)
         {
-            return Ok(Some(sealed));
+            let not_newer_than_reader = reader_floor
+                .is_some_and(|rf| rf.generation == sealed.built_at.generation && sealed.built_at.version <= rf.version);
+            return Ok(not_newer_than_reader.then_some(sealed));
+        }
+        let epoch_now = self.epoch.load(Ordering::SeqCst);
+        if self.oversized.lock().is_some_and(|(at_epoch, until)| at_epoch == epoch_now && now < until) {
+            return Ok(None);
         }
         if now.saturating_sub(self.last_bump_ms.load(Ordering::SeqCst)) < QUIET_MS {
             return Ok(None);
         }
         // One build at a time; reads meanwhile use SQLite.
         let Some(_building) = self.building.try_lock() else { return Ok(None) };
+        let epoch_now = self.epoch.load(Ordering::SeqCst);
+        if self.oversized.lock().is_some_and(|(at_epoch, until)| at_epoch == epoch_now && now < until) {
+            return Ok(None);
+        }
+        // Drop the stale snapshot before allocating its replacement so two copies
+        // never coexist in memory during a rebuild.
+        *self.current.lock() = None;
         self.guard.fetch_max(cutoff.saturating_mul(rollup::BUCKET_MS), Ordering::SeqCst);
         let epoch = self.epoch.load(Ordering::SeqCst);
         conn.execute_batch("ROLLBACK; BEGIN;")?;
         conn.query_row("SELECT COUNT(*) FROM usage_meta", [], |r| r.get::<_, i64>(0))?;
-        let built = match Sealed::build(conn, epoch, cutoff) {
-            Ok(Some(built)) => Arc::new(built),
-            Ok(None) => return Ok(None),
+        let mut built = match Sealed::build(conn, epoch, cutoff, self.max_bytes) {
+            Ok(Build::Built(built)) => *built,
+            Ok(Build::TooLarge) => {
+                *self.oversized.lock() = Some((epoch, Utc::now().timestamp_millis() + OVERSIZED_COOLDOWN_MS));
+                return Ok(None);
+            }
             Err(e) => {
                 read::check()?;
                 if interrupted(&e) {
@@ -750,6 +903,11 @@ impl State {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(None);
         }
+        let Some(built_at) = self.data_version() else {
+            return Ok(None);
+        };
+        built.built_at = built_at;
+        let built = Arc::new(built);
         *self.current.lock() = Some(built.clone());
         Ok(self.trusted(&built).then_some(built))
     }
@@ -783,9 +941,9 @@ pub(super) fn answer(
     // Sampled before this read's transaction starts: a commit after it changes the
     // version, so a cached result is never older than its key says.
     let epoch = state.epoch.load(Ordering::SeqCst);
-    let key = state.data_version().map(|version| Key {
+    let key = state.data_version().map(|stamp| Key {
         epoch,
-        version,
+        stamp,
         query: serde_json::to_string(&(
             endpoint,
             r.start,
@@ -797,14 +955,10 @@ pub(super) fn answer(
         ))
         .unwrap_or_default(),
     });
-    if let Some(key) = &key {
-        let mut cache = state.cache.lock();
-        if let Some(i) = cache.iter().position(|(k, _)| k == key) {
-            let entry = cache.remove(i);
-            let value = entry.1.clone();
-            cache.push(entry);
-            return Ok(value);
-        }
+    if let Some(key) = &key
+        && let Some(value) = state.cache.lock().get(key)
+    {
+        return Ok(value);
     }
     let value = match state.usable(conn)? {
         Some(sealed) => match sealed_read(&*conn, &sealed)? {
@@ -815,14 +969,10 @@ pub(super) fn answer(
     };
     if let Some(key) = key
         && !state.closed.load(Ordering::SeqCst)
+        && state.epoch.load(Ordering::SeqCst) == key.epoch
+        && state.data_version() == Some(key.stamp)
     {
-        let mut cache = state.cache.lock();
-        // Results of an older database state can never be asked for again.
-        cache.retain(|(k, _)| k.epoch == key.epoch && k.version == key.version);
-        if cache.len() >= CACHE_ENTRIES {
-            cache.remove(0);
-        }
-        cache.push((key, value.clone()));
+        state.cache.lock().insert(key, &value);
     }
     Ok(value)
 }
@@ -860,6 +1010,12 @@ fn harmless(table: &str) -> bool {
             | "usage_collector_local_meta"
             | "usage_collector_batches"
             | "usage_collector_quota"
+            | "usage_collector_progress"
+            | "usage_collector_live"
+            | "usage_collector_watch_state"
+            | "usage_collector_quota_plan"
+            | "usage_collector_supersessions"
+            | "usage_collector_t3_seen"
             | "usage_client_totals"
     )
 }
@@ -949,8 +1105,19 @@ impl State {
     pub(super) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
     }
+    pub(super) fn explained_stamp(&self) -> Option<SentinelStamp> {
+        *self.explained.lock()
+    }
     pub(super) fn current(&self) -> Option<Arc<Sealed>> {
         self.current.lock().clone()
+    }
+    pub(super) fn drop_sentinel(&self) {
+        let mut sentinel = self.sentinel.lock();
+        sentinel.conn = None;
+        sentinel.generation = sentinel.generation.wrapping_add(1);
+    }
+    pub(super) fn is_oversized(&self) -> bool {
+        self.oversized.lock().is_some()
     }
     /// Lets a test build at once after writes.
     pub(super) fn settle(&self) {

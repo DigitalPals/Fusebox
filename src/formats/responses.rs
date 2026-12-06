@@ -433,7 +433,7 @@ pub(super) struct PassthroughTextDelta<'a> {
     kind: &'a str,
     #[serde(borrow)]
     delta: StrOnly<'a>,
-    output_index: Option<u64>,
+    pub(super) output_index: Option<u64>,
     #[serde(rename = "content_index")]
     _content_index: Option<u64>,
     #[serde(rename = "sequence_number")]
@@ -557,6 +557,10 @@ fn failure_of(response: &Value) -> Event {
 }
 
 impl StreamParser for Parser {
+    fn note_fast_text_delta(&mut self, output_index: usize) {
+        self.text_seen.insert(output_index);
+    }
+
     fn feed_event(&mut self, name: Option<&str>, _data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
         let Some(v) = v else { return };
         let kind = v["type"].as_str().or(name).unwrap_or_default();

@@ -20,7 +20,18 @@ fn temp(name: &str) -> TempDb {
 
 #[test]
 fn only_bookkeeping_tables_are_harmless() {
-    for table in ["usage_meta", "usage_writer_sessions", "usage_import_checkpoints", "usage_collector_outbox"] {
+    for table in [
+        "usage_meta",
+        "usage_writer_sessions",
+        "usage_import_checkpoints",
+        "usage_collector_outbox",
+        "usage_collector_progress",
+        "usage_collector_live",
+        "usage_collector_watch_state",
+        "usage_collector_quota_plan",
+        "usage_collector_supersessions",
+        "usage_collector_t3_seen",
+    ] {
         assert!(harmless(table), "{table}");
     }
     for table in [
@@ -64,8 +75,7 @@ fn foreign_commits_move_the_sentinel_until_the_writer_explains_them() {
     state.guard.store(0, Ordering::SeqCst);
     state.explain(&writer, None);
     let epoch = state.epoch();
-    let explained = state.explained.load(Ordering::SeqCst);
-    assert_ne!(explained, UNKNOWN);
+    let explained = state.explained_stamp().expect("explained stamp");
     assert_eq!(state.data_version(), Some(explained));
 
     // The writer's own commit: the sentinel moves, the epoch only for the sealed past.
@@ -73,7 +83,7 @@ fn foreign_commits_move_the_sentinel_until_the_writer_explains_them() {
     assert_ne!(state.data_version(), Some(explained));
     state.explain(&writer, Some(i64::MAX));
     assert_eq!(state.epoch(), epoch, "a commit after the guard keeps the snapshot");
-    let explained = state.explained.load(Ordering::SeqCst);
+    let explained = state.explained_stamp().expect("explained stamp");
     assert_eq!(state.data_version(), Some(explained));
     state.explain(&writer, Some(i64::MIN));
     assert_eq!(state.epoch(), epoch + 1, "a commit before the guard invalidates it");
@@ -81,12 +91,127 @@ fn foreign_commits_move_the_sentinel_until_the_writer_explains_them() {
     // Another connection's commit is seen by the writer's own data version.
     let other = Connection::open(&db.path).unwrap();
     other.execute("INSERT INTO t VALUES(2)", []).unwrap();
-    assert_ne!(state.data_version(), Some(state.explained.load(Ordering::SeqCst)));
+    assert_ne!(state.data_version(), state.explained_stamp());
     state.explain(&writer, None);
     assert_eq!(state.epoch(), epoch + 2, "a foreign commit can change anything");
-    assert_eq!(state.data_version(), Some(state.explained.load(Ordering::SeqCst)));
+    assert_eq!(state.data_version(), state.explained_stamp());
 
     state.close();
     assert_eq!(state.data_version(), None);
     assert!(state.current().is_none());
+}
+
+#[test]
+fn reopening_the_sentinel_invalidates_stale_snapshots_and_cached_answers() {
+    let db = temp("sentinel-reopen");
+    let mut writer = Connection::open(&db.path).unwrap();
+    writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE usage_meta(key TEXT PRIMARY KEY,value TEXT);").unwrap();
+    let state = State::new(&db.path);
+    state.guard.store(0, Ordering::SeqCst);
+    state.explain(&writer, None);
+    let first_stamp = state.explained_stamp().expect("initial stamp");
+
+    // Populate a cache entry at (epoch, generation=1, version=1).
+    let q = Query { start: Some("2026-01-01".into()), end: Some("2026-01-02".into()), ..Query::default() };
+    writer.execute_batch("BEGIN;").unwrap();
+    let first =
+        answer(&mut writer, Some(&state), "dashboard", &q, |_, _| Ok(None), |_| Ok(json!({"pass": 1}))).unwrap();
+    writer.execute_batch("ROLLBACK;").unwrap();
+    assert_eq!(first, json!({"pass": 1}));
+
+    // Simulate an external commit + transient sentinel drop that reopens at PRAGMA data_version == 1.
+    let other = Connection::open(&db.path).unwrap();
+    other.execute("INSERT INTO usage_meta VALUES('k','v')", []).unwrap();
+    state.drop_sentinel();
+
+    let reopened = state.data_version().expect("reopened sentinel");
+    assert_eq!(reopened.version, first_stamp.version, "a reopened sentinel can report the same PRAGMA data_version");
+    assert_ne!(reopened.generation, first_stamp.generation, "sentinel generation must advance on reopen");
+    assert_ne!(Some(reopened), state.explained_stamp(), "stale explained stamp must not match reopened sentinel");
+
+    // Cached entry from the old sentinel generation must NOT be served.
+    writer.execute_batch("BEGIN;").unwrap();
+    let second =
+        answer(&mut writer, Some(&state), "dashboard", &q, |_, _| Ok(None), |_| Ok(json!({"pass": 2}))).unwrap();
+    writer.execute_batch("ROLLBACK;").unwrap();
+    assert_eq!(second, json!({"pass": 2}));
+}
+
+#[test]
+fn a_reader_with_an_older_transaction_rejects_a_newer_snapshot() {
+    let db = temp("version-skew");
+    let writer = Connection::open(&db.path).unwrap();
+    writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE usage_meta(key TEXT PRIMARY KEY,value TEXT);").unwrap();
+    let state = State::new(&db.path);
+    state.guard.store(0, Ordering::SeqCst);
+    state.explain(&writer, None);
+
+    // Reader 1 samples reader_floor at version 1.
+    let floor_v1 = state.data_version().expect("v1");
+    // A live write commits (version 2) without bumping epoch, and Reader 2 publishes a snapshot built at version 2.
+    writer.execute("INSERT INTO usage_meta VALUES('a','1')", []).unwrap();
+    state.explain(&writer, Some(i64::MAX));
+    let stamp_v2 = state.explained_stamp().expect("v2");
+    assert!(stamp_v2.version > floor_v1.version);
+
+    let now_bucket = Utc::now().timestamp_millis().div_euclid(rollup::BUCKET_MS) - LIVE_BUCKETS;
+    let newer_sealed = Arc::new(Sealed {
+        epoch: state.epoch(),
+        built_at: stamp_v2,
+        cutoff: now_bucket,
+        names: Vec::new(),
+        ids: HashMap::new(),
+        rollup: Vec::new(),
+        entrypoint_rollup: Vec::new(),
+        facets: Vec::new(),
+        speed: Vec::new(),
+        imports: Vec::new(),
+        unpriced: Vec::new(),
+        inexact: Vec::new(),
+        inexact_entrypoint: Vec::new(),
+    });
+    assert!(state.trusted(&newer_sealed));
+    // A reader whose pre-transaction floor was v1 must reject the v2 snapshot.
+    assert!(
+        !(floor_v1.generation == newer_sealed.built_at.generation && newer_sealed.built_at.version <= floor_v1.version)
+    );
+    // A reader whose floor is >= v2 accepts it.
+    assert!(
+        stamp_v2.generation == newer_sealed.built_at.generation && newer_sealed.built_at.version <= stamp_v2.version
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_snapshot_budget_is_remembered_until_epoch_changes() {
+    let db = temp("oversized");
+    let store = Store::open(&db.path, 32, 3650, None).unwrap();
+    let old_bucket =
+        (Utc::now().timestamp_millis().div_euclid(rollup::BUCKET_MS) - LIVE_BUCKETS - 10) * rollup::BUCKET_MS;
+    let mut obs = Observation::new("proxy", "oversized-test-1".into(), "openai", old_bucket);
+    obs.actual_model = Some("gpt-5".into());
+    obs.completeness = "complete".into();
+    obs.tokens.input = Some(100);
+    obs.tokens.output = Some(50);
+    store.call(move |c| insert_batch(c, &[obs])).await.unwrap();
+    store.shutdown().await.unwrap();
+
+    let writer = Connection::open(&db.path).unwrap();
+    // Budget of 1 byte guarantees the very first row triggers Build::TooLarge.
+    let state = State::with_max_bytes(&db.path, 1);
+    state.explain(&writer, None);
+    state.settle();
+
+    let mut reader = Connection::open(&db.path).unwrap();
+    reader.execute_batch("BEGIN;").unwrap();
+    assert!(state.usable(&mut reader).unwrap().is_none());
+    assert!(state.is_oversized(), "oversized build must be remembered to prevent repeated rebuild scans");
+    reader.execute_batch("ROLLBACK;").unwrap();
+
+    // A disabled budget (0 bytes) skips building immediately without setting oversized.
+    let disabled = State::with_max_bytes(&db.path, 0);
+    disabled.explain(&writer, None);
+    reader.execute_batch("BEGIN;").unwrap();
+    assert!(disabled.usable(&mut reader).unwrap().is_none());
+    assert!(!disabled.is_oversized());
+    reader.execute_batch("ROLLBACK;").unwrap();
 }

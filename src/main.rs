@@ -153,11 +153,10 @@ fn main() -> Result<()> {
 /// glibc gives each thread that allocates under contention its own heap arena (up
 /// to eight per core) and keeps freed memory in them. Bounding arenas to at most
 /// eight (scaled to available cores, minimum four) avoids 64-arena memory bloat
-/// while preventing cross-thread mutex contention during concurrent streaming. A
-/// 2 MiB mmap threshold keeps 1 MiB request/response buffers out of kernel
-/// `mmap`/`munmap` churn while still returning multi-megabyte vision payloads to
-/// the OS. Runs before any thread starts; glibc's own `MALLOC_ARENA_MAX` and
-/// `MALLOC_MMAP_THRESHOLD_` still win when set.
+/// while reducing cross-thread contention during concurrent streaming. Keeping
+/// the 256 KiB mmap threshold returns large request/response buffers directly to
+/// the OS instead of retaining them in arenas. Runs before any thread starts;
+/// glibc's own `MALLOC_ARENA_MAX` and `MALLOC_MMAP_THRESHOLD_` still win when set.
 fn tune_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -173,7 +172,7 @@ fn tune_allocator() {
                 mallopt(M_ARENA_MAX, arenas);
             }
             if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
-                mallopt(M_MMAP_THRESHOLD, 2 << 20);
+                mallopt(M_MMAP_THRESHOLD, 256 << 10);
             }
         }
     }

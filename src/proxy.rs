@@ -1553,6 +1553,7 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
                 end_session: bool,
                 session: Option<String>,
                 saving: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+                done: bool,
             }
 
             impl<L: Unpin> Stream for LeaseStream<L> {
@@ -1565,10 +1566,14 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
                     use std::{future::Future, task::Poll};
 
                     let this = self.as_mut().get_mut();
+                    if this.done {
+                        return Poll::Ready(None);
+                    }
                     if let Some(saving) = &mut this.saving {
                         return match saving.as_mut().poll(cx) {
                             Poll::Ready(()) => {
                                 this.saving = None;
+                                this.done = true;
                                 Poll::Ready(None)
                             }
                             Poll::Pending => Poll::Pending,
@@ -1598,13 +1603,17 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
                                     app.sessions.save_async().await;
                                 });
                                 return match saving.as_mut().poll(cx) {
-                                    Poll::Ready(()) => Poll::Ready(None),
+                                    Poll::Ready(()) => {
+                                        this.done = true;
+                                        Poll::Ready(None)
+                                    }
                                     Poll::Pending => {
                                         this.saving = Some(saving);
                                         Poll::Pending
                                     }
                                 };
                             }
+                            this.done = true;
                             Poll::Ready(None)
                         }
                         Poll::Pending => Poll::Pending,
@@ -1623,6 +1632,7 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
                 end_session,
                 session,
                 saving: None,
+                done: false,
             });
             Reply::Stream { frames, account }
         }
@@ -3817,7 +3827,12 @@ fn passthrough_stream(
                 for (index, sse) in this.batch.iter().enumerate() {
                     if this.fast_deltas
                         && this.tracker.log.ttft_ms.is_some()
-                        && formats::is_fast_passthrough_text_delta(this.native, sse.event.as_deref(), sse.data_str())
+                        && formats::observe_fast_passthrough_text_delta(
+                            this.native,
+                            sse.event.as_deref(),
+                            sse.data_str(),
+                            this.parser.as_mut(),
+                        )
                     {
                         continue;
                     }

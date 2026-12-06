@@ -668,3 +668,24 @@ async fn an_overload_after_a_metadata_frame_still_fails_over_for_every_client() 
         assert_eq!(log.account, calls[1], "{agent}");
     }
 }
+
+#[tokio::test]
+async fn fast_responses_text_delta_marks_output_index_seen_for_private_filter() {
+    let (_app, tracker) = tracker(Format::Responses);
+    let completed = completed_messages(Format::Responses)[0].to_string();
+    // Chunk 1 establishes TTFT on output_index 0; chunk 2 takes the fast delta path
+    // on output_index 1, then carries a private-named output_item.done for output_index 1.
+    let chunk1 = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"first\"}\n\n";
+    let chunk2 = format!(
+        "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"second\"}}\n\n\
+         event: response.metadata\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{{\"type\":\"message\",\"content\":[{{\"type\":\"output_text\",\"text\":\"second\"}}]}}}}\n\n\
+         event: response.completed\ndata: {completed}\n\n"
+    );
+    let chunks = vec![Ok(bytes::Bytes::from_static(chunk1.as_bytes())), Ok(bytes::Bytes::from(chunk2))];
+    let frames: Vec<_> =
+        passthrough_stream(Box::pin(futures::stream::iter(chunks)), Format::Responses, tracker, false, 16 << 20, true)
+            .collect()
+            .await;
+    assert!(!frames.iter().any(|f| f.event.as_deref() == Some("response.metadata")), "{frames:?}");
+    assert_eq!(frames.len(), 3, "{frames:?}");
+}

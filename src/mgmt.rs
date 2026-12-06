@@ -654,11 +654,15 @@ fn check_management_key_fast(provided: &str, configured: &str) -> KeyCheck {
 
 /// Plain keys compare in constant time; bcrypt hashes (CLIProxyAPI hashes
 /// `secret-key` on first start) are verified once per key on a blocking thread
-/// and remembered so wrong keys never stall Tokio workers.
+/// under a small concurrency cap so bursts of wrong keys cannot starve SQLite
+/// readers on the Tokio blocking pool.
+static BCRYPT_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 async fn management_key_matches_async(provided: &str, configured: &str) -> bool {
     match check_management_key_fast(provided, configured) {
         KeyCheck::Known(ok) => ok,
         KeyCheck::NeedsBcrypt(id) => {
+            let Ok(_permit) = BCRYPT_PERMITS.acquire().await else { return false };
             let provided = provided.to_string();
             let configured = configured.to_string();
             let ok = tokio::task::spawn_blocking(move || bcrypt::verify(&provided, &configured).unwrap_or(false))

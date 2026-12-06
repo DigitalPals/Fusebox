@@ -1204,7 +1204,7 @@ fn reprice_startup(conn: &mut Connection, migrated: bool, session: &str) -> Resu
     let repriced = reprice_mode(conn, false, from)?;
     conn.execute(
         "INSERT INTO usage_meta(key,value) VALUES('reprice_checked',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [format!("{identity}:{session}:{}", through.max(from))],
+        [format!("{identity}:{session}:{through}")],
     )?;
     Ok(repriced)
 }

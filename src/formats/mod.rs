@@ -135,6 +135,10 @@ pub trait StreamParser: Send {
         self.feed_event(ev.event.as_deref(), ev.data_str(), v, out);
     }
 
+    /// Keeps parser state synchronized when native passthrough skips DOM parsing of
+    /// a verified plain text delta (e.g. marking its Responses `output_index` as seen).
+    fn note_fast_text_delta(&mut self, _output_index: usize) {}
+
     #[cfg(test)]
     fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
         self.feed_event(ev.event.as_deref(), &ev.data, v, out);
@@ -533,6 +537,27 @@ pub fn is_fast_passthrough_text_delta(format: Format, sse_event: Option<&str>, d
     match format {
         Format::Responses if sse_event.is_none_or(|name| name == "response.output_text.delta") => {
             responses::passthrough_text_delta(data).is_some()
+        }
+        Format::Claude if sse_event.is_none_or(|name| name == "content_block_delta") => {
+            claude::is_passthrough_text_delta(data)
+        }
+        _ => false,
+    }
+}
+
+/// Like [`is_fast_passthrough_text_delta`], and updates `parser` with any state a
+/// later frame depends on (such as Responses `output_index` text-seen tracking).
+pub fn observe_fast_passthrough_text_delta(
+    format: Format,
+    sse_event: Option<&str>,
+    data: &str,
+    parser: &mut dyn StreamParser,
+) -> bool {
+    match format {
+        Format::Responses if sse_event.is_none_or(|name| name == "response.output_text.delta") => {
+            let Some(delta) = responses::passthrough_text_delta(data) else { return false };
+            parser.note_fast_text_delta(delta.output_index.unwrap_or_default() as usize);
+            true
         }
         Format::Claude if sse_event.is_none_or(|name| name == "content_block_delta") => {
             claude::is_passthrough_text_delta(data)
