@@ -1530,7 +1530,7 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
     let session = call.session.clone();
     let lease = session.as_deref().map(|s| app.sessions.hold(s, app.cfg().session_affinity_idle_seconds));
     let end_session = crate::affinity::ends_session(&headers);
-    let mut full = continuation_history.unwrap_or_else(|| {
+    let full = continuation_history.unwrap_or_else(|| {
         capture
             .as_ref()
             .map(|_| match &call.raw_body {
@@ -1541,22 +1541,88 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
     });
     let (cutoff, format) = (app.cutoff.clone(), call.format);
     let reply = match execute_models(app.clone(), call).await {
-        Reply::Stream { mut frames, account } if lease.is_some() => {
-            let frames = Box::pin(async_stream::stream! {
-                let mut history = History::default();
-                let _lease = lease;
-                while let Some(frame) = frames.next().await {
-                    if let Some(session) = &capture
-                        && let Some(response) = history.observe(&frame)
-                    {
-                        app.sessions.remember(&headers, session, &response, std::mem::take(&mut full));
+        Reply::Stream { frames, account } if lease.is_some() => {
+            struct LeaseStream<L> {
+                frames: FrameStream,
+                _lease: L,
+                history: History,
+                capture: Option<String>,
+                app: Arc<App>,
+                headers: HeaderMap,
+                full: crate::affinity::History,
+                end_session: bool,
+                session: Option<String>,
+                saving: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+            }
+
+            impl<L: Unpin> Stream for LeaseStream<L> {
+                type Item = Frame;
+
+                fn poll_next(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<Option<Self::Item>> {
+                    use std::{future::Future, task::Poll};
+
+                    let this = self.as_mut().get_mut();
+                    if let Some(saving) = &mut this.saving {
+                        return match saving.as_mut().poll(cx) {
+                            Poll::Ready(()) => {
+                                this.saving = None;
+                                Poll::Ready(None)
+                            }
+                            Poll::Pending => Poll::Pending,
+                        };
                     }
-                    yield frame;
+                    match this.frames.as_mut().poll_next(cx) {
+                        Poll::Ready(Some(frame)) => {
+                            if let Some(session) = &this.capture
+                                && let Some(response) = this.history.observe(&frame)
+                            {
+                                this.app.sessions.remember(
+                                    &this.headers,
+                                    session,
+                                    &response,
+                                    std::mem::take(&mut this.full),
+                                );
+                            }
+                            Poll::Ready(Some(frame))
+                        }
+                        Poll::Ready(None) => {
+                            if this.end_session
+                                && let Some(session) = this.session.take()
+                            {
+                                this.app.sessions.end(&session);
+                                let app = this.app.clone();
+                                let mut saving = Box::pin(async move {
+                                    app.sessions.save_async().await;
+                                });
+                                return match saving.as_mut().poll(cx) {
+                                    Poll::Ready(()) => Poll::Ready(None),
+                                    Poll::Pending => {
+                                        this.saving = Some(saving);
+                                        Poll::Pending
+                                    }
+                                };
+                            }
+                            Poll::Ready(None)
+                        }
+                        Poll::Pending => Poll::Pending,
+                    }
                 }
-                if end_session && let Some(session) = &session {
-                    app.sessions.end(session);
-                    app.sessions.save_async().await;
-                }
+            }
+
+            let frames = Box::pin(LeaseStream {
+                frames,
+                _lease: lease,
+                history: History::default(),
+                capture,
+                app,
+                headers,
+                full,
+                end_session,
+                session,
+                saving: None,
             });
             Reply::Stream { frames, account }
         }
@@ -1591,40 +1657,67 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
 /// The client is told with an error event, so a cut answer is not taken for a whole one;
 /// an answer that already ended, with only its connection still open, gets none.
 fn ending_at(cutoff: tokio_util::sync::CancellationToken, format: Format, reply: Reply) -> Reply {
-    let Reply::Stream { mut frames, account } = reply else { return reply };
-    let frames = Box::pin(async_stream::stream! {
-        let mut ended = false;
-        let cancelled = cutoff.cancelled();
-        tokio::pin!(cancelled);
-        let cut = loop {
-            let frame = futures::future::poll_fn(|cx| {
-                use std::future::Future;
-                if cancelled.as_mut().poll(cx).is_ready() {
-                    return std::task::Poll::Ready(Err(()));
-                }
-                frames.as_mut().poll_next(cx).map(Ok)
-            }).await;
-            let Ok(frame) = frame else { break true };
-            match frame {
-                Some(frame) => {
-                    if !ended { ended = ends_answer(format, &frame); }
-                    yield frame;
-                }
-                None => break false,
+    let Reply::Stream { frames, account } = reply else { return reply };
+
+    struct EndingStream {
+        frames: Option<FrameStream>,
+        cutoff: tokio_util::sync::CancellationToken,
+        cancelled: Option<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+        format: Format,
+        ended: bool,
+    }
+
+    impl Stream for EndingStream {
+        type Item = Frame;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+            use std::{future::Future, task::Poll};
+
+            let this = self.as_mut().get_mut();
+            let Some(frames) = this.frames.as_mut() else {
+                return Poll::Ready(None);
+            };
+            if this.cutoff.is_cancelled() {
+                // Recorded before the client hears of it.
+                this.frames = None;
+                return Poll::Ready((!this.ended).then(|| stopped_frame(this.format)));
             }
-        };
-        // Recorded before the client hears of it.
-        drop(frames);
-        if cut && !ended {
-            yield stopped_frame(format);
+            match frames.as_mut().poll_next(cx) {
+                Poll::Ready(Some(frame)) => {
+                    if !this.ended {
+                        this.ended = ends_answer(this.format, &frame);
+                    }
+                    Poll::Ready(Some(frame))
+                }
+                Poll::Ready(None) => {
+                    this.frames = None;
+                    Poll::Ready(None)
+                }
+                Poll::Pending => {
+                    let cancelled =
+                        this.cancelled.get_or_insert_with(|| Box::pin(this.cutoff.clone().cancelled_owned()));
+                    match cancelled.as_mut().poll(cx) {
+                        Poll::Ready(()) => {
+                            this.frames = None;
+                            Poll::Ready((!this.ended).then(|| stopped_frame(this.format)))
+                        }
+                        Poll::Pending => Poll::Pending,
+                    }
+                }
+            }
         }
-    });
+    }
+
+    let frames = Box::pin(EndingStream { frames: Some(frames), cutoff, cancelled: None, format, ended: false });
     Reply::Stream { frames, account }
 }
 
 /// Whether this frame is the last word on an answer: its end, or an error. An event with
 /// no name says what it is in its `type`; it is parsed only when it mentions an ending.
 fn ends_answer(format: Format, frame: &Frame) -> bool {
+    if frame.text_delta {
+        return false;
+    }
     const LAST: [&str; 6] =
         ["message_stop", "response.completed", "response.incomplete", "response.failed", "response.done", "error"];
     match frame.event.as_deref() {
@@ -1694,7 +1787,8 @@ impl History {
             matches!(e, "response.output_item.done" | "response.completed" | "response.incomplete" | "response.done")
         });
         // An unnamed plain text delta is one by its shape: it needs no parse to be buffered.
-        if !wanted
+        if frame.text_delta
+            || !wanted
             || (named.is_none() && formats::is_fast_passthrough_text_delta(Format::Responses, None, frame.data_str()))
         {
             self.buffer_delta(frame);
@@ -3574,9 +3668,9 @@ pub(crate) fn private_frame(event: Option<&str>, data: Option<&Value>, events: &
 /// Forwards upstream SSE events untouched while tapping usage. With `drop_private`, a
 /// native Responses stream leaves out the private events of `private_event`.
 fn passthrough_stream(
-    mut body: ByteStream,
+    body: ByteStream,
     native: Format,
-    mut tracker: Tracker,
+    tracker: Tracker,
     unwrap: bool,
     event_limit: usize,
     drop_private: bool,
@@ -3589,110 +3683,183 @@ fn passthrough_stream(
     let fast_deltas = !unwrap
         && matches!(native, Format::Responses | Format::Claude)
         && !tracker.acct.as_ref().is_some_and(|acct| acct.provider == Provider::Meta);
-    Box::pin(async_stream::stream! {
-        let mut dec = SseDecoder::with_limit(event_limit);
-        let mut parser = formats::parser(native);
-        let mut evs = Vec::new();
-        let mut received = Vec::new();
-        let mut transport_error = None;
-        loop {
-            let (batch, end) = match body.next().await {
-                Some(Ok(chunk)) => (dec.push_bytes(&chunk), false),
-                Some(Err(e)) => {
-                    if !tracker.stream_finished { tracker.diagnostic_failure(crate::diagnostics::Failure::http("upstream_body_read", &e)); }
-                    transport_error = Some(format!("upstream stream error: {e}"));
-                    (dec.finish_bytes(), true)
+
+    struct PassthroughStream {
+        body: ByteStream,
+        native: Format,
+        tracker: Tracker,
+        unwrap: bool,
+        drop_private: bool,
+        fast_deltas: bool,
+        dec: SseDecoder,
+        parser: Box<dyn formats::StreamParser>,
+        evs: Vec<Event>,
+        batch: Vec<crate::sse::ByteEvent>,
+        batch_cursor: usize,
+        received: Vec<(usize, Option<Value>, Vec<Event>)>,
+        recv_cursor: usize,
+        transport_error: Option<String>,
+        pending_done: bool,
+        eof_reached: bool,
+        finished: bool,
+    }
+
+    impl Stream for PassthroughStream {
+        type Item = Frame;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+            use std::task::Poll;
+
+            let this = self.as_mut().get_mut();
+            if this.pending_done {
+                this.pending_done = false;
+                this.finished = true;
+                this.tracker.finish_stream();
+                return Poll::Ready(Some(Frame::from_data("[DONE]")));
+            }
+            if this.finished {
+                return Poll::Ready(None);
+            }
+            loop {
+                while this.batch_cursor < this.batch.len() {
+                    let index = this.batch_cursor;
+                    this.batch_cursor += 1;
+                    let sse = std::mem::take(&mut this.batch[index]);
+                    if !this.received.get(this.recv_cursor).is_some_and(|(parsed_at, _, _)| *parsed_at == index) {
+                        return Poll::Ready(Some(Frame::fast_delta(sse.event, sse.data)));
+                    }
+                    let (_, parsed, events) = std::mem::take(&mut this.received[this.recv_cursor]);
+                    this.recv_cursor += 1;
+                    if this.native == Format::Chat && sse.data_str().trim() == "[DONE]" {
+                        if !this.tracker.stream_finished && this.tracker.stream_error.is_none() {
+                            this.tracker.observe_stream_event(&premature_end());
+                            this.tracker.finish_stream();
+                            this.pending_done = true;
+                            return Poll::Ready(Some(stream_error_frame(this.native, 502, PREMATURE_END)));
+                        }
+                        this.tracker.finish_stream();
+                        this.finished = true;
+                        return Poll::Ready(Some(Frame::from_data("[DONE]")));
+                    }
+                    // Fusebox's own observers below have already read it.
+                    if this.drop_private && private_frame(sse.event.as_deref(), parsed.as_ref(), &events) {
+                        count_private_dropped(this.tracker.log.client_app);
+                        tracing::debug!(
+                            request_id = this.tracker.log.id,
+                            client_app = this.tracker.log.client_app,
+                            event = sse.event.as_deref().or(parsed.as_ref().and_then(|v| v["type"].as_str())),
+                            "left out a private Responses event this client does not read"
+                        );
+                        continue;
+                    }
+                    for ev in events {
+                        this.tracker.observe_stream_event(&ev);
+                    }
+                    let claude_stop = this.native == Format::Claude
+                        && (sse.event.as_deref() == Some("message_stop")
+                            || parsed.as_ref().is_some_and(|v| v["type"] == "message_stop"));
+                    if claude_stop && !this.tracker.stream_finished && this.tracker.stream_error.is_none() {
+                        this.tracker.observe_stream_event(&premature_end());
+                        this.tracker.finish_stream();
+                        this.finished = true;
+                        return Poll::Ready(Some(stream_error_frame(this.native, 502, PREMATURE_END)));
+                    }
+                    let data = match parsed {
+                        Some(v) if this.unwrap => crate::antigravity::unwrap(v).to_string().into(),
+                        _ => sse.data,
+                    };
+                    return Poll::Ready(Some(Frame::new(sse.event, data)));
                 }
-                None => (dec.finish_bytes(), true),
-            };
-            // Capture every event already received before yielding anything to
-            // the client. Dropping the body during an early frame must not
-            // discard usage later in the same upstream chunk. Keep terminal
-            // state tied to forwarded events so an early disconnect stays 499.
-            for (index, sse) in batch.iter().enumerate() {
-                if fast_deltas
-                    && tracker.log.ttft_ms.is_some()
-                    && formats::is_fast_passthrough_text_delta(native, sse.event.as_deref(), sse.data_str())
-                {
-                    continue;
+                if this.dec.failed() {
+                    this.tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_event_limit"));
+                    this.tracker
+                        .observe_stream_event(&Event::Error { status: 502, message: crate::sse::LIMIT_ERROR.into() });
+                    this.tracker.finish_stream();
+                    this.finished = true;
+                    return Poll::Ready(Some(stream_error_frame(this.native, 502, crate::sse::LIMIT_ERROR)));
                 }
-                let done = native == Format::Chat && sse.data_str().trim() == "[DONE]";
-                let parsed = serde_json::from_slice::<Value>(&sse.data).ok();
-                if let Some(v) = &parsed {
-                    tracker.observe_quota_value(v);
-                    tracker.observe_wire(v);
+                if this.eof_reached {
+                    this.finished = true;
+                    if !this.tracker.stream_finished && this.tracker.stream_error.is_none() {
+                        let message = this.transport_error.take().unwrap_or_else(|| PREMATURE_END.into());
+                        this.tracker.observe_stream_event(&Event::Error { status: 502, message: message.clone() });
+                        this.tracker.finish_stream();
+                        return Poll::Ready(Some(stream_error_frame(this.native, 502, &message)));
+                    }
+                    this.tracker.finish_stream();
+                    return Poll::Ready(None);
                 }
-                parser.feed_bytes(sse, parsed.as_ref(), &mut evs);
-                for ev in &evs {
-                    if let Event::Usage(usage) = ev {
-                        tracker.stream_usage.merge(usage);
+                this.batch.clear();
+                this.batch_cursor = 0;
+                this.received.clear();
+                this.recv_cursor = 0;
+                match this.body.as_mut().poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(Ok(chunk))) => this.dec.push_bytes_into(&chunk, &mut this.batch),
+                    Poll::Ready(Some(Err(e))) => {
+                        if !this.tracker.stream_finished {
+                            this.tracker
+                                .diagnostic_failure(crate::diagnostics::Failure::http("upstream_body_read", &e));
+                        }
+                        this.transport_error = Some(format!("upstream stream error: {e}"));
+                        this.dec.finish_bytes_into(&mut this.batch);
+                        this.eof_reached = true;
+                    }
+                    Poll::Ready(None) => {
+                        this.dec.finish_bytes_into(&mut this.batch);
+                        this.eof_reached = true;
                     }
                 }
-                received.push((index, parsed, std::mem::take(&mut evs)));
-                if done { break; }
-            }
-            let mut received = received.drain(..).peekable();
-            for (index, sse) in batch.into_iter().enumerate() {
-                if !received.peek().is_some_and(|(parsed_at, _, _)| *parsed_at == index) {
-                    yield Frame { event: sse.event, data: sse.data };
-                    continue;
-                }
-                let (_, parsed, events) = received.next().expect("parsed frame");
-                if native == Format::Chat && sse.data_str().trim() == "[DONE]" {
-                    if !tracker.stream_finished && tracker.stream_error.is_none() {
-                        tracker.observe_stream_event(&premature_end());
-                        tracker.finish_stream();
-                        yield stream_error_frame(native, 502, PREMATURE_END);
+                // Capture every event already received before yielding anything to
+                // the client. Dropping the body during an early frame must not
+                // discard usage later in the same upstream chunk. Keep terminal
+                // state tied to forwarded events so an early disconnect stays 499.
+                for (index, sse) in this.batch.iter().enumerate() {
+                    if this.fast_deltas
+                        && this.tracker.log.ttft_ms.is_some()
+                        && formats::is_fast_passthrough_text_delta(this.native, sse.event.as_deref(), sse.data_str())
+                    {
+                        continue;
                     }
-                    tracker.finish_stream();
-                    yield Frame::from_data("[DONE]");
-                    return;
+                    let done = this.native == Format::Chat && sse.data_str().trim() == "[DONE]";
+                    let parsed = serde_json::from_slice::<Value>(&sse.data).ok();
+                    if let Some(v) = &parsed {
+                        this.tracker.observe_quota_value(v);
+                        this.tracker.observe_wire(v);
+                    }
+                    this.parser.feed_bytes(sse, parsed.as_ref(), &mut this.evs);
+                    for ev in &this.evs {
+                        if let Event::Usage(usage) = ev {
+                            this.tracker.stream_usage.merge(usage);
+                        }
+                    }
+                    this.received.push((index, parsed, std::mem::take(&mut this.evs)));
+                    if done {
+                        break;
+                    }
                 }
-                // Fusebox's own observers above have already read it.
-                if drop_private && private_frame(sse.event.as_deref(), parsed.as_ref(), &events) {
-                    count_private_dropped(tracker.log.client_app);
-                    tracing::debug!(request_id = tracker.log.id, client_app = tracker.log.client_app,
-                        event = sse.event.as_deref().or(parsed.as_ref().and_then(|v| v["type"].as_str())),
-                        "left out a private Responses event this client does not read");
-                    continue;
-                }
-                for ev in events {
-                    tracker.observe_stream_event(&ev);
-                }
-                let claude_stop = native == Format::Claude
-                    && (sse.event.as_deref() == Some("message_stop")
-                        || parsed.as_ref().is_some_and(|v| v["type"] == "message_stop"));
-                if claude_stop && !tracker.stream_finished && tracker.stream_error.is_none() {
-                    tracker.observe_stream_event(&premature_end());
-                    tracker.finish_stream();
-                    yield stream_error_frame(native, 502, PREMATURE_END);
-                    return;
-                }
-                let data = match parsed {
-                    Some(v) if unwrap => crate::antigravity::unwrap(v).to_string().into(),
-                    _ => sse.data,
-                };
-                yield Frame { event: sse.event, data };
-            }
-            drop(received);
-            if dec.failed() {
-                tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_event_limit"));
-                tracker.observe_stream_event(&Event::Error { status:502, message: crate::sse::LIMIT_ERROR.into() });
-                tracker.finish_stream();
-                yield stream_error_frame(native, 502, crate::sse::LIMIT_ERROR);
-                return;
-            }
-            if end {
-                break;
             }
         }
-        if !tracker.stream_finished && tracker.stream_error.is_none() {
-            let message = transport_error.unwrap_or_else(|| PREMATURE_END.into());
-            tracker.observe_stream_event(&Event::Error { status: 502, message: message.clone() });
-            tracker.finish_stream();
-            yield stream_error_frame(native, 502, &message);
-        }
-        tracker.finish_stream();
+    }
+
+    Box::pin(PassthroughStream {
+        body,
+        native,
+        tracker,
+        unwrap,
+        drop_private,
+        fast_deltas,
+        dec: SseDecoder::with_limit(event_limit),
+        parser: formats::parser(native),
+        evs: Vec::new(),
+        batch: Vec::new(),
+        batch_cursor: 0,
+        received: Vec::new(),
+        recv_cursor: 0,
+        transport_error: None,
+        pending_done: false,
+        eof_reached: false,
+        finished: false,
     })
 }
 

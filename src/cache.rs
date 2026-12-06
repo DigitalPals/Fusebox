@@ -214,7 +214,9 @@ impl Requested {
     pub fn of_lazy(original: &lazy_json::LazyBody, controls: &Value) -> Self {
         let kind = controls["type"].as_str();
         let markers = has_markers(controls)
-            || original.raw_fields().any(|(key, raw)| raw_field_has_markers(key, raw, &mut Vec::new(), kind));
+            || original.raw_fields().any(|(key, raw)| {
+                original.field_has_cache_key(key) && raw_field_has_markers(key, raw, &mut Vec::new(), kind)
+            });
         Self {
             intent: intent_with(controls, markers),
             markers,
@@ -251,9 +253,10 @@ impl Policy {
         let mut policy = Self::for_request(requested, prepared, wire, scope, None);
         if matches!(policy.applied, "provider_default" | "none" | "explicit_no_breakpoints")
             && deferred.iter().any(|key| {
-                original
-                    .raw(key)
-                    .is_some_and(|raw| raw_field_has_markers(key, raw, &mut Vec::new(), prepared["type"].as_str()))
+                original.field_has_cache_key(key)
+                    && original
+                        .raw(key)
+                        .is_some_and(|raw| raw_field_has_markers(key, raw, &mut Vec::new(), prepared["type"].as_str()))
             })
         {
             policy.applied = "explicit";
@@ -340,6 +343,9 @@ fn raw_field_has_markers<'a>(key: &'a str, value: &'a str, path: &mut Vec<&'a st
 }
 
 fn raw_has_markers<'a>(value: &'a str, path: &mut Vec<&'a str>) -> bool {
+    if !value.contains("\"cache_control\"") && !value.contains("\"prompt_cache_breakpoint\"") {
+        return false;
+    }
     match value.as_bytes().first() {
         Some(b'[') => lazy_json::array_items(value).any(|item| raw_has_markers(item, path)),
         Some(b'{') => {

@@ -73,29 +73,40 @@ pub fn generation_controls(body: &mut Value, wire: Format, openai: bool, allow_t
 pub struct Frame<T = String> {
     pub event: Option<Cow<'static, str>>,
     pub data: T,
+    /// True when native passthrough already verified this frame is a plain text
+    /// delta, letting downstream history and shutdown observers skip re-scanning it.
+    pub(crate) text_delta: bool,
 }
 
 impl Frame {
     pub fn data(data: impl Into<String>) -> Self {
-        Self { event: None, data: data.into() }
+        Self { event: None, data: data.into(), text_delta: false }
     }
     pub fn named(event: &'static str, data: impl Into<String>) -> Self {
-        Self { event: Some(Cow::Borrowed(event)), data: data.into() }
+        Self { event: Some(Cow::Borrowed(event)), data: data.into(), text_delta: false }
     }
     pub fn into_bytes(self) -> WireFrame {
-        WireFrame { event: self.event, data: self.data.into() }
+        WireFrame { event: self.event, data: self.data.into(), text_delta: self.text_delta }
     }
 }
 
 pub type WireFrame = Frame<bytes::Bytes>;
 
 impl WireFrame {
+    pub fn new(event: Option<Cow<'static, str>>, data: bytes::Bytes) -> Self {
+        Self { event, data, text_delta: false }
+    }
+
+    pub fn fast_delta(event: Option<Cow<'static, str>>, data: bytes::Bytes) -> Self {
+        Self { event, data, text_delta: true }
+    }
+
     pub fn from_data(data: impl Into<bytes::Bytes>) -> Self {
-        Self { event: None, data: data.into() }
+        Self { event: None, data: data.into(), text_delta: false }
     }
 
     pub fn named_bytes(event: &'static str, data: impl Into<bytes::Bytes>) -> Self {
-        Self { event: Some(Cow::Borrowed(event)), data: data.into() }
+        Self { event: Some(Cow::Borrowed(event)), data: data.into(), text_delta: false }
     }
 
     pub fn data_str(&self) -> &str {
@@ -103,11 +114,11 @@ impl WireFrame {
     }
 
     /// Appends the SSE encoding to a buffer that may already hold other frames.
-    pub fn write_sse(&self, out: &mut Vec<u8>) {
+    pub fn write_sse(&self, out: &mut bytes::BytesMut) {
         if let Some(event) = &self.event {
             out.extend_from_slice(b"event: ");
             out.extend_from_slice(event.as_bytes());
-            out.push(b'\n');
+            out.extend_from_slice(b"\n");
         }
         out.extend_from_slice(b"data: ");
         out.extend_from_slice(&self.data);

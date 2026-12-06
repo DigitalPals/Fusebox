@@ -13,9 +13,15 @@ pub struct LazyBody {
     raw_safe: bool,
 }
 
+const FLAG_CACHE_KEY: u8 = 1 << 0;
+const FLAG_ID_KEY: u8 = 1 << 1;
+const FLAG_CPX_VALUE: u8 = 1 << 2;
+const FLAG_SYSTEM_ROLE: u8 = 1 << 3;
+const FLAG_ALL_ITEMS_HAVE_CONTENT: u8 = 1 << 4;
+
 #[derive(Clone)]
 enum FieldSlot {
-    Raw { range: Range<usize>, array_len: Option<usize> },
+    Raw { range: Range<usize>, array_len: Option<usize>, flags: u8 },
     Parsed(Value),
 }
 
@@ -32,16 +38,19 @@ impl LazyBody {
     }
 
     pub fn try_fast(raw: Bytes) -> Option<Self> {
-        let (fields, spaces) = index(std::str::from_utf8(&raw).ok()?)?;
-        let raw = if spaces.is_empty() {
+        let (fields, edits) = index(std::str::from_utf8(&raw).ok()?)?;
+        let raw = if edits.is_empty() {
             raw
         } else {
-            let removed: usize = spaces.iter().map(Range::len).sum();
+            let removed: usize = edits.iter().map(|edit| edit.range.len() - usize::from(edit.len)).sum();
             let mut compact = Vec::with_capacity(raw.len() - removed);
             let mut cursor = 0;
-            for space in spaces {
-                compact.extend_from_slice(&raw[cursor..space.start]);
-                cursor = space.end;
+            for edit in edits {
+                compact.extend_from_slice(&raw[cursor..edit.range.start]);
+                if edit.len != 0 {
+                    compact.extend_from_slice(&edit.replacement[..usize::from(edit.len)]);
+                }
+                cursor = edit.range.end;
             }
             compact.extend_from_slice(&raw[cursor..]);
             compact.into()
@@ -79,9 +88,42 @@ impl LazyBody {
         })
     }
 
+    fn raw_flags(&self, key: &str) -> Option<u8> {
+        match self.fields.iter().find(|(k, _)| k == key)?.1 {
+            FieldSlot::Raw { flags, .. } => Some(flags),
+            FieldSlot::Parsed(_) => None,
+        }
+    }
+
+    /// True if any nested object inside `key` has a `cache_control` or
+    /// `prompt_cache_breakpoint` key, or if `key` itself is one of them.
+    pub fn field_has_cache_key(&self, key: &str) -> bool {
+        matches!(key, "cache_control" | "prompt_cache_breakpoint")
+            || self.raw_flags(key).is_none_or(|flags| flags & FLAG_CACHE_KEY != 0)
+    }
+
+    pub fn field_has_id_key(&self, key: &str) -> bool {
+        self.raw_flags(key).is_none_or(|flags| flags & FLAG_ID_KEY != 0)
+    }
+
+    pub fn field_has_cpx_value(&self, key: &str) -> bool {
+        self.raw_flags(key).is_none_or(|flags| flags & FLAG_CPX_VALUE != 0)
+    }
+
+    pub fn field_has_system_role(&self, key: &str) -> bool {
+        self.raw_flags(key).is_none_or(|flags| flags & FLAG_SYSTEM_ROLE != 0)
+    }
+
+    pub fn raw_array_all_have_content(&self, key: &str) -> bool {
+        matches!(
+            self.fields.iter().find(|(k, _)| k == key).map(|(_, slot)| slot),
+            Some(FieldSlot::Raw { array_len: Some(_), flags, .. }) if flags & FLAG_ALL_ITEMS_HAVE_CONTENT != 0
+        )
+    }
+
     pub fn raw_array(&self, key: &str) -> Option<(Bytes, usize)> {
         match self.fields.iter().find(|(k, _)| k == key)?.1 {
-            FieldSlot::Raw { ref range, array_len: Some(len) } => Some((self.retained_slice(range), len)),
+            FieldSlot::Raw { ref range, array_len: Some(len), .. } => Some((self.retained_slice(range), len)),
             _ => None,
         }
     }
@@ -212,7 +254,24 @@ fn encode<'a>(fields: impl Iterator<Item = (&'a str, Option<&'a str>, &'a Value)
         serde_json::to_writer(&mut out, key).expect("a JSON key serializes to memory");
         out.push(b':');
         if let Some(raw) = raw {
-            out.extend_from_slice(raw.as_bytes());
+            match value {
+                Value::Array(prefix) if !prefix.is_empty() && raw.starts_with('[') => {
+                    out.push(b'[');
+                    for (j, item) in prefix.iter().enumerate() {
+                        if j != 0 {
+                            out.push(b',');
+                        }
+                        serde_json::to_writer(&mut out, item).expect("a JSON value serializes to memory");
+                    }
+                    if raw == "[]" {
+                        out.push(b']');
+                    } else {
+                        out.push(b',');
+                        out.extend_from_slice(&raw.as_bytes()[1..]);
+                    }
+                }
+                _ => out.extend_from_slice(raw.as_bytes()),
+            }
         } else {
             serde_json::to_writer(&mut out, value).expect("a JSON value serializes to memory");
         }
@@ -239,7 +298,25 @@ fn json_len(value: &(impl serde::Serialize + ?Sized)) -> usize {
     counter.0
 }
 
-type Index = (Vec<(String, FieldSlot)>, Vec<Range<usize>>);
+struct Edit {
+    range: Range<usize>,
+    replacement: [u8; 4],
+    len: u8,
+}
+
+impl Edit {
+    fn remove(range: Range<usize>) -> Self {
+        Self { range, replacement: [0; 4], len: 0 }
+    }
+
+    fn replace(range: Range<usize>, bytes: &[u8]) -> Self {
+        let mut replacement = [0; 4];
+        replacement[..bytes.len()].copy_from_slice(bytes);
+        Self { range, replacement, len: bytes.len() as u8 }
+    }
+}
+
+type Index = (Vec<(String, FieldSlot)>, Vec<Edit>);
 
 fn index(text: &str) -> Option<Index> {
     let mut scan = Scanner::new(text);
@@ -251,8 +328,9 @@ fn index(text: &str) -> Option<Index> {
         loop {
             let key = scan.key()?;
             let start = scan.compact_pos();
+            scan.flags = 0;
             let array_len = scan.value(1)?;
-            let slot = FieldSlot::Raw { range: start..scan.compact_pos(), array_len };
+            let slot = FieldSlot::Raw { range: start..scan.compact_pos(), array_len, flags: scan.flags };
             if let Some((_, old)) = fields.iter_mut().find(|(k, _)| k == key) {
                 *old = slot;
             } else {
@@ -270,23 +348,33 @@ fn index(text: &str) -> Option<Index> {
     }
     scan.eat(b'}')?;
     scan.space()?;
-    (scan.pos == text.len()).then_some((fields, scan.spaces))
+    (scan.pos == text.len()).then_some((fields, scan.edits))
 }
 
 struct Scanner<'a> {
     text: &'a str,
     pos: usize,
-    skipped: usize,
-    spaces: Vec<Range<usize>>,
+    removed: usize,
+    edits: Vec<Edit>,
+    flags: u8,
 }
 
 impl<'a> Scanner<'a> {
     fn new(text: &'a str) -> Self {
-        Self { text, pos: 0, skipped: 0, spaces: Vec::new() }
+        Self { text, pos: 0, removed: 0, edits: Vec::new(), flags: 0 }
     }
 
     fn compact_pos(&self) -> usize {
-        self.pos - self.skipped
+        self.pos - self.removed
+    }
+
+    fn push_edit(&mut self, edit: Edit) -> Option<()> {
+        if self.edits.len() == 65_536 {
+            return None;
+        }
+        self.removed += edit.range.len() - usize::from(edit.len);
+        self.edits.push(edit);
+        Some(())
     }
 
     fn space(&mut self) -> Option<()> {
@@ -295,11 +383,7 @@ impl<'a> Scanner<'a> {
             self.pos += 1;
         }
         if self.pos != start {
-            if self.spaces.len() == 4096 {
-                return None;
-            }
-            self.spaces.push(start..self.pos);
-            self.skipped += self.pos - start;
+            self.push_edit(Edit::remove(start..self.pos))?;
         }
         Some(())
     }
@@ -339,7 +423,9 @@ impl<'a> Scanner<'a> {
         }
         match self.peek()? {
             b'"' => self.string()?,
-            b'{' => self.object(depth)?,
+            b'{' => {
+                self.object(depth)?;
+            }
             b'[' => return self.array(depth).map(Some),
             b't' => self.literal("true")?,
             b'f' => self.literal("false")?,
@@ -357,13 +443,56 @@ impl<'a> Scanner<'a> {
             match self.peek()? {
                 b'"' => return self.eat(b'"'),
                 b'\\' => {
+                    let esc_start = self.pos;
                     self.pos += 1;
-                    // These are the short escapes emitted by serde_json. Other
-                    // escapes may change the wire bytes or hide literal markers.
-                    if !matches!(self.peek()?, b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't') {
-                        return None;
+                    match self.peek()? {
+                        b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            self.pos += 1;
+                        }
+                        b'/' => {
+                            self.pos += 1;
+                            self.push_edit(Edit::replace(esc_start..self.pos, b"/"))?;
+                        }
+                        b'u' => {
+                            let hex = self.text.as_bytes().get(self.pos + 1..self.pos + 5)?;
+                            let (code, lowercase) = parse_hex4(hex)?;
+                            if code < 0x20 {
+                                // serde_json emits lowercase \u00xx verbatim for control chars
+                                // other than \b, \t, \n, \f, \r (e.g. ANSI \u001b).
+                                if !lowercase || matches!(code, 0x08 | 0x09 | 0x0a | 0x0c | 0x0d) {
+                                    return None;
+                                }
+                                self.pos += 5;
+                            } else if code < 0x80 {
+                                // Leave escaped ASCII to serde_json so literal markers cannot hide.
+                                return None;
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return None;
+                            } else if (0xD800..=0xDBFF).contains(&code) {
+                                let pair = self.text.as_bytes().get(self.pos + 5..self.pos + 11)?;
+                                if &pair[..2] != b"\\u" {
+                                    return None;
+                                }
+                                let (low, _) = parse_hex4(&pair[2..6])?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let cp = 0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                                let ch = char::from_u32(cp)?;
+                                let mut utf8 = [0u8; 4];
+                                let encoded = ch.encode_utf8(&mut utf8);
+                                self.pos += 11;
+                                self.push_edit(Edit::replace(esc_start..self.pos, encoded.as_bytes()))?;
+                            } else {
+                                let ch = char::from_u32(u32::from(code))?;
+                                let mut utf8 = [0u8; 4];
+                                let encoded = ch.encode_utf8(&mut utf8);
+                                self.pos += 5;
+                                self.push_edit(Edit::replace(esc_start..self.pos, encoded.as_bytes()))?;
+                            }
+                        }
+                        _ => return None,
                     }
-                    self.pos += 1;
                 }
                 _ => return None,
             }
@@ -400,11 +529,20 @@ impl<'a> Scanner<'a> {
         self.eat(b'[')?;
         self.space()?;
         if self.eat(b']').is_some() {
+            if depth == 1 {
+                self.flags |= FLAG_ALL_ITEMS_HAVE_CONTENT;
+            }
             return Some(0);
         }
         let mut len = 0;
+        let mut all_have_content = depth == 1;
         loop {
-            self.value(depth + 1)?;
+            if depth == 1 && self.peek() == Some(b'{') {
+                all_have_content &= self.object(depth + 1)?;
+            } else {
+                all_have_content = false;
+                self.value(depth + 1)?;
+            }
             len += 1;
             self.space()?;
             if self.eat(b',').is_none() {
@@ -413,19 +551,23 @@ impl<'a> Scanner<'a> {
             self.space()?;
         }
         self.eat(b']')?;
+        if all_have_content {
+            self.flags |= FLAG_ALL_ITEMS_HAVE_CONTENT;
+        }
         Some(len)
     }
 
-    fn object(&mut self, depth: usize) -> Option<()> {
+    fn object(&mut self, depth: usize) -> Option<bool> {
         self.eat(b'{')?;
         self.space()?;
         if self.eat(b'}').is_some() {
-            return Some(());
+            return Some(false);
         }
         // Most wire objects have only a few fields. Bound the scratch space and
         // let serde_json handle larger objects and duplicate keys.
-        let mut keys = [""; 12];
+        let mut keys = [""; 32];
         let mut len = 0;
+        let mut has_content = false;
         loop {
             let key = self.key()?;
             if keys[..len].contains(&key) {
@@ -433,15 +575,49 @@ impl<'a> Scanner<'a> {
             }
             *keys.get_mut(len)? = key;
             len += 1;
+            let val_start = self.pos;
             self.value(depth + 1)?;
+            match key {
+                "cache_control" | "prompt_cache_breakpoint" => self.flags |= FLAG_CACHE_KEY,
+                "id" => self.flags |= FLAG_ID_KEY,
+                "content" => has_content = true,
+                "role" if &self.text.as_bytes()[val_start..self.pos] == b"\"system\"" => {
+                    self.flags |= FLAG_SYSTEM_ROLE;
+                }
+                "signature" | "encrypted_content"
+                    if self.text.as_bytes()[val_start..self.pos].starts_with(b"\"cpx-") =>
+                {
+                    self.flags |= FLAG_CPX_VALUE;
+                }
+                _ => {}
+            }
             self.space()?;
             if self.eat(b',').is_none() {
                 break;
             }
             self.space()?;
         }
-        self.eat(b'}')
+        self.eat(b'}')?;
+        Some(has_content)
     }
+}
+
+fn parse_hex4(bytes: &[u8]) -> Option<(u16, bool)> {
+    let mut val = 0u16;
+    let mut lowercase = true;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => {
+                lowercase = false;
+                b - b'A' + 10
+            }
+            _ => return None,
+        };
+        val = (val << 4) | u16::from(digit);
+    }
+    Some((val, lowercase))
 }
 
 /// Find a quote, backslash or unescaped control byte. Ordinary string content,
@@ -526,9 +702,13 @@ mod tests {
     fn exact_validation_and_reencoding_follow_value() {
         for text in [
             r#"{"key":"\u2014","ascii":"\u006d","slash":"\/"}"#,
+            r#"{"key":"\u2014","ansi":"\u001b[32mOK\u001b[0m","slash":"\/","crab":"\uD83E\uDD80"}"#,
             r#"{"x":"\uD800"}"#,
+            r#"{"x":"\uD800\u0041"}"#,
             r#"{"x":"\uDC00"}"#,
             r#"{"x":"\uD83E\uDD80"}"#,
+            r#"{"x":"\u001B"}"#,
+            r#"{"x":"\u000a"}"#,
             r#"{"x":1e400}"#,
             r#"{"x":-0}"#,
             r#"{"x":0.5,"y":18446744073709551615,"z":1e-06}"#,
@@ -582,6 +762,58 @@ mod tests {
         .unwrap();
         assert!(!body.raw_safe());
         assert_eq!(body.into_value()["messages"][0]["content"][0]["signature"], "cpx-foreign");
+    }
+
+    #[test]
+    fn realistic_ansi_unicode_and_flags_stay_on_fast_path() {
+        let wire = br#"{"model":"claude-sonnet-5-5","system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"ANSI \u001b[32mOK\u001b[0m \u2014 a\/b \uD83E\uDD80"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"step","signature":"EvkValidSig"}]}]}"#;
+        let lazy = LazyBody::try_fast(Bytes::from_static(wire)).expect("fast path");
+        assert!(lazy.raw_safe());
+        assert!(lazy.raw_array_all_have_content("messages"));
+        assert!(!lazy.field_has_cpx_value("messages"));
+        assert!(!lazy.field_has_cache_key("messages"));
+        assert!(lazy.field_has_cache_key("system"));
+        assert!(!lazy.field_has_id_key("messages"));
+        assert!(!lazy.field_has_system_role("messages"));
+        agrees(wire);
+
+        let with_markers = br#"{"input":[{"id":"msg_1","role":"system","content":[{"type":"input_text","text":"hi"}]},{"type":"reasoning","encrypted_content":"cpx-123"}]}"#;
+        let lazy = LazyBody::try_fast(Bytes::from_static(with_markers)).expect("fast path");
+        assert!(lazy.field_has_id_key("input"));
+        assert!(lazy.field_has_system_role("input"));
+        assert!(lazy.field_has_cpx_value("input"));
+        assert!(!lazy.raw_array_all_have_content("input"));
+        agrees(with_markers);
+    }
+
+    #[test]
+    fn serialize_prepared_prepends_codex_instructions_array_prefix() {
+        let wire = br#"{"model":"gpt-5","instructions":"Be concise.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi \u2014 \u001b[0m"}]}]}"#;
+        let lazy = LazyBody::try_fast(Bytes::from_static(wire)).expect("fast path");
+        let mut prepared = lazy.with_deferred(&["input"]);
+        crate::upstream::sanitize_codex_body(&mut prepared, "gpt-5", false);
+        crate::upstream::order_codex_body(&mut prepared);
+        let fast_bytes = lazy.serialize_prepared(&prepared, &["input"]);
+
+        let mut baseline: Value = serde_json::from_slice(wire).unwrap();
+        crate::upstream::sanitize_codex_body(&mut baseline, "gpt-5", false);
+        crate::upstream::order_codex_body(&mut baseline);
+        let baseline_bytes = serde_json::to_vec(&baseline).unwrap();
+        assert_eq!(fast_bytes.as_ref(), baseline_bytes.as_slice());
+
+        // Also test empty input array `[]` with non-empty instructions.
+        let wire_empty = br#"{"model":"gpt-5","instructions":"Be concise.","input":[]}"#;
+        let lazy_empty = LazyBody::try_fast(Bytes::from_static(wire_empty)).expect("fast path");
+        let mut prepared_empty = lazy_empty.with_deferred(&["input"]);
+        crate::upstream::sanitize_codex_body(&mut prepared_empty, "gpt-5", false);
+        crate::upstream::order_codex_body(&mut prepared_empty);
+        let mut baseline_empty: Value = serde_json::from_slice(wire_empty).unwrap();
+        crate::upstream::sanitize_codex_body(&mut baseline_empty, "gpt-5", false);
+        crate::upstream::order_codex_body(&mut baseline_empty);
+        assert_eq!(
+            lazy_empty.serialize_prepared(&prepared_empty, &["input"]).as_ref(),
+            serde_json::to_vec(&baseline_empty).unwrap().as_slice()
+        );
     }
 
     fn values() -> impl Strategy<Value = Value> {

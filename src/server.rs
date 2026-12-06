@@ -1018,32 +1018,77 @@ fn drain_ready(frames: &mut FrameStream, mut write: impl FnMut(Frame) -> usize) 
     false
 }
 
-fn sse_body(mut frames: FrameStream) -> Body {
-    Body::from_stream(async_stream::stream! {
-        let keepalive = tokio::time::sleep(KEEPALIVE);
-        tokio::pin!(keepalive);
-        let mut batch_capacity = 2048;
-        loop {
-            match next_or_keepalive(&mut frames, &mut keepalive).await {
-                Some(Some(f)) => {
-                    let mut buf = Vec::with_capacity(batch_capacity.max(f.data.len() + 48));
-                    f.write_sse(&mut buf);
-                    let ended = drain_ready(&mut frames, |f| {
-                        let before = buf.len();
-                        f.write_sse(&mut buf);
-                        buf.len() - before
-                    });
-                    batch_capacity = buf.len().min(BATCH_BYTES);
-                    yield Ok::<_, Infallible>(Bytes::from(buf));
-                    if ended {
+fn sse_body(frames: FrameStream) -> Body {
+    struct SseBodyStream {
+        frames: FrameStream,
+        buf: bytes::BytesMut,
+        keepalive: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+        last_activity: tokio::time::Instant,
+        done: bool,
+    }
+
+    impl futures::Stream for SseBodyStream {
+        type Item = Result<Bytes, Infallible>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            use std::{future::Future, task::Poll};
+
+            let this = self.as_mut().get_mut();
+            if this.done {
+                return Poll::Ready(None);
+            }
+            while this.buf.len() < BATCH_BYTES {
+                match this.frames.as_mut().poll_next(cx) {
+                    Poll::Ready(Some(frame)) => frame.write_sse(&mut this.buf),
+                    Poll::Ready(None) => {
+                        this.done = true;
                         break;
                     }
+                    Poll::Pending => break,
                 }
-                Some(None) => break,
-                None => yield Ok(Bytes::from_static(b": keepalive\n\n")),
             }
-            keepalive.as_mut().reset(tokio::time::Instant::now() + KEEPALIVE);
+            if !this.buf.is_empty() {
+                if this.keepalive.is_some() {
+                    this.last_activity = tokio::time::Instant::now();
+                }
+                return Poll::Ready(Some(Ok(this.buf.split().freeze())));
+            }
+            if this.done {
+                return Poll::Ready(None);
+            }
+            loop {
+                let last_activity = &mut this.last_activity;
+                let sleep = this.keepalive.get_or_insert_with(|| {
+                    let now = tokio::time::Instant::now();
+                    *last_activity = now;
+                    Box::pin(tokio::time::sleep_until(now + KEEPALIVE))
+                });
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {
+                        let now = tokio::time::Instant::now();
+                        let deadline = *last_activity + KEEPALIVE;
+                        if now >= deadline {
+                            *last_activity = now;
+                            sleep.as_mut().reset(now + KEEPALIVE);
+                            return Poll::Ready(Some(Ok(Bytes::from_static(b": keepalive\n\n"))));
+                        }
+                        sleep.as_mut().reset(deadline);
+                    }
+                }
+            }
         }
+    }
+
+    Body::from_stream(SseBodyStream {
+        frames,
+        buf: bytes::BytesMut::with_capacity(8192),
+        keepalive: None,
+        last_activity: tokio::time::Instant::now(),
+        done: false,
     })
 }
 

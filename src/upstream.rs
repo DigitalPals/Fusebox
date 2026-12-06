@@ -406,27 +406,23 @@ pub fn deferred_fields(
             let can_defer = body.raw("input").is_some_and(|input| {
                 !oauth
                     || (input.starts_with('[')
-                        && !input.contains("\"id\"")
-                        && !input.contains("\"system\"")
-                        && !input.contains("cpx-")
-                        && body.get("instructions").is_none_or(|v| v.as_str().is_none_or(str::is_empty)))
+                        && !body.field_has_id_key("input")
+                        && !body.field_has_system_role("input")
+                        && !body.field_has_cpx_value("input"))
             });
             if can_defer { vec!["input"] } else { Vec::new() }
         }
         (Provider::Claude, Format::Claude) if !oauth || !cfg.claude_cloak || is_claude_code(headers) => {
             let mut fields = Vec::new();
-            if body.raw("messages").is_some_and(|messages| {
-                !messages.contains("cpx-")
-                    && crate::lazy_json::array_items(messages).all(|message| {
-                        // IndexMut in strip_foreign_thinking inserts a missing content
-                        // field. Let the original code handle those shapes.
-                        crate::lazy_json::object_field(message, "content").is_some()
-                    })
-            }) {
-                fields.push("messages");
-            }
+            // Keep small `system` ahead of `messages` so cache marker scans hit it first.
             if untouched("system") {
                 fields.push("system");
+            }
+            if body.raw("messages").is_some()
+                && !body.field_has_cpx_value("messages")
+                && body.raw_array_all_have_content("messages")
+            {
+                fields.push("messages");
             }
             fields
         }

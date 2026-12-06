@@ -151,13 +151,13 @@ fn main() -> Result<()> {
 }
 
 /// glibc gives each thread that allocates under contention its own heap arena (up
-/// to eight per core) and keeps freed memory in them. With large request bodies
-/// on many threads that holds on to a lot: under sixteen 1 MB streams on a
-/// 64-thread runtime, four arenas and a fixed 256 KiB mmap threshold (so big
-/// buffers go back to the system when freed) took RSS from about 210 MiB to 110 MiB
-/// for about 7% more CPU per request at 4,000 requests a second, and changed
-/// nothing measurable on a two-core server. Runs before any thread starts; glibc's
-/// own MALLOC_ARENA_MAX and MALLOC_MMAP_THRESHOLD_ still win when set.
+/// to eight per core) and keeps freed memory in them. Bounding arenas to at most
+/// eight (scaled to available cores, minimum four) avoids 64-arena memory bloat
+/// while preventing cross-thread mutex contention during concurrent streaming. A
+/// 2 MiB mmap threshold keeps 1 MiB request/response buffers out of kernel
+/// `mmap`/`munmap` churn while still returning multi-megabyte vision payloads to
+/// the OS. Runs before any thread starts; glibc's own `MALLOC_ARENA_MAX` and
+/// `MALLOC_MMAP_THRESHOLD_` still win when set.
 fn tune_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -166,13 +166,14 @@ fn tune_allocator() {
         }
         const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
         const M_ARENA_MAX: std::ffi::c_int = -8;
+        let arenas = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8)) as std::ffi::c_int;
         // SAFETY: mallopt only adjusts allocator parameters; called before other threads exist.
         unsafe {
             if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-                mallopt(M_ARENA_MAX, 4);
+                mallopt(M_ARENA_MAX, arenas);
             }
             if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
-                mallopt(M_MMAP_THRESHOLD, 256 << 10);
+                mallopt(M_MMAP_THRESHOLD, 2 << 20);
             }
         }
     }

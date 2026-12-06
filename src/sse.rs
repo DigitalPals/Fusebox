@@ -86,18 +86,26 @@ impl SseDecoder {
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
-        self.push_chunk(chunk, None).into_iter().map(SseEvent::from).collect()
+        let mut out = Vec::new();
+        self.push_chunk(chunk, None, &mut out);
+        out.into_iter().map(SseEvent::from).collect()
     }
 
     pub fn push_bytes(&mut self, chunk: &Bytes) -> Vec<ByteEvent> {
-        self.push_chunk(chunk, Some(chunk))
+        let mut out = Vec::new();
+        self.push_chunk(chunk, Some(chunk), &mut out);
+        out
     }
 
-    fn push_chunk(&mut self, chunk: &[u8], backing: Option<&Bytes>) -> Vec<ByteEvent> {
-        let mut out = Vec::new();
+    pub fn push_bytes_into(&mut self, chunk: &Bytes, out: &mut Vec<ByteEvent>) {
+        self.push_chunk(chunk, Some(chunk), out);
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8], backing: Option<&Bytes>, out: &mut Vec<ByteEvent>) {
         if self.failed {
-            return out;
+            return;
         }
+        let base = out.len();
         let text =
             if self.buf.is_empty() && chunk.len() <= self.limit { std::str::from_utf8(chunk).ok() } else { None };
         let mut offset = 0;
@@ -131,7 +139,7 @@ impl SseDecoder {
                 self.fail();
                 break;
             }
-            sliced += Self::line(&mut self.event, &mut self.data, line.trim_end_matches('\r'), source, &mut out);
+            sliced += Self::line(&mut self.event, &mut self.data, line.trim_end_matches('\r'), source, out);
             self.buf.clear();
             offset += consumed;
         }
@@ -145,14 +153,13 @@ impl SseDecoder {
                     *data = Bytes::copy_from_slice(data);
                 }
             };
-            for event in &mut out {
+            for event in &mut out[base..] {
                 detach(&mut event.data);
             }
             if let Some(Data::Single(data)) = &mut self.data {
                 detach(data);
             }
         }
-        out
     }
 
     pub fn finish(&mut self) -> Vec<SseEvent> {
@@ -162,20 +169,24 @@ impl SseDecoder {
     /// Flush a trailing event without a terminating blank line.
     pub fn finish_bytes(&mut self) -> Vec<ByteEvent> {
         let mut out = Vec::new();
+        self.finish_bytes_into(&mut out);
+        out
+    }
+
+    pub fn finish_bytes_into(&mut self, out: &mut Vec<ByteEvent>) {
         if self.failed {
-            return out;
+            return;
         }
         if self.data.as_ref().map_or(0, Data::len).saturating_add(self.buf.len()) > self.limit {
             self.fail();
-            return out;
+            return;
         }
         if !self.buf.is_empty() {
             let line = String::from_utf8_lossy(&self.buf);
-            Self::line(&mut self.event, &mut self.data, line.trim_end_matches('\r'), None, &mut out);
+            Self::line(&mut self.event, &mut self.data, line.trim_end_matches('\r'), None, out);
             self.buf.clear();
         }
-        Self::dispatch(&mut self.event, &mut self.data, &mut out);
-        out
+        Self::dispatch(&mut self.event, &mut self.data, out);
     }
 
     fn line(
@@ -225,9 +236,6 @@ impl SseDecoder {
     fn dispatch(event: &mut Option<Cow<'static, str>>, data: &mut Option<Data>, out: &mut Vec<ByteEvent>) {
         let event = event.take();
         if let Some(data) = data.take() {
-            if out.capacity() == 0 {
-                out.reserve_exact(1);
-            }
             out.push(ByteEvent { event, data: data.finish() });
         }
     }
