@@ -170,15 +170,23 @@ fn a_reader_with_an_older_transaction_rejects_a_newer_snapshot() {
         inexact: Vec::new(),
         inexact_entrypoint: Vec::new(),
     });
-    assert!(state.trusted(&newer_sealed));
-    // A reader whose pre-transaction floor was v1 must reject the v2 snapshot.
+    *state.current.lock() = Some(newer_sealed);
+
+    // Exercise the actual production `usable_with_floor` guard.
+    let mut reader = Connection::open(&db.path).unwrap();
+    reader.execute_batch("BEGIN;").unwrap();
     assert!(
-        !(floor_v1.generation == newer_sealed.built_at.generation && newer_sealed.built_at.version <= floor_v1.version)
+        state.usable_with_floor(&mut reader, Some(floor_v1)).unwrap().is_none(),
+        "a reader whose pre-transaction floor is older than the snapshot must fall back to SQLite"
     );
-    // A reader whose floor is >= v2 accepts it.
+    reader.execute_batch("ROLLBACK;").unwrap();
+
+    reader.execute_batch("BEGIN;").unwrap();
     assert!(
-        stamp_v2.generation == newer_sealed.built_at.generation && newer_sealed.built_at.version <= stamp_v2.version
+        state.usable_with_floor(&mut reader, Some(stamp_v2)).unwrap().is_some(),
+        "a reader whose pre-transaction floor is at or past the snapshot accepts it"
     );
+    reader.execute_batch("ROLLBACK;").unwrap();
 }
 
 #[tokio::test]
@@ -207,11 +215,24 @@ async fn an_oversized_snapshot_budget_is_remembered_until_epoch_changes() {
     assert!(state.is_oversized(), "oversized build must be remembered to prevent repeated rebuild scans");
     reader.execute_batch("ROLLBACK;").unwrap();
 
-    // A disabled budget (0 bytes) skips building immediately without setting oversized.
+    // Moving the epoch (e.g. after retention purge) clears the cooldown for the new epoch.
+    state.bump();
+    state.settle();
+    let epoch_after = state.epoch();
+    reader.execute_batch("BEGIN;").unwrap();
+    assert!(state.usable(&mut reader).unwrap().is_none());
+    assert_eq!(state.oversized.lock().map(|(e, _)| e), Some(epoch_after));
+    reader.execute_batch("ROLLBACK;").unwrap();
+
+    // A disabled budget (0 bytes) skips both the snapshot and the result cache.
     let disabled = State::with_max_bytes(&db.path, 0);
     disabled.explain(&writer, None);
+    let q = Query { start: Some("2026-01-01".into()), end: Some("2026-01-02".into()), ..Query::default() };
     reader.execute_batch("BEGIN;").unwrap();
     assert!(disabled.usable(&mut reader).unwrap().is_none());
     assert!(!disabled.is_oversized());
+    let a = answer(&mut reader, Some(&disabled), "dashboard", &q, |_, _| Ok(None), |_| Ok(json!({"n": 1}))).unwrap();
+    let b = answer(&mut reader, Some(&disabled), "dashboard", &q, |_, _| Ok(None), |_| Ok(json!({"n": 2}))).unwrap();
+    assert_eq!((a, b), (json!({"n": 1}), json!({"n": 2})));
     reader.execute_batch("ROLLBACK;").unwrap();
 }

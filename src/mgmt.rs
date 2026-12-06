@@ -662,12 +662,17 @@ async fn management_key_matches_async(provided: &str, configured: &str) -> bool 
     match check_management_key_fast(provided, configured) {
         KeyCheck::Known(ok) => ok,
         KeyCheck::NeedsBcrypt(id) => {
-            let Ok(_permit) = BCRYPT_PERMITS.acquire().await else { return false };
+            let Ok(permit) = BCRYPT_PERMITS.acquire().await else { return false };
             let provided = provided.to_string();
             let configured = configured.to_string();
-            let ok = tokio::task::spawn_blocking(move || bcrypt::verify(&provided, &configured).unwrap_or(false))
-                .await
-                .unwrap_or(false);
+            // Move the permit into the blocking task so cancelling the HTTP request
+            // cannot release the slot while bcrypt::verify is still running.
+            let ok = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                bcrypt::verify(&provided, &configured).unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
             if ok {
                 let mut verified = VERIFIED_BCRYPT.lock();
                 if !verified.contains(&id) {

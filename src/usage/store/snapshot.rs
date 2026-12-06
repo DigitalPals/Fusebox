@@ -61,8 +61,7 @@ const OVERSIZED_COOLDOWN_MS: i64 = 5 * 60 * 1_000;
 pub(super) const NONE: u32 = u32::MAX;
 /// The interned id of the source `proxy`, always interned first.
 pub(super) const PROXY: u32 = 0;
-const CACHE_ENTRIES: usize = 16;
-const MAX_CACHE_BYTES: usize = 4 << 20;
+const CACHE_ENTRIES: usize = 4;
 const UNKNOWN: i64 = i64::MIN;
 
 fn snapshot_max_bytes() -> usize {
@@ -645,30 +644,23 @@ struct Sentinel {
 
 #[derive(Default)]
 struct Cache {
-    entries: Vec<(Key, Box<[u8]>)>,
-    bytes: usize,
+    entries: Vec<(Key, Value)>,
 }
 
 impl Cache {
     fn clear(&mut self) {
         self.entries.clear();
-        self.bytes = 0;
     }
 
     fn get(&mut self, key: &Key) -> Option<Value> {
         let i = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(i);
-        let parsed = serde_json::from_slice(&entry.1).ok();
+        let value = entry.1.clone();
         self.entries.push(entry);
-        parsed
+        Some(value)
     }
 
     fn insert(&mut self, key: Key, value: &Value) {
-        let Ok(raw) = serde_json::to_vec(value) else { return };
-        if raw.len() > MAX_CACHE_BYTES {
-            return;
-        }
-        let raw = raw.into_boxed_slice();
         // Never let a slower read overwrite or evict entries for a newer database state.
         let newer_present = self.entries.iter().any(|(k, _)| {
             (k.epoch, k.stamp.generation, k.stamp.version) > (key.epoch, key.stamp.generation, key.stamp.version)
@@ -676,23 +668,11 @@ impl Cache {
         if newer_present {
             return;
         }
-        let mut retained_bytes = 0usize;
-        self.entries.retain(|(k, v)| {
-            let keep = k.epoch == key.epoch && k.stamp == key.stamp && k.query != key.query;
-            if keep {
-                retained_bytes += v.len();
-            }
-            keep
-        });
-        self.bytes = retained_bytes;
-        while !self.entries.is_empty()
-            && (self.entries.len() >= CACHE_ENTRIES || self.bytes + raw.len() > MAX_CACHE_BYTES)
-        {
-            let (_, old) = self.entries.remove(0);
-            self.bytes = self.bytes.saturating_sub(old.len());
+        self.entries.retain(|(k, _)| k.epoch == key.epoch && k.stamp == key.stamp && k.query != key.query);
+        if self.entries.len() >= CACHE_ENTRIES {
+            self.entries.remove(0);
         }
-        self.bytes += raw.len();
-        self.entries.push((key, raw));
+        self.entries.push((key, value.clone()));
     }
 }
 
@@ -790,6 +770,7 @@ impl State {
         };
         if reset {
             *self.explained.lock() = None;
+            *self.current.lock() = None;
             self.cache.lock().clear();
         }
         result
@@ -840,7 +821,9 @@ impl State {
     fn trusted(&self, sealed: &Sealed) -> bool {
         let Some(stamp) = self.data_version() else { return false };
         let explained = *self.explained.lock();
-        explained == Some(stamp) && self.epoch.load(Ordering::SeqCst) == sealed.epoch
+        explained == Some(stamp)
+            && self.epoch.load(Ordering::SeqCst) == sealed.epoch
+            && sealed.built_at.generation == stamp.generation
     }
 
     /// A snapshot this read can use, built now when none is current. The caller's
@@ -853,19 +836,37 @@ impl State {
         // is `<= reader_floor` (on the same sentinel generation) cannot include writes
         // newer than this read's SQLite tail.
         let reader_floor = self.data_version();
+        self.usable_with_floor(conn, reader_floor)
+    }
+
+    fn usable_with_floor(
+        &self,
+        conn: &mut Connection,
+        reader_floor: Option<SentinelStamp>,
+    ) -> Result<Option<Arc<Sealed>>> {
+        if self.closed.load(Ordering::SeqCst) || self.max_bytes == 0 {
+            return Ok(None);
+        }
         // Start this read's transaction before checking anything.
         conn.query_row("SELECT COUNT(*) FROM usage_meta", [], |r| r.get::<_, i64>(0))?;
         let now = Utc::now().timestamp_millis();
         let cutoff = now.div_euclid(rollup::BUCKET_MS) - LIVE_BUCKETS;
-        let current = self.current.lock().clone();
-        if let Some(sealed) = current.filter(|s| cutoff - s.cutoff < REBUILD_AFTER_BUCKETS)
-            && self.trusted(&sealed)
-        {
-            let not_newer_than_reader = reader_floor
-                .is_some_and(|rf| rf.generation == sealed.built_at.generation && sealed.built_at.version <= rf.version);
-            return Ok(not_newer_than_reader.then_some(sealed));
-        }
         let epoch_now = self.epoch.load(Ordering::SeqCst);
+        let current = self.current.lock().clone();
+        if let Some(sealed) = current.filter(|s| cutoff - s.cutoff < REBUILD_AFTER_BUCKETS && s.epoch == epoch_now) {
+            if self.trusted(&sealed) {
+                let not_newer_than_reader = reader_floor.is_some_and(|rf| {
+                    rf.generation == sealed.built_at.generation && sealed.built_at.version <= rf.version
+                });
+                return Ok(not_newer_than_reader.then_some(sealed));
+            }
+            // If the current snapshot matches this epoch/cutoff and sentinel generation,
+            // only the writer's `explain()` hasn't caught up yet; read SQLite rather
+            // than discarding and rebuilding a good snapshot.
+            if self.data_version().is_some_and(|stamp| stamp.generation == sealed.built_at.generation) {
+                return Ok(None);
+            }
+        }
         if self.oversized.lock().is_some_and(|(at_epoch, until)| at_epoch == epoch_now && now < until) {
             return Ok(None);
         }
@@ -875,11 +876,22 @@ impl State {
         // One build at a time; reads meanwhile use SQLite.
         let Some(_building) = self.building.try_lock() else { return Ok(None) };
         let epoch_now = self.epoch.load(Ordering::SeqCst);
+        // Re-check under the build lock so a delayed reader never discards a snapshot
+        // that another reader just published.
+        if let Some(sealed) =
+            self.current.lock().clone().filter(|s| cutoff - s.cutoff < REBUILD_AFTER_BUCKETS && s.epoch == epoch_now)
+        {
+            let usable = self.trusted(&sealed)
+                && reader_floor.is_some_and(|rf| {
+                    rf.generation == sealed.built_at.generation && sealed.built_at.version <= rf.version
+                });
+            return Ok(usable.then_some(sealed));
+        }
         if self.oversized.lock().is_some_and(|(at_epoch, until)| at_epoch == epoch_now && now < until) {
             return Ok(None);
         }
-        // Drop the stale snapshot before allocating its replacement so two copies
-        // never coexist in memory during a rebuild.
+        // Drop the stale snapshot before allocating its replacement so we don't keep
+        // our own reference to the old copy while building the new one.
         *self.current.lock() = None;
         self.guard.fetch_max(cutoff.saturating_mul(rollup::BUCKET_MS), Ordering::SeqCst);
         let epoch = self.epoch.load(Ordering::SeqCst);
@@ -888,6 +900,11 @@ impl State {
         let mut built = match Sealed::build(conn, epoch, cutoff, self.max_bytes) {
             Ok(Build::Built(built)) => *built,
             Ok(Build::TooLarge) => {
+                tracing::info!(
+                    max_bytes = self.max_bytes,
+                    max_rows = MAX_ROWS,
+                    "usage snapshot exceeded memory or row budget; falling back to SQLite"
+                );
                 *self.oversized.lock() = Some((epoch, Utc::now().timestamp_millis() + OVERSIZED_COOLDOWN_MS));
                 return Ok(None);
             }
@@ -932,7 +949,7 @@ pub(super) fn answer(
     sealed_read: impl FnOnce(&Connection, &Sealed) -> Result<Option<Value>>,
     plain: impl FnOnce(&Connection) -> Result<Value>,
 ) -> Result<Value> {
-    let Some(state) = state else { return plain(&*conn) };
+    let Some(state) = state.filter(|s| s.max_bytes > 0) else { return plain(&*conn) };
     // An invalid query fails exactly as the plain read would.
     let r = match range(q) {
         Ok(r) => r,
