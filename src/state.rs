@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -205,7 +205,8 @@ impl App {
 
 pub struct Http {
     default_proxy: Mutex<String>,
-    clients: Mutex<HashMap<ClientPool, reqwest::Client>>,
+    /// Read on every upstream request; written only when a new pool is built.
+    clients: RwLock<HashMap<ClientPool, reqwest::Client>>,
     account_tls: Mutex<HashMap<AccountPool, Arc<crate::tls::AccountTls>>>,
 }
 
@@ -247,7 +248,7 @@ impl Http {
     fn new(proxy: &str) -> Self {
         Self {
             default_proxy: Mutex::new(proxy.to_string()),
-            clients: Mutex::new(HashMap::new()),
+            clients: RwLock::new(HashMap::new()),
             account_tls: Mutex::new(HashMap::new()),
         }
     }
@@ -309,7 +310,7 @@ impl Http {
                 (AccountPool::new(a), proxy)
             })
             .collect();
-        self.clients.lock().retain(|key, _| {
+        self.clients.write().retain(|key, _| {
             key.account.as_ref().is_none_or(|a| current.get(a).is_some_and(|proxy| proxy == &key.proxy))
         });
         self.account_tls.lock().retain(|key, _| current.contains_key(key));
@@ -324,7 +325,11 @@ impl Http {
         };
         let http1 = matches!(pool, Sharing::Http1(_));
         let key = ClientPool { proxy: proxy.clone(), account, http1, reset, control };
-        let mut clients = self.clients.lock();
+        if let Some(c) = self.clients.read().get(&key) {
+            return c.clone();
+        }
+        let mut clients = self.clients.write();
+        // Another request may have built it between the two locks.
         if let Some(c) = clients.get(&key) {
             return c.clone();
         }
@@ -579,12 +584,54 @@ fn last_hour(series: &VecDeque<Bucket>) -> Vec<Bucket> {
 pub struct Stats {
     pub performance: Mutex<crate::metrics::performance::Performance>,
     pub totals: Mutex<Totals>,
-    pub recent: Mutex<VecDeque<RequestLog>>,
+    pub recent: Mutex<RecentRequests>,
     pub series: Mutex<VecDeque<Bucket>>,
     /// The same minutes per account id.
     accounts: Mutex<HashMap<String, VecDeque<Bucket>>>,
     pub active: std::sync::atomic::AtomicU64,
     next_id: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+pub struct RecentRequests(VecDeque<(RequestLog, Option<Arc<str>>)>);
+
+impl RecentRequests {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &RequestLog> + ExactSizeIterator {
+        self.0.iter().map(|(log, _)| log)
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn front(&self) -> Option<&RequestLog> {
+        self.0.front().map(|(log, _)| log)
+    }
+
+    #[cfg(test)]
+    pub fn back(&self) -> Option<&RequestLog> {
+        self.0.back().map(|(log, _)| log)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<usize> for RecentRequests {
+    type Output = RequestLog;
+
+    fn index(&self, index: usize) -> &RequestLog {
+        &self.0[index].0
+    }
+}
+
+enum LoggedJson {
+    Cached(Arc<str>),
+    Pending(Box<RequestLog>),
 }
 
 const RECENT: usize = 300;
@@ -621,10 +668,67 @@ impl Stats {
             add_to_minute(accounts.entry(log.account_id.clone()).or_default(), log);
         }
         let mut r = self.recent.lock();
-        r.push_back(log.clone());
+        r.0.push_back((log.clone(), None));
         while r.len() > RECENT {
-            r.pop_front();
+            r.0.pop_front();
         }
+    }
+
+    pub fn recent_json(&self, limit: usize) -> serde_json::Result<Vec<u8>> {
+        let snapshot: Vec<_> = self
+            .recent
+            .lock()
+            .0
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|(log, cached)| match cached {
+                Some(json) => LoggedJson::Cached(json.clone()),
+                None => LoggedJson::Pending(Box::new(log.clone())),
+            })
+            .collect();
+
+        let mut updates = Vec::new();
+        let mut len = 2 + snapshot.len().saturating_sub(1);
+        let rows: Vec<Arc<str>> = snapshot
+            .into_iter()
+            .map(|row| {
+                let json = match row {
+                    LoggedJson::Cached(json) => json,
+                    LoggedJson::Pending(log) => {
+                        let json: Arc<str> = serde_json::to_string(&log)?.into();
+                        updates.push((log.id, json.clone()));
+                        json
+                    }
+                };
+                len += json.len();
+                Ok(json)
+            })
+            .collect::<serde_json::Result<_>>()?;
+
+        if !updates.is_empty() {
+            // Records are ordered by completion, so request ids aren't necessarily
+            // consecutive or ordered. Some rows may already have left the ring.
+            let updates: HashMap<_, _> = updates.into_iter().collect();
+            for (log, cached) in &mut self.recent.lock().0 {
+                if cached.is_none()
+                    && let Some(json) = updates.get(&log.id)
+                {
+                    *cached = Some(json.clone());
+                }
+            }
+        }
+
+        let mut body = Vec::with_capacity(len);
+        body.push(b'[');
+        for (index, json) in rows.iter().enumerate() {
+            if index != 0 {
+                body.push(b',');
+            }
+            body.extend_from_slice(json.as_bytes());
+        }
+        body.push(b']');
+        Ok(body)
     }
 
     pub fn series(&self) -> Vec<Bucket> {
@@ -692,6 +796,33 @@ mod tests {
     }
 
     #[test]
+    fn recent_json_caches_only_requested_rows_in_completion_order() {
+        let stats = Stats::default();
+        for id in (1..=4).rev() {
+            let mut item = log(1, id);
+            item.id = id;
+            item.error = Some("quotes: \" and unicode —".into());
+            stats.record(&item);
+        }
+        let expected = |limit| {
+            let recent = stats.recent.lock();
+            serde_json::to_vec(&recent.iter().rev().take(limit).collect::<Vec<_>>()).unwrap()
+        };
+        assert_eq!(stats.recent_json(0).unwrap(), b"[]");
+        assert_eq!(stats.recent_json(2).unwrap(), expected(2));
+        let cached = stats.recent.lock().0[3].1.clone().unwrap();
+        assert!(stats.recent.lock().0[1].1.is_none());
+        assert_eq!(stats.recent_json(8).unwrap(), expected(8));
+        assert!(Arc::ptr_eq(&cached, stats.recent.lock().0[3].1.as_ref().unwrap()));
+
+        let mut item = log(1, 42);
+        item.id = 42;
+        stats.record(&item);
+        assert!(stats.recent.lock().0.back().unwrap().1.is_none());
+        assert_eq!(stats.recent_json(8).unwrap(), expected(8));
+    }
+
+    #[test]
     fn subscriptions_get_their_own_pools_and_removed_accounts_close_them() {
         let cfg = Config {
             auth_dir: "/nonexistent".into(),
@@ -710,7 +841,7 @@ mod tests {
             });
         }
         let http = Http::new("");
-        let count = || http.clients.lock().len();
+        let count = || http.clients.read().len();
         http.for_account(&accounts[0]);
         http.for_account(&accounts[1]);
         assert_eq!(count(), 2, "each subscription has its own pool");
@@ -723,7 +854,7 @@ mod tests {
         assert_eq!(http.account_tls.lock().len(), 2);
         http.retain_accounts(&accounts[1..]);
         assert_eq!(count(), 2);
-        assert!(http.clients.lock().keys().all(|k| k.account.as_ref().is_none_or(|a| a.id != accounts[0].id)));
+        assert!(http.clients.read().keys().all(|k| k.account.as_ref().is_none_or(|a| a.id != accounts[0].id)));
         assert_eq!(http.account_tls.lock().len(), 1);
         http.retain_accounts(&[]);
         assert_eq!(count(), 1, "shared pools are never pruned");
@@ -871,7 +1002,7 @@ mod tests {
         assert_ne!(inference, peer(http.for_account(&accounts[0])).await);
         assert_ne!(control, peer(http.control_for_account(&accounts[0])).await);
         assert!(!Arc::ptr_eq(&tls, &http.websocket_tls_for_account(&accounts[0])));
-        assert_eq!(http.clients.lock().len(), 4, "obsolete identity pools were removed");
+        assert_eq!(http.clients.read().len(), 4, "obsolete identity pools were removed");
         assert_eq!(http.account_tls.lock().len(), 2);
         server.abort();
     }
@@ -906,15 +1037,15 @@ mod tests {
         let tls = app.http.websocket_tls_for_account(&account);
         write("fake-workspace-a", "FAKE_ROTATED_ACCESS_A");
         app.reload_accounts();
-        assert_eq!(app.http.clients.lock().len(), 3);
+        assert_eq!(app.http.clients.read().len(), 3);
         assert!(Arc::ptr_eq(&tls, &app.http.websocket_tls_for_account(&app.pool.all()[0])));
         cfg.oauth_excluded_models.insert("codex".into(), vec!["unused-model".into()]);
         app.set_config(cfg);
-        assert_eq!(app.http.clients.lock().len(), 3);
+        assert_eq!(app.http.clients.read().len(), 3);
         assert!(Arc::ptr_eq(&tls, &app.http.websocket_tls_for_account(&app.pool.all()[0])));
         write("fake-workspace-b", "FAKE_ACCESS_B");
         app.reload_accounts();
-        assert!(app.http.clients.lock().is_empty());
+        assert!(app.http.clients.read().is_empty());
         assert!(app.http.account_tls.lock().is_empty());
         let replacement = app.pool.all().pop().unwrap();
         assert_ne!(AccountPool::new(&account).identity, AccountPool::new(&replacement).identity);
@@ -928,7 +1059,7 @@ mod tests {
         app.http.control_for_account(&replacement);
         std::fs::remove_file(&path).unwrap();
         app.reload_accounts();
-        assert!(app.http.clients.lock().is_empty());
+        assert!(app.http.clients.read().is_empty());
         assert!(app.http.account_tls.lock().is_empty());
     }
 

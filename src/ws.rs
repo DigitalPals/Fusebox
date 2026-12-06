@@ -10,7 +10,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket};
 use axum::http::HeaderMap;
 use futures::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -20,7 +20,6 @@ use crate::accounts::{Account, Provider};
 use crate::formats::{StreamParser, responses};
 use crate::ir::{self, Event, Format, Usage};
 use crate::proxy::{self, Call, Reply, Tracker};
-use crate::sse::SseEvent;
 use crate::state::App;
 
 type Upstream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -244,7 +243,7 @@ async fn drain_idle_upstream(sess: &mut Session) {
 #[derive(Debug)]
 struct ClientGone;
 
-async fn send(tx: &mut ClientTx, text: String) -> Result<(), ClientGone> {
+async fn send(tx: &mut ClientTx, text: impl Into<Utf8Bytes>) -> Result<(), ClientGone> {
     client_write(tx.send(Message::Text(text.into()))).await
 }
 
@@ -341,8 +340,8 @@ pub async fn handle(app: Arc<App>, headers: HeaderMap, auth: crate::server::Clie
             }
         };
         let text = match msg {
-            Ok(Message::Text(t)) => t.to_string(),
-            Ok(Message::Binary(b)) => String::from_utf8_lossy(&b).into_owned(),
+            Ok(Message::Text(t)) => t,
+            Ok(Message::Binary(b)) => String::from_utf8_lossy(&b).into_owned().into(),
             Ok(Message::Close(_)) | Err(_) => break,
             Ok(_) => continue,
         };
@@ -375,7 +374,7 @@ pub async fn handle(app: Arc<App>, headers: HeaderMap, auth: crate::server::Clie
         let downstream = crate::diagnostics::Downstream::default();
         let running = crate::diagnostics::downstream_scope(downstream.clone(), async {
             drain_idle_upstream(&mut sess).await;
-            turn(&app, &headers, &auth, &mut sess, body, &mut tx).await
+            turn(&app, &headers, &auth, &mut sess, body, &text, &mut tx).await
         });
         tokio::pin!(running);
         loop {
@@ -444,6 +443,7 @@ async fn turn(
     auth: &crate::server::ClientAuth,
     sess: &mut Session,
     mut body: Value,
+    client_text: &str,
     tx: &mut ClientTx,
 ) -> Result<(), ClientGone> {
     let cfg = app.cfg();
@@ -500,7 +500,7 @@ async fn turn(
         }
     }
     if cfg.codex_websockets {
-        match native_turn(app, headers, sess, &body, full.as_ref(), tx).await {
+        match native_turn(app, headers, sess, &mut body, full.as_ref(), tx).await {
             Native::Done => {
                 app.stats.performance.lock().websocket("native");
                 sess.pending_selection = None;
@@ -516,6 +516,12 @@ async fn turn(
             }
             Native::Fallback(reason) => {
                 app.stats.performance.lock().websocket(reason);
+                // Native submission consumes the parsed body. Rebuild it from the
+                // original client frame only if the submitted turn falls back.
+                if body.is_null() {
+                    body = serde_json::from_str(client_text).expect("validated response.create message");
+                    body.as_object_mut().expect("response.create object").remove("type");
+                }
             }
         }
     }
@@ -533,6 +539,7 @@ async fn turn(
     }
 
     let call = Call {
+        raw_body: None,
         format: Format::Responses,
         body,
         headers: headers.clone(),
@@ -547,11 +554,14 @@ async fn turn(
     match proxy::execute(app.clone(), call).await {
         Reply::Stream { mut frames, .. } => {
             while let Some(f) = frames.next().await {
-                send(tx, f.data).await?;
+                send(tx, Utf8Bytes::try_from(f.data).expect("frame contains UTF-8")).await?;
             }
             Ok(())
         }
-        Reply::Json(v) => send(tx, json!({ "type": "response.completed", "response": v }).to_string()).await,
+        reply @ (Reply::Json(_) | Reply::RawJson { .. }) => {
+            let v = reply.into_json_value().expect("JSON reply");
+            send(tx, json!({ "type": "response.completed", "response": v }).to_string()).await
+        }
         Reply::Error(status, body) => send(tx, error_event(status, &body)).await,
     }
 }
@@ -560,21 +570,19 @@ fn capture(
     app: &App,
     headers: &HeaderMap,
     sess: &mut Session,
-    v: &Value,
+    response: &mut Value,
     full: Option<&crate::affinity::History>,
     aggregate: &ir::Aggregate,
 ) {
-    let r = &v["response"];
-    let Some(id) = r["id"].as_str() else { return };
+    let Some(id) = response["id"].as_str() else { return };
     // Only the most recent responses need connection-local continuation state.
     if sess.upstream_responses.len() >= 100 {
         sess.upstream_responses.clear();
     }
     sess.upstream_responses.insert(id.to_string());
     if let (Some(key), Some(full)) = (&sess.key, full) {
-        let mut response = r.clone();
-        crate::affinity::complete_output(&mut response, aggregate);
-        app.sessions.remember(headers, key, &response, full.clone());
+        crate::affinity::complete_output(response, aggregate);
+        app.sessions.remember(headers, key, response, full.clone());
     }
 }
 
@@ -616,7 +624,7 @@ async fn native_turn(
     app: &Arc<App>,
     headers: &HeaderMap,
     sess: &mut Session,
-    body: &Value,
+    body: &mut Value,
     full: Option<&crate::affinity::History>,
     tx: &mut ClientTx,
 ) -> Native {
@@ -706,21 +714,28 @@ async fn native_turn(
         }
     }
     let (acct, mut up) = sess.upstream.take().unwrap();
-    let mut payload = body.clone();
-    if payload["prompt_cache_key"].is_null()
-        && let Some(key) = cache_key
-    {
-        payload["prompt_cache_key"] = key.into();
-    }
-    if let Some(prev) = body["previous_response_id"].as_str()
-        && !sess.upstream_responses.contains(prev)
-    {
+    let replay = body["previous_response_id"].as_str().is_some_and(|prev| !sess.upstream_responses.contains(prev));
+    let replay_input = if replay {
         let Some(full) = full else {
             sess.upstream = Some((acct, up));
             let err = json!({"error":{"message":"Previous response is unavailable on this connection; resend full conversation input without previous_response_id", "code":"previous_response_not_found"}});
             return if send(tx, error_event(400, &err)).await.is_ok() { Native::Done } else { Native::Gone };
         };
-        payload["input"] = Value::Array(full.to_values());
+        Some(full.to_values())
+    } else {
+        None
+    };
+
+    let cache_request = crate::cache::Requested::of(body);
+
+    let mut payload = body.take();
+    if payload["prompt_cache_key"].is_null()
+        && let Some(key) = cache_key
+    {
+        payload["prompt_cache_key"] = key.into();
+    }
+    if let Some(input) = replay_input {
+        payload["input"] = Value::Array(input);
         payload.as_object_mut().unwrap().remove("previous_response_id");
     }
     crate::upstream::sanitize_codex_body(&mut payload, &upstream_model, true);
@@ -736,11 +751,18 @@ async fn native_turn(
     sess.upstream_quota_epoch = quota_epoch;
     let mut tracker = Tracker::new(app, Format::Responses, true, "ws", &model);
     tracker.client_app(headers);
-    tracker.requested_speed(body);
+    // Codex preparation preserves both requested-speed fields.
+    tracker.requested_speed(&payload);
     tracker.session(sess.key.as_deref(), sess.source, &cfg);
     tracker.latency_context(latency_context);
     tracker.selected(&selected);
-    tracker.cache_policy(crate::cache::Policy::new(body, &payload, Format::Responses, cache_scope, None));
+    tracker.cache_policy(crate::cache::Policy::for_request(
+        &cache_request,
+        &payload,
+        Format::Responses,
+        cache_scope,
+        None,
+    ));
     let payload = payload.to_string();
     let pre_output_deadline = (cfg.stream_limits.pre_output_timeout_seconds > 0)
         .then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.stream_limits.pre_output_timeout_seconds));
@@ -778,6 +800,7 @@ async fn native_turn(
     let mut evs = Vec::new();
     let mut error: Option<(u16, String)> = None;
     let mut forwarded = false;
+    let mut saw_first_token = false;
     let mut terminal = false;
     let drop_private = !proxy::reads_private_events(headers);
     // An interrupt meant for an earlier response must not stop this one.
@@ -793,9 +816,11 @@ async fn native_turn(
                 continue;
             }
         };
-        let text = match next {
-            Ok(Some(Ok(tungstenite::Message::Text(t)))) => t.to_string(),
-            Ok(Some(Ok(tungstenite::Message::Binary(b)))) => String::from_utf8_lossy(&b).into_owned(),
+        let text: Utf8Bytes = match next {
+            Ok(Some(Ok(tungstenite::Message::Text(t)))) => {
+                Utf8Bytes::try_from(bytes::Bytes::from(t)).expect("validated websocket text")
+            }
+            Ok(Some(Ok(tungstenite::Message::Binary(b)))) => String::from_utf8_lossy(&b).into_owned().into(),
             Ok(Some(Ok(tungstenite::Message::Close(frame)))) => {
                 tracing::warn!(
                     connection_id = sess.connection_id,
@@ -850,14 +875,26 @@ async fn native_turn(
             error = Some((502, crate::sse::LIMIT_ERROR.into()));
             break;
         }
-        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        // The shared text-delta validator also returns the text and output
+        // index, which the parser needs to rebuild local history.
+        if saw_first_token && parser.append_passthrough_text_delta(&text, &mut aggregate) {
+            forwarded = true;
+            if send(tx, text).await.is_err() {
+                sess.discard_upstream();
+                tracker.finish(499, &usage, Some("client disconnected".into()));
+                return Native::Gone;
+            }
+            continue;
+        }
+        let mut v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         tracker.observe_wire(&v);
-        let kind = v["type"].as_str().unwrap_or_default().to_string();
+        let kind = v["type"].as_str().unwrap_or_default();
         crate::quota::observe_codex_event(&acct, &v, quota_epoch);
         // The message is already parsed; the parser reads the value, not the text.
-        parser.feed_value(&SseEvent { event: None, data: String::new() }, Some(&v), &mut evs);
+        parser.feed_event(None, "", Some(&v), &mut evs);
         let private = drop_private && proxy::private_frame(None, Some(&v), &evs);
         for ev in evs.drain(..) {
+            saw_first_token |= matches!(ev, Event::Text(_) | Event::Reasoning(_) | Event::ToolStart { .. });
             aggregate.push(&ev);
             tracker.observe_stream_event(&ev);
             match ev {
@@ -878,7 +915,7 @@ async fn native_turn(
             );
             continue;
         }
-        if matches!(kind.as_str(), "error" | "response.failed")
+        if matches!(kind, "error" | "response.failed")
             && let Some((status, msg)) = error.clone()
         {
             if proxy::quota_exhausted(&acct, &model, status, &text) {
@@ -941,10 +978,12 @@ async fn native_turn(
                 return Native::Fallback("upstream_busy");
             }
         }
-        if kind == "response.completed" || kind == "response.incomplete" {
-            capture(app, headers, sess, &v, full, &aggregate);
+        terminal = matches!(kind, "response.completed" | "response.incomplete" | "response.failed" | "error");
+        if matches!(kind, "response.completed" | "response.incomplete")
+            && let Some(response) = v.get_mut("response")
+        {
+            capture(app, headers, sess, response, full, &aggregate);
         }
-        terminal = matches!(kind.as_str(), "response.completed" | "response.incomplete" | "response.failed" | "error");
         forwarded = true;
         if send(tx, text).await.is_err() {
             sess.discard_upstream();

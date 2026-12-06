@@ -157,6 +157,20 @@ pub fn trusted_proxies(cfg: &Config) -> Vec<Cidr> {
     }
 }
 
+/// [`trusted_proxies`], parsed once per configured list instead of on every request.
+fn trusted_for(cfg: &Config) -> Arc<[Cidr]> {
+    type Parsed = Option<(Option<Vec<String>>, Arc<[Cidr]>)>;
+    static PARSED: parking_lot::RwLock<Parsed> = parking_lot::RwLock::new(None);
+    if let Some((list, parsed)) = &*PARSED.read()
+        && *list == cfg.trusted_proxies
+    {
+        return parsed.clone();
+    }
+    let parsed: Arc<[Cidr]> = trusted_proxies(cfg).into();
+    *PARSED.write() = Some((cfg.trusted_proxies.clone(), parsed.clone()));
+    parsed
+}
+
 fn listed(list: &[Cidr], ip: IpAddr) -> bool {
     list.iter().any(|c| c.contains(ip))
 }
@@ -259,12 +273,9 @@ pub async fn layer(State(app): State<Arc<App>>, mut req: Request, next: Next) ->
         // that falls back to the ordinary port (an older Fusebox, or the instant this one
         // starts) connects from this machine, and its clients' headers would pass for a
         // trusted proxy's. The port bound at startup is the one that counts.
-        let trusted = if app.startup_config.proxy_protocol_port != 0 && forwarded.is_none() {
-            Vec::new()
-        } else {
-            trusted_proxies(&app.cfg())
-        };
-        let source = resolve(peer.ip(), forwarded.is_some(), req.headers(), &trusted);
+        let trusted =
+            (app.startup_config.proxy_protocol_port == 0 || forwarded.is_some()).then(|| trusted_for(&app.cfg()));
+        let source = resolve(peer.ip(), forwarded.is_some(), req.headers(), trusted.as_deref().unwrap_or_default());
         if let Some(value) = source.header() {
             req.headers_mut().insert(HEADER, value);
         }

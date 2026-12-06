@@ -38,6 +38,7 @@ mod history;
 mod read;
 mod rollback;
 mod rollup;
+mod snapshot;
 mod speed;
 pub use compact::{DatabaseStats, compact, downgrade};
 pub(crate) use history::floor as record_floor;
@@ -90,6 +91,10 @@ pub struct Store {
     health: Arc<Health>,
     path: Arc<PathBuf>,
     read_slots: Arc<Semaphore>,
+    /// Read-only connections kept between reads (none for collector outboxes).
+    readers: Arc<read::Pool>,
+    /// The sealed-past snapshot and result cache; None for collector outboxes.
+    snapshot: Option<Arc<snapshot::State>>,
     shutdown_result: Arc<OnceCell<std::result::Result<(), String>>>,
     session_id: Arc<String>,
     startup_repriced: u64,
@@ -181,11 +186,15 @@ impl HealthCheckpoint {
         if self.0 == Some(counters) {
             return Ok(());
         }
-        conn.prepare_cached("UPDATE usage_writer_sessions SET dropped=?2,rejected=?3,writer_errors=?4,written=?5,last_commit_at_ms=?6 WHERE id=?1")?.execute(params![id,counters.dropped,counters.rejected,counters.errors,counters.written,counters.last_commit])?;
+        write_counters(conn, id, &counters)?;
         // A failed write must remain dirty so the next timer/barrier retries it.
         self.0 = Some(counters);
         Ok(())
     }
+}
+fn write_counters(conn: &Connection, id: &str, counters: &HealthCounters) -> Result<()> {
+    conn.prepare_cached("UPDATE usage_writer_sessions SET dropped=?2,rejected=?3,writer_errors=?4,written=?5,last_commit_at_ms=?6 WHERE id=?1")?.execute(params![id,counters.dropped,counters.rejected,counters.errors,counters.written,counters.last_commit])?;
+    Ok(())
 }
 fn database_failure(error: &anyhow::Error) -> bool {
     error
@@ -211,14 +220,43 @@ fn database_failure(error: &anyhow::Error) -> bool {
 /// Writes a batch of observations from the queue. When the batch fails for something
 /// other than the database itself (one record the schema refuses), its records are
 /// written one at a time, so only the records that fail are lost. Every loss is logged.
-fn write_batch(conn: &mut Connection, batch: &[Observation], health: &Health) {
+fn write_batch(
+    conn: &mut Connection,
+    batch: &[Observation],
+    health: &Health,
+    checkpoint: &mut HealthCheckpoint,
+    session: &str,
+) {
     let counted = |result: &Value| {
         health.written.fetch_add(result["inserted"].as_u64().unwrap_or(0), Ordering::Relaxed);
         health.rejected.fetch_add(result["purged"].as_u64().unwrap_or(0), Ordering::Relaxed);
         health.committed();
     };
-    let error = match insert_batch(conn, batch) {
-        Ok(result) => return counted(&result),
+    // The writer's health counters, as they will be once this batch commits, go in the
+    // batch's own transaction: one durable commit per batch instead of two.
+    let mut persisted = None;
+    let mut fold = |conn: &Connection, inserted: u64, purged: u64| -> Result<()> {
+        let counters = HealthCounters {
+            dropped: health.dropped.load(Ordering::Relaxed),
+            rejected: health.rejected.load(Ordering::Relaxed) + purged,
+            errors: health.errors.load(Ordering::Relaxed),
+            written: health.written.load(Ordering::Relaxed) + inserted,
+            last_commit: Utc::now().timestamp_millis(),
+        };
+        write_counters(conn, session, &counters)?;
+        persisted = Some(counters);
+        Ok(())
+    };
+    let error = match insert_batch_with(conn, batch, Some(&mut fold)) {
+        Ok(result) => {
+            counted(&result);
+            if let Some(counters) = persisted {
+                health.last_commit.store(counters.last_commit, Ordering::Relaxed);
+                // Marked only now that the batch committed; anything that moved since stays dirty.
+                checkpoint.0 = Some(counters);
+            }
+            return;
+        }
         Err(e) => e,
     };
     let failed: Vec<(&Observation, anyhow::Error)> = if batch.len() > 1 && !database_failure(&error) {
@@ -362,6 +400,7 @@ impl Store {
                 bail!("collector journal mode unavailable");
             }
         }
+        let version_before: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         migrate(&mut conn)?;
         if byte_limit.is_none() {
             // A vacuum writes the whole database through the WAL once; the limit trims
@@ -376,22 +415,24 @@ impl Store {
             // Outboxes forward records and keep no totals of their own.
             history::ensure(&conn)?;
         }
-        conn.execute("INSERT INTO usage_meta(key,value) VALUES('catalogue',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(&catalogue)?])?;
-        conn.execute("INSERT INTO usage_meta(key,value) VALUES('retention_days',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[retention_days.to_string()])?;
-        conn.execute("INSERT INTO usage_meta(key,value) VALUES('totals_retention_days',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[totals_days.to_string()])?;
+        {
+            // One durable commit for the three settings.
+            let tx = conn.transaction()?;
+            for (key, value) in [
+                ("catalogue", serde_json::to_string(&catalogue)?),
+                ("retention_days", retention_days.to_string()),
+                ("totals_retention_days", totals_days.to_string()),
+            ] {
+                tx.execute(
+                    "INSERT INTO usage_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![key, value],
+                )?;
+            }
+            tx.commit()?;
+        }
         let cutoff = (Utc::now().timestamp_millis() - i64::from(retention_days) * 86_400_000).max(0);
         purge_conn(&mut conn, cutoff, true)?;
         history::trim(&mut conn, totals_days)?;
-        // Collector outboxes only forward evidence; the server prices it on ingestion.
-        let startup_repriced = if byte_limit.is_none() { reprice(&mut conn)? } else { 0 };
-        if startup_repriced > 0 {
-            tracing::info!(repriced = startup_repriced, "repaired usage price estimates; previous snapshots retained");
-        }
-        if byte_limit.is_none() {
-            client_totals::ensure(&mut conn)?;
-        }
-        let (tx, mut rx) = mpsc::channel(queue_capacity);
-        let (historical_dropped,historical_rejected,historical_errors,prior_unclosed):(u64,u64,u64,u64)=conn.query_row("SELECT COALESCE(SUM(dropped),0),COALESCE(SUM(rejected),0),COALESCE(SUM(writer_errors),0),COALESCE(SUM(clean=0),0) FROM usage_writer_sessions",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         let session_id = hex::encode(Sha256::digest(
             format!(
                 "{}:{}:{}",
@@ -401,6 +442,17 @@ impl Store {
             )
             .as_bytes(),
         ));
+        // Collector outboxes only forward evidence; the server prices it on ingestion.
+        let startup_repriced =
+            if byte_limit.is_none() { reprice_startup(&mut conn, version_before != VERSION, &session_id)? } else { 0 };
+        if startup_repriced > 0 {
+            tracing::info!(repriced = startup_repriced, "repaired usage price estimates; previous snapshots retained");
+        }
+        if byte_limit.is_none() {
+            client_totals::ensure(&mut conn)?;
+        }
+        let (tx, mut rx) = mpsc::channel(queue_capacity);
+        let (historical_dropped,historical_rejected,historical_errors,prior_unclosed):(u64,u64,u64,u64)=conn.query_row("SELECT COALESCE(SUM(dropped),0),COALESCE(SUM(rejected),0),COALESCE(SUM(writer_errors),0),COALESCE(SUM(clean=0),0) FROM usage_writer_sessions",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         conn.execute(
             "INSERT INTO usage_writer_sessions(id,started_at_ms) VALUES(?1,?2)",
             params![session_id, Utc::now().timestamp_millis()],
@@ -412,9 +464,15 @@ impl Store {
             historical_rejected,
             historical_errors,
             prior_unclosed,
-            database: Mutex::new(compact::stats(&conn, path, true, retention_days).ok()),
+            // Measured by the writer as it starts, so opening never waits on it.
+            database: Mutex::new(None),
             ..Default::default()
         });
+        let snapshot = byte_limit.is_none().then(|| Arc::new(snapshot::State::new(path)));
+        if snapshot.is_some() {
+            snapshot::install_hook(&mut conn)?;
+        }
+        let worker_snapshot = snapshot.clone();
         let stats_path = path.to_path_buf();
         let worker_health = health.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -433,6 +491,12 @@ impl Store {
                 };
                 let mut last_health = std::time::Instant::now();
                 let mut health_checkpoint = HealthCheckpoint::default();
+                let state = worker_snapshot.as_deref();
+                if let Some(state) = state {
+                    state.explain(&conn, None);
+                }
+                // Size and growth walk the whole database; the store is open before they're known.
+                refresh_stats(&conn, true);
                 let stop = loop {
                     // Wake sooner while the compactor has work, so it keeps its pace.
                     let wait = if compactor.busy() || speed_backfill.busy() {
@@ -450,6 +514,9 @@ impl Store {
                         Err(_) => None,
                     };
                     let now = Utc::now().timestamp_millis();
+                    let changes = conn.total_changes();
+                    // Upkeep that changes past rows: retention and the speed backfill.
+                    let mut past_changes = 0;
                     if now - last_retention >= 3_600_000 {
                         if let Err(e) =
                             purge_conn(&mut conn, (now - i64::from(retention_days) * 86_400_000).max(0), true)
@@ -461,6 +528,7 @@ impl Store {
                         }
                         refresh_stats(&conn, compactor.busy());
                         last_retention = now;
+                        past_changes += conn.total_changes() - changes;
                     }
                     // Compaction never marks accounting unhealthy: a failure only
                     // postpones it, and every row stays readable either way.
@@ -472,14 +540,24 @@ impl Store {
                     if was_busy && !compactor.busy() {
                         refresh_stats(&conn, false);
                     }
+                    let before_backfill = conn.total_changes();
                     if let Err(e) = speed_backfill.tick(&mut conn) {
                         tracing::warn!("usage database: stopped adding timings to older calls until restart: {e:#}");
                     }
+                    past_changes += conn.total_changes() - before_backfill;
                     if last_health.elapsed() >= std::time::Duration::from_secs(1) {
                         last_health = std::time::Instant::now();
                         if let Err(e) = health_checkpoint.persist(&conn, &worker_session, &worker_health) {
                             worker_health.fail(&e);
                         }
+                    }
+                    // Account for the upkeep's commits, and on an idle tick for commits by
+                    // any other connection; compaction and health only rewrite documents and
+                    // bookkeeping.
+                    if let Some(state) = state
+                        && (command.is_none() || conn.total_changes() != changes)
+                    {
+                        state.explain(&conn, (past_changes > 0).then_some(i64::MIN));
                     }
                     let Some(command) = command else {
                         continue;
@@ -501,10 +579,12 @@ impl Store {
                                     Err(_) => break,
                                 }
                             }
-                            write_batch(&mut conn, &batch, &worker_health);
-                            if let Err(e) = health_checkpoint.persist(&conn, &worker_session, &worker_health) {
-                                worker_health.fail(&e);
-                            }
+                            snapshot::tracked(&mut conn, state, |conn| {
+                                write_batch(conn, &batch, &worker_health, &mut health_checkpoint, &worker_session);
+                                if let Err(e) = health_checkpoint.persist(conn, &worker_session, &worker_health) {
+                                    worker_health.fail(&e);
+                                }
+                            });
                             match pending {
                                 Some(Command::Call(f)) => f(&mut conn),
                                 Some(Command::Stop(reply)) => break Some(reply),
@@ -530,7 +610,9 @@ impl Store {
             tx,
             health,
             path: Arc::new(path.to_path_buf()),
-            read_slots: Arc::new(Semaphore::new(4)),
+            read_slots: Arc::new(Semaphore::new(read::Pool::SIZE)),
+            readers: Arc::new(read::Pool::new(byte_limit.is_none())),
+            snapshot,
             shutdown_result: Arc::new(OnceCell::new()),
             session_id: Arc::new(session_id),
             startup_repriced,
@@ -549,6 +631,10 @@ impl Store {
 
     pub fn price(&self, observation: &Observation) -> super::pricing::Snapshot {
         self.catalogue.price(observation)
+    }
+    /// `price(observation).cost_nanos`, without building the whole snapshot's rate copy.
+    pub fn price_cost(&self, observation: &Observation) -> Option<i64> {
+        self.catalogue.price_cost_only(observation)
     }
 
     /// A limit cannot rely on totals if this writer has lost observations.
@@ -602,19 +688,23 @@ impl Store {
     {
         let (tx, rx) = oneshot::channel();
         let health = self.health.clone();
+        let state = self.snapshot.clone();
         self.tx
             .send(Command::Call(Box::new(move |conn| {
                 let changes_before = conn.total_changes();
-                let mut result = f(conn);
-                if !conn.is_autocommit() {
-                    let rollback = conn.execute_batch("ROLLBACK");
-                    if result.is_ok() {
-                        result = Err(anyhow!("usage call returned with an uncommitted transaction"));
+                let result = snapshot::tracked(conn, state.as_deref(), |conn| {
+                    let mut result = f(conn);
+                    if !conn.is_autocommit() {
+                        let rollback = conn.execute_batch("ROLLBACK");
+                        if result.is_ok() {
+                            result = Err(anyhow!("usage call returned with an uncommitted transaction"));
+                        }
+                        if let Err(e) = rollback {
+                            health.fail(&anyhow!(e));
+                        }
                     }
-                    if let Err(e) = rollback {
-                        health.fail(&anyhow!(e));
-                    }
-                }
+                    result
+                });
                 if let Err(e) = &result {
                     if database_failure(e) {
                         health.fail(e);
@@ -654,6 +744,17 @@ impl Store {
                     })
                     .await
                     .map_err(|e| e.to_string());
+                // Close every kept reader and the sentinel before the writer closes, so
+                // the writer's connection is the last one and checkpoints the WAL. Taking
+                // every read slot first waits for reads in progress.
+                {
+                    let slots = self.read_slots.acquire_many(read::Pool::SIZE as u32).await;
+                    self.readers.close();
+                    if let Some(state) = &self.snapshot {
+                        state.close();
+                    }
+                    drop(slots);
+                }
                 // Stop even when the clean mark failed: the connection must close either way.
                 let (tx, rx) = oneshot::channel();
                 let closed = match self.tx.send(Command::Stop(tx)).await {
@@ -695,11 +796,33 @@ impl Store {
     }
     /// Dashboard metrics share one exact WAL snapshot without the legacy source/lifecycle scans.
     pub async fn dashboard(&self, q: Query) -> Result<Value> {
-        self.read(move |conn| dashboard::summary(conn, &q)).await
+        let state = self.snapshot.clone();
+        self.read(move |conn| {
+            snapshot::answer(
+                conn,
+                state.as_deref(),
+                "dashboard",
+                &q,
+                |conn, sealed| dashboard::summary_sealed(conn, &q, sealed),
+                |conn| dashboard::summary(conn, &q),
+            )
+        })
+        .await
     }
     /// Output speed per model and tier for the Usage page, read beside the dashboard.
     pub async fn speed(&self, q: Query) -> Result<Value> {
-        self.read(move |conn| speed::read(conn, &q)).await
+        let state = self.snapshot.clone();
+        self.read(move |conn| {
+            snapshot::answer(
+                conn,
+                state.as_deref(),
+                "speed",
+                &q,
+                |conn, sealed| speed::read_sealed(conn, &q, sealed),
+                |conn| speed::read(conn, &q),
+            )
+        })
+        .await
     }
     #[cfg(test)]
     pub async fn speed_scan(&self, q: Query) -> Result<Value> {
@@ -707,7 +830,18 @@ impl Store {
     }
     /// Claude Code entrypoints for the Usage page, read beside the dashboard.
     pub async fn entrypoints(&self, q: Query) -> Result<Value> {
-        self.read(move |conn| dashboard::entrypoints(conn, &q)).await
+        let state = self.snapshot.clone();
+        self.read(move |conn| {
+            snapshot::answer(
+                conn,
+                state.as_deref(),
+                "entrypoints",
+                &q,
+                |conn, sealed| dashboard::entrypoints_sealed(conn, &q, sealed),
+                |conn| dashboard::entrypoints(conn, &q),
+            )
+        })
+        .await
     }
     #[cfg(test)]
     pub async fn entrypoints_scan(&self, q: Query) -> Result<Value> {
@@ -718,7 +852,19 @@ impl Store {
         self.read(move |conn| dashboard::summary_scan(conn, &q)).await
     }
     pub async fn details(&self, q: Query) -> Result<Value> {
-        self.read(move |conn| details(conn, &q)).await
+        let state = self.snapshot.clone();
+        self.read(move |conn| details(conn, state.as_deref(), &q, false).map(|page| page.value)).await
+    }
+    /// The observations page ready to serialize: the same JSON as `details`, with
+    /// each record's pricing snapshot written as stored instead of parsed per row.
+    pub async fn details_page(&self, q: Query) -> Result<DetailsPage> {
+        let state = self.snapshot.clone();
+        self.read(move |conn| details(conn, state.as_deref(), &q, true)).await
+    }
+    /// The observations page as CSV: the export's 19 columns straight from SQLite,
+    /// the same rows, order and text as the CSV made from `details`.
+    pub async fn export_csv(&self, q: Query) -> Result<String> {
+        self.read(move |conn| export_csv(conn, &q)).await
     }
     /// Deletes everything before `before_ms`, kept totals included: an explicit
     /// deletion, unlike retention, which keeps the totals of the records it deletes.
@@ -896,6 +1042,10 @@ mod index_tests;
 #[path = "store/optimization_tests.rs"]
 mod optimization_tests;
 
+#[cfg(test)]
+#[path = "store/snapshot_parity_tests.rs"]
+mod snapshot_parity_tests;
+
 fn association_key(o: &Observation) -> String {
     if let Some(id) = o.response_id.as_ref().filter(|s| !s.is_empty()) {
         return serde_json::to_string(&("response", &o.provider, id)).unwrap();
@@ -905,7 +1055,10 @@ fn association_key(o: &Observation) -> String {
     serde_json::to_string(&("event", &o.provider, &o.source, &o.source_event_id)).unwrap()
 }
 fn canonical_key(o: &Observation) -> String {
-    let base = association_key(o);
+    canonical_key_of(o, association_key(o))
+}
+/// The canonical key built on an already computed association key.
+fn canonical_key_of(o: &Observation, base: String) -> String {
     if o.source == "proxy"
         && o.response_id.is_some()
         && let Some(account) = &o.account_id
@@ -919,14 +1072,49 @@ fn canonical_key(o: &Observation) -> String {
 /// every observation is gone or suppressed is left without an entry.
 pub(super) fn rebuild_entries(conn: &Connection, key: &str) -> Result<()> {
     conn.prepare_cached("DELETE FROM usage_entries WHERE canonical_key=?1")?.execute([key])?;
-    conn.prepare_cached(&entry_rebuild_sql())?.execute([key])?;
+    conn.prepare_cached(&ENTRY_REBUILD_SQL)?.execute([key])?;
     Ok(())
 }
 /// Chooses the winning record of one canonical key as its entry.
-fn entry_rebuild_sql() -> String {
+static ENTRY_REBUILD_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "INSERT INTO usage_entries SELECT {ENTRY_COLUMNS} FROM usage_observations INDEXED BY usage_canonical WHERE canonical_key=?1 AND NOT EXISTS(SELECT 1 FROM usage_suppressed s WHERE s.source=usage_observations.source AND s.source_event_id=usage_observations.source_event_id AND (s.origin_id='' OR s.origin_id=usage_observations.origin_id)) ORDER BY {WINNER_ORDER} LIMIT 1"
     )
+});
+/// A new group's only record as its entry: with no entry yet and nothing suppressed,
+/// the record just stored is the group's only candidate, which the rebuild would pick.
+static ENTRY_FIRST_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("INSERT INTO usage_entries SELECT {ENTRY_COLUMNS} FROM usage_observations WHERE id=?1")
+});
+/// A group's entry, if it has one: its time, whether it is a proxy entry, and its response.
+fn entry_of(conn: &Connection, key: &str) -> Result<Option<(i64, bool, String)>> {
+    Ok(conn
+        .prepare_cached("SELECT event_at_ms,source='proxy',association_key FROM usage_entries WHERE canonical_key=?1")?
+        .query_row([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?)
+}
+/// The earliest time a change to this entry can show in the sealed past: its own time,
+/// and for a proxy entry the earliest import whose match it decides.
+fn entry_reach(conn: &Connection, entry: &(i64, bool, String)) -> Result<i64> {
+    let (at, proxy, association) = entry;
+    if !proxy {
+        return Ok(*at);
+    }
+    let import: Option<i64> = conn
+        .prepare_cached(
+            "SELECT MIN(event_at_ms) FROM usage_entries INDEXED BY usage_entries_association WHERE association_key=?1 AND source<>'proxy'",
+        )?
+        .query_row([association], |r| r.get(0))?;
+    Ok(import.map_or(*at, |import| import.min(*at)))
+}
+/// The stored payload with `ingested_at_ms` zeroed: the text the fingerprint hashes,
+/// identical to serializing a copy with that field zeroed. None if it can't be found.
+fn fingerprint_text(payload: &str) -> Option<String> {
+    // Keys follow a comma and an unescaped quote; inside a string a quote is escaped.
+    const KEY: &str = ",\"ingested_at_ms\":";
+    let at = payload.find(KEY)? + KEY.len();
+    let digits = payload[at..].find(|c: char| !(c.is_ascii_digit() || c == '-'))?;
+    Some(format!("{}0{}", &payload[..at], &payload[at + digits..]))
 }
 /// Copies the usage database to `to`, a new private file, with SQLite's online backup:
 /// safe while Fusebox is writing, and checked before it is called done.
@@ -972,15 +1160,56 @@ fn backup_file(database: &Path, to: &Path) -> Result<u64> {
 /// Cache writes are corrected only when the stored observation proves its TTL.
 /// Every revision preserves its previous snapshot in the same transaction as rollups.
 pub fn reprice(conn: &mut Connection) -> Result<u64> {
-    reprice_mode(conn, false)
+    reprice_mode(conn, false, 0)
 }
 
 /// Explicitly refresh saved estimates; ordinary startup preserves established prices.
 pub fn reprice_all(conn: &mut Connection) -> Result<u64> {
-    reprice_mode(conn, true)
+    reprice_mode(conn, true, 0)
 }
 
-fn reprice_mode(conn: &mut Connection, all: bool) -> Result<u64> {
+/// Raise when `reprice_mode`'s choice of records or `Catalogue::price` changes.
+const REPRICE_RULES: &str = "1";
+
+/// `reprice` at startup, without rereading records it already checked. A record
+/// checked once only changes its answer when the catalogue, the repair rules or the
+/// pricing code change, or when another writer touched the database: the mark in
+/// `reprice_checked` names all four (the last by this writer's session, which must
+/// still be the newest one), and anything else rereads every record. Records this
+/// writer stores later are priced with the same catalogue and code.
+fn reprice_startup(conn: &mut Connection, migrated: bool, session: &str) -> Result<u64> {
+    let raw: String = conn.query_row("SELECT value FROM usage_meta WHERE key='catalogue'", [], |r| r.get(0))?;
+    let identity =
+        hex::encode(Sha256::digest(format!("{raw}\0{REPRICE_RULES}\0{}", env!("FUSEBOX_VERSION")).as_bytes()));
+    // Every writer adds its session before it writes; ours comes right after this
+    // mark. A start that stops before adding it leaves the mark naming nobody.
+    let newest: Option<String> = conn
+        .query_row("SELECT id FROM usage_writer_sessions ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0))
+        .optional()?;
+    let saved: Option<String> =
+        conn.query_row("SELECT value FROM usage_meta WHERE key='reprice_checked'", [], |r| r.get(0)).optional()?;
+    let from = saved
+        .as_deref()
+        .and_then(|mark| {
+            let mut parts = mark.split(':');
+            let (id, marked, checked) = (parts.next()?, parts.next()?, parts.next()?);
+            // Only the writer that saved the mark has run since.
+            (id == identity && parts.next().is_none() && newest.as_deref() == Some(marked))
+                .then(|| checked.parse::<i64>().ok())
+                .flatten()
+        })
+        .filter(|_| !migrated)
+        .unwrap_or(0);
+    let through: i64 = conn.query_row("SELECT COALESCE(MAX(id),0) FROM usage_observations", [], |r| r.get(0))?;
+    let repriced = reprice_mode(conn, false, from)?;
+    conn.execute(
+        "INSERT INTO usage_meta(key,value) VALUES('reprice_checked',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [format!("{identity}:{session}:{through}")],
+    )?;
+    Ok(repriced)
+}
+
+fn reprice_mode(conn: &mut Connection, all: bool, from: i64) -> Result<u64> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS usage_price_revisions(
         id INTEGER PRIMARY KEY,observation_id INTEGER NOT NULL REFERENCES usage_observations(id) ON DELETE CASCADE,
@@ -991,7 +1220,7 @@ fn reprice_mode(conn: &mut Connection, all: bool) -> Result<u64> {
     )?;
     let raw: String = conn.query_row("SELECT value FROM usage_meta WHERE key='catalogue'", [], |r| r.get(0))?;
     let catalogue: Catalogue = serde_json::from_str(&raw)?;
-    let (mut cursor, mut repriced) = (0_i64, 0_u64);
+    let (mut cursor, mut repriced) = (from, 0_u64);
     loop {
         // Take the write lock first: a read that later upgrades fails at once (SQLITE_BUSY_SNAPSHOT)
         // when another connection wrote in between, where waiting for the lock just works.
@@ -1073,17 +1302,40 @@ fn reprice_mode(conn: &mut Connection, all: bool) -> Result<u64> {
 }
 /// Savepoint makes records + caller-owned checkpoint/outbox transactions atomic.
 pub fn insert_batch(conn: &mut Connection, observations: &[Observation]) -> Result<Value> {
+    insert_batch_with(conn, observations, None)
+}
+/// Bookkeeping written in a batch's transaction, given what it inserted and purged.
+type BeforeCommit<'a> = Option<&'a mut dyn FnMut(&Connection, u64, u64) -> Result<()>>;
+fn insert_batch_with(
+    conn: &mut Connection,
+    observations: &[Observation],
+    before_commit: BeforeCommit<'_>,
+) -> Result<Value> {
+    snapshot::excused(conn, |conn| insert_observations(conn, observations, before_commit))
+}
+/// Also returns the earliest time the batch touched (see `snapshot`).
+fn insert_observations(
+    conn: &mut Connection,
+    observations: &[Observation],
+    before_commit: BeforeCommit<'_>,
+) -> Result<(Value, Option<i64>)> {
     if observations.len() > 10_000 {
         bail!("usage insertion batch exceeds 10000");
     }
     for o in observations {
         o.validate().map_err(|e| anyhow!(e))?;
     }
+    if observations.is_empty() {
+        return Ok((json!({"inserted":0,"duplicates":0,"purged":0}), None));
+    }
     let raw: String = conn.query_row("SELECT value FROM usage_meta WHERE key='catalogue'", [], |r| r.get(0))?;
     let catalogue: Catalogue = serde_json::from_str(&raw)?;
     let watermark = history::floor(conn)?;
     // Records of responses already kept as totals are purged too; see `history`.
     let kept = history::kept_responses(conn, watermark, observations)?;
+    // A new group's first record becomes its entry directly unless suppression could
+    // exclude it: proxy records are never suppressed.
+    let suppressing: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM usage_suppressed)", [], |r| r.get(0))?;
     // Read before the savepoint: its first statement must be the write, or a commit
     // by another connection in between turns the upgrade into SQLITE_BUSY_SNAPSHOT.
     let mut documents = Documents::new(conn)?;
@@ -1092,14 +1344,22 @@ pub fn insert_batch(conn: &mut Connection, observations: &[Observation]) -> Resu
     let mut inserted = 0;
     let mut duplicates = 0;
     let mut purged = 0;
+    let mut earliest: Option<i64> = None;
+    let mut reach = |at: i64| earliest = Some(earliest.map_or(at, |e: i64| e.min(at)));
     for (i, o) in observations.iter().enumerate() {
         if o.event_at_ms < watermark || kept.contains(&i) {
             purged += 1;
             continue;
         }
-        let mut normalized = o.clone();
-        normalized.ingested_at_ms = 0;
-        let normalized_payload = serde_json::to_string(&normalized)?;
+        let payload = serde_json::to_string(o)?;
+        let normalized_payload = match fingerprint_text(&payload) {
+            Some(text) => text,
+            None => {
+                let mut normalized = o.clone();
+                normalized.ingested_at_ms = 0;
+                serde_json::to_string(&normalized)?
+            }
+        };
         let fingerprint = hex::encode(Sha256::digest(normalized_payload.as_bytes()));
         let snapshot = catalogue.price(o);
         let tokens = &o.tokens;
@@ -1112,27 +1372,50 @@ pub fn insert_batch(conn: &mut Connection, observations: &[Observation]) -> Resu
         } else {
             2
         };
-        let changed=tx.prepare_cached("INSERT OR IGNORE INTO usage_observations(source,origin_id,source_event_id,fingerprint,canonical_key,association_key,trust_rank,event_at_ms,ingested_at_ms,provider,model,account_id,client_id,logical_request_id,attempt_id,response_id,completeness,known_fields,input,cache_read,cache_write,write_5m,write_1h,output,reasoning,cost_nanos,pricing_basis,catalogue_version,snapshot_json,payload,pricing_partial,write_30m,write_12h) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)")?.execute(params![o.source,o.origin_id,o.source_event_id,fingerprint,canonical_key(o),association_key(o),rank,o.event_at_ms,Utc::now().timestamp_millis(),o.provider,o.actual_model.as_ref(),o.account_id,o.client_id,o.logical_request_id,o.attempt_id,o.response_id,o.completeness,known as i64,tokens.input,tokens.cache_read,tokens.cache_write,tokens.write_5m,tokens.write_1h,tokens.output,tokens.reasoning,snapshot.cost_nanos,snapshot.basis,snapshot.catalogue_version,documents.store(&serde_json::to_string(&snapshot)?)?,documents.store(&serde_json::to_string(o)?)?,i64::from(snapshot.partial),tokens.write_30m,tokens.write_12h])?;
+        let association = association_key(o);
+        let canonical = canonical_key_of(o, association.clone());
+        let changed=tx.prepare_cached("INSERT OR IGNORE INTO usage_observations(source,origin_id,source_event_id,fingerprint,canonical_key,association_key,trust_rank,event_at_ms,ingested_at_ms,provider,model,account_id,client_id,logical_request_id,attempt_id,response_id,completeness,known_fields,input,cache_read,cache_write,write_5m,write_1h,output,reasoning,cost_nanos,pricing_basis,catalogue_version,snapshot_json,payload,pricing_partial,write_30m,write_12h) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)")?.execute(params![o.source,o.origin_id,o.source_event_id,fingerprint,canonical,association,rank,o.event_at_ms,Utc::now().timestamp_millis(),o.provider,o.actual_model.as_ref(),o.account_id,o.client_id,o.logical_request_id,o.attempt_id,o.response_id,o.completeness,known as i64,tokens.input,tokens.cache_read,tokens.cache_write,tokens.write_5m,tokens.write_1h,tokens.output,tokens.reasoning,snapshot.cost_nanos,snapshot.basis,snapshot.catalogue_version,documents.store(&serde_json::to_string(&snapshot)?)?,documents.store(&payload)?,i64::from(snapshot.partial),tokens.write_30m,tokens.write_12h])?;
         if changed > 0 {
             let id = tx.last_insert_rowid();
+            reach(o.event_at_ms);
             // Before the entry is chosen: its triggers read the label and timing to roll them up.
             if let Some(entrypoint) = &o.entrypoint {
                 tx.prepare_cached("INSERT INTO usage_entrypoints(id,entrypoint) VALUES(?1,?2)")?
                     .execute(params![id, entrypoint])?;
             }
             speed::record(&tx, id, o)?;
-            changed_groups.insert(canonical_key(o));
+            if !changed_groups.contains(&canonical)
+                && (o.source == "proxy" || !suppressing)
+                && entry_of(&tx, &canonical)?.is_none()
+            {
+                tx.prepare_cached(&ENTRY_FIRST_SQL)?.execute([id])?;
+                let entry = (o.event_at_ms, o.source == "proxy", association);
+                reach(entry_reach(&tx, &entry)?);
+            } else {
+                changed_groups.insert(canonical);
+            }
             inserted += 1;
         } else {
             duplicates += 1;
         }
     }
     for key in changed_groups {
-        rebuild_entries(&tx, &key)?;
+        for entry in [entry_of(&tx, &key)?, {
+            rebuild_entries(&tx, &key)?;
+            entry_of(&tx, &key)?
+        }]
+        .into_iter()
+        .flatten()
+        {
+            reach(entry_reach(&tx, &entry)?);
+        }
     }
     drop(documents);
+    if let Some(before_commit) = before_commit {
+        before_commit(&tx, inserted, purged)?;
+    }
     tx.commit()?;
-    Ok(json!({"inserted":inserted,"duplicates":duplicates,"purged":purged}))
+    Ok((json!({"inserted":inserted,"duplicates":duplicates,"purged":purged}), earliest))
 }
 /// Preserve parser fallback audit records while excluding superseded usage from spend.
 /// Native response records can supersede weaker cumulative fallback evidence atomically.
@@ -1355,86 +1638,262 @@ fn filter(q: &Query, r: &Range, alias: &str) -> (String, Vec<SqlValue>) {
     }
     (sql, values)
 }
-fn details(conn: &mut Connection, q: &Query) -> Result<Value> {
+/// The rows one observations page selects: raw records, or entries joined back to
+/// their record (`x`) for the combined view.
+struct Page {
+    table: &'static str,
+    join: &'static str,
+    x: &'static str,
+    where_sql: String,
+    values: Vec<SqlValue>,
+    limit: u32,
+    offset: u32,
+    combined: bool,
+}
+fn page(conn: &Connection, q: &Query) -> Result<Page> {
     let r = range(q)?;
-    let (where_sql, mut values) = filter(q, &r, "o");
+    let (where_sql, values) = filter(q, &r, "o");
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     let offset = q.offset.unwrap_or(0);
     if offset > 1_000_000 {
         bail!("offset exceeds pagination bound");
     }
     // Combined rows are accounting entries joined back to their stored observation.
-    let combined_view = q.view.as_deref() == Some("combined");
-    let (table, join, x, where_sql) = if combined_view {
-        (
-            "usage_entries o INDEXED BY usage_entries_event_time",
-            " JOIN usage_observations x ON x.id=o.id",
-            "x",
-            combined(conn, &where_sql)?,
-        )
+    Ok(if q.view.as_deref() == Some("combined") {
+        Page {
+            table: "usage_entries o INDEXED BY usage_entries_event_time",
+            join: " JOIN usage_observations x ON x.id=o.id",
+            x: "x",
+            where_sql: combined(conn, &where_sql)?,
+            values,
+            limit,
+            offset,
+            combined: true,
+        }
     } else {
-        ("usage_observations o INDEXED BY usage_event_time", "", "o", where_sql)
+        Page {
+            table: "usage_observations o INDEXED BY usage_event_time",
+            join: "",
+            x: "o",
+            where_sql,
+            values,
+            limit,
+            offset,
+            combined: false,
+        }
+    })
+}
+/// `?,?,…` for `n` values.
+fn placeholders(n: usize) -> String {
+    vec!["?"; n].join(",")
+}
+type DetailRow = (i64, SqlValue, Option<i64>, String, SqlValue, String, i64, bool, String);
+/// An observations page: `value` is what `details` returns, except that with
+/// `snapshots` each item's `pricing_snapshot` is a placeholder for the JSON text there.
+pub struct DetailsPage {
+    pub value: Value,
+    /// Per item, its pricing snapshot as serde_json writes it; empty when `value` holds them.
+    snapshots: Vec<Arc<str>>,
+}
+impl DetailsPage {
+    /// The page as JSON: exactly `serde_json::to_vec` of the page `details` returns
+    /// (after the same changes to `value`), without parsing each pricing snapshot.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        let items = self.value.get("items").and_then(Value::as_array);
+        let (Value::Object(top), Some(items)) = (&self.value, items) else {
+            return Ok(serde_json::to_vec(&self.value)?);
+        };
+        if items.len() != self.snapshots.len() || items.iter().any(|item| !item.is_object()) {
+            return Ok(serde_json::to_vec(&self.value)?);
+        }
+        let mut out = Vec::with_capacity(4096 + items.len() * 2048);
+        out.push(b'{');
+        for (i, (key, value)) in top.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut out, key)?;
+            out.push(b':');
+            if key != "items" {
+                serde_json::to_writer(&mut out, value)?;
+                continue;
+            }
+            out.push(b'[');
+            for (j, (item, snapshot)) in items.iter().zip(&self.snapshots).enumerate() {
+                if j > 0 {
+                    out.push(b',');
+                }
+                let Value::Object(fields) = item else { unreachable!("checked above") };
+                out.push(b'{');
+                for (k, (name, field)) in fields.iter().enumerate() {
+                    if k > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut out, name)?;
+                    out.push(b':');
+                    if name == "pricing_snapshot" {
+                        out.extend_from_slice(snapshot.as_bytes());
+                    } else {
+                        serde_json::to_writer(&mut out, field)?;
+                    }
+                }
+                out.push(b'}');
+            }
+            out.push(b']');
+        }
+        out.push(b'}');
+        Ok(out)
+    }
+}
+/// The page's `total`: `SELECT COUNT(*)` of its rows. Whole buckets of the sealed past
+/// are counted from the snapshot (the facets rollup counts every stored record, the
+/// rollups every proxy entry, and the snapshot knows which imports a proxy entry
+/// matched); only the partial bucket at the start and everything after the sealed
+/// past are counted in SQLite. A raw page filtered by entrypoint is counted in SQLite.
+fn details_total(conn: &Connection, sealed: Option<&snapshot::Sealed>, q: &Query, p: &Page) -> Result<i64> {
+    let count = |where_sql: &str, values: &[SqlValue]| -> Result<i64> {
+        Ok(conn.query_row(
+            &format!("SELECT COUNT(*) FROM {} WHERE {where_sql}", p.table),
+            rusqlite::params_from_iter(values),
+            |row| row.get(0),
+        )?)
     };
-    let total: i64 = conn.query_row(
-        &format!("SELECT COUNT(*) FROM {table} WHERE {where_sql}"),
-        rusqlite::params_from_iter(&values),
-        |row| row.get(0),
-    )?;
+    let r = range(q)?;
+    let split = sealed.filter(|_| p.combined || q.entrypoint.is_none()).and_then(|sealed| {
+        let (first, last) = rollup::whole_buckets(r.start, r.end)?;
+        let end = last.min(sealed.cutoff);
+        (first < end).then_some((sealed, first, end))
+    });
+    let Some((sealed, first, end)) = split else { return count(&p.where_sql, &p.values) };
+    let want = sealed.filters(q);
+    let mut total = if p.combined {
+        sealed.count_combined(&want, q.entrypoint.is_some(), first, end)?
+    } else {
+        sealed.count_raw(&want, first, end)?
+    };
+    for (low, high) in [(r.start, first * rollup::BUCKET_MS), (end * rollup::BUCKET_MS, r.end)] {
+        if low < high {
+            let (sql, values) = filter(q, &Range { start: low, end: high, tz: r.tz.clone() }, "o");
+            let sql = if p.combined { combined(conn, &sql)? } else { sql };
+            total += count(&sql, &values)?;
+        }
+    }
+    Ok(total)
+}
+fn details(conn: &mut Connection, state: Option<&snapshot::State>, q: &Query, raw: bool) -> Result<DetailsPage> {
+    // The snapshot first: building one restarts this read's transaction.
+    let sealed = match state {
+        Some(state) if range(q).is_ok() => state.usable(conn)?,
+        _ => None,
+    };
+    let p = page(conn, q)?;
+    let total = details_total(conn, sealed.as_deref(), q, &p)?;
+    drop(sealed);
+    let Page { table, join, x, where_sql, mut values, limit, offset, combined: combined_view } = p;
     values.push(i64::from(limit).into());
     values.push(i64::from(offset).into());
-    let mut statement=conn.prepare(&format!("SELECT {x}.id,{x}.payload,{x}.cost_nanos,{x}.pricing_basis,{x}.snapshot_json,{x}.canonical_key,{x}.ingested_at_ms,EXISTS(SELECT 1 FROM usage_suppressed s WHERE s.source={x}.source AND s.source_event_id={x}.source_event_id AND (s.origin_id='' OR s.origin_id={x}.origin_id)),{x}.association_key FROM {table}{join} WHERE {where_sql} ORDER BY o.event_at_ms DESC,o.id DESC LIMIT ? OFFSET ?"))?;
-    let rows = statement.query_map(rusqlite::params_from_iter(&values), |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, rusqlite::types::Value>(1)?,
-            row.get::<_, Option<i64>>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, rusqlite::types::Value>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, i64>(6)?,
-            row.get::<_, bool>(7)?,
-            row.get::<_, String>(8)?,
-        ))
-    })?;
-    let mut items = Vec::new();
+    // Without any suppression no record is superseded: skip the lookup per row.
+    let suppressing: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM usage_suppressed)", [], |r| r.get(0))?;
+    let superseded = if suppressing {
+        format!(
+            "EXISTS(SELECT 1 FROM usage_suppressed s WHERE s.source={x}.source AND s.source_event_id={x}.source_event_id AND (s.origin_id='' OR s.origin_id={x}.origin_id))"
+        )
+    } else {
+        "0".to_string()
+    };
+    let mut rows: Vec<DetailRow> = Vec::new();
+    {
+        let mut statement=conn.prepare(&format!("SELECT {x}.id,{x}.payload,{x}.cost_nanos,{x}.pricing_basis,{x}.snapshot_json,{x}.canonical_key,{x}.ingested_at_ms,{superseded},{x}.association_key FROM {table}{join} WHERE {where_sql} ORDER BY o.event_at_ms DESC,o.id DESC LIMIT ? OFFSET ?"))?;
+        let selected = statement.query_map(rusqlite::params_from_iter(&values), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, SqlValue>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, SqlValue>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, bool>(7)?,
+                row.get::<_, String>(8)?,
+            ))
+        })?;
+        for row in selected {
+            read::check()?;
+            rows.push(row?);
+        }
+    }
+    // Every revision of the page's records in one read, in their original order.
     let has_revisions: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_price_revisions')",
         [],
         |r| r.get(0),
     )?;
+    let mut revisions: HashMap<i64, Vec<Value>> = HashMap::new();
+    if has_revisions
+        && !rows.is_empty()
+        && conn.query_row("SELECT EXISTS(SELECT 1 FROM usage_price_revisions)", [], |r| r.get::<_, bool>(0))?
+    {
+        let ids: Vec<i64> = rows.iter().map(|row| row.0).collect();
+        let mut statement = conn.prepare(&format!(
+            "SELECT observation_id,changed_at_ms,reason,previous_cost_nanos,previous_catalogue_version,previous_snapshot,catalogue_version,cost_nanos
+             FROM usage_price_revisions WHERE observation_id IN ({}) ORDER BY observation_id,id",
+            placeholders(ids.len())
+        ))?;
+        let mut records = statement.query(rusqlite::params_from_iter(&ids))?;
+        while let Some(r) = records.next()? {
+            read::check()?;
+            let previous_snapshot: String = r.get(5)?;
+            let revision = json!({"changed_at_ms":r.get::<_, i64>(1)?,"reason":r.get::<_, String>(2)?,
+                "previous_cost_nanos":r.get::<_, Option<i64>>(3)?,"previous_catalogue_version":r.get::<_, String>(4)?,
+                "previous_snapshot":serde_json::from_str::<Value>(&previous_snapshot)?,
+                "catalogue_version":r.get::<_, String>(6)?,"cost_nanos":r.get::<_, Option<i64>>(7)?});
+            revisions.entry(r.get(0)?).or_default().push(revision);
+        }
+    }
+    // The imported sources matched to each response on the page, in one read.
+    let mut matched: HashMap<String, Vec<String>> = HashMap::new();
+    if combined_view && !rows.is_empty() {
+        let keys: BTreeSet<&str> = rows.iter().map(|row| row.8.as_str()).collect();
+        let mut statement = conn.prepare(&format!(
+            "SELECT DISTINCT association_key,source FROM usage_entries INDEXED BY usage_entries_association
+             WHERE association_key IN ({}) AND source<>'proxy' ORDER BY association_key,source",
+            placeholders(keys.len())
+        ))?;
+        let mut found = statement.query(rusqlite::params_from_iter(&keys))?;
+        while let Some(r) = found.next()? {
+            read::check()?;
+            matched.entry(r.get(0)?).or_default().push(r.get(1)?);
+        }
+    }
+    let mut items = Vec::with_capacity(rows.len());
     let mut decoder = codec::Decoder::new(conn);
     let mut collector_labels = CollectorLabels::default();
-    for row in rows {
+    // Records priced alike share their snapshot text: parse each distinct one once.
+    let mut parsed: HashMap<String, (Value, Arc<str>)> = HashMap::new();
+    let mut snapshots: Vec<Arc<str>> = Vec::new();
+    for (id, payload, cost, basis, snapshot, key, ingested, suppressed, association) in rows {
         read::check()?;
-        let (id, payload, cost, basis, snapshot, key, ingested, suppressed, association) = row?;
         let mut value: Value = serde_json::from_str(&decoder.decode((&payload).into())?)?;
         value["id"] = json!(id);
         value["ingested_at_ms"] = json!(ingested);
         value["estimated_cost_nanos"] = json!(cost);
         value["pricing_basis"] = json!(basis);
-        value["pricing_snapshot"] = serde_json::from_str(&decoder.decode((&snapshot).into())?)?;
-        if has_revisions {
-            let mut revisions = conn.prepare_cached("SELECT changed_at_ms,reason,previous_cost_nanos,previous_catalogue_version,previous_snapshot,catalogue_version,cost_nanos FROM usage_price_revisions WHERE observation_id=?1 ORDER BY id")?;
-            let records = revisions
-                .query_map([id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<i64>>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<i64>>(6)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if !records.is_empty() {
-                value["pricing_revisions"] = json!(records.into_iter().map(|(at,reason,previous_cost,previous_catalogue,previous_snapshot,catalogue,cost)| {
-                    Ok(json!({"changed_at_ms":at,"reason":reason,"previous_cost_nanos":previous_cost,
-                        "previous_catalogue_version":previous_catalogue,"previous_snapshot":serde_json::from_str::<Value>(&previous_snapshot)?,
-                        "catalogue_version":catalogue,"cost_nanos":cost}))
-                }).collect::<Result<Vec<_>>>()?);
-            }
+        let text = decoder.decode((&snapshot).into())?;
+        if !parsed.contains_key(&text) {
+            let pricing: Value = serde_json::from_str(&text)?;
+            let written: Arc<str> = serde_json::to_string(&pricing)?.into();
+            parsed.insert(text.clone(), (pricing, written));
+        }
+        let (pricing, written) = &parsed[&text];
+        if raw {
+            // A placeholder in the same place; `DetailsPage::to_json` writes the text.
+            value["pricing_snapshot"] = Value::Null;
+            snapshots.push(written.clone());
+        } else {
+            value["pricing_snapshot"] = pricing.clone();
+        }
+        if let Some(records) = revisions.remove(&id) {
+            value["pricing_revisions"] = json!(records);
         }
         value["canonical_key"] = json!(key);
         value["superseded"] = json!(suppressed);
@@ -1447,12 +1906,7 @@ fn details(conn: &mut Connection, q: &Query) -> Result<Value> {
             let source = value["source"].as_str().unwrap_or("").to_owned();
             let origin = value["origin_id"].as_str().unwrap_or("").to_owned();
             value["matched_sources"] = if source == "proxy" {
-                let mut statement = conn.prepare_cached("SELECT DISTINCT source FROM usage_entries INDEXED BY usage_entries_association WHERE association_key=?1 AND source<>'proxy' ORDER BY source")?;
-                json!(
-                    statement
-                        .query_map([&association], |r| r.get::<_, String>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                )
+                json!(matched.get(&association).cloned().unwrap_or_default())
             } else {
                 json!([])
             };
@@ -1465,7 +1919,59 @@ fn details(conn: &mut Connection, q: &Query) -> Result<Value> {
         items.push(value);
     }
     read::check()?;
-    Ok(json!({"items":items,"total":total,"limit":limit,"offset":offset}))
+    Ok(DetailsPage { value: json!({"items":items,"total":total,"limit":limit,"offset":offset}), snapshots })
+}
+/// The export's CSV columns, in order: the record's own fields, then its tokens.
+pub(crate) const CSV_HEADER: &str = "id,event_at_ms,source,provider,actual_model,account_id,client_id,origin_id,completeness,estimated_cost_nanos,input,cache_read,cache_write,write_5m,write_1h,output,reasoning,write_30m,write_12h\r\n";
+/// One quoted CSV cell. Text a spreadsheet would run as a formula gets a leading quote.
+pub(crate) fn csv_cell_text(text: &str, out: &mut String) {
+    out.push('"');
+    if text.trim_start_matches(char::is_whitespace).starts_with(['=', '+', '-', '@']) {
+        out.push('\'');
+    }
+    out.push_str(&text.replace('"', "\"\""));
+    out.push('"');
+}
+/// The page `details` returns, as the export's CSV, read from the scalar columns the
+/// record was stored with: no documents are decompressed or parsed.
+fn export_csv(conn: &mut Connection, q: &Query) -> Result<String> {
+    let Page { table, join, x, where_sql, mut values, limit, offset, .. } = page(conn, q)?;
+    values.push(i64::from(limit).into());
+    values.push(i64::from(offset).into());
+    let mut statement = conn.prepare(&format!(
+        "SELECT {x}.id,{x}.event_at_ms,{x}.source,{x}.provider,{x}.model,{x}.account_id,{x}.client_id,{x}.origin_id,
+           {x}.completeness,{x}.cost_nanos,{x}.input,{x}.cache_read,{x}.cache_write,{x}.write_5m,{x}.write_1h,{x}.output,
+           {x}.reasoning,{x}.write_30m,{x}.write_12h
+         FROM {table}{join} WHERE {where_sql} ORDER BY o.event_at_ms DESC,o.id DESC LIMIT ? OFFSET ?"
+    ))?;
+    let mut csv = String::from(CSV_HEADER);
+    let mut rows = statement.query(rusqlite::params_from_iter(&values))?;
+    let mut number = String::new();
+    while let Some(row) = rows.next()? {
+        read::check()?;
+        for i in 0..19 {
+            if i > 0 {
+                csv.push(',');
+            }
+            match row.get_ref(i)? {
+                rusqlite::types::ValueRef::Null => csv_cell_text("", &mut csv),
+                rusqlite::types::ValueRef::Integer(n) => {
+                    use std::fmt::Write;
+                    number.clear();
+                    write!(number, "{n}")?;
+                    csv_cell_text(&number, &mut csv);
+                }
+                rusqlite::types::ValueRef::Real(n) => csv_cell_text(&Value::from(n).to_string(), &mut csv),
+                rusqlite::types::ValueRef::Text(t) => {
+                    csv_cell_text(std::str::from_utf8(t).context("stored usage text is not UTF-8")?, &mut csv)
+                }
+                rusqlite::types::ValueRef::Blob(_) => bail!("unexpected usage column type"),
+            }
+        }
+        csv.push_str("\r\n");
+    }
+    read::check()?;
+    Ok(csv)
 }
 #[cfg(test)]
 #[path = "store_tests.rs"]

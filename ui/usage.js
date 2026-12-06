@@ -59,11 +59,14 @@ const UsageTools = (() => {
     const light = typeof document !== 'undefined' && document.documentElement.dataset.shade === 'light';
     const colors = keys.map((k, i) => (k === OTHER ? (light ? '#a8a397' : '#57534b') : `oklch(${light ? 0.6 : 0.74} 0.09 ${HUES[i]})`));
     const index = new Map(days.map((d, i) => [d, i]));
+    const groupIndex = new Map(shown.map((g, i) => [g, i]));
+    const otherIndex = keys.indexOf(OTHER);
     const series = days.map((date) => ({ date, parts: keys.map(() => 0), groups: keys.map(() => ({ calls: 0, cost: 0, priced: false, unpriced: 0 })), total: 0, calls: 0, cost: 0, priced: false, unpriced: 0 }));
     for (const r of trend || []) {
       const day = series[index.get(r.date)];
       if (!day) continue;
-      const v = value(r), k = keys.indexOf(shown.includes(r.group ?? '') ? r.group ?? '' : OTHER);
+      const g = r.group ?? '';
+      const v = value(r), k = groupIndex.get(g) ?? otherIndex;
       if (k >= 0) {
         day.parts[k] += v;
         const group = day.groups[k];
@@ -76,9 +79,12 @@ const UsageTools = (() => {
       if (r.estimated_cost_nanos != null) { day.cost += Number(r.estimated_cost_nanos); day.priced = true; }
       day.unpriced += Number(r.unpriced || 0);
     }
-    let peak = series.length - 1;
-    series.forEach((d, i) => { if (d.total > series[peak].total || d.total === series[peak].total && d.calls > series[peak].calls) peak = i; });
-    return { keys, colors, series, peak, max: Math.max(0, ...series.map((d) => d.total)), OTHER };
+    let peak = series.length - 1, max = 0;
+    series.forEach((d, i) => {
+      if (d.total > max) max = d.total;
+      if (d.total > series[peak].total || d.total === series[peak].total && d.calls > series[peak].calls) peak = i;
+    });
+    return { keys, colors, series, peak, max, OTHER };
   };
   // Reuse each format in the page's current timezone. Keeping only the latest
   // timezone per style bounds the cache even when a caller changes timezones.

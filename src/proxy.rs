@@ -1,5 +1,6 @@
 //! Request pipeline: pick an account, translate, send, retry, stream back.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,8 +12,9 @@ use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
 
 use crate::accounts::{Account, Pick, Provider};
-use crate::formats::{self, Frame};
+use crate::formats::{self, WireFrame as Frame};
 use crate::ir::{self, Aggregate, Event, Format, Reasoning, Request, Usage};
+use crate::lazy_json::LazyBody;
 use crate::sse::SseDecoder;
 use crate::state::{App, RequestLog, RoutingAttempt};
 use crate::upstream::{self, Target};
@@ -35,6 +37,7 @@ mod stream_accounting_tests;
 pub struct Call {
     pub format: Format,
     pub body: Value,
+    pub raw_body: Option<LazyBody>,
     pub headers: HeaderMap,
     pub stream: bool,
     pub transport: &'static str,
@@ -50,10 +53,81 @@ pub struct Call {
     pub pinned_account: Option<Arc<Account>>,
 }
 
+impl Call {
+    fn requested_model(&self) -> String {
+        self.path_model.clone().unwrap_or_else(|| {
+            if let Some(raw) = &self.raw_body {
+                raw.get("model").and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+            } else {
+                self.body["model"].as_str().unwrap_or_default().into()
+            }
+        })
+    }
+
+    fn ensure_value(&mut self) {
+        if let Some(raw) = self.raw_body.take() {
+            self.body = raw.into_value();
+        }
+    }
+
+    fn identity_fields(&self) -> Cow<'_, Value> {
+        match &self.raw_body {
+            Some(raw) => Cow::Owned(raw.project(|key| {
+                matches!(key, "metadata" | "conversation" | "prompt_cache_key" | "previous_response_id")
+            })),
+            None => Cow::Borrowed(&self.body),
+        }
+    }
+
+    fn routing_fields(&self) -> Cow<'_, Value> {
+        match &self.raw_body {
+            Some(raw) => Cow::Owned(raw.project(|key| {
+                matches!(
+                    key,
+                    "model"
+                        | "type"
+                        | "speed"
+                        | "service_tier"
+                        | "reasoning"
+                        | "reasoning_effort"
+                        | "output_config"
+                        | "prompt_cache_options"
+                        | "cache_control"
+                        | "prompt_cache_key"
+                        | "previous_response_id"
+                        | "tools"
+                ) || (self.format == Format::Responses
+                    && key == "input"
+                    && raw
+                        .raw(key)
+                        .is_some_and(|input| input.starts_with('[') && input.contains("\"compaction_trigger\"")))
+            })),
+            None => Cow::Borrowed(&self.body),
+        }
+    }
+}
+
 pub enum Reply {
     Stream { frames: FrameStream, account: String },
     Json(Value),
+    RawJson { bytes: bytes::Bytes, response: Option<RawResponseHistory> },
     Error(u16, Value),
+}
+
+pub struct RawResponseHistory {
+    id: String,
+    output: bytes::Bytes,
+    len: usize,
+}
+
+impl Reply {
+    pub fn into_json_value(self) -> Option<Value> {
+        match self {
+            Self::Json(value) => Some(value),
+            Self::RawJson { bytes, .. } => Some(serde_json::from_slice(&bytes).expect("validated response")),
+            _ => None,
+        }
+    }
 }
 
 /// Reuse encoded preparation for same-account retries. Bytes clone cheaply;
@@ -1324,13 +1398,23 @@ fn quota_question(app: &App, call: &Call) -> Option<Reply> {
         || call.transport != "http"
         || call.pinned_account.is_some()
         || !crate::server::key_in_gateway_form(&call.headers)
-        || !asks_quota(&call.body)
     {
         return None;
     }
+    let quota_body = call.raw_body.as_ref().map(|raw| {
+        let options = raw.project(|key| matches!(key, "max_tokens" | "stream") || key == "tools");
+        if options["max_tokens"] == 1 && options["stream"].as_bool() != Some(true) && options.get("tools").is_none() {
+            raw.project(|key| matches!(key, "max_tokens" | "stream" | "messages"))
+        } else {
+            options
+        }
+    });
+    if !asks_quota(quota_body.as_ref().unwrap_or(&call.body)) {
+        return None;
+    }
     let cfg = app.cfg();
-    let asked = call.body["model"].as_str().unwrap_or_default();
-    let (base, _) = ir::split_model_suffix(asked);
+    let asked = call.requested_model();
+    let (base, _) = ir::split_model_suffix(&asked);
     // A model group answers for its members: allowed while any of them can be served.
     let members: Vec<&str> = match cfg.model_groups.get(&base) {
         Some(group) => group_order_preview(group, None),
@@ -1374,7 +1458,7 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
     if crate::clients::observe_trusted(&call.headers, crate::policy::trusted_identity_source(&cfg, &call.headers)) {
         app.models.save_clients();
     }
-    let raw = call.path_model.clone().or_else(|| call.body["model"].as_str().map(String::from)).unwrap_or_default();
+    let raw = call.requested_model();
     // A named client's model-map rewrites the request first; its allowlist
     // then applies to the mapped model. Without a map nothing changes here.
     let admitted = match crate::policy::admit_model(&app, &call.headers, &raw) {
@@ -1397,19 +1481,26 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
     if let Some(reply) = quota_question(&app, &call) {
         return reply;
     }
-    if let Some(identity) = crate::affinity::session_identity(&call.headers, &call.body) {
+    let fields = call.identity_fields();
+    let previous_id = fields["previous_response_id"].as_str().map(String::from);
+    let identity = crate::affinity::session_identity(&call.headers, &fields);
+    drop(fields);
+    if let Some(identity) = identity {
         call.session = Some(identity.key);
         call.session_source = Some(identity.source);
     }
+    let mut previous_id = previous_id;
     let mut continuation_history = None;
     if call.format == Format::Responses
-        && let Some(id) = call.body["previous_response_id"].as_str()
+        && let Some(id) = previous_id.as_deref()
         && let Some((session, mut previous)) = app.sessions.previous(&call.headers, id, call.session.as_deref())
     {
+        call.ensure_value();
         previous.extend(crate::affinity::input_items(&call.body));
         call.body["input"] = Value::Array(previous.to_values());
         continuation_history = Some(previous);
         call.body.as_object_mut().unwrap().remove("previous_response_id");
+        previous_id = None;
         if call.session.is_none() {
             call.session_source = Some("previous_response_id");
         }
@@ -1418,8 +1509,11 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
     // Without a session id, a conversation is recognised by its first user message.
     // A continuation by response id already has its session, or names one we don't know.
     if call.session.is_none()
-        && !call.body["previous_response_id"].is_string()
-        && let Some(identity) = crate::affinity::inferred_identity(&call.headers, call.format, &call.body)
+        && previous_id.is_none()
+        && let Some(identity) = match &call.raw_body {
+            Some(raw) => crate::affinity::inferred_lazy_identity(&call.headers, call.format, raw),
+            None => crate::affinity::inferred_identity(&call.headers, call.format, &call.body),
+        }
     {
         call.session = Some(identity.key);
         call.session_source = Some(identity.source);
@@ -1431,36 +1525,114 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
     }
     // Public API backends may resolve ids outside our local history. Do not
     // record an unknown continuation as though its input were complete.
-    let capture = (call.format == Format::Responses && !call.body["previous_response_id"].is_string())
-        .then(|| call.session.clone())
-        .flatten();
+    let capture = (call.format == Format::Responses && previous_id.is_none()).then(|| call.session.clone()).flatten();
     let headers = call.headers.clone();
     let session = call.session.clone();
     let lease = session.as_deref().map(|s| app.sessions.hold(s, app.cfg().session_affinity_idle_seconds));
     let end_session = crate::affinity::ends_session(&headers);
-    let mut full = continuation_history.unwrap_or_else(|| {
-        crate::affinity::History::from(
-            capture.as_ref().map(|_| crate::affinity::input_items(&call.body)).unwrap_or_default(),
-        )
+    let full = continuation_history.unwrap_or_else(|| {
+        capture
+            .as_ref()
+            .map(|_| match &call.raw_body {
+                Some(raw) => crate::affinity::History::of_lazy_input(raw),
+                None => crate::affinity::History::of_input(&call.body),
+            })
+            .unwrap_or_default()
     });
     let (cutoff, format) = (app.cutoff.clone(), call.format);
     let reply = match execute_models(app.clone(), call).await {
-        Reply::Stream { mut frames, account } if lease.is_some() => {
-            let frames = Box::pin(async_stream::stream! {
-                let mut history = History::default();
-                let _lease = lease;
-                while let Some(frame) = frames.next().await {
-                    if let Some(session) = &capture
-                        && let Some(response) = history.observe(&frame)
-                    {
-                        app.sessions.remember(&headers, session, &response, std::mem::take(&mut full));
+        Reply::Stream { frames, account } if lease.is_some() => {
+            struct LeaseStream<L> {
+                frames: FrameStream,
+                _lease: L,
+                history: History,
+                capture: Option<String>,
+                app: Arc<App>,
+                headers: HeaderMap,
+                full: crate::affinity::History,
+                end_session: bool,
+                session: Option<String>,
+                saving: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+                done: bool,
+            }
+
+            impl<L: Unpin> Stream for LeaseStream<L> {
+                type Item = Frame;
+
+                fn poll_next(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<Option<Self::Item>> {
+                    use std::{future::Future, task::Poll};
+
+                    let this = self.as_mut().get_mut();
+                    if this.done {
+                        return Poll::Ready(None);
                     }
-                    yield frame;
+                    if let Some(saving) = &mut this.saving {
+                        return match saving.as_mut().poll(cx) {
+                            Poll::Ready(()) => {
+                                this.saving = None;
+                                this.done = true;
+                                Poll::Ready(None)
+                            }
+                            Poll::Pending => Poll::Pending,
+                        };
+                    }
+                    match this.frames.as_mut().poll_next(cx) {
+                        Poll::Ready(Some(frame)) => {
+                            if let Some(session) = &this.capture
+                                && let Some(response) = this.history.observe(&frame)
+                            {
+                                this.app.sessions.remember(
+                                    &this.headers,
+                                    session,
+                                    &response,
+                                    std::mem::take(&mut this.full),
+                                );
+                            }
+                            Poll::Ready(Some(frame))
+                        }
+                        Poll::Ready(None) => {
+                            if this.end_session
+                                && let Some(session) = this.session.take()
+                            {
+                                this.app.sessions.end(&session);
+                                let app = this.app.clone();
+                                let mut saving = Box::pin(async move {
+                                    app.sessions.save_async().await;
+                                });
+                                return match saving.as_mut().poll(cx) {
+                                    Poll::Ready(()) => {
+                                        this.done = true;
+                                        Poll::Ready(None)
+                                    }
+                                    Poll::Pending => {
+                                        this.saving = Some(saving);
+                                        Poll::Pending
+                                    }
+                                };
+                            }
+                            this.done = true;
+                            Poll::Ready(None)
+                        }
+                        Poll::Pending => Poll::Pending,
+                    }
                 }
-                if end_session && let Some(session) = &session {
-                    app.sessions.end(session);
-                    app.sessions.save_async().await;
-                }
+            }
+
+            let frames = Box::pin(LeaseStream {
+                frames,
+                _lease: lease,
+                history: History::default(),
+                capture,
+                app,
+                headers,
+                full,
+                end_session,
+                session,
+                saving: None,
+                done: false,
             });
             Reply::Stream { frames, account }
         }
@@ -1474,6 +1646,16 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
             }
             Reply::Json(v)
         }
+        Reply::RawJson { bytes, response } => {
+            if let (Some(session), Some(response)) = (capture, response) {
+                app.sessions.remember_raw(&headers, &session, &response.id, response.output, response.len, full);
+            }
+            if end_session && let Some(session) = &session {
+                app.sessions.end(session);
+                app.sessions.save_async().await;
+            }
+            Reply::RawJson { bytes, response: None }
+        }
         other => other,
     };
     ending_at(cutoff, format, reply)
@@ -1485,35 +1667,67 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
 /// The client is told with an error event, so a cut answer is not taken for a whole one;
 /// an answer that already ended, with only its connection still open, gets none.
 fn ending_at(cutoff: tokio_util::sync::CancellationToken, format: Format, reply: Reply) -> Reply {
-    let Reply::Stream { mut frames, account } = reply else { return reply };
-    let frames = Box::pin(async_stream::stream! {
-        let mut ended = false;
-        let cut = loop {
-            let frame = tokio::select! {
-                biased;
-                _ = cutoff.cancelled() => break true,
-                frame = frames.next() => frame,
+    let Reply::Stream { frames, account } = reply else { return reply };
+
+    struct EndingStream {
+        frames: Option<FrameStream>,
+        cutoff: tokio_util::sync::CancellationToken,
+        cancelled: Option<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+        format: Format,
+        ended: bool,
+    }
+
+    impl Stream for EndingStream {
+        type Item = Frame;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+            use std::{future::Future, task::Poll};
+
+            let this = self.as_mut().get_mut();
+            let Some(frames) = this.frames.as_mut() else {
+                return Poll::Ready(None);
             };
-            match frame {
-                Some(frame) => {
-                    ended |= ends_answer(format, &frame);
-                    yield frame;
-                }
-                None => break false,
+            if this.cutoff.is_cancelled() {
+                // Recorded before the client hears of it.
+                this.frames = None;
+                return Poll::Ready((!this.ended).then(|| stopped_frame(this.format)));
             }
-        };
-        // Recorded before the client hears of it.
-        drop(frames);
-        if cut && !ended {
-            yield stopped_frame(format);
+            match frames.as_mut().poll_next(cx) {
+                Poll::Ready(Some(frame)) => {
+                    if !this.ended {
+                        this.ended = ends_answer(this.format, &frame);
+                    }
+                    Poll::Ready(Some(frame))
+                }
+                Poll::Ready(None) => {
+                    this.frames = None;
+                    Poll::Ready(None)
+                }
+                Poll::Pending => {
+                    let cancelled =
+                        this.cancelled.get_or_insert_with(|| Box::pin(this.cutoff.clone().cancelled_owned()));
+                    match cancelled.as_mut().poll(cx) {
+                        Poll::Ready(()) => {
+                            this.frames = None;
+                            Poll::Ready((!this.ended).then(|| stopped_frame(this.format)))
+                        }
+                        Poll::Pending => Poll::Pending,
+                    }
+                }
+            }
         }
-    });
+    }
+
+    let frames = Box::pin(EndingStream { frames: Some(frames), cutoff, cancelled: None, format, ended: false });
     Reply::Stream { frames, account }
 }
 
 /// Whether this frame is the last word on an answer: its end, or an error. An event with
 /// no name says what it is in its `type`; it is parsed only when it mentions an ending.
 fn ends_answer(format: Format, frame: &Frame) -> bool {
+    if frame.text_delta {
+        return false;
+    }
     const LAST: [&str; 6] =
         ["message_stop", "response.completed", "response.incomplete", "response.failed", "response.done", "error"];
     match frame.event.as_deref() {
@@ -1521,10 +1735,12 @@ fn ends_answer(format: Format, frame: &Frame) -> bool {
         None => match format {
             Format::Chat => frame.data == "[DONE]",
             // A quote inside the answer's text is escaped, so only the key matches.
-            Format::Gemini => frame.data.contains("\"finishReason\""),
+            Format::Gemini => frame.data_str().contains("\"finishReason\""),
             Format::Claude | Format::Responses => {
-                LAST.iter().any(|last| frame.data.contains(last))
-                    && serde_json::from_str::<Value>(&frame.data)
+                let data = frame.data_str();
+                LAST.iter().any(|last| data.contains(last))
+                    && !formats::is_fast_passthrough_text_delta(format, None, data)
+                    && serde_json::from_slice::<Value>(&frame.data)
                         .is_ok_and(|event| event["type"].as_str().is_some_and(|kind| LAST.contains(&kind)))
             }
         },
@@ -1540,7 +1756,7 @@ fn stopped_frame(format: Format) -> Frame {
         body["status"] = 503.into();
         body["error"]["code"] = formats::responses::error_code(503).into();
     }
-    Frame::named("error", body.to_string())
+    Frame::named_bytes("error", body.to_string())
 }
 
 /// Builds a Responses turn's continuation history from the frames sent to the client.
@@ -1569,7 +1785,7 @@ impl History {
             if self.overflow {
                 self.deltas = Vec::new();
             } else {
-                self.deltas.push(Frame { event: frame.event.clone(), data: frame.data.clone() });
+                self.deltas.push(frame.clone());
             }
         }
     }
@@ -1580,11 +1796,15 @@ impl History {
         let wanted = named.is_none_or(|e| {
             matches!(e, "response.output_item.done" | "response.completed" | "response.incomplete" | "response.done")
         });
-        if !wanted {
+        // An unnamed plain text delta is one by its shape: it needs no parse to be buffered.
+        if frame.text_delta
+            || !wanted
+            || (named.is_none() && formats::is_fast_passthrough_text_delta(Format::Responses, None, frame.data_str()))
+        {
             self.buffer_delta(frame);
             return None;
         }
-        let mut value = serde_json::from_str::<Value>(&frame.data).ok()?;
+        let mut value = serde_json::from_slice::<Value>(&frame.data).ok()?;
         match value["type"].as_str() {
             Some("response.output_item.done") => {
                 let index = value["output_index"].as_u64().unwrap_or(self.items.len() as u64);
@@ -1604,10 +1824,12 @@ impl History {
                         let mut aggregate = Aggregate::default();
                         let mut events = Vec::new();
                         for delta in self.deltas.drain(..) {
-                            let parsed = serde_json::from_str::<Value>(&delta.data).ok();
-                            let sse =
-                                crate::sse::SseEvent { event: delta.event.map(|e| e.into_owned()), data: delta.data };
-                            parser.feed_value(&sse, parsed.as_ref(), &mut events);
+                            if parser.append_passthrough_text_delta(delta.data_str(), &mut aggregate) {
+                                continue;
+                            }
+                            let parsed = serde_json::from_slice::<Value>(&delta.data).ok();
+                            let sse = crate::sse::ByteEvent { event: delta.event, data: delta.data };
+                            parser.feed_bytes(&sse, parsed.as_ref(), &mut events);
                             for event in events.drain(..) {
                                 aggregate.push(&event);
                             }
@@ -1627,7 +1849,7 @@ impl History {
 
 /// Points a call at another model, keeping a reasoning suffix the client added.
 pub(crate) fn set_model(call: &mut Call, model: &str) {
-    let raw = call.path_model.clone().or_else(|| call.body["model"].as_str().map(String::from)).unwrap_or_default();
+    let raw = call.requested_model();
     let (base, _) = ir::split_model_suffix(&raw);
     let suffix = raw.trim().strip_prefix(base.as_str()).unwrap_or_default();
     let (_, own) = ir::split_model_suffix(model);
@@ -1635,7 +1857,11 @@ pub(crate) fn set_model(call: &mut Call, model: &str) {
     if call.path_model.is_some() {
         call.path_model = Some(model.clone());
     }
-    if call.body.is_object() && (call.path_model.is_none() || call.body.get("model").is_some()) {
+    if let Some(raw) = &mut call.raw_body {
+        if call.path_model.is_none() || raw.get("model").is_some() {
+            raw.insert("model", model.into());
+        }
+    } else if call.body.is_object() && (call.path_model.is_none() || call.body.get("model").is_some()) {
         call.body["model"] = model.into();
     }
 }
@@ -1745,7 +1971,7 @@ pub fn group_order_for_tests(group: &crate::config::ModelGroup, session: Option<
 async fn execute_models(app: Arc<App>, mut call: Call) -> Reply {
     let cfg = app.cfg();
     let mut budget = RetryBudget::new(cfg.request_retry);
-    let raw = call.path_model.clone().or_else(|| call.body["model"].as_str().map(String::from)).unwrap_or_default();
+    let raw = call.requested_model();
     let (base, _) = ir::split_model_suffix(&raw);
     let Some(group) = cfg.model_groups.get(&base) else { return execute_inner(app, call, &mut budget).await };
     let order = group_order(group, call.session.as_deref());
@@ -1754,6 +1980,7 @@ async fn execute_models(app: Arc<App>, mut call: Call) -> Reply {
         let mut attempt = Call {
             format: call.format,
             body: if i + 1 == order.len() { call.body.take() } else { call.body.clone() },
+            raw_body: if i + 1 == order.len() { call.raw_body.take() } else { call.raw_body.clone() },
             headers: call.headers.clone(),
             stream: call.stream,
             transport: call.transport,
@@ -1845,9 +2072,11 @@ pub(crate) struct AttemptShape {
 }
 
 /// What stays the same on every attempt of one request.
+#[derive(Clone)]
 pub(crate) struct PlanInput<'a> {
     pub(crate) format: Format,
-    pub(crate) body: &'a Value,
+    pub(crate) body: Cow<'a, Value>,
+    pub(crate) raw_body: Option<&'a LazyBody>,
     pub(crate) headers: &'a HeaderMap,
     pub(crate) stream: bool,
     /// The canonical model the client asked for, without its reasoning suffix.
@@ -1864,6 +2093,7 @@ pub(crate) struct PlanInput<'a> {
 /// Translation work the attempts of one request share.
 #[derive(Default)]
 pub(crate) struct PlanMemo {
+    full_body: Option<Value>,
     parsed: Option<Request>,
     shortened: Option<(Request, HashMap<String, String>)>,
 }
@@ -1955,32 +2185,53 @@ pub(crate) fn attempt_shape(input: &PlanInput, acct: &Account) -> Result<Attempt
 /// anything: the caller logs the outcome, and passes in the provider session
 /// it chose, so planning never creates one.
 pub(crate) fn plan_attempt(
-    input: &PlanInput,
+    input: PlanInput,
     acct: &Account,
     upstream_model: &str,
     provider_session: &str,
     memo: &mut PlanMemo,
 ) -> Result<Plan, Box<Refusal>> {
-    let shape = attempt_shape(input, acct)?;
+    let shape = attempt_shape(&input, acct)?;
     let AttemptShape { passthrough, native, upstream_stream, devin } = shape;
     let provider = acct.provider;
     let cfg = input.cfg;
     let format = input.format;
+    let raw_native = input.raw_body.filter(|_| passthrough);
+    let credentials =
+        (raw_native.is_some() && matches!(provider, Provider::Claude | Provider::Codex)).then(|| upstream::creds(acct));
+    let deferred = raw_native.map_or_else(Vec::new, |raw| {
+        upstream::deferred_fields(
+            provider,
+            credentials.as_ref().is_some_and(|creds| creds.2),
+            cfg,
+            input.headers,
+            native,
+            raw,
+        )
+    });
     let mut names = HashMap::new();
-    let mut body = if passthrough {
-        let mut b = input.body.clone();
+    let (mut body, original) = if passthrough {
+        let mut b = match input.raw_body {
+            Some(raw) if !deferred.is_empty() => raw.with_deferred(&deferred),
+            Some(raw) => raw.clone().into_value(),
+            None => input.body.into_owned(),
+        };
         if let Some(r) = input.suffix {
             apply_native_reasoning(native, &mut b, r, upstream_model);
         }
-        b
+        (b, None)
     } else {
+        let original: &Value = match input.raw_body {
+            Some(raw) => memo.full_body.get_or_insert_with(|| raw.clone().into_value()),
+            None => &input.body,
+        };
         if memo.parsed.is_none() {
             let body = if format == Format::Gemini {
-                let mut body = input.body.clone();
+                let mut body = original.clone();
                 body["model"] = input.model.into();
-                std::borrow::Cow::Owned(body)
+                Cow::Owned(body)
             } else {
-                std::borrow::Cow::Borrowed(input.body)
+                Cow::Borrowed(original)
             };
             let mut r = formats::parse_request(format, &body).map_err(|e| Refusal::new(format, 400, e))?;
             if input.suffix.is_some() {
@@ -1988,17 +2239,17 @@ pub(crate) fn plan_attempt(
             }
             memo.parsed = Some(r);
         }
-        let original = memo.parsed.as_ref().unwrap();
-        let req = if native != Format::Claude && has_long_tool_names(original) {
+        let parsed = memo.parsed.as_ref().unwrap();
+        let req = if native != Format::Claude && has_long_tool_names(parsed) {
             let (req, mapping) = memo.shortened.get_or_insert_with(|| {
-                let mut req = original.clone();
+                let mut req = parsed.clone();
                 let mapping = shorten_tool_names(&mut req);
                 (req, mapping)
             });
             names = mapping.clone();
             &*req
         } else {
-            original
+            parsed
         };
         let hoisted = (devin || !matches!(native, Format::Chat | Format::Responses))
             .then(|| formats::hoist_instructions(req))
@@ -2010,7 +2261,7 @@ pub(crate) fn plan_attempt(
         {
             return Err(Refusal::new(format, 400, message));
         }
-        match native {
+        let translated = match native {
             _ if devin => crate::devin::build_request(req, upstream_model),
             Format::Claude => formats::claude::build_request(req, upstream_model),
             Format::Responses => formats::responses::build_request(
@@ -2024,19 +2275,20 @@ pub(crate) fn plan_attempt(
             ),
             Format::Gemini => formats::gemini::build_request(req, upstream_model),
             Format::Chat => formats::chat::build_request(req, upstream_model),
-        }
+        };
+        (translated, Some(original))
     };
-    let mut control_downgrades = (!passthrough).then(|| {
+    let mut control_downgrades = original.map(|original| {
         let openai =
             provider == Provider::Codex && (upstream_model.starts_with("gpt-5") || upstream_model.starts_with("gpt-6"));
         let mut dropped = formats::generation_controls(&mut body, native, openai, cfg.translation.allow_service_tier);
-        let verbosity_requested = format == Format::Chat && input.body["verbosity"].is_string()
-            || format == Format::Responses && input.body["text"]["verbosity"].is_string();
+        let verbosity_requested = format == Format::Chat && original["verbosity"].is_string()
+            || format == Format::Responses && original["text"]["verbosity"].is_string();
         if verbosity_requested && !matches!(native, Format::Chat | Format::Responses) {
             dropped.push("verbosity_unsupported");
         }
         if matches!(format, Format::Chat | Format::Responses)
-            && input.body["service_tier"].is_string()
+            && original["service_tier"].is_string()
             && !matches!(native, Format::Chat | Format::Responses)
         {
             dropped.push("service_tier_not_enabled");
@@ -2059,13 +2311,12 @@ pub(crate) fn plan_attempt(
         refusal.control_downgrades = control_downgrades.clone();
         refusal
     };
-    let cache_downgrade = if passthrough {
-        None
-    } else {
-        match formats::preserve_cache_hints(format, native, input.body, &mut body) {
+    let cache_downgrade = match original {
+        Some(original) => match formats::preserve_cache_hints(format, native, original, &mut body) {
             Ok(downgrade) => downgrade,
             Err(message) => return Err(rejected(&body, &message, Some(message.clone()))),
-        }
+        },
+        None => None,
     };
     if let Some(reason) = &cache_downgrade
         && cfg.prompt_cache.on_incompatible == crate::cache::Incompatible::Reject
@@ -2086,7 +2337,7 @@ pub(crate) fn plan_attempt(
         || (cache_downgrade.is_some()
             && cfg.prompt_cache.on_incompatible == crate::cache::Incompatible::Automatic
             && requested.markers);
-    let prepared = upstream::prepare(
+    let prepared = upstream::prepare_with_credentials(
         &Target {
             acct,
             cfg,
@@ -2101,33 +2352,40 @@ pub(crate) fn plan_attempt(
             provider_session: Some(provider_session),
         },
         body,
+        credentials,
     );
-    let mut policy =
-        crate::cache::Policy::for_request(requested, &prepared.body, native, input.cache_scope, cache_downgrade);
+    let mut policy = match input.raw_body {
+        Some(raw) if !deferred.is_empty() => {
+            crate::cache::Policy::for_lazy(requested, raw, &prepared.body, &deferred, native, input.cache_scope)
+        }
+        _ => crate::cache::Policy::for_request(requested, &prepared.body, native, input.cache_scope, cache_downgrade),
+    };
     if prepared.headers.iter().any(|(name, _)| name == "x-grok-conv-id") {
         policy.key_scope = input.cache_scope;
     }
     let fast = prepared.body.get("speed").and_then(Value::as_str) == Some("fast");
-    let payload = prepared.raw.unwrap_or_else(|| serde_json::to_vec(&prepared.body).unwrap_or_default());
+    let payload = match (prepared.raw, input.raw_body) {
+        (Some(raw), _) => raw.into(),
+        (None, Some(raw)) if !deferred.is_empty() => raw.serialize_prepared(&prepared.body, &deferred),
+        (None, Some(raw)) if passthrough => {
+            let mut out = Vec::with_capacity(raw.raw_len().saturating_add(256));
+            serde_json::to_writer(&mut out, &prepared.body).expect("a JSON value serializes to memory");
+            out.into()
+        }
+        (None, _) => serde_json::to_vec(&prepared.body).unwrap_or_default().into(),
+    };
     Ok(Plan {
         shape,
-        wire: WireRequest {
-            url: prepared.url,
-            headers: prepared.headers,
-            payload: payload.into(),
-            policy,
-            names,
-            fast,
-        },
+        wire: WireRequest { url: prepared.url, headers: prepared.headers, payload, policy, names, fast },
         control_downgrades,
     })
 }
 
-async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> Reply {
+async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) -> Reply {
+    let mut pending_selection = call.routing_selection.take();
     let cfg = app.cfg();
     let residency = upstream::residency_requirement(&call.headers).ok().flatten();
-    let raw_model =
-        call.path_model.clone().or_else(|| call.body["model"].as_str().map(String::from)).unwrap_or_default();
+    let raw_model = call.requested_model();
     if raw_model.is_empty() {
         return error_reply(call.format, 400, "`model` is required");
     }
@@ -2136,16 +2394,25 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
     let model = app.pool.canonical(&model, only.as_ref());
     let mut tracker = Tracker::new(&app, call.format, call.stream, call.transport, &model);
     tracker.client_app(&call.headers);
-    tracker.requested_speed(&call.body);
+    let routing_body = call.routing_fields();
+    tracker.requested_speed(&routing_body);
     tracker.session(call.session.as_deref(), call.session_source, &cfg);
-    let requested_cache = crate::cache::Requested::of(&call.body);
-    tracker.latency_context = cfg.latency_routing.then(|| crate::latency::Context::new(&call.body, call.transport));
+    let requested_cache = match &call.raw_body {
+        Some(raw) => crate::cache::Requested::of_lazy(raw, &routing_body),
+        None => crate::cache::Requested::of(&routing_body),
+    };
+    tracker.latency_context = cfg.latency_routing.then(|| match &call.raw_body {
+        Some(raw) => {
+            crate::latency::Context::with_len(&routing_body, call.transport, requested_cache.intent, raw.compact_len())
+        }
+        None => crate::latency::Context::with_intent(&routing_body, call.transport, requested_cache.intent),
+    });
 
     let mut preparation_cache: PreparationCache = None;
     let mut memo = PlanMemo::default();
     let mut tried: Vec<String> = Vec::new();
     let residency_excluded =
-        match ineligible_accounts(&app, call.format, &call.body, &model, only.as_ref(), residency.is_some()) {
+        match ineligible_accounts(&app, call.format, &routing_body, &model, only.as_ref(), residency.is_some()) {
             Ok(ids) => ids,
             Err(message) => {
                 tracker.finish(400, &Usage::default(), Some(message.clone()));
@@ -2155,7 +2422,6 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
     let mut refreshed: Vec<String> = Vec::new();
     let mut last_error: Option<(u16, Value)> = None;
     let mut retry_same: Option<String> = None;
-    let mut pending_selection = call.routing_selection;
     // Same-account retries for blips (capacity errors, soft rate limits).
     let mut soft_tries: HashMap<String, u32> = HashMap::new();
     // A pinned call (the dashboard's account test) gets exactly one account:
@@ -2165,8 +2431,18 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
         (cfg.first_token_timeout_seconds > 0).then(|| std::time::Duration::from_secs(cfg.first_token_timeout_seconds));
     let inferred = call.session_source == Some(crate::affinity::INFERRED_SOURCE);
     // A per-request random id would split the provider's cache rather than route to it.
-    let (cache_key, cache_scope) =
-        crate::cache::key(&call.headers, &call.body, call.session.as_deref(), call.session_source, &cfg.prompt_cache);
+    let (cache_key, cache_scope) = crate::cache::key(
+        &call.headers,
+        &routing_body,
+        call.session.as_deref(),
+        call.session_source,
+        &cfg.prompt_cache,
+    );
+
+    let lazy_fields = match routing_body {
+        Cow::Owned(fields) => Some(fields),
+        Cow::Borrowed(_) => None,
+    };
 
     while tried.len() < attempts {
         let excluded: Vec<_> = tried.iter().chain(&residency_excluded).chain(&budget.skipped).cloned().collect();
@@ -2307,9 +2583,17 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
 
         let quota_epoch = acct.quota_epoch();
         let provider = acct.provider;
+        // An API-key dashboard probe is pinned and cannot retry. OAuth probes
+        // still need the original body if refreshing a refused token succeeds.
+        let body = if call.pinned_account.is_some() && lazy_fields.is_none() && !acct.is_oauth() {
+            Cow::Owned(call.body.take())
+        } else {
+            Cow::Borrowed(lazy_fields.as_ref().unwrap_or(&call.body))
+        };
         let input = PlanInput {
             format: call.format,
-            body: &call.body,
+            body,
+            raw_body: call.raw_body.as_ref(),
             headers: &call.headers,
             stream: call.stream,
             model: &model,
@@ -2340,7 +2624,7 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
         {
             cached.clone()
         } else {
-            let plan = match plan_attempt(&input, &acct, &upstream_model, &provider_session, &mut memo) {
+            let plan = match plan_attempt(input, &acct, &upstream_model, &provider_session, &mut memo) {
                 Ok(plan) => plan,
                 Err(refusal) => return refuse(&mut tracker, *refusal),
             };
@@ -2666,8 +2950,8 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                     // What it reported before failing still counts for this attempt.
                     let tap = tracker.wire_tap();
                     let mut dec = SseDecoder::with_limit(cfg.stream_limits.for_model(&upstream_model));
-                    let mut events: Vec<_> = held.iter().flat_map(|chunk| dec.push(chunk)).collect();
-                    events.extend(dec.finish());
+                    let mut events: Vec<_> = held.iter().flat_map(|chunk| dec.push_bytes(chunk)).collect();
+                    events.extend(dec.finish_bytes());
                     for sse in &events {
                         observe_sse(&acct, &model, &tap, sse);
                     }
@@ -2793,6 +3077,14 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                     return error_reply(call.format, 502, &message);
                 }
             };
+            if status == 200
+                && !unwrap
+                && let Some(raw) = native_json_metadata(native, &body)
+            {
+                tracker.observe_wire(&raw.metadata);
+                tracker.finish(status, &raw.usage, None);
+                return Reply::RawJson { bytes: raw.bytes, response: raw.response };
+            }
             let mut v: Value = match json_or_text(body) {
                 Ok(v) => v,
                 // An unlabelled stream after all: rebuild the final object from it.
@@ -2810,13 +3102,21 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                 v = crate::antigravity::unwrap(v);
             }
             tracker.observe_wire(&v);
-            let mut agg = Aggregate::default();
-            checked_full_events(native, &v).iter().for_each(|e| agg.push(e));
-            if let Some((status, message)) = &agg.error {
-                tracker.finish(*status, &agg.usage, Some(message.clone()));
+            // The body goes back as it came: only its usage and error count here, so
+            // its content isn't gathered up as an `Aggregate` would.
+            let (mut usage, mut error) = (Usage::default(), None);
+            for event in checked_full_events(native, &v) {
+                match event {
+                    Event::Usage(u) => usage.merge(&u),
+                    Event::Error { status, message } => error = Some((status, message)),
+                    _ => {}
+                }
+            }
+            if let Some((status, message)) = &error {
+                tracker.finish(*status, &usage, Some(message.clone()));
                 return error_reply(call.format, *status, message);
             }
-            tracker.finish(status, &agg.usage, None);
+            tracker.finish(status, &usage, None);
             return Reply::Json(v);
         }
 
@@ -2890,7 +3190,106 @@ fn stream_error_frame(format: Format, status: u16, message: &str) -> Frame {
         body["type"] = "error".into();
         body["status"] = status.into();
     }
-    Frame::named("error", body.to_string())
+    Frame::named_bytes("error", body.to_string())
+}
+
+struct NativeJson {
+    bytes: bytes::Bytes,
+    metadata: Value,
+    usage: Usage,
+    response: Option<RawResponseHistory>,
+}
+
+/// Extract the fields usage and diagnostic observers read. The body can go
+/// directly to the client once it is in the same form serde_json would emit.
+fn native_json_metadata(format: Format, bytes: &bytes::Bytes) -> Option<NativeJson> {
+    use crate::lazy_json::{array_items, object_field};
+
+    if !matches!(format, Format::Responses | Format::Claude | Format::Chat) {
+        return None;
+    }
+    let body = LazyBody::try_fast(bytes.clone())?;
+    if body.compact_len() != body.raw_len()
+        || body.raw_fields().any(|(key, value)| {
+            matches!(key, LIMIT_HEADERS_KEY | RETRY_AFTER_KEY)
+                || value.contains(LIMIT_HEADERS_KEY)
+                || value.contains(RETRY_AFTER_KEY)
+        })
+        || body.raw("error").is_some_and(|error| error != "null")
+        || body.raw("response").is_some_and(|value| value.starts_with('{'))
+        || body.raw("message").is_some_and(|value| value.starts_with('{'))
+        || body.raw("type") == Some("\"response.output_item.done\"")
+    {
+        return None;
+    }
+
+    let output = match format {
+        Format::Responses => {
+            if !matches!(body.raw("status"), Some("\"completed\"" | "\"incomplete\"")) {
+                return None;
+            }
+            let output = body.raw("output").filter(|output| output.starts_with('['))?;
+            if output.contains("\"internal_chat_message_metadata_passthrough\"") {
+                return None;
+            }
+            Some(output)
+        }
+        Format::Claude => {
+            if !body.raw("stop_reason").is_some_and(|reason| reason.starts_with('"'))
+                || !body.raw("content").is_some_and(|content| content.starts_with('['))
+            {
+                return None;
+            }
+            None
+        }
+        Format::Chat => {
+            let first = array_items(body.raw("choices")?).next()?;
+            if !object_field(first, "finish_reason").is_some_and(|reason| reason.starts_with('"')) {
+                return None;
+            }
+            None
+        }
+        Format::Gemini => return None,
+    };
+
+    let mut metadata = body.project(|key| {
+        matches!(
+            key,
+            "type"
+                | "usage"
+                | "usageMetadata"
+                | "id"
+                | "responseId"
+                | "model"
+                | "modelVersion"
+                | "service_tier"
+                | "inference_geo"
+                | "prompt_cache_diagnostics"
+        )
+    });
+    let wire_usage = &metadata["usage"];
+    let usage = if format == Format::Claude {
+        formats::claude::usage_of(wire_usage)
+    } else {
+        formats::openai_usage(wire_usage, format).unwrap_or_default()
+    };
+    // Capture also accepts an output array on compatible wires. Its only use
+    // of that array is search counting, so keep just the matching item types.
+    let tool_output = output.or_else(|| body.raw("output").filter(|output| output.starts_with('[')));
+    if let Some(output) = tool_output {
+        let searches = if output.contains("\"web_search_call\"") {
+            array_items(output).filter(|item| object_field(item, "type") == Some("\"web_search_call\"")).count()
+        } else {
+            0
+        };
+        metadata["output"] = Value::Array((0..searches).map(|_| json!({"type": "web_search_call"})).collect());
+    }
+    let response = output.and_then(|_| {
+        let id = metadata["id"].as_str()?.to_owned();
+        let (output, len) = body.raw_array("output")?;
+        Some(RawResponseHistory { id, output, len })
+    });
+    Some(NativeJson { bytes: body.raw_bytes(), metadata, usage, response })
 }
 
 /// Full-body parsers assume a valid completed object; validate that assumption
@@ -2992,11 +3391,11 @@ async fn bootstrap(
         };
         held_bytes = held_bytes.saturating_add(chunk.len());
         held.push(chunk.clone());
-        for sse in dec.push(&chunk) {
+        for sse in dec.push_bytes(&chunk) {
             release_at.get_or_insert_with(|| tokio::time::Instant::now() + BOOT_HOLD);
-            let parsed = serde_json::from_str::<Value>(&sse.data).ok();
+            let parsed = serde_json::from_slice::<Value>(&sse.data).ok();
             let before = events.len();
-            parser.feed_value(&sse, parsed.as_ref(), &mut events);
+            parser.feed_bytes(&sse, parsed.as_ref(), &mut events);
             if reasoning_at.is_none() && events[before..].iter().any(|e| matches!(e, Event::ReasoningStart)) {
                 reasoning_at = Some(tokio::time::Instant::now());
             }
@@ -3006,6 +3405,11 @@ async fn bootstrap(
                 && events[before..].iter().any(|e| matches!(e, Event::Error { .. }))
             {
                 *first_error = parsed.as_ref().and_then(FirstError::of);
+            }
+            // The first content, error or end decides the stream; the events after it in
+            // this chunk reach the client unread from `held`, so they aren't parsed here.
+            if events[before..].iter().any(opens) {
+                break;
             }
         }
         if dec.failed() {
@@ -3062,9 +3466,9 @@ fn full_events(
                 let mut dec = SseDecoder::with_limit(event_limit);
                 let mut parser = formats::parser(native);
                 let mut out = Vec::new();
-                for sse in dec.push(text.as_bytes()).into_iter().chain(dec.finish()) {
+                for sse in dec.push_bytes(&bytes::Bytes::from(text)).into_iter().chain(dec.finish_bytes()) {
                     let parsed = observe_sse(&acct, &model, &usage_tap, &sse);
-                    parser.feed_value(&sse, parsed.as_ref(), &mut out);
+                    parser.feed_bytes(&sse, parsed.as_ref(), &mut out);
                 }
                 if dec.failed() { out.push(Event::Error { status:502, message: crate::sse::LIMIT_ERROR.into() }); }
                 out
@@ -3148,9 +3552,9 @@ fn sse_events(
         loop {
             match body.next().await {
                 Some(Ok(chunk)) => {
-                    for sse in dec.push(&chunk) {
+                    for sse in dec.push_bytes(&chunk) {
                         let parsed = observe_sse(&acct, &model, &usage_tap, &sse);
-                        parser.feed_value(&sse, parsed.as_ref(), &mut out);
+                        parser.feed_bytes(&sse, parsed.as_ref(), &mut out);
                     }
                 }
                 Some(Err(e)) => {
@@ -3161,9 +3565,9 @@ fn sse_events(
                     return;
                 }
                 None => {
-                    for sse in dec.finish() {
+                    for sse in dec.finish_bytes() {
                         let parsed = observe_sse(&acct, &model, &usage_tap, &sse);
-                        parser.feed_value(&sse, parsed.as_ref(), &mut out);
+                        parser.feed_bytes(&sse, parsed.as_ref(), &mut out);
                     }
                     if dec.failed() {
                         out.push(Event::Error { status:502, message: crate::sse::LIMIT_ERROR.into() });
@@ -3185,8 +3589,8 @@ fn sse_events(
 }
 
 /// Quota, usage and the stream parser all read the event's JSON: parse it once, here.
-fn observe_sse(acct: &Account, model: &str, usage_tap: &WireTap, sse: &crate::sse::SseEvent) -> Option<Value> {
-    let v = serde_json::from_str::<Value>(&sse.data).ok()?;
+fn observe_sse(acct: &Account, model: &str, usage_tap: &WireTap, sse: &crate::sse::ByteEvent) -> Option<Value> {
+    let v = serde_json::from_slice::<Value>(&sse.data).ok()?;
     observe_quota_value(acct, model, &v);
     usage_tap.wire(&v);
     Some(v)
@@ -3210,12 +3614,12 @@ fn render_stream(
         while let Some(ev) = events.next().await {
             tracker.observe_stream_event(&ev);
             renderer.push(&ev, &mut frames);
-            for f in frames.drain(..) { yield f; }
+            for f in frames.drain(..) { yield f.into_bytes(); }
         }
         // Commit before yielding final frames: the client need not poll for EOF.
         tracker.finish_stream();
         renderer.finish(&mut frames);
-        for f in frames.drain(..) { yield f; }
+        for f in frames.drain(..) { yield f.into_bytes(); }
     })
 }
 
@@ -3274,105 +3678,203 @@ pub(crate) fn private_frame(event: Option<&str>, data: Option<&Value>, events: &
 /// Forwards upstream SSE events untouched while tapping usage. With `drop_private`, a
 /// native Responses stream leaves out the private events of `private_event`.
 fn passthrough_stream(
-    mut body: ByteStream,
+    body: ByteStream,
     native: Format,
-    mut tracker: Tracker,
+    tracker: Tracker,
     unwrap: bool,
     event_limit: usize,
     drop_private: bool,
 ) -> FrameStream {
     let drop_private = drop_private && native == Format::Responses;
-    Box::pin(async_stream::stream! {
-        let mut dec = SseDecoder::with_limit(event_limit);
-        let mut parser = formats::parser(native);
-        let mut evs = Vec::new();
-        let mut transport_error = None;
-        loop {
-            let (batch, end) = match body.next().await {
-                Some(Ok(chunk)) => (dec.push(&chunk), false),
-                Some(Err(e)) => {
-                    if !tracker.stream_finished { tracker.diagnostic_failure(crate::diagnostics::Failure::http("upstream_body_read", &e)); }
-                    transport_error = Some(format!("upstream stream error: {e}"));
-                    (dec.finish(), true)
+    // Once the first token was counted, a plain text delta changes nothing Fusebox
+    // records (usage, quota, cache diagnostics, errors, the end), so it is relayed
+    // without being parsed. Antigravity rewrites every event, and Meta reads its
+    // usage from frames, so their events are always parsed.
+    let fast_deltas = !unwrap
+        && matches!(native, Format::Responses | Format::Claude)
+        && !tracker.acct.as_ref().is_some_and(|acct| acct.provider == Provider::Meta);
+
+    struct PassthroughStream {
+        body: ByteStream,
+        native: Format,
+        tracker: Tracker,
+        unwrap: bool,
+        drop_private: bool,
+        fast_deltas: bool,
+        dec: SseDecoder,
+        parser: Box<dyn formats::StreamParser>,
+        evs: Vec<Event>,
+        batch: Vec<crate::sse::ByteEvent>,
+        batch_cursor: usize,
+        received: Vec<(usize, Option<Value>, Vec<Event>)>,
+        recv_cursor: usize,
+        transport_error: Option<String>,
+        pending_done: bool,
+        eof_reached: bool,
+        finished: bool,
+    }
+
+    impl Stream for PassthroughStream {
+        type Item = Frame;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+            use std::task::Poll;
+
+            let this = self.as_mut().get_mut();
+            if this.pending_done {
+                this.pending_done = false;
+                this.finished = true;
+                this.tracker.finish_stream();
+                return Poll::Ready(Some(Frame::from_data("[DONE]")));
+            }
+            if this.finished {
+                return Poll::Ready(None);
+            }
+            loop {
+                while this.batch_cursor < this.batch.len() {
+                    let index = this.batch_cursor;
+                    this.batch_cursor += 1;
+                    let sse = std::mem::take(&mut this.batch[index]);
+                    if !this.received.get(this.recv_cursor).is_some_and(|(parsed_at, _, _)| *parsed_at == index) {
+                        return Poll::Ready(Some(Frame::fast_delta(sse.event, sse.data)));
+                    }
+                    let (_, parsed, events) = std::mem::take(&mut this.received[this.recv_cursor]);
+                    this.recv_cursor += 1;
+                    if this.native == Format::Chat && sse.data_str().trim() == "[DONE]" {
+                        if !this.tracker.stream_finished && this.tracker.stream_error.is_none() {
+                            this.tracker.observe_stream_event(&premature_end());
+                            this.tracker.finish_stream();
+                            this.pending_done = true;
+                            return Poll::Ready(Some(stream_error_frame(this.native, 502, PREMATURE_END)));
+                        }
+                        this.tracker.finish_stream();
+                        this.finished = true;
+                        return Poll::Ready(Some(Frame::from_data("[DONE]")));
+                    }
+                    // Fusebox's own observers below have already read it.
+                    if this.drop_private && private_frame(sse.event.as_deref(), parsed.as_ref(), &events) {
+                        count_private_dropped(this.tracker.log.client_app);
+                        tracing::debug!(
+                            request_id = this.tracker.log.id,
+                            client_app = this.tracker.log.client_app,
+                            event = sse.event.as_deref().or(parsed.as_ref().and_then(|v| v["type"].as_str())),
+                            "left out a private Responses event this client does not read"
+                        );
+                        continue;
+                    }
+                    for ev in events {
+                        this.tracker.observe_stream_event(&ev);
+                    }
+                    let claude_stop = this.native == Format::Claude
+                        && (sse.event.as_deref() == Some("message_stop")
+                            || parsed.as_ref().is_some_and(|v| v["type"] == "message_stop"));
+                    if claude_stop && !this.tracker.stream_finished && this.tracker.stream_error.is_none() {
+                        this.tracker.observe_stream_event(&premature_end());
+                        this.tracker.finish_stream();
+                        this.finished = true;
+                        return Poll::Ready(Some(stream_error_frame(this.native, 502, PREMATURE_END)));
+                    }
+                    let data = match parsed {
+                        Some(v) if this.unwrap => crate::antigravity::unwrap(v).to_string().into(),
+                        _ => sse.data,
+                    };
+                    return Poll::Ready(Some(Frame::new(sse.event, data)));
                 }
-                None => (dec.finish(), true),
-            };
-            // Capture every event already received before yielding anything to
-            // the client. Dropping the body during an early frame must not
-            // discard usage later in the same upstream chunk. Keep terminal
-            // state tied to forwarded events so an early disconnect stays 499.
-            let mut received = Vec::with_capacity(batch.len());
-            for sse in batch {
-                let done = native == Format::Chat && sse.data.trim() == "[DONE]";
-                let parsed = serde_json::from_str::<Value>(&sse.data).ok();
-                if let Some(v) = &parsed {
-                    tracker.observe_quota_value(v);
-                    tracker.observe_wire(v);
+                if this.dec.failed() {
+                    this.tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_event_limit"));
+                    this.tracker
+                        .observe_stream_event(&Event::Error { status: 502, message: crate::sse::LIMIT_ERROR.into() });
+                    this.tracker.finish_stream();
+                    this.finished = true;
+                    return Poll::Ready(Some(stream_error_frame(this.native, 502, crate::sse::LIMIT_ERROR)));
                 }
-                parser.feed_value(&sse, parsed.as_ref(), &mut evs);
-                for ev in &evs {
-                    if let Event::Usage(usage) = ev {
-                        tracker.stream_usage.merge(usage);
+                if this.eof_reached {
+                    this.finished = true;
+                    if !this.tracker.stream_finished && this.tracker.stream_error.is_none() {
+                        let message = this.transport_error.take().unwrap_or_else(|| PREMATURE_END.into());
+                        this.tracker.observe_stream_event(&Event::Error { status: 502, message: message.clone() });
+                        this.tracker.finish_stream();
+                        return Poll::Ready(Some(stream_error_frame(this.native, 502, &message)));
+                    }
+                    this.tracker.finish_stream();
+                    return Poll::Ready(None);
+                }
+                this.batch.clear();
+                this.batch_cursor = 0;
+                this.received.clear();
+                this.recv_cursor = 0;
+                match this.body.as_mut().poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(Ok(chunk))) => this.dec.push_bytes_into(&chunk, &mut this.batch),
+                    Poll::Ready(Some(Err(e))) => {
+                        if !this.tracker.stream_finished {
+                            this.tracker
+                                .diagnostic_failure(crate::diagnostics::Failure::http("upstream_body_read", &e));
+                        }
+                        this.transport_error = Some(format!("upstream stream error: {e}"));
+                        this.dec.finish_bytes_into(&mut this.batch);
+                        this.eof_reached = true;
+                    }
+                    Poll::Ready(None) => {
+                        this.dec.finish_bytes_into(&mut this.batch);
+                        this.eof_reached = true;
                     }
                 }
-                received.push((sse, parsed, std::mem::take(&mut evs)));
-                if done { break; }
-            }
-            for (sse, parsed, events) in received {
-                if native == Format::Chat && sse.data.trim() == "[DONE]" {
-                    if !tracker.stream_finished && tracker.stream_error.is_none() {
-                        tracker.observe_stream_event(&premature_end());
-                        tracker.finish_stream();
-                        yield stream_error_frame(native, 502, PREMATURE_END);
+                // Capture every event already received before yielding anything to
+                // the client. Dropping the body during an early frame must not
+                // discard usage later in the same upstream chunk. Keep terminal
+                // state tied to forwarded events so an early disconnect stays 499.
+                for (index, sse) in this.batch.iter().enumerate() {
+                    if this.fast_deltas
+                        && this.tracker.log.ttft_ms.is_some()
+                        && formats::observe_fast_passthrough_text_delta(
+                            this.native,
+                            sse.event.as_deref(),
+                            sse.data_str(),
+                            this.parser.as_mut(),
+                        )
+                    {
+                        continue;
                     }
-                    tracker.finish_stream();
-                    yield Frame::data("[DONE]");
-                    return;
+                    let done = this.native == Format::Chat && sse.data_str().trim() == "[DONE]";
+                    let parsed = serde_json::from_slice::<Value>(&sse.data).ok();
+                    if let Some(v) = &parsed {
+                        this.tracker.observe_quota_value(v);
+                        this.tracker.observe_wire(v);
+                    }
+                    this.parser.feed_bytes(sse, parsed.as_ref(), &mut this.evs);
+                    for ev in &this.evs {
+                        if let Event::Usage(usage) = ev {
+                            this.tracker.stream_usage.merge(usage);
+                        }
+                    }
+                    this.received.push((index, parsed, std::mem::take(&mut this.evs)));
+                    if done {
+                        break;
+                    }
                 }
-                // Fusebox's own observers above have already read it.
-                if drop_private && private_frame(sse.event.as_deref(), parsed.as_ref(), &events) {
-                    count_private_dropped(tracker.log.client_app);
-                    tracing::debug!(request_id = tracker.log.id, client_app = tracker.log.client_app,
-                        event = sse.event.as_deref().or(parsed.as_ref().and_then(|v| v["type"].as_str())),
-                        "left out a private Responses event this client does not read");
-                    continue;
-                }
-                for ev in events {
-                    tracker.observe_stream_event(&ev);
-                }
-                let claude_stop = native == Format::Claude
-                    && (sse.event.as_deref() == Some("message_stop")
-                        || parsed.as_ref().is_some_and(|v| v["type"] == "message_stop"));
-                if claude_stop && !tracker.stream_finished && tracker.stream_error.is_none() {
-                    tracker.observe_stream_event(&premature_end());
-                    tracker.finish_stream();
-                    yield stream_error_frame(native, 502, PREMATURE_END);
-                    return;
-                }
-                let data = match parsed {
-                    Some(v) if unwrap => crate::antigravity::unwrap(v).to_string(),
-                    _ => sse.data,
-                };
-                yield Frame { event: sse.event.map(std::borrow::Cow::Owned), data };
-            }
-            if dec.failed() {
-                tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_event_limit"));
-                tracker.observe_stream_event(&Event::Error { status:502, message: crate::sse::LIMIT_ERROR.into() });
-                tracker.finish_stream();
-                yield stream_error_frame(native, 502, crate::sse::LIMIT_ERROR);
-                return;
-            }
-            if end {
-                break;
             }
         }
-        if !tracker.stream_finished && tracker.stream_error.is_none() {
-            let message = transport_error.unwrap_or_else(|| PREMATURE_END.into());
-            tracker.observe_stream_event(&Event::Error { status: 502, message: message.clone() });
-            tracker.finish_stream();
-            yield stream_error_frame(native, 502, &message);
-        }
-        tracker.finish_stream();
+    }
+
+    Box::pin(PassthroughStream {
+        body,
+        native,
+        tracker,
+        unwrap,
+        drop_private,
+        fast_deltas,
+        dec: SseDecoder::with_limit(event_limit),
+        parser: formats::parser(native),
+        evs: Vec::new(),
+        batch: Vec::new(),
+        batch_cursor: 0,
+        received: Vec::new(),
+        recv_cursor: 0,
+        transport_error: None,
+        pending_done: false,
+        eof_reached: false,
+        finished: false,
     })
 }
 
@@ -3392,13 +3894,13 @@ async fn collect_passthrough(
     let mut final_obj: Option<Value> = None;
     let mut evs = Vec::new();
     let mut handle =
-        |tracker: &mut Tracker, sse: crate::sse::SseEvent, agg: &mut Aggregate, final_obj: &mut Option<Value>| {
-            let parsed = serde_json::from_str::<Value>(&sse.data).ok();
+        |tracker: &mut Tracker, sse: crate::sse::ByteEvent, agg: &mut Aggregate, final_obj: &mut Option<Value>| {
+            let parsed = serde_json::from_slice::<Value>(&sse.data).ok();
             if let Some(v) = &parsed {
                 tracker.observe_quota_value(v);
                 tracker.observe_wire(v);
             }
-            parser.feed_value(&sse, parsed.as_ref(), &mut evs);
+            parser.feed_bytes(&sse, parsed.as_ref(), &mut evs);
             for e in evs.drain(..) {
                 tracker.observe_stream_event(&e);
                 agg.push(&e);
@@ -3411,7 +3913,7 @@ async fn collect_passthrough(
         };
     while let Some(chunk) = body.next().await {
         match chunk {
-            Ok(c) => dec.push(&c).into_iter().for_each(|s| handle(&mut tracker, s, &mut agg, &mut final_obj)),
+            Ok(c) => dec.push_bytes(&c).into_iter().for_each(|s| handle(&mut tracker, s, &mut agg, &mut final_obj)),
             Err(e) => {
                 if agg.finish.is_none() {
                     tracker.diagnostic_failure(crate::diagnostics::Failure::http("upstream_body_read", &e));
@@ -3425,7 +3927,7 @@ async fn collect_passthrough(
             break;
         }
     }
-    dec.finish().into_iter().for_each(|s| handle(&mut tracker, s, &mut agg, &mut final_obj));
+    dec.finish_bytes().into_iter().for_each(|s| handle(&mut tracker, s, &mut agg, &mut final_obj));
     // A trailing multiline event can first cross the limit in the final flush.
     if dec.failed() {
         tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_event_limit"));
@@ -3549,29 +4051,32 @@ mod tests {
     /// its connection was still open.
     #[tokio::test]
     async fn a_cut_answer_ends_with_an_error_unless_it_had_ended() {
-        let delta = || Frame::named("content_block_delta", r#"{"type":"content_block_delta"}"#);
+        let delta = || Frame::named_bytes("content_block_delta", r#"{"type":"content_block_delta"}"#);
         let cut = cut_after(Format::Claude, vec![delta()]).await;
-        let last: Value = serde_json::from_str(&cut[1].data).unwrap();
+        let last: Value = serde_json::from_slice(&cut[1].data).unwrap();
         assert_eq!((cut.len(), cut[1].event.as_deref()), (2, Some("error")));
         assert_eq!((&last["type"], &last["error"]["message"]), (&json!("error"), &json!(STOPPED)));
 
         // Codex reads an error's code only as a string, and drops the event otherwise.
-        let cut = cut_after(Format::Responses, vec![Frame::named("response.created", "{}")]).await;
-        let last: Value = serde_json::from_str(&cut[1].data).unwrap();
+        let cut = cut_after(Format::Responses, vec![Frame::named_bytes("response.created", "{}")]).await;
+        let last: Value = serde_json::from_slice(&cut[1].data).unwrap();
         assert_eq!((&last["type"], &last["status"]), (&json!("error"), &json!(503)));
         assert_eq!(last["error"]["code"], "server_is_overloaded");
 
         for (format, end) in [
-            (Format::Claude, Frame::named("message_stop", r#"{"type":"message_stop"}"#)),
-            (Format::Claude, Frame::data(r#"{"type":"message_stop"}"#)),
-            (Format::Claude, Frame::named("error", r#"{"type":"error","error":{"message":"overloaded"}}"#)),
-            (Format::Responses, Frame::named("response.completed", r#"{"type":"response.completed"}"#)),
-            (Format::Responses, Frame::data(r#"{"type":"response.failed","response":{}}"#)),
-            (Format::Responses, Frame::named("response.done", r#"{"type":"response.done"}"#)),
-            (Format::Responses, Frame::data(r#"{"response": {"status":"completed"}, "type": "response.completed"}"#)),
-            (Format::Claude, Frame::data(r#"{ "type" : "message_stop" }"#)),
-            (Format::Chat, Frame::data("[DONE]")),
-            (Format::Gemini, Frame::data(r#"{"candidates":[{"finishReason":"STOP"}]}"#)),
+            (Format::Claude, Frame::named_bytes("message_stop", r#"{"type":"message_stop"}"#)),
+            (Format::Claude, Frame::from_data(r#"{"type":"message_stop"}"#)),
+            (Format::Claude, Frame::named_bytes("error", r#"{"type":"error","error":{"message":"overloaded"}}"#)),
+            (Format::Responses, Frame::named_bytes("response.completed", r#"{"type":"response.completed"}"#)),
+            (Format::Responses, Frame::from_data(r#"{"type":"response.failed","response":{}}"#)),
+            (Format::Responses, Frame::named_bytes("response.done", r#"{"type":"response.done"}"#)),
+            (
+                Format::Responses,
+                Frame::from_data(r#"{"response": {"status":"completed"}, "type": "response.completed"}"#),
+            ),
+            (Format::Claude, Frame::from_data(r#"{ "type" : "message_stop" }"#)),
+            (Format::Chat, Frame::from_data("[DONE]")),
+            (Format::Gemini, Frame::from_data(r#"{"candidates":[{"finishReason":"STOP"}]}"#)),
         ] {
             let cut = cut_after(format, vec![delta(), end]).await;
             assert_eq!(cut.len(), 2, "{format:?}: {:?}", cut.last().map(|frame| &frame.data));
@@ -3580,7 +4085,7 @@ mod tests {
         for mention in
             [r#"{"type":"response.completed_part"}"#, r#"{"type":"response.output_text.delta","delta":"error"}"#]
         {
-            let cut = cut_after(Format::Responses, vec![Frame::data(mention)]).await;
+            let cut = cut_after(Format::Responses, vec![Frame::from_data(mention)]).await;
             assert_eq!((cut.len(), cut[1].event.as_deref()), (2, Some("error")), "{mention}");
         }
     }
@@ -3649,7 +4154,7 @@ mod tests {
         for named in [false, true] {
             let mut history = History::default();
             let mut frame =
-                Frame::data(json!({"type":"response.output_text.delta","delta":"x".repeat(1 << 20)}).to_string());
+                Frame::from_data(json!({"type":"response.output_text.delta","delta":"x".repeat(1 << 20)}).to_string());
             if named {
                 frame.event = Some("response.output_text.delta".into());
             }
@@ -3665,7 +4170,7 @@ mod tests {
             assert!(history.overflow, "named: {named}");
             assert!(history.deltas.is_empty(), "oversized history must be discarded");
             // Once discarded, later small deltas must not produce a partial history.
-            history.observe(&Frame::data(json!({"type":"response.output_text.delta","delta":"tail"}).to_string()));
+            history.observe(&Frame::from_data(json!({"type":"response.output_text.delta","delta":"tail"}).to_string()));
             assert!(history.deltas.is_empty());
         }
     }
@@ -3675,7 +4180,7 @@ mod tests {
         for named in [false, true] {
             let mut history = History::default();
             for delta in ["hello", " world"] {
-                let mut frame = Frame::data(
+                let mut frame = Frame::from_data(
                     json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":delta})
                         .to_string(),
                 );
@@ -3685,7 +4190,7 @@ mod tests {
                 history.observe(&frame);
             }
             let response = history
-                .observe(&Frame::data(json!({"type":"response.completed","response":{"output":[]}}).to_string()))
+                .observe(&Frame::from_data(json!({"type":"response.completed","response":{"output":[]}}).to_string()))
                 .unwrap();
             assert_eq!(response["output"][0]["content"][0]["text"], "hello world", "named: {named}");
         }
@@ -3917,5 +4422,185 @@ mod tests {
             assert!(quota_exhausted(&account, "gpt-6.1-sol", 429, &json!({"error":{"code":code}}).to_string()));
         }
         assert!(!quota_exhausted(&account, "gpt-6.1-sol", 400, "context length exceeded"));
+    }
+}
+
+#[cfg(test)]
+mod fast_relay_tests {
+    //! Plain text deltas are relayed without being parsed once the first token was
+    //! counted; what reaches the client and what is recorded stay as they were.
+    use super::*;
+    use crate::config::{Config, KeyEntry};
+
+    type Events = Vec<(&'static str, Value)>;
+
+    fn tracker(format: Format) -> (Arc<App>, Tracker) {
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![KeyEntry { api_key: "mock-only".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        let mut tracker = Tracker::new(&app, format, true, "http", "model-x");
+        tracker.attempt(&app.pool.all()[0]);
+        (app, tracker)
+    }
+
+    fn body(chunks: &[Events], named: bool) -> ByteStream {
+        let chunks: Vec<reqwest::Result<bytes::Bytes>> = chunks
+            .iter()
+            .map(|events| {
+                let text: String =
+                    events
+                        .iter()
+                        .map(|(name, data)| {
+                            if named { format!("event: {name}\ndata: {data}\n\n") } else { format!("data: {data}\n\n") }
+                        })
+                        .collect();
+                Ok(bytes::Bytes::from(text))
+            })
+            .collect();
+        Box::pin(futures::stream::iter(chunks))
+    }
+
+    /// A Claude answer in three upstream chunks: its start and first delta, fifty
+    /// deltas (some mentioning endings), and its end with the usage.
+    fn claude_answer() -> Vec<Events> {
+        let delta = |text: String| {
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+            )
+        };
+        vec![
+            vec![
+                (
+                    "message_start",
+                    json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"model-x","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}),
+                ),
+                (
+                    "content_block_start",
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                ),
+                delta("Hel".into()),
+            ],
+            (0..50).map(|i| delta(format!("w{i} \"quoted\" \u{2014} an error, message_stop \\n "))).collect(),
+            vec![
+                ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+                (
+                    "message_delta",
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":51}}),
+                ),
+                ("message_stop", json!({"type":"message_stop"})),
+            ],
+        ]
+    }
+
+    fn responses_answer() -> Vec<Events> {
+        let delta = |text: String| {
+            (
+                "response.output_text.delta",
+                json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":text}),
+            )
+        };
+        vec![
+            vec![
+                (
+                    "response.created",
+                    json!({"type":"response.created","response":{"id":"resp_1","model":"model-x","status":"in_progress","output":[]}}),
+                ),
+                (
+                    "response.output_item.added",
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}),
+                ),
+                delta("Hel".into()),
+            ],
+            (0..50).map(|i| delta(format!("w{i} \"quoted\" \u{2014} response.completed error "))).collect(),
+            vec![(
+                "response.completed",
+                json!({"type":"response.completed","response":{"id":"resp_1","model":"model-x","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":51}}}),
+            )],
+        ]
+    }
+
+    #[tokio::test]
+    async fn relayed_text_deltas_reach_the_client_unchanged_and_the_answer_still_counts() {
+        for (format, chunks, named) in [
+            (Format::Claude, claude_answer(), true),
+            (Format::Responses, responses_answer(), true),
+            (Format::Responses, responses_answer(), false),
+        ] {
+            let (app, tracker) = tracker(format);
+            let frames: Vec<Frame> =
+                passthrough_stream(body(&chunks, named), format, tracker, false, 16 << 20, false).collect().await;
+            let sent: Vec<_> = chunks
+                .iter()
+                .flatten()
+                .map(|(name, data)| (named.then(|| name.to_string()), data.to_string()))
+                .collect();
+            let got: Vec<_> =
+                frames.iter().map(|f| (f.event.as_deref().map(String::from), f.data_str().to_owned())).collect();
+            assert_eq!(got, sent, "{format:?}");
+            let log = app.stats.recent.lock()[0].clone();
+            assert_eq!((log.status, log.input_tokens, log.output_tokens), (200, 10, 51), "{format:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn leaving_while_deltas_are_relayed_is_still_a_disconnect() {
+        let (app, tracker) = tracker(Format::Claude);
+        let mut frames =
+            passthrough_stream(body(&claude_answer(), true), Format::Claude, tracker, false, 16 << 20, false);
+        // The first chunk, then one delta of the second.
+        for _ in 0..4 {
+            frames.next().await.unwrap();
+        }
+        drop(frames);
+        let log = app.stats.recent.lock()[0].clone();
+        assert_eq!((log.status, log.input_tokens, log.output_tokens), (499, 10, 1));
+    }
+
+    #[test]
+    fn a_text_delta_that_mentions_an_ending_does_not_end_the_answer() {
+        let frame = |v: Value| Frame::from_data(v.to_string());
+        let text = json!({"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"response.completed error message_stop"});
+        assert!(!ends_answer(Format::Responses, &frame(text)));
+        let text = json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"an error: message_stop"}});
+        assert!(!ends_answer(Format::Claude, &frame(text)));
+        assert!(ends_answer(Format::Responses, &frame(json!({"type":"response.completed","response":{}}))));
+        assert!(ends_answer(Format::Claude, &frame(json!({"type":"error","error":{"type":"overloaded_error"}}))));
+        assert!(ends_answer(Format::Claude, &frame(json!({"type":"message_stop"}))));
+    }
+
+    #[test]
+    fn unnamed_deltas_are_buffered_for_the_rebuild_as_named_ones_are() {
+        let mut history = History::default();
+        let chunks = responses_answer();
+        for (_, data) in chunks.iter().flatten().take(chunks[0].len() + chunks[1].len()) {
+            assert!(history.observe(&Frame::from_data(data.to_string())).is_none());
+        }
+        // `response.created` and the item's start are buffered too, as before.
+        assert_eq!(history.deltas.len(), chunks[0].len() + chunks[1].len());
+        let response = history.observe(&Frame::from_data(chunks[2][0].1.to_string())).unwrap();
+        let text: String = (0..50).map(|i| format!("w{i} \"quoted\" \u{2014} response.completed error ")).collect();
+        assert_eq!(response["output"][0]["content"][0]["text"], format!("Hel{text}"));
+    }
+
+    async fn boot(events: Events) -> Boot {
+        let limits = crate::stream_limits::Limits::default();
+        let mut first_error = None;
+        bootstrap(body(&[events], true), Format::Claude, None, &limits, "model-x", &mut first_error).await
+    }
+
+    #[tokio::test]
+    async fn the_first_content_error_or_end_in_a_chunk_decides_the_stream() {
+        let answer = claude_answer();
+        let (start, text) = (answer[0][0].clone(), answer[0][2].clone());
+        let overloaded = ("error", json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}));
+        let mut late_error = vec![start.clone(), text.clone(), overloaded.clone()];
+        late_error.extend(answer[1].iter().cloned());
+        assert!(matches!(boot(late_error).await, Boot::Ready(..)));
+        let early_error = vec![start, overloaded, text];
+        assert!(matches!(boot(early_error).await, Boot::Failed { status: 529, .. }));
     }
 }

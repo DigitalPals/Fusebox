@@ -16,7 +16,7 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 use tower_http::cors::{AllowHeaders, Any, CorsLayer};
 
-use crate::formats::{self, Frame};
+use crate::formats::{self, WireFrame as Frame};
 use crate::ir::Format;
 use crate::proxy::{self, Call, FrameStream, Reply};
 use crate::state::App;
@@ -433,6 +433,23 @@ fn parse_body(app: &Arc<App>, format: Format, headers: &HeaderMap, body: &Bytes)
         .ok_or_else(|| Box::new(body_error(app, format, headers, 400, "request body must be a JSON object")))
 }
 
+fn parse_call_body(
+    app: &Arc<App>,
+    format: Format,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<(Value, Option<crate::lazy_json::LazyBody>), Box<Response>> {
+    // Small bodies cost less to materialize once than to project several times.
+    if body.len() < 4096 {
+        return parse_body(app, format, headers, &body).map(|body| (body, None));
+    }
+    match crate::lazy_json::LazyBody::parse(body) {
+        Ok(raw) if raw.raw_safe() => Ok((Value::Null, Some(raw))),
+        Ok(raw) => Ok((raw.into_value(), None)),
+        Err(_) => Err(Box::new(body_error(app, format, headers, 400, "request body must be a JSON object"))),
+    }
+}
+
 /// Record rejected input without assigning a provider or recording a provider attempt.
 fn body_error(app: &Arc<App>, format: Format, headers: &HeaderMap, status: u16, message: &str) -> Response {
     let mut tracker = proxy::Tracker::new(app, format, false, "http", "");
@@ -442,12 +459,16 @@ fn body_error(app: &Arc<App>, format: Format, headers: &HeaderMap, status: u16, 
 }
 
 async fn run(app: Arc<App>, format: Format, headers: HeaderMap, body: Bytes) -> Response {
-    let body = match parse_body(&app, format, &headers, &body) {
+    let (body, raw_body) = match parse_call_body(&app, format, &headers, body) {
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let stream = body["stream"].as_bool().unwrap_or(false);
+    let stream = match &raw_body {
+        Some(raw) => raw.get("stream").and_then(|stream| stream.as_bool()).unwrap_or(false),
+        None => body["stream"].as_bool().unwrap_or(false),
+    };
     let call = Call {
+        raw_body,
         format,
         body,
         headers,
@@ -572,7 +593,7 @@ async fn video_create(
 
 async fn embeddings(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
     match parse_body(&app, Format::Chat, &headers, &body) {
-        Ok(v) => outcome(crate::embeddings::embeddings(app, headers, v).await),
+        Ok(v) => crate::embeddings::embeddings_response(app, headers, v).await,
         Err(r) => *r,
     }
 }
@@ -609,6 +630,7 @@ pub async fn playground(
         "messages": [{ "role": "user", "content": b.prompt }],
     });
     let call = Call {
+        raw_body: None,
         format: Format::Chat,
         body,
         headers,
@@ -693,6 +715,7 @@ async fn completions(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
     }
     let stream = body["stream"].as_bool().unwrap_or(false);
     let call = Call {
+        raw_body: None,
         format: Format::Chat,
         body: chat,
         headers,
@@ -705,7 +728,8 @@ async fn completions(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
         pinned_account: None,
     };
     match proxy::execute(app, call).await {
-        Reply::Json(v) => {
+        reply @ (Reply::Json(_) | Reply::RawJson { .. }) => {
+            let v = reply.into_json_value().expect("JSON reply");
             let choice = &v["choices"][0];
             axum::Json(json!({
                 "id": v["id"].as_str().map(|s| s.replace("chatcmpl-", "cmpl-")),
@@ -720,7 +744,7 @@ async fn completions(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
         }
         Reply::Stream { frames, account } => {
             let frames: FrameStream = Box::pin(frames.filter_map(|f| async move {
-                let Ok(v) = serde_json::from_str::<Value>(&f.data) else { return Some(f) };
+                let Ok(v) = serde_json::from_slice::<Value>(&f.data) else { return Some(f) };
                 if v["error"].is_object() {
                     return Some(f);
                 }
@@ -738,7 +762,7 @@ async fn completions(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
                 if !v["usage"].is_null() {
                     out["usage"] = v["usage"].clone();
                 }
-                Some(Frame::data(out.to_string()))
+                Some(Frame::from_data(out.to_string()))
             }));
             reply(Format::Chat, Reply::Stream { frames, account }, false)
         }
@@ -774,14 +798,17 @@ async fn gemini(
             false,
         );
     };
-    let body = match parse_body(&app, Format::Gemini, &headers, &body) {
+    let (body, raw_body) = match parse_call_body(&app, Format::Gemini, &headers, body) {
         Ok(v) => v,
         Err(r) => return *r,
     };
     let stream = match action {
         "generateContent" => false,
         "streamGenerateContent" => true,
-        "countTokens" => return token_count_response(json!({ "totalTokens": proxy::estimate_tokens(&body) }), true),
+        "countTokens" => {
+            let body = raw_body.map_or(body, crate::lazy_json::LazyBody::into_value);
+            return token_count_response(json!({ "totalTokens": proxy::estimate_tokens(&body) }), true);
+        }
         _ => {
             return reply(
                 Format::Gemini,
@@ -792,6 +819,7 @@ async fn gemini(
     };
     let json_array = stream && q.get("alt").map(String::as_str) != Some("sse");
     let call = Call {
+        raw_body,
         format: Format::Gemini,
         body,
         headers,
@@ -917,6 +945,7 @@ fn reply(_format: Format, r: Reply, json_array: bool) -> Response {
             let limit = proxy::take_limit_headers(&mut v);
             with_headers(axum::Json(v).into_response(), limit)
         }
+        Reply::RawJson { bytes, .. } => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
         Reply::Error(status, mut v) => {
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let wait = proxy::take_retry_after(&mut v);
@@ -989,30 +1018,77 @@ fn drain_ready(frames: &mut FrameStream, mut write: impl FnMut(Frame) -> usize) 
     false
 }
 
-fn sse_body(mut frames: FrameStream) -> Body {
-    Body::from_stream(async_stream::stream! {
-        let keepalive = tokio::time::sleep(KEEPALIVE);
-        tokio::pin!(keepalive);
-        loop {
-            match next_or_keepalive(&mut frames, &mut keepalive).await {
-                Some(Some(f)) => {
-                    let mut buf = Vec::with_capacity(f.data.len() + 48);
-                    f.write_sse(&mut buf);
-                    let ended = drain_ready(&mut frames, |f| {
-                        let before = buf.len();
-                        f.write_sse(&mut buf);
-                        buf.len() - before
-                    });
-                    yield Ok::<_, Infallible>(Bytes::from(buf));
-                    if ended {
+fn sse_body(frames: FrameStream) -> Body {
+    struct SseBodyStream {
+        frames: FrameStream,
+        buf: bytes::BytesMut,
+        keepalive: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+        last_activity: tokio::time::Instant,
+        done: bool,
+    }
+
+    impl futures::Stream for SseBodyStream {
+        type Item = Result<Bytes, Infallible>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            use std::{future::Future, task::Poll};
+
+            let this = self.as_mut().get_mut();
+            if this.done {
+                return Poll::Ready(None);
+            }
+            while this.buf.len() < BATCH_BYTES {
+                match this.frames.as_mut().poll_next(cx) {
+                    Poll::Ready(Some(frame)) => frame.write_sse(&mut this.buf),
+                    Poll::Ready(None) => {
+                        this.done = true;
                         break;
                     }
+                    Poll::Pending => break,
                 }
-                Some(None) => break,
-                None => yield Ok(Bytes::from_static(b": keepalive\n\n")),
             }
-            keepalive.as_mut().reset(tokio::time::Instant::now() + KEEPALIVE);
+            if !this.buf.is_empty() {
+                if this.keepalive.is_some() {
+                    this.last_activity = tokio::time::Instant::now();
+                }
+                return Poll::Ready(Some(Ok(this.buf.split().freeze())));
+            }
+            if this.done {
+                return Poll::Ready(None);
+            }
+            loop {
+                let last_activity = &mut this.last_activity;
+                let sleep = this.keepalive.get_or_insert_with(|| {
+                    let now = tokio::time::Instant::now();
+                    *last_activity = now;
+                    Box::pin(tokio::time::sleep_until(now + KEEPALIVE))
+                });
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {
+                        let now = tokio::time::Instant::now();
+                        let deadline = *last_activity + KEEPALIVE;
+                        if now >= deadline {
+                            *last_activity = now;
+                            sleep.as_mut().reset(now + KEEPALIVE);
+                            return Poll::Ready(Some(Ok(Bytes::from_static(b": keepalive\n\n"))));
+                        }
+                        sleep.as_mut().reset(deadline);
+                    }
+                }
+            }
         }
+    }
+
+    Body::from_stream(SseBodyStream {
+        frames,
+        buf: bytes::BytesMut::with_capacity(8192),
+        keepalive: None,
+        last_activity: tokio::time::Instant::now(),
+        done: false,
     })
 }
 
@@ -1032,7 +1108,7 @@ fn json_array_body(mut frames: FrameStream) -> Body {
                             buf.extend_from_slice(b",\r\n");
                         }
                         first = false;
-                        buf.extend_from_slice(data.as_bytes());
+                        buf.extend_from_slice(&data);
                         data.len()
                     };
                     append(f);

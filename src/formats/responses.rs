@@ -2,11 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::{Value, json};
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value, json};
 
-use super::{Frame, StreamParser, StreamRenderer, args_string};
+use super::{Frame, StrOnly, StreamParser, StreamRenderer, args_string};
 use crate::ir::*;
-use crate::sse::SseEvent;
 
 /// Foreign reasoning signatures are tunnelled through `encrypted_content`
 /// so they survive a round trip through Responses clients such as Codex.
@@ -224,10 +225,11 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
     let mut input = Vec::new();
     for index in 0..req.system.len() {
         let role = if req.system_roles.get(&index) == Some(&Role::System) { "system" } else { "developer" };
-        input.push(json!({
-            "type": "message", "role": role,
-            "content": super::openai_system_blocks(req, index, "input_text")
-        }));
+        input.push(super::object([
+            ("type", "message".into()),
+            ("role", role.into()),
+            ("content", super::openai_system_blocks(req, index, "input_text")),
+        ]));
     }
     let custom: HashSet<&str> =
         if opts.custom_tools { req.custom_tools.iter().map(String::as_str).collect() } else { HashSet::new() };
@@ -242,7 +244,11 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                     Role::Assistant => "assistant",
                     Role::User => "user",
                 };
-                input.push(json!({ "type": "message", "role": role, "content": std::mem::take(content) }));
+                input.push(super::object([
+                    ("type", "message".into()),
+                    ("role", role.into()),
+                    ("content", Value::Array(std::mem::take(content))),
+                ]));
             }
         };
         for p in &m.parts {
@@ -252,24 +258,31 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                     content.push(json!({ "type": ty, "text": t }));
                 }
                 Part::Image(i) if m.role == Role::User => {
-                    content.push(json!({ "type": "input_image", "image_url": i.to_url() }));
+                    content.push(super::object([("type", "input_image".into()), ("image_url", i.to_url().into())]));
                 }
                 Part::CacheBreakpoint(metadata) => super::mark_openai_breakpoint(&mut content, metadata),
                 Part::Reasoning { text, sig: Some(sig @ Sig::Codex { .. }) } => {
                     flush(&mut content, &mut input);
                     let summary: Vec<Value> =
                         if text.is_empty() { vec![] } else { vec![json!({ "type": "summary_text", "text": text })] };
-                    input.push(
-                        json!({ "type": "reasoning", "summary": summary, "encrypted_content": sig_to_encrypted(sig) }),
-                    );
+                    input.push(super::object([
+                        ("type", "reasoning".into()),
+                        ("summary", Value::Array(summary)),
+                        ("encrypted_content", sig_to_encrypted(sig).into()),
+                    ]));
                 }
                 Part::ToolCall { id, name, args, .. } => {
                     flush(&mut content, &mut input);
                     if custom.contains(name.as_str()) {
                         custom_calls.insert(id.clone());
                         let raw = parse_args(args);
-                        let text = raw["input"].as_str().map(String::from).unwrap_or_else(|| args.clone());
-                        input.push(json!({ "type": "custom_tool_call", "call_id": id, "name": name, "input": text }));
+                        let text = raw["input"].as_str().unwrap_or(args);
+                        input.push(super::object([
+                            ("type", "custom_tool_call".into()),
+                            ("call_id", id.as_str().into()),
+                            ("name", name.as_str().into()),
+                            ("input", text.into()),
+                        ]));
                     } else {
                         input.push(json!({
                             "type": "function_call", "call_id": id, "name": name,
@@ -287,9 +300,10 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                         for part in c {
                             match part {
                                 Part::Text(text) => content.push(json!({"type": "input_text", "text": text})),
-                                Part::Image(image) => {
-                                    content.push(json!({"type": "input_image", "image_url": image.to_url()}))
-                                }
+                                Part::Image(image) => content.push(super::object([
+                                    ("type", "input_image".into()),
+                                    ("image_url", image.to_url().into()),
+                                ])),
                                 Part::CacheBreakpoint(metadata) => {
                                     super::mark_openai_breakpoint(&mut content, metadata)
                                 }
@@ -300,11 +314,18 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                     } else if images.is_empty() {
                         Value::String(parts_text(c))
                     } else {
-                        let mut arr = vec![json!({ "type": "input_text", "text": parts_text(c) })];
-                        arr.extend(images.iter().map(|i| json!({ "type": "input_image", "image_url": i.to_url() })));
+                        let mut arr =
+                            vec![super::object([("type", "input_text".into()), ("text", parts_text(c).into())])];
+                        arr.extend(images.iter().map(|i| {
+                            super::object([("type", "input_image".into()), ("image_url", i.to_url().into())])
+                        }));
                         Value::Array(arr)
                     };
-                    input.push(json!({ "type": ty, "call_id": id, "output": output }));
+                    input.push(super::object([
+                        ("type", ty.into()),
+                        ("call_id", id.as_str().into()),
+                        ("output", output),
+                    ]));
                 }
                 _ => {}
             }
@@ -312,16 +333,14 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
         flush(&mut content, &mut input);
     }
 
-    let mut out = json!({
-        "model": model,
-        "instructions": "",
-        "input": input,
-        "stream": true,
-        "store": false,
-        "parallel_tool_calls": req.parallel_tool_calls.unwrap_or(true),
-        "include": ["reasoning.encrypted_content"],
-    });
-    let o = out.as_object_mut().unwrap();
+    let mut o = Map::with_capacity(15);
+    o.insert("model".into(), model.into());
+    o.insert("instructions".into(), "".into());
+    o.insert("input".into(), Value::Array(input));
+    o.insert("stream".into(), true.into());
+    o.insert("store".into(), false.into());
+    o.insert("parallel_tool_calls".into(), req.parallel_tool_calls.unwrap_or(true).into());
+    o.insert("include".into(), json!(["reasoning.encrypted_content"]));
     let effort = req
         .reasoning
         .as_ref()
@@ -377,6 +396,7 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
             o.insert("top_p".into(), t.into());
         }
     }
+    let mut out = Value::Object(o);
     if let Some(verbosity) = &req.verbosity {
         out["text"]["verbosity"] = verbosity.clone().into();
     }
@@ -406,6 +426,78 @@ pub fn normalize_reasoning_effort<'a>(effort: &'a str, model: &str) -> &'a str {
 
 // --------------------------------------------------------------- stream parser
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PassthroughTextDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(borrow)]
+    delta: StrOnly<'a>,
+    pub(super) output_index: Option<u64>,
+    #[serde(rename = "content_index")]
+    _content_index: Option<u64>,
+    #[serde(rename = "sequence_number")]
+    _sequence_number: Option<u64>,
+    #[serde(rename = "item_id", borrow)]
+    _item_id: Option<StrOnly<'a>>,
+    #[serde(rename = "obfuscation", borrow)]
+    _obfuscation: Option<StrOnly<'a>>,
+    #[serde(rename = "logprobs", borrow)]
+    _logprobs: Option<DiscardSequence<Logprob<'a>>>,
+}
+
+// Validate the ignored log probabilities as JSON with the same numeric and
+// string checks as the DOM. Unknown shapes stay on the normal parser path.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Logprob<'a> {
+    #[serde(rename = "token", borrow)]
+    _token: StrOnly<'a>,
+    #[serde(rename = "logprob")]
+    _logprob: f64,
+    #[serde(rename = "bytes")]
+    _bytes: Option<DiscardSequence<u64>>,
+    #[serde(rename = "top_logprobs", borrow)]
+    _top_logprobs: Option<DiscardSequence<AlternativeLogprob<'a>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlternativeLogprob<'a> {
+    #[serde(rename = "token", borrow)]
+    _token: StrOnly<'a>,
+    #[serde(rename = "logprob")]
+    _logprob: f64,
+    #[serde(rename = "bytes")]
+    _bytes: Option<DiscardSequence<u64>>,
+}
+
+struct DiscardSequence<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for DiscardSequence<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(Self(std::marker::PhantomData))
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for DiscardSequence<T> {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<T>()?.is_some() {}
+        Ok(self)
+    }
+}
+
+pub(super) fn passthrough_text_delta(data: &str) -> Option<PassthroughTextDelta<'_>> {
+    let delta: PassthroughTextDelta<'_> = super::text_delta_object(data)?;
+    (delta.kind == "response.output_text.delta").then_some(delta)
+}
+
 #[derive(Default)]
 pub struct Parser {
     started: bool,
@@ -413,6 +505,22 @@ pub struct Parser {
     custom: HashSet<usize>,
     reasoning_parts: HashMap<usize, u64>,
     text_seen: HashSet<usize>,
+}
+
+impl Parser {
+    pub(crate) fn append_passthrough_text_delta(&mut self, data: &str, aggregate: &mut Aggregate) -> bool {
+        let Some(delta) = passthrough_text_delta(data) else { return false };
+        self.text_seen.insert(delta.output_index.unwrap_or_default() as usize);
+        if !delta.delta.is_empty() {
+            if !matches!(aggregate.parts.last(), Some(Part::Text(_))) {
+                aggregate.parts.push(Part::Text(String::new()));
+            }
+            if let Some(Part::Text(text)) = aggregate.parts.last_mut() {
+                delta.delta.append_to(text);
+            }
+        }
+        true
+    }
 }
 
 pub fn usage_of(u: &Value) -> Option<Usage> {
@@ -449,9 +557,13 @@ fn failure_of(response: &Value) -> Event {
 }
 
 impl StreamParser for Parser {
-    fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
+    fn note_fast_text_delta(&mut self, output_index: usize) {
+        self.text_seen.insert(output_index);
+    }
+
+    fn feed_event(&mut self, name: Option<&str>, _data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
         let Some(v) = v else { return };
-        let kind = v["type"].as_str().or(ev.event.as_deref()).unwrap_or_default();
+        let kind = v["type"].as_str().or(name).unwrap_or_default();
         let idx = v["output_index"].as_u64().unwrap_or(0) as usize;
         match kind {
             "response.created" | "response.in_progress" if !self.started => {
@@ -625,6 +737,17 @@ enum Item {
     Tool { key: usize, id: String, call_id: String, name: String, args: String, custom: bool },
 }
 
+#[derive(Serialize)]
+struct TextDeltaFrame<'a> {
+    item_id: &'a str,
+    output_index: usize,
+    content_index: usize,
+    delta: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sequence_number: u64,
+}
+
 pub struct Renderer {
     id: String,
     model: String,
@@ -665,13 +788,38 @@ impl Renderer {
         out.push(Frame::named(kind, data.to_string()));
     }
 
-    fn response(&self, status: &str) -> Value {
-        let mut r = json!({
-            "id": self.id, "object": "response", "created_at": self.created, "status": status,
-            "model": self.model, "output": self.output, "error": null, "incomplete_details": null,
-        });
+    fn response(&self, status: &str, output: Vec<Value>) -> Value {
+        let mut r = super::object([
+            ("id", self.id.as_str().into()),
+            ("object", "response".into()),
+            ("created_at", self.created.into()),
+            ("status", status.into()),
+            ("model", self.model.as_str().into()),
+            ("output", Value::Array(output)),
+            ("error", Value::Null),
+            ("incomplete_details", Value::Null),
+        ]);
         merge(&mut r, &self.echo);
         r
+    }
+
+    fn terminal_response(&self, usage: &Usage, finish: Option<Finish>, output: Vec<Value>) -> (&'static str, Value) {
+        let incomplete = match finish {
+            Some(Finish::Length) => Some("max_output_tokens"),
+            Some(Finish::Filter) => Some("content_filter"),
+            _ => None,
+        };
+        let (status, kind) = if incomplete.is_some() {
+            ("incomplete", "response.incomplete")
+        } else {
+            ("completed", "response.completed")
+        };
+        let mut r = self.response(status, output);
+        r["usage"] = usage_json(usage);
+        if let Some(reason) = incomplete {
+            r["incomplete_details"] = json!({ "reason": reason });
+        }
+        (kind, r)
     }
 
     fn ensure_started(&mut self, out: &mut Vec<Frame>) {
@@ -679,98 +827,182 @@ impl Renderer {
             return;
         }
         self.started = true;
-        let r = self.response("in_progress");
-        self.emit("response.created", json!({ "response": r }), out);
-        let r = self.response("in_progress");
-        self.emit("response.in_progress", json!({ "response": r }), out);
+        let r = self.response("in_progress", self.output.clone());
+        self.emit("response.created", super::object([("response", r)]), out);
+        let r = self.response("in_progress", self.output.clone());
+        self.emit("response.in_progress", super::object([("response", r)]), out);
     }
 
     fn index(&self) -> usize {
         self.output.len()
     }
 
-    fn close(&mut self, out: &mut Vec<Frame>) {
+    fn close(&mut self, mut out: Option<&mut Vec<Frame>>) {
         let idx = self.index();
-        match std::mem::replace(&mut self.item, Item::None) {
-            Item::None => {}
+        let item = match std::mem::replace(&mut self.item, Item::None) {
+            Item::None => return,
             Item::Reasoning { id, text, sig } => {
                 let mut summary = vec![];
                 if !text.is_empty() {
-                    let part = json!({ "type": "summary_text", "text": text });
-                    self.emit(
-                        "response.reasoning_summary_text.done",
-                        json!({ "item_id": id, "output_index": idx, "summary_index": 0, "text": text }),
-                        out,
-                    );
-                    self.emit(
-                        "response.reasoning_summary_part.done",
-                        json!({ "item_id": id, "output_index": idx, "summary_index": 0, "part": part }),
-                        out,
-                    );
+                    let part = super::object([("type", "summary_text".into()), ("text", text.into())]);
+                    if let Some(out) = out.as_deref_mut() {
+                        self.emit(
+                            "response.reasoning_summary_text.done",
+                            json!({ "item_id": id, "output_index": idx, "summary_index": 0, "text": part["text"] }),
+                            out,
+                        );
+                        self.emit(
+                            "response.reasoning_summary_part.done",
+                            json!({ "item_id": id, "output_index": idx, "summary_index": 0, "part": part }),
+                            out,
+                        );
+                    }
                     summary.push(part);
                 }
-                let mut item = json!({ "id": id, "type": "reasoning", "summary": summary });
+                let mut item = super::object([
+                    ("id", id.into()),
+                    ("type", "reasoning".into()),
+                    ("summary", Value::Array(summary)),
+                ]);
                 if let Some(s) = &sig {
                     item["encrypted_content"] = sig_to_encrypted(s).into();
                 }
-                self.emit("response.output_item.done", json!({ "output_index": idx, "item": item }), out);
-                self.output.push(item);
+                item
             }
             Item::Message { id, text } => {
-                let part = json!({ "type": "output_text", "text": text, "annotations": [] });
-                self.emit(
-                    "response.output_text.done",
-                    json!({ "item_id": id, "output_index": idx, "content_index": 0, "text": text }),
-                    out,
-                );
-                self.emit(
-                    "response.content_part.done",
-                    json!({ "item_id": id, "output_index": idx, "content_index": 0, "part": part }),
-                    out,
-                );
-                let item = json!({ "id": id, "type": "message", "status": "completed", "role": "assistant", "content": [part] });
-                self.emit("response.output_item.done", json!({ "output_index": idx, "item": item }), out);
-                self.output.push(item);
+                let part = super::object([
+                    ("type", "output_text".into()),
+                    ("text", text.into()),
+                    ("annotations", Value::Array(Vec::new())),
+                ]);
+                if let Some(out) = out.as_deref_mut() {
+                    self.emit(
+                        "response.output_text.done",
+                        json!({ "item_id": id, "output_index": idx, "content_index": 0, "text": part["text"] }),
+                        out,
+                    );
+                    self.emit(
+                        "response.content_part.done",
+                        json!({ "item_id": id, "output_index": idx, "content_index": 0, "part": part }),
+                        out,
+                    );
+                }
+                super::object([
+                    ("id", id.into()),
+                    ("type", "message".into()),
+                    ("status", "completed".into()),
+                    ("role", "assistant".into()),
+                    ("content", Value::Array(vec![part])),
+                ])
             }
             Item::Tool { id, call_id, name, args, custom, .. } => {
                 let args = if args.is_empty() { "{}".to_string() } else { args };
-                let item = if custom {
+                let (kind, field, content) = if custom {
                     let input = parse_args(&args)["input"].as_str().map(String::from).unwrap_or(args);
-                    self.emit(
-                        "response.custom_tool_call_input.delta",
-                        json!({ "item_id": id, "output_index": idx, "delta": input }),
-                        out,
-                    );
-                    self.emit(
-                        "response.custom_tool_call_input.done",
-                        json!({ "item_id": id, "output_index": idx, "input": input }),
-                        out,
-                    );
-                    json!({ "id": id, "type": "custom_tool_call", "status": "completed", "call_id": call_id, "name": name, "input": input })
+                    if let Some(out) = out.as_deref_mut() {
+                        self.emit(
+                            "response.custom_tool_call_input.delta",
+                            json!({ "item_id": id, "output_index": idx, "delta": input }),
+                            out,
+                        );
+                        self.emit(
+                            "response.custom_tool_call_input.done",
+                            json!({ "item_id": id, "output_index": idx, "input": input }),
+                            out,
+                        );
+                    }
+                    ("custom_tool_call", "input", input)
                 } else {
-                    self.emit(
-                        "response.function_call_arguments.done",
-                        json!({ "item_id": id, "output_index": idx, "arguments": args }),
-                        out,
-                    );
-                    json!({ "id": id, "type": "function_call", "status": "completed", "call_id": call_id, "name": name, "arguments": args })
+                    if let Some(out) = out.as_deref_mut() {
+                        self.emit(
+                            "response.function_call_arguments.done",
+                            json!({ "item_id": id, "output_index": idx, "arguments": args }),
+                            out,
+                        );
+                    }
+                    ("function_call", "arguments", args)
                 };
-                self.emit("response.output_item.done", json!({ "output_index": idx, "item": item }), out);
-                self.output.push(item);
+                super::object([
+                    ("id", id.into()),
+                    ("type", kind.into()),
+                    ("status", "completed".into()),
+                    ("call_id", call_id.into()),
+                    ("name", name.into()),
+                    (field, content.into()),
+                ])
             }
+        };
+        if let Some(out) = out {
+            self.emit("response.output_item.done", json!({ "output_index": idx, "item": item }), out);
+        }
+        self.output.push(item);
+    }
+
+    fn ensure_reasoning(&mut self, mut out: Option<&mut Vec<Frame>>) {
+        if !matches!(self.item, Item::Reasoning { sig: None, .. }) {
+            self.close(out.as_deref_mut());
+            let id = new_id("rs_");
+            if let Some(out) = out {
+                self.emit(
+                    "response.output_item.added",
+                    json!({ "output_index": self.index(), "item": { "id": id, "type": "reasoning", "summary": [] } }),
+                    out,
+                );
+            }
+            self.item = Item::Reasoning { id, text: String::new(), sig: None };
         }
     }
 
-    fn open_reasoning(&mut self, out: &mut Vec<Frame>) {
-        self.close(out);
-        let id = new_id("rs_");
-        let idx = self.index();
-        self.emit(
-            "response.output_item.added",
-            json!({ "output_index": idx, "item": { "id": id, "type": "reasoning", "summary": [] } }),
-            out,
-        );
-        self.item = Item::Reasoning { id, text: String::new(), sig: None };
+    fn ensure_message(&mut self, mut out: Option<&mut Vec<Frame>>) {
+        if !matches!(self.item, Item::Message { .. }) {
+            self.close(out.as_deref_mut());
+            let id = new_id("msg_");
+            if let Some(out) = out {
+                let idx = self.index();
+                self.emit(
+                    "response.output_item.added",
+                    json!({ "output_index": idx, "item": { "id": id, "type": "message", "status": "in_progress", "role": "assistant", "content": [] } }),
+                    out,
+                );
+                self.emit(
+                    "response.content_part.added",
+                    json!({ "item_id": id, "output_index": idx, "content_index": 0, "part": { "type": "output_text", "text": "", "annotations": [] } }),
+                    out,
+                );
+            }
+            self.item = Item::Message { id, text: String::new() };
+        }
+    }
+
+    fn open_tool(&mut self, key: usize, call_id: &str, name: &str, mut out: Option<&mut Vec<Frame>>) {
+        self.close(out.as_deref_mut());
+        let custom = self.custom.contains(name);
+        let id = new_id(if custom { "ctc_" } else { "fc_" });
+        if let Some(out) = out {
+            let item = if custom {
+                json!({ "id": id, "type": "custom_tool_call", "status": "in_progress", "call_id": call_id, "name": name, "input": "" })
+            } else {
+                json!({ "id": id, "type": "function_call", "status": "in_progress", "call_id": call_id, "name": name, "arguments": "" })
+            };
+            self.emit("response.output_item.added", json!({ "output_index": self.index(), "item": item }), out);
+        }
+        self.item =
+            Item::Tool { key, id, call_id: call_id.to_owned(), name: name.to_owned(), args: String::new(), custom };
+    }
+
+    fn add_image(&mut self, mime: &str, data: &str, mut out: Option<&mut Vec<Frame>>) {
+        self.close(out.as_deref_mut());
+        let format = mime.rsplit('/').next().unwrap_or("png");
+        let item = json!({
+            "id": new_id("ig_"), "type": "image_generation_call", "status": "completed",
+            "result": data, "output_format": format,
+        });
+        if let Some(out) = out {
+            let idx = self.index();
+            self.emit("response.output_item.added", json!({ "output_index": idx, "item": item }), out);
+            self.emit("response.output_item.done", json!({ "output_index": idx, "item": item }), out);
+        }
+        self.output.push(item);
     }
 }
 
@@ -831,9 +1063,7 @@ impl StreamRenderer for Renderer {
         self.ensure_started(out);
         match ev {
             Event::Reasoning(t) => {
-                if !matches!(self.item, Item::Reasoning { sig: None, .. }) {
-                    self.open_reasoning(out);
-                }
+                self.ensure_reasoning(Some(out));
                 let idx = self.index();
                 if let Item::Reasoning { id, text, .. } = &mut self.item {
                     let id = id.clone();
@@ -854,60 +1084,30 @@ impl StreamRenderer for Renderer {
                 }
             }
             Event::ReasoningSig(s) => {
-                if !matches!(self.item, Item::Reasoning { sig: None, .. }) {
-                    self.open_reasoning(out);
-                }
+                self.ensure_reasoning(Some(out));
                 if let Item::Reasoning { sig, .. } = &mut self.item {
                     *sig = Some(s.clone());
                 }
             }
             Event::Text(t) => {
-                if !matches!(self.item, Item::Message { .. }) {
-                    self.close(out);
-                    let id = new_id("msg_");
-                    let idx = self.index();
-                    self.emit(
-                        "response.output_item.added",
-                        json!({ "output_index": idx, "item": { "id": id, "type": "message", "status": "in_progress", "role": "assistant", "content": [] } }),
-                        out,
-                    );
-                    self.emit(
-                        "response.content_part.added",
-                        json!({ "item_id": id, "output_index": idx, "content_index": 0, "part": { "type": "output_text", "text": "", "annotations": [] } }),
-                        out,
-                    );
-                    self.item = Item::Message { id, text: String::new() };
-                }
+                self.ensure_message(Some(out));
                 let idx = self.index();
                 if let Item::Message { id, text } = &mut self.item {
                     text.push_str(t);
-                    let id = id.clone();
-                    self.emit(
-                        "response.output_text.delta",
-                        json!({ "item_id": id, "output_index": idx, "content_index": 0, "delta": t }),
-                        out,
-                    );
+                    let frame = TextDeltaFrame {
+                        item_id: id,
+                        output_index: idx,
+                        content_index: 0,
+                        delta: t,
+                        kind: "response.output_text.delta",
+                        sequence_number: self.seq,
+                    };
+                    self.seq += 1;
+                    out.push(Frame::named(frame.kind, serde_json::to_string(&frame).expect("serializable text delta")));
                 }
             }
             Event::ToolStart { key, id: call_id, name } => {
-                self.close(out);
-                let custom = self.custom.contains(name);
-                let id = new_id(if custom { "ctc_" } else { "fc_" });
-                let idx = self.index();
-                let item = if custom {
-                    json!({ "id": id, "type": "custom_tool_call", "status": "in_progress", "call_id": call_id, "name": name, "input": "" })
-                } else {
-                    json!({ "id": id, "type": "function_call", "status": "in_progress", "call_id": call_id, "name": name, "arguments": "" })
-                };
-                self.emit("response.output_item.added", json!({ "output_index": idx, "item": item }), out);
-                self.item = Item::Tool {
-                    key: *key,
-                    id,
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    args: String::new(),
-                    custom,
-                };
+                self.open_tool(*key, call_id, name, Some(out));
             }
             Event::ToolArgs { key, delta } => {
                 let idx = self.index();
@@ -925,27 +1125,16 @@ impl StreamRenderer for Renderer {
                     }
                 }
             }
-            Event::Image { mime, data } => {
-                self.close(out);
-                let idx = self.index();
-                let format = mime.rsplit('/').next().unwrap_or("png");
-                let item = json!({
-                    "id": new_id("ig_"), "type": "image_generation_call", "status": "completed",
-                    "result": data, "output_format": format,
-                });
-                self.emit("response.output_item.added", json!({ "output_index": idx, "item": item }), out);
-                self.emit("response.output_item.done", json!({ "output_index": idx, "item": item }), out);
-                self.output.push(item);
-            }
+            Event::Image { mime, data } => self.add_image(mime, data, Some(out)),
             Event::Error { status, message } => {
                 // A failed partial item must not acquire a *.done event or a
                 // completed tool call that a client might execute.
                 self.item = Item::None;
                 self.done = true;
-                let mut r = self.response("failed");
+                let mut r = self.response("failed", self.output.clone());
                 r["usage"] = usage_json(&self.usage);
                 r["error"] = json!({ "code": error_code(*status), "message": message });
-                self.emit("response.failed", json!({ "response": r }), out);
+                self.emit("response.failed", super::object([("response", r)]), out);
             }
             _ => {}
         }
@@ -957,50 +1146,47 @@ impl StreamRenderer for Renderer {
         }
         self.done = true;
         self.ensure_started(out);
-        self.close(out);
-        let (status, kind) = match self.finish {
-            Some(Finish::Length) | Some(Finish::Filter) => ("incomplete", "response.incomplete"),
-            _ => ("completed", "response.completed"),
-        };
-        let mut r = self.response(status);
-        r["usage"] = usage_json(&self.usage);
-        match self.finish {
-            Some(Finish::Length) => r["incomplete_details"] = json!({ "reason": "max_output_tokens" }),
-            Some(Finish::Filter) => r["incomplete_details"] = json!({ "reason": "content_filter" }),
-            _ => {}
-        }
-        self.emit(kind, json!({ "response": r }), out);
+        self.close(Some(out));
+        let (kind, r) = self.terminal_response(&self.usage, self.finish, self.output.clone());
+        self.emit(kind, super::object([("response", r)]), out);
     }
 }
 
 pub fn render_full(agg: &Aggregate, model: &str, req: &Request) -> Value {
     let mut r = Renderer::new(model, req);
-    let mut sink = Vec::new();
     for p in &agg.parts {
         match p {
-            Part::Text(t) => r.push(&Event::Text(t.clone()), &mut sink),
-            Part::Image(Image::Base64 { mime, data }) => {
-                r.push(&Event::Image { mime: mime.clone(), data: data.clone() }, &mut sink)
+            Part::Text(t) => {
+                r.ensure_message(None);
+                if let Item::Message { text, .. } = &mut r.item {
+                    text.push_str(t);
+                }
             }
+            Part::Image(Image::Base64 { mime, data }) => r.add_image(mime, data, None),
             Part::Reasoning { text, sig } => {
                 if !text.is_empty() {
-                    r.push(&Event::Reasoning(text.clone()), &mut sink);
+                    r.ensure_reasoning(None);
+                    if let Item::Reasoning { text: summary, .. } = &mut r.item {
+                        summary.push_str(text);
+                    }
                 }
                 if let Some(s) = sig {
-                    r.push(&Event::ReasoningSig(s.clone()), &mut sink);
+                    r.ensure_reasoning(None);
+                    if let Item::Reasoning { sig, .. } = &mut r.item {
+                        *sig = Some(s.clone());
+                    }
                 }
             }
             Part::ToolCall { id, name, args, .. } => {
-                r.push(&Event::ToolStart { key: usize::MAX, id: id.clone(), name: name.clone() }, &mut sink);
-                r.push(&Event::ToolArgs { key: usize::MAX, delta: args.clone() }, &mut sink);
+                r.open_tool(usize::MAX, id, name, None);
+                if let Item::Tool { args: arguments, .. } = &mut r.item {
+                    arguments.push_str(args);
+                }
             }
             _ => {}
         }
     }
-    r.usage = agg.usage.clone();
-    r.finish = agg.finish;
-    r.finish(&mut sink);
-    let last = sink.pop().map(|f| f.data).unwrap_or_default();
-    let v: Value = serde_json::from_str(&last).unwrap_or_default();
-    v["response"].clone()
+    r.close(None);
+    let output = std::mem::take(&mut r.output);
+    r.terminal_response(&agg.usage, agg.finish, output).1
 }

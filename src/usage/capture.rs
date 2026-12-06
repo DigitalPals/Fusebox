@@ -208,8 +208,8 @@ impl RequestUsage {
         // quota reading can say who used them.
         if let Some((acct, epoch)) = self.account.as_ref().filter(|(a, _)| a.is_oauth()) {
             let cost = match &self.store {
-                Some(store) => store.price(&o).cost_nanos,
-                None => super::pricing::Catalogue::bundled_catalogue().and_then(|c| c.price(&o).cost_nanos),
+                Some(store) => store.price_cost(&o),
+                None => super::pricing::Catalogue::bundled_catalogue().and_then(|c| c.price_cost_only(&o)),
             };
             if let Some(used) = crate::attribution::Use::from_observation(&o, cost, self.program) {
                 let mut state = acct.state.lock();

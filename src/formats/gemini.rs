@@ -2,11 +2,10 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{Frame, StreamParser, StreamRenderer};
 use crate::ir::*;
-use crate::sse::SseEvent;
 
 /// Accepted by Gemini in place of a real thought signature on replayed calls.
 const SKIP_SIG: &str = "skip_thought_signature_validator";
@@ -315,8 +314,12 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 Part::ToolResult { id, name, content, is_error } => {
                     let name = name.clone().or_else(|| names.get(id).cloned()).unwrap_or_else(|| id.clone());
                     let text = parts_text(content);
-                    let response = if *is_error { json!({ "error": text }) } else { json!({ "result": text }) };
-                    parts.push(json!({ "functionResponse": { "name": name, "response": response } }));
+                    let key = if *is_error { "error" } else { "result" };
+                    let response = super::object([(key, text.into())]);
+                    parts.push(super::object([(
+                        "functionResponse",
+                        super::object([("name", name.into()), ("response", response)]),
+                    )]));
                 }
                 _ => {}
             }
@@ -325,11 +328,11 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             continue;
         }
         let role = if m.role == Role::Assistant { "model" } else { "user" };
-        contents.push(json!({ "role": role, "parts": parts }));
+        contents.push(super::object([("role", role.into()), ("parts", Value::Array(parts))]));
     }
 
-    let mut out = json!({ "contents": contents });
-    let o = out.as_object_mut().unwrap();
+    let mut o = Map::with_capacity(5);
+    o.insert("contents".into(), Value::Array(contents));
     if !req.system.is_empty() {
         o.insert("systemInstruction".into(), json!({ "parts": [{ "text": req.system.join("\n\n") }] }));
     }
@@ -339,7 +342,8 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             .iter()
             .map(|t| json!({ "name": t.name, "description": t.description, "parametersJsonSchema": strip_schema(&t.parameters) }))
             .collect();
-        o.insert("tools".into(), json!([{ "functionDeclarations": decls }]));
+        let declarations = super::object([("functionDeclarations", Value::Array(decls))]);
+        o.insert("tools".into(), Value::Array(vec![declarations]));
         let cfg = match &req.tool_choice {
             ToolChoice::Auto => json!({ "mode": "AUTO" }),
             ToolChoice::None => json!({ "mode": "NONE" }),
@@ -379,7 +383,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         None => {}
     }
     o.insert("generationConfig".into(), Value::Object(gc));
-    out
+    Value::Object(o)
 }
 
 // --------------------------------------------------------------- stream parser
@@ -480,26 +484,27 @@ impl Parser {
 }
 
 impl StreamParser for Parser {
-    fn feed_value(&mut self, _ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
-        let Some(v) = v else { return };
-        // Cloud Code (Antigravity) wraps every chunk in {"response": ...}.
-        match v {
-            Value::Object(o) if o.get("response").is_some_and(Value::is_object) && !o.contains_key("candidates") => {
-                self.chunk(&o["response"], out)
-            }
-            Value::Array(_) => self.chunk(&crate::antigravity::unwrap(v.clone()), out),
-            _ => self.chunk(v, out),
+    fn feed_event(&mut self, _name: Option<&str>, _data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
+        if let Some(v) = v {
+            self.chunk(unwrapped_chunk(v), out);
         }
+    }
+}
+
+// Cloud Code wraps each chunk in {"response": ...}.
+fn unwrapped_chunk(v: &Value) -> &Value {
+    match v.get("response").filter(|response| response.is_object()) {
+        Some(response) if v.get("candidates").is_none() => response,
+        _ => v,
     }
 }
 
 pub fn full_to_events(v: &Value) -> Vec<Event> {
     let mut p = Parser::default();
     let mut out = Vec::new();
-    let v = &crate::antigravity::unwrap(v.clone());
     match v {
-        Value::Array(chunks) => chunks.iter().for_each(|c| p.chunk(c, &mut out)),
-        _ => p.chunk(v, &mut out),
+        Value::Array(chunks) => chunks.iter().for_each(|c| p.chunk(unwrapped_chunk(c), &mut out)),
+        _ => p.chunk(unwrapped_chunk(v), &mut out),
     }
     out
 }

@@ -931,9 +931,35 @@ function acctSub(a) {
   return parts.join(' · ');
 }
 
-const accountById = (id) => (S.accounts || []).find((a) => a.id === id);
+let accountIndexCache = { list: null, length: -1, first: undefined, last: undefined, byId: new Map(), byLabel: new Map() };
+function accountIndex() {
+  const list = S.accounts;
+  if (!Array.isArray(list)) {
+    if (accountIndexCache.list !== null) accountIndexCache = { list: null, length: -1, first: undefined, last: undefined, byId: new Map(), byLabel: new Map() };
+    return accountIndexCache;
+  }
+  const len = list.length;
+  const first = len ? list[0] : undefined;
+  const last = len ? list[len - 1] : undefined;
+  if (accountIndexCache.list === list && accountIndexCache.length === len && accountIndexCache.first === first && accountIndexCache.last === last) {
+    return accountIndexCache;
+  }
+  const byId = new Map();
+  const byLabel = new Map();
+  for (let i = 0; i < len; i++) {
+    const a = list[i];
+    if (!a) continue;
+    if (!byId.has(a.id)) byId.set(a.id, a);
+    let labels = byLabel.get(a.provider);
+    if (!labels) { labels = new Map(); byLabel.set(a.provider, labels); }
+    if (!labels.has(a.label)) labels.set(a.label, a);
+  }
+  accountIndexCache = { list, length: len, first, last, byId, byLabel };
+  return accountIndexCache;
+}
+const accountById = (id) => accountIndex().byId.get(id);
 // Request logs name their account by id; older entries only by provider and label.
-const accountOf = (r) => (r.account_id && accountById(r.account_id)) || (S.accounts || []).find((a) => a.provider === r.provider && a.label === r.account);
+const accountOf = (r) => (r.account_id && accountById(r.account_id)) || accountIndex().byLabel.get(r.provider)?.get(r.account);
 
 const SIGNIN_ERR = /invalid_grant|refresh token|sign in again|re-?authenticat|unauthori[sz]ed|\b401\b|token (?:has )?expired|expired token|revoked/i;
 

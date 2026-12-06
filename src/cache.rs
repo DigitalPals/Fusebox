@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::ir::Format;
+use crate::{ir::Format, lazy_json};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -210,6 +210,19 @@ impl Requested {
             explicit_mode: original["prompt_cache_options"]["mode"] == "explicit",
         }
     }
+
+    pub fn of_lazy(original: &lazy_json::LazyBody, controls: &Value) -> Self {
+        let kind = controls["type"].as_str();
+        let markers = has_markers(controls)
+            || original.raw_fields().any(|(key, raw)| {
+                original.field_has_cache_key(key) && raw_field_has_markers(key, raw, &mut Vec::new(), kind)
+            });
+        Self {
+            intent: intent_with(controls, markers),
+            markers,
+            explicit_mode: controls["prompt_cache_options"]["mode"] == "explicit",
+        }
+    }
 }
 
 impl Policy {
@@ -229,6 +242,29 @@ impl Policy {
         }
     }
 
+    pub fn for_lazy(
+        requested: &Requested,
+        original: &lazy_json::LazyBody,
+        prepared: &Value,
+        deferred: &[&str],
+        wire: Format,
+        scope: &'static str,
+    ) -> Self {
+        let mut policy = Self::for_request(requested, prepared, wire, scope, None);
+        if matches!(policy.applied, "provider_default" | "none" | "explicit_no_breakpoints")
+            && deferred.iter().any(|key| {
+                original.field_has_cache_key(key)
+                    && original
+                        .raw(key)
+                        .is_some_and(|raw| raw_field_has_markers(key, raw, &mut Vec::new(), prepared["type"].as_str()))
+            })
+        {
+            policy.applied = "explicit";
+        }
+        policy
+    }
+
+    #[cfg(test)]
     pub fn new(
         original: &Value,
         prepared: &Value,
@@ -262,26 +298,7 @@ fn has_fields<'a>(value: &'a Value, fields: &[&str], path: &mut Vec<&'a str>) ->
         Value::Object(object) => {
             fields.iter().any(|field| object.get(*field).is_some_and(|v| !v.is_null()))
                 || object.iter().any(|(key, value)| {
-                    let tool_schema = matches!(key.as_str(), "input_schema" | "parameters")
-                        && (path.as_slice() == ["tools"] || path.as_slice() == ["tools", "function"])
-                        || matches!(key.as_str(), "parameters" | "parametersJsonSchema" | "parameters_json_schema")
-                            && matches!(path.as_slice(), ["tools", "functionDeclarations" | "function_declarations"]);
-                    let arguments = (key == "input"
-                        && matches!(object.get("type").and_then(Value::as_str), Some("tool_use" | "server_tool_use")))
-                        || (key == "arguments"
-                            && (matches!(object.get("type").and_then(Value::as_str), Some("function_call"))
-                                || path.ends_with(&["tool_calls", "function"])))
-                        || key == "args" && matches!(path.last(), Some(&"functionCall" | &"function_call"));
-                    let output_schema = key == "schema"
-                        && matches!(
-                            path.as_slice(),
-                            ["output_config", "format"] | ["response_format", "json_schema"] | ["text", "format"]
-                        )
-                        || matches!(
-                            key.as_str(),
-                            "responseSchema" | "responseJsonSchema" | "response_schema" | "response_json_schema"
-                        ) && matches!(path.as_slice(), ["generationConfig" | "generation_config"]);
-                    if tool_schema || arguments || output_schema {
+                    if skip_field(key, path, object.get("type").and_then(Value::as_str)) {
                         return false;
                     }
                     path.push(key);
@@ -291,6 +308,51 @@ fn has_fields<'a>(value: &'a Value, fields: &[&str], path: &mut Vec<&'a str>) ->
                 })
         }
         Value::Array(values) => values.iter().any(|value| has_fields(value, fields, path)),
+        _ => false,
+    }
+}
+
+fn skip_field(key: &str, path: &[&str], kind: Option<&str>) -> bool {
+    let tool_schema = matches!(key, "input_schema" | "parameters")
+        && (path == ["tools"] || path == ["tools", "function"])
+        || matches!(key, "parameters" | "parametersJsonSchema" | "parameters_json_schema")
+            && matches!(path, ["tools", "functionDeclarations" | "function_declarations"]);
+    let arguments = (key == "input" && matches!(kind, Some("tool_use" | "server_tool_use")))
+        || (key == "arguments" && (kind == Some("function_call") || path.ends_with(&["tool_calls", "function"])))
+        || key == "args" && matches!(path.last(), Some(&"functionCall" | &"function_call"));
+    let output_schema = key == "schema"
+        && matches!(path, ["output_config", "format"] | ["response_format", "json_schema"] | ["text", "format"])
+        || matches!(key, "responseSchema" | "responseJsonSchema" | "response_schema" | "response_json_schema")
+            && matches!(path, ["generationConfig" | "generation_config"]);
+    tool_schema || arguments || output_schema
+}
+
+fn raw_field_has_markers<'a>(key: &'a str, value: &'a str, path: &mut Vec<&'a str>, parent_kind: Option<&str>) -> bool {
+    if matches!(key, "cache_control" | "prompt_cache_breakpoint") && value != "null" {
+        return true;
+    }
+    if skip_field(key, path, parent_kind)
+        || (!value.contains("\"cache_control\"") && !value.contains("\"prompt_cache_breakpoint\""))
+    {
+        return false;
+    }
+    path.push(key);
+    let found = raw_has_markers(value, path);
+    path.pop();
+    found
+}
+
+fn raw_has_markers<'a>(value: &'a str, path: &mut Vec<&'a str>) -> bool {
+    if !value.contains("\"cache_control\"") && !value.contains("\"prompt_cache_breakpoint\"") {
+        return false;
+    }
+    match value.as_bytes().first() {
+        Some(b'[') => lazy_json::array_items(value).any(|item| raw_has_markers(item, path)),
+        Some(b'{') => {
+            let kind =
+                lazy_json::object_field(value, "type").and_then(|kind| kind.strip_prefix('"')?.strip_suffix('"'));
+            lazy_json::object_fields(value).any(|(key, value)| raw_field_has_markers(key, value, path, kind))
+        }
         _ => false,
     }
 }
@@ -335,6 +397,32 @@ fn intent_with(body: &Value, markers: bool) -> &'static str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lazy_markers_obey_the_same_schema_and_argument_exclusions() {
+        for content in [
+            json!([{"type":"tool_use","input":{"cache_control":{"type":"ephemeral"}}}]),
+            json!([{"type":"text","text":"cache_control","cache_control":null}]),
+            json!([{"type":"tool_result","content":[{"type":"text","text":"answer","cache_control":{"type":"ephemeral"}}]}]),
+            json!([{"unknown":{"prompt_cache_breakpoint":true}}]),
+        ] {
+            let body = json!({
+                "messages":[{"role":"user","content":content}],
+                "tools":[{"input_schema":{"cache_control":{"type":"ephemeral"}}}],
+                "prompt_cache_options":{"mode":"explicit"}
+            });
+            let raw = lazy_json::LazyBody::parse(serde_json::to_vec(&body).unwrap().into()).unwrap();
+            let controls = raw.project(|key| key != "messages");
+            let requested = Requested::of_lazy(&raw, &controls);
+            let baseline = Requested::of(&body);
+            assert_eq!((requested.markers, requested.intent), (baseline.markers, baseline.intent));
+            let placeholder = raw.with_deferred(&["messages"]);
+            assert_eq!(
+                Policy::for_lazy(&requested, &raw, &placeholder, &["messages"], Format::Claude, "session").applied,
+                Policy::for_request(&baseline, &body, Format::Claude, "session", None).applied
+            );
+        }
+    }
 
     #[test]
     fn default_keys_remain_compatible_and_never_randomize_generated_sessions() {

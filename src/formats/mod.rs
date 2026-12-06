@@ -18,10 +18,23 @@ mod props;
 
 use std::borrow::Cow;
 
-use serde_json::Value;
+use serde::de::{Error as _, MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 
 use crate::ir::{Aggregate, CacheTextBlock, Event, Format, Message, Part, Request, Role, Usage};
+use crate::sse::ByteEvent;
+#[cfg(test)]
 use crate::sse::SseEvent;
+
+fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    let mut map = Map::with_capacity(N);
+    for (key, value) in entries {
+        map.insert(key.into(), value);
+    }
+    Value::Object(map)
+}
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -57,27 +70,58 @@ pub fn generation_controls(body: &mut Value, wire: Format, openai: bool, allow_t
 /// One outgoing stream frame. `event` is the SSE event name (also used as the
 /// websocket message type for the Responses API).
 #[derive(Debug, Clone)]
-pub struct Frame {
+pub struct Frame<T = String> {
     pub event: Option<Cow<'static, str>>,
-    pub data: String,
+    pub data: T,
+    /// True when native passthrough already verified this frame is a plain text
+    /// delta, letting downstream history and shutdown observers skip re-scanning it.
+    pub(crate) text_delta: bool,
 }
 
 impl Frame {
     pub fn data(data: impl Into<String>) -> Self {
-        Self { event: None, data: data.into() }
+        Self { event: None, data: data.into(), text_delta: false }
     }
     pub fn named(event: &'static str, data: impl Into<String>) -> Self {
-        Self { event: Some(Cow::Borrowed(event)), data: data.into() }
+        Self { event: Some(Cow::Borrowed(event)), data: data.into(), text_delta: false }
     }
+    pub fn into_bytes(self) -> WireFrame {
+        WireFrame { event: self.event, data: self.data.into(), text_delta: self.text_delta }
+    }
+}
+
+pub type WireFrame = Frame<bytes::Bytes>;
+
+impl WireFrame {
+    pub fn new(event: Option<Cow<'static, str>>, data: bytes::Bytes) -> Self {
+        Self { event, data, text_delta: false }
+    }
+
+    pub fn fast_delta(event: Option<Cow<'static, str>>, data: bytes::Bytes) -> Self {
+        Self { event, data, text_delta: true }
+    }
+
+    pub fn from_data(data: impl Into<bytes::Bytes>) -> Self {
+        Self { event: None, data: data.into(), text_delta: false }
+    }
+
+    pub fn named_bytes(event: &'static str, data: impl Into<bytes::Bytes>) -> Self {
+        Self { event: Some(Cow::Borrowed(event)), data: data.into(), text_delta: false }
+    }
+
+    pub fn data_str(&self) -> &str {
+        std::str::from_utf8(&self.data).expect("frame contains UTF-8")
+    }
+
     /// Appends the SSE encoding to a buffer that may already hold other frames.
-    pub fn write_sse(&self, out: &mut Vec<u8>) {
+    pub fn write_sse(&self, out: &mut bytes::BytesMut) {
         if let Some(event) = &self.event {
             out.extend_from_slice(b"event: ");
             out.extend_from_slice(event.as_bytes());
-            out.push(b'\n');
+            out.extend_from_slice(b"\n");
         }
         out.extend_from_slice(b"data: ");
-        out.extend_from_slice(self.data.as_bytes());
+        out.extend_from_slice(&self.data);
         out.extend_from_slice(b"\n\n");
     }
 }
@@ -85,7 +129,20 @@ impl Frame {
 pub trait StreamParser: Send {
     /// One event whose data the caller already parsed (`None` when it isn't JSON), so
     /// a stream that also reads usage and quota from each event parses it once.
-    fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>);
+    fn feed_event(&mut self, name: Option<&str>, data: &str, v: Option<&Value>, out: &mut Vec<Event>);
+
+    fn feed_bytes(&mut self, ev: &ByteEvent, v: Option<&Value>, out: &mut Vec<Event>) {
+        self.feed_event(ev.event.as_deref(), ev.data_str(), v, out);
+    }
+
+    /// Keeps parser state synchronized when native passthrough skips DOM parsing of
+    /// a verified plain text delta (e.g. marking its Responses `output_index` as seen).
+    fn note_fast_text_delta(&mut self, _output_index: usize) {}
+
+    #[cfg(test)]
+    fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
+        self.feed_event(ev.event.as_deref(), &ev.data, v, out);
+    }
 
     /// Parses the data itself; production paths always hold the parsed value already.
     #[cfg(test)]
@@ -474,6 +531,158 @@ pub fn parser(format: Format) -> Box<dyn StreamParser> {
     }
 }
 
+/// Whether native passthrough can forward this frame without parsing a JSON tree.
+/// The allowlists only admit text; metadata, usage and errors take the normal path.
+pub fn is_fast_passthrough_text_delta(format: Format, sse_event: Option<&str>, data: &str) -> bool {
+    match format {
+        Format::Responses if sse_event.is_none_or(|name| name == "response.output_text.delta") => {
+            responses::passthrough_text_delta(data).is_some()
+        }
+        Format::Claude if sse_event.is_none_or(|name| name == "content_block_delta") => {
+            claude::is_passthrough_text_delta(data)
+        }
+        _ => false,
+    }
+}
+
+/// Like [`is_fast_passthrough_text_delta`], and updates `parser` with any state a
+/// later frame depends on (such as Responses `output_index` text-seen tracking).
+pub fn observe_fast_passthrough_text_delta(
+    format: Format,
+    sse_event: Option<&str>,
+    data: &str,
+    parser: &mut dyn StreamParser,
+) -> bool {
+    match format {
+        Format::Responses if sse_event.is_none_or(|name| name == "response.output_text.delta") => {
+            let Some(delta) = responses::passthrough_text_delta(data) else { return false };
+            parser.note_fast_text_delta(delta.output_index.unwrap_or_default() as usize);
+            true
+        }
+        Format::Claude if sse_event.is_none_or(|name| name == "content_block_delta") => {
+            claude::is_passthrough_text_delta(data)
+        }
+        _ => false,
+    }
+}
+
+fn text_delta_object<'de, T: Deserialize<'de>>(data: &'de str) -> Option<T> {
+    if !data.trim_ascii_start().starts_with('{') || escaped_key(data) {
+        return None;
+    }
+    serde_json::from_str(data).ok()
+}
+
+// serde_json decodes escaped keys into a scratch buffer. Only admit literal
+// keys so a successful classification never needs that allocation.
+fn escaped_key(data: &str) -> bool {
+    if !data.as_bytes().contains(&b'\\') {
+        return false;
+    }
+    let mut in_string = false;
+    let mut had_escape = false;
+    let mut escaped_byte = None;
+    for (offset, marker) in data.match_indices(['"', '\\']) {
+        if escaped_byte == Some(offset) {
+            continue;
+        }
+        if marker == "\\" {
+            had_escape = true;
+            escaped_byte = Some(offset + 1);
+        } else {
+            if in_string && had_escape && data[offset + 1..].trim_ascii_start().starts_with(':') {
+                return true;
+            }
+            in_string = !in_string;
+            had_escape = false;
+        }
+    }
+    false
+}
+
+// Derived structs also accept positional arrays. Fields whose JSON type must be
+// an object use this adapter to select only the map visitor.
+fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
+}
+
+struct StrOnly<'a>(&'a str);
+
+impl<'de: 'a, 'a> Deserialize<'de> for StrOnly<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <&RawValue>::deserialize(deserializer)?;
+        let raw = value.get();
+        if raw.starts_with('"') && valid_string_surrogates(raw) {
+            Ok(Self(raw))
+        } else {
+            Err(D::Error::custom("expected a JSON string"))
+        }
+    }
+}
+
+impl StrOnly<'_> {
+    fn append_to(&self, text: &mut String) {
+        let unquoted = &self.0[1..self.0.len() - 1];
+        if unquoted.as_bytes().contains(&b'\\') {
+            let decoded: String = serde_json::from_str(self.0).expect("validated JSON string");
+            text.push_str(&decoded);
+        } else {
+            text.push_str(unquoted);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0 == "\"\""
+    }
+}
+
+// RawValue checks string syntax without unescaping. It accepts isolated UTF-16
+// surrogates, which the DOM rejects, so check that each pair is complete here.
+fn valid_string_surrogates(mut raw: &str) -> bool {
+    while let Some((_, escape)) = raw.split_once('\\') {
+        let Some(unicode) = escape.strip_prefix('u') else {
+            raw = &escape[1..];
+            continue;
+        };
+        let Some(unit) = code_unit(unicode) else { return false };
+        raw = &unicode[4..];
+        match unit {
+            0xd800..=0xdbff => {
+                let Some(low) = raw.strip_prefix("\\u") else { return false };
+                if !code_unit(low).is_some_and(|unit| (0xdc00..=0xdfff).contains(&unit)) {
+                    return false;
+                }
+                raw = &low[4..];
+            }
+            0xdc00..=0xdfff => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn code_unit(s: &str) -> Option<u16> {
+    u16::from_str_radix(s.get(..4)?, 16).ok()
+}
+
 pub fn renderer(format: Format, model: &str, req: &Request) -> Box<dyn StreamRenderer> {
     match format {
         Format::Chat => Box::new(chat::Renderer::new(model, req.include_usage)),
@@ -611,6 +820,169 @@ mod tests {
 
     fn sse(data: serde_json::Value) -> SseEvent {
         SseEvent { event: None, data: data.to_string() }
+    }
+
+    #[test]
+    fn passthrough_text_allowlist_matches_dom_parser_and_observers() {
+        let cases = [
+            (
+                Format::Responses,
+                "response.output_text.delta",
+                r#"{"type":"response.output_text.delta","delta":"hello"}"#,
+                "hello",
+            ),
+            (
+                Format::Responses,
+                "response.output_text.delta",
+                r#"{"type":"response.output_text.delta","sequence_number":2,"item_id":"msg_a","output_index":1,"content_index":0,"logprobs":[],"obfuscation":"abc","delta":"\"\n\u2014\ud83d\ude80"}"#,
+                "\"\n—🚀",
+            ),
+            (
+                Format::Responses,
+                "response.output_text.delta",
+                r#"{"delta":" \\uD800 ","logprobs":[{"token":"\"","bytes":[34],"logprob":-0.1,"top_logprobs":[{"token":"x","logprob":-4.1}]}],"type":"response.output_text.delta"}"#,
+                " \\uD800 ",
+            ),
+            (
+                Format::Claude,
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\"\n\u2014"}}"#,
+                "\"\n—",
+            ),
+            (
+                Format::Claude,
+                "content_block_delta",
+                r#"{"delta":{"text":"","type":"text_delta"},"index":0,"type":"content_block_delta"}"#,
+                "",
+            ),
+        ];
+        let seed = json!({
+            "type": "response.created",
+            "response": {
+                "id": "resp_prior", "model": "prior", "service_tier": "flex",
+                "usage": {"input_tokens":10,"output_tokens":2},
+                "prompt_cache_diagnostics":{"type":"cache_hit"},
+                "output":[{"type":"web_search_call"}],
+            },
+        });
+        for (format, name, data, text) in cases {
+            for event in [None, Some(name)] {
+                assert!(is_fast_passthrough_text_delta(format, event, data), "{data}");
+                let value = serde_json::from_str(data).unwrap();
+                let sse = SseEvent { event: event.map(str::to_owned), data: data.into() };
+                let mut events = Vec::new();
+                parser(format).feed_value(&sse, Some(&value), &mut events);
+                assert!(matches!(events.as_slice(), [Event::Text(t)] if t == text), "{events:?}");
+
+                let mut usage = crate::usage::types::Observation::new("proxy", "delta".into(), "test", 0);
+                crate::usage::capture::observe(&mut usage, &seed);
+                let prior_usage = usage.clone();
+                crate::usage::capture::observe(&mut usage, &value);
+                assert_eq!(usage, prior_usage);
+
+                let cache = crate::cache::DiagnosticObserver::default();
+                cache.observe(&seed);
+                let prior_cache = cache.snapshot();
+                assert!(prior_cache.is_some());
+                cache.observe(&value);
+                assert_eq!(cache.snapshot(), prior_cache);
+            }
+        }
+    }
+
+    #[test]
+    fn passthrough_text_rejects_noncanonical_or_observable_frames() {
+        const RESPONSES: &str = r#"{"type":"response.output_text.delta","delta":"ok"}"#;
+        const CLAUDE: &str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#;
+        for (format, data) in [(Format::Responses, RESPONSES), (Format::Claude, CLAUDE)] {
+            assert!(!is_fast_passthrough_text_delta(format, Some("response.completed"), data));
+            for (field, value) in [
+                ("usage", r#"{"output_tokens":9}"#),
+                ("error", r#"{"message":"refused"}"#),
+                ("id", r#""resp_1""#),
+                ("model", r#""model""#),
+                ("service_tier", r#""priority""#),
+                ("inference_geo", r#""us""#),
+                ("response", "{}"),
+                ("message", "{}"),
+                ("prompt_cache_diagnostics", r#"{"type":"cache_miss"}"#),
+                ("unknown", "null"),
+                (r"\u0075sage", "{}"),
+                ("type", r#""error""#),
+            ] {
+                let data = format!("{},\"{field}\":{value}}}", data.strip_suffix('}').unwrap());
+                assert!(!is_fast_passthrough_text_delta(format, None, &data), "{data}");
+            }
+        }
+        for format in [Format::Chat, Format::Gemini] {
+            assert!(!is_fast_passthrough_text_delta(format, None, RESPONSES));
+            assert!(!is_fast_passthrough_text_delta(format, None, CLAUDE));
+        }
+        for data in [
+            r#"{"type":"response.output_text.delta","delta":3}"#,
+            r#"{"type":"response.output_text.delta","delta":null}"#,
+            r#"{"type":"response.output_text.delta","delta":[]}"#,
+            r#"{"type":"response.output_text.delta","delta":"ok","delta":"ok"}"#,
+            r#"{"type":"response.output_text.delta","delta":"ok","output_index":null,"output_index":0}"#,
+            r#"{"type":"response.output_text.delta","delta":"ok","logprobs":[{"token":"x","logprob":1e999}]}"#,
+            r#"{"type":"response.output_text.delta","delta":"ok","logprobs":[{"token":"x","logprob":-1,"logprob":-2}]}"#,
+            r#"{"type":"response.output_text.delta","delta":"\ud800"}"#,
+            r#"{"type":"response.output_text.delta","delta":"\ud800\ud800"}"#,
+            r#"{"type":"response.output_text.delta","delta":"\udc00"}"#,
+            r#"{"type":"response.output_text.delta","delta":"\q"}"#,
+            r#"{"type":"response.output_text.delta","d\u0065lta":"ok"}"#,
+            r#"{"type":"response.output_text.delt\u0061","delta":"ok"}"#,
+            r#"{"type":"response.output_text.done","delta":"ok"}"#,
+            r#"{"type":"response.output_text.delta"}"#,
+            r#"{"type":"response.output_text.delta","delta":"ok""#,
+            r#"{"type":"response.output_text.delta","delta":"ok"} {}"#,
+        ] {
+            assert!(!is_fast_passthrough_text_delta(Format::Responses, None, data), "{data}");
+        }
+        for data in [
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":0}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok","usage":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok","text":"again"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","type":"thinking_delta","text":"ok"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","text":"ok"}}"#,
+            r#"{"type":"content_block_delta","index":-1,"delta":{"type":"text_delta","text":"ok"}}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":["text_delta","ok"]}"#,
+            r#"["content_block_delta",0,{"type":"text_delta","text":"ok"}]"#,
+        ] {
+            assert!(!is_fast_passthrough_text_delta(Format::Claude, None, data), "{data}");
+        }
+    }
+
+    #[test]
+    fn fast_responses_text_retains_aggregate_and_parser_state() {
+        let mut fast_parser = responses::Parser::default();
+        let mut full_parser = responses::Parser::default();
+        let mut fast = Aggregate::default();
+        let mut full = Aggregate::default();
+        let mut events = Vec::new();
+        for data in [
+            r#"{"type":"response.output_text.delta","output_index":1,"delta":"hi "}"#,
+            r#"{"type":"response.output_text.delta","output_index":1,"delta":"\u2014"}"#,
+            r#"{"type":"response.output_text.delta","output_index":2,"delta":""}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"text":"hi —"}]}}"#,
+            r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"message","content":[{"text":"suppressed"}]}}"#,
+            r#"{"type":"response.output_item.done","output_index":3,"item":{"type":"message","content":[{"text":" fallback"}]}}"#,
+        ] {
+            let frame = SseEvent { event: None, data: data.into() };
+            full_parser.feed(&frame, &mut events);
+            for ev in events.drain(..) {
+                full.push(&ev);
+            }
+            if !fast_parser.append_passthrough_text_delta(data, &mut fast) {
+                fast_parser.feed(&frame, &mut events);
+                for ev in events.drain(..) {
+                    fast.push(&ev);
+                }
+            }
+        }
+        assert!(matches!(fast.parts.as_slice(), [Part::Text(t)] if t == "hi — fallback"));
+        assert_eq!(crate::ir::parts_text(&fast.parts), crate::ir::parts_text(&full.parts));
     }
 
     fn translated_cache_request(source: Format, target: Format, body: &Value) -> Result<Value, String> {

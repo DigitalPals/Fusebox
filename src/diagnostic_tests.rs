@@ -368,6 +368,7 @@ async fn codex_stream_errors_and_capacity_waits_are_logged_without_messages() {
         "/nonexistent/config.yaml".into(),
     );
     let call = |stream: bool| Call {
+        raw_body: None,
         format: Format::Responses,
         body: json!({"model":"gpt-6.1-sol","input":"question","stream":stream}),
         headers: HeaderMap::new(),
@@ -381,7 +382,7 @@ async fn codex_stream_errors_and_capacity_waits_are_logged_without_messages() {
     };
     assert!(matches!(execute(app.clone(), call(true)).await, Reply::Error(500, _)));
     assert!(matches!(execute(app.clone(), call(false)).await, Reply::Error(429, _)));
-    assert!(matches!(execute(app.clone(), call(false)).await, Reply::Json(_)));
+    assert!(execute(app.clone(), call(false)).await.into_json_value().is_some());
     assert_eq!(calls.load(Ordering::Relaxed), 4);
     let journal = buffer.text();
     let line =

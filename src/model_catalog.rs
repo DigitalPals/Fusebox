@@ -1,9 +1,12 @@
 //! Capabilities follow the resolved upstream route, including aliases/prefixes.
 //! Shared names and fallback groups advertise only what every route guarantees.
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::accounts::Provider;
+use crate::accounts::{Account, Only, Provider};
+use crate::discovery::Listed;
 use crate::state::App;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -112,9 +115,17 @@ pub fn codex(v: &Value) -> Capabilities {
     }
 }
 
-fn intersect(lists: impl Iterator<Item = Option<Vec<String>>>) -> Option<Vec<String>> {
-    let mut lists = lists;
-    let mut result = lists.next()??;
+static EMPTY_CAPS: Capabilities = Capabilities {
+    context_window: None,
+    max_output_tokens: None,
+    input_modalities: None,
+    output_modalities: None,
+    tool_calling: None,
+    reasoning_efforts: None,
+};
+
+fn intersect<'a>(mut lists: impl Iterator<Item = Option<&'a [String]>>) -> Option<Vec<String>> {
+    let mut result = lists.next()??.to_vec();
     for list in lists {
         let list = list?;
         result.retain(|s| list.contains(s));
@@ -131,12 +142,12 @@ fn minimum(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
     Some(min)
 }
 
-fn combine(caps: &[Capabilities]) -> Capabilities {
+fn combine_refs(caps: &[&Capabilities]) -> Capabilities {
     Capabilities {
         context_window: minimum(caps.iter().map(|c| c.context_window)),
         max_output_tokens: minimum(caps.iter().map(|c| c.max_output_tokens)),
-        input_modalities: intersect(caps.iter().map(|c| c.input_modalities.clone())),
-        output_modalities: intersect(caps.iter().map(|c| c.output_modalities.clone())),
+        input_modalities: intersect(caps.iter().map(|c| c.input_modalities.as_deref())),
+        output_modalities: intersect(caps.iter().map(|c| c.output_modalities.as_deref())),
         tool_calling: if caps.iter().any(|c| c.tool_calling == Some(false)) {
             Some(false)
         } else if !caps.is_empty() && caps.iter().all(|c| c.tool_calling == Some(true)) {
@@ -144,38 +155,76 @@ fn combine(caps: &[Capabilities]) -> Capabilities {
         } else {
             None
         },
-        reasoning_efforts: intersect(caps.iter().map(|c| c.reasoning_efforts.clone())),
+        reasoning_efforts: intersect(caps.iter().map(|c| c.reasoning_efforts.as_deref())),
     }
 }
 
-fn routes(app: &App, public: &str) -> Vec<(Provider, Option<crate::discovery::Listed>)> {
-    let (only, model) = app.pool.route(public);
-    app.pool
-        .all()
-        .into_iter()
-        .filter(|a| !a.state.lock().disabled)
-        .filter_map(|a| {
-            let canonical = app.pool.resolve_account(&a, &model, only.as_ref())?;
-            Some((a.provider, app.models.listed(&a, &canonical)))
-        })
-        .collect()
+fn combine(caps: &[Capabilities]) -> Capabilities {
+    let refs: Vec<&Capabilities> = caps.iter().collect();
+    combine_refs(&refs)
 }
 
-fn direct(app: &App, public: &str) -> Capabilities {
-    let caps: Vec<_> =
-        routes(app, public).into_iter().map(|(_, m)| m.map(|m| m.capabilities).unwrap_or_default()).collect();
-    let mut caps = combine(&caps);
-    if let Some(overrides) = app.cfg().model_capabilities.get(public) {
+fn combine_routes(routes: &[(Provider, Option<Arc<Listed>>)]) -> Capabilities {
+    let refs: Vec<&Capabilities> =
+        routes.iter().map(|(_, m)| m.as_deref().map_or(&EMPTY_CAPS, |l| &l.capabilities)).collect();
+    combine_refs(&refs)
+}
+
+fn capabilities_from_routes(
+    cfg: &crate::config::Config,
+    public: &str,
+    routes: &[(Provider, Option<Arc<Listed>>)],
+) -> Capabilities {
+    let mut caps = combine_routes(routes);
+    if let Some(overrides) = cfg.model_capabilities.get(public) {
         caps.overlay(overrides);
     }
     caps
 }
 
+fn shared_codex_template(routes: &[(Provider, Option<Arc<Listed>>)]) -> Option<&Value> {
+    let mut template: Option<&Value> = None;
+    for (provider, listed) in routes {
+        if *provider != Provider::Codex {
+            return None;
+        }
+        let raw = listed.as_ref()?.codex.as_ref()?;
+        if template.is_some_and(|t| t != raw) {
+            return None;
+        }
+        template = Some(raw);
+    }
+    template
+}
+
+fn routes(app: &App, public: &str) -> Vec<(Provider, Option<Arc<Listed>>)> {
+    let (only, model) = app.pool.route(public);
+    let matched: Vec<(Arc<Account>, String)> = app
+        .pool
+        .all()
+        .into_iter()
+        .filter(|a| !a.state.lock().disabled)
+        .filter_map(|a| {
+            let canonical = app.pool.resolve_account(&a, &model, only.as_ref())?;
+            Some((a, canonical))
+        })
+        .collect();
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    app.models.listed_batch(&matched)
+}
+
+fn direct(app: &App, cfg: &crate::config::Config, public: &str) -> Capabilities {
+    let routes = routes(app, public);
+    capabilities_from_routes(cfg, public, &routes)
+}
+
 pub fn capabilities(app: &App, public: &str) -> Capabilities {
     let cfg = app.cfg();
     let mut caps = match cfg.model_groups.get(public) {
-        Some(group) => combine(&group.models.iter().map(|id| direct(app, id)).collect::<Vec<_>>()),
-        None => direct(app, public),
+        Some(group) => combine(&group.models.iter().map(|id| direct(app, &cfg, id)).collect::<Vec<_>>()),
+        None => direct(app, &cfg, public),
     };
     if let Some(overrides) = cfg.model_capabilities.get(public) {
         caps.overlay(overrides);
@@ -186,24 +235,15 @@ pub fn capabilities(app: &App, public: &str) -> Capabilities {
 /// Preserve the provider's complete Codex template. Inventing a sparse template
 /// can silently drop tools/instructions. Mixed routes cannot share one template.
 pub fn codex_template(app: &App, public: &str) -> Option<Value> {
-    if app.cfg().model_groups.contains_key(public) {
+    let cfg = app.cfg();
+    if cfg.model_groups.contains_key(public) {
         return None;
     }
-    let mut template = None;
-    for (provider, listed) in routes(app, public) {
-        if provider != Provider::Codex {
-            return None;
-        }
-        let raw = listed?.codex?;
-        if template.as_ref().is_some_and(|t| t != &raw) {
-            return None;
-        }
-        template = Some(raw);
-    }
-    let mut template = template?;
+    let routes = routes(app, public);
+    let mut template = shared_codex_template(&routes)?.clone();
     template["slug"] = public.into();
     template["upgrade"] = Value::Null;
-    let caps = capabilities(app, public);
+    let caps = capabilities_from_routes(&cfg, public, &routes);
     if let Some(n) = caps.context_window {
         template["context_window"] = n.into();
     }
@@ -211,6 +251,75 @@ pub fn codex_template(app: &App, public: &str) -> Option<Value> {
         template["input_modalities"] = serde_json::json!(modalities);
     }
     Some(template)
+}
+
+/// Reusable snapshot of enabled accounts and their discovered `Arc<Listed>` entries
+/// so `/api/models` computes capabilities and Codex catalog presence in a single pass.
+pub(crate) struct CatalogSnapshot {
+    cfg: Arc<crate::config::Config>,
+    accounts: Vec<Arc<Account>>,
+    listed: Vec<Option<Vec<Arc<Listed>>>>,
+}
+
+impl CatalogSnapshot {
+    pub(crate) fn new(app: &App) -> Self {
+        let cfg = app.cfg();
+        let accounts: Vec<Arc<Account>> = app.pool.all().into_iter().filter(|a| !a.state.lock().disabled).collect();
+        let listed = app.models.snapshot_for(&accounts);
+        Self { cfg, accounts, listed }
+    }
+
+    pub(crate) fn cfg(&self) -> &crate::config::Config {
+        &self.cfg
+    }
+
+    fn routes_for(&self, app: &App, only: Option<&Only>, model: &str) -> Vec<(Provider, Option<Arc<Listed>>)> {
+        self.accounts
+            .iter()
+            .zip(&self.listed)
+            .filter_map(|(a, models)| {
+                let canonical = app.pool.resolve_account(a, model, only)?;
+                let listed = models
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|m| m.id.eq_ignore_ascii_case(&canonical)).cloned());
+                Some((a.provider, listed))
+            })
+            .collect()
+    }
+
+    fn direct(&self, app: &App, public: &str) -> Capabilities {
+        let (only, model) = app.pool.route(public);
+        let routes = self.routes_for(app, only.as_ref(), &model);
+        capabilities_from_routes(&self.cfg, public, &routes)
+    }
+
+    fn group_capabilities(&self, app: &App, public: &str, group: &crate::config::ModelGroup) -> Capabilities {
+        let member_caps: Vec<Capabilities> = group.models.iter().map(|id| self.direct(app, id)).collect();
+        let mut caps = combine(&member_caps);
+        if let Some(overrides) = self.cfg.model_capabilities.get(public) {
+            caps.overlay(overrides);
+        }
+        caps
+    }
+
+    pub(crate) fn capabilities(&self, app: &App, public: &str) -> Capabilities {
+        match self.cfg.model_groups.get(public) {
+            Some(group) => self.group_capabilities(app, public, group),
+            None => self.direct(app, public),
+        }
+    }
+
+    /// Computes `(capabilities, has_codex_template)` in a single pass using the
+    /// already-split `(only, model)` from `app.pool.route(public)`.
+    pub(crate) fn describe(&self, app: &App, public: &str, only: Option<&Only>, model: &str) -> (Capabilities, bool) {
+        if let Some(group) = self.cfg.model_groups.get(public) {
+            return (self.group_capabilities(app, public, group), false);
+        }
+        let routes = self.routes_for(app, only, model);
+        let caps = capabilities_from_routes(&self.cfg, public, &routes);
+        let has_codex = shared_codex_template(&routes).is_some();
+        (caps, has_codex)
+    }
 }
 
 #[cfg(test)]

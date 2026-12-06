@@ -63,11 +63,17 @@ fn result(value: anyhow::Result<Value>) -> Response {
 }
 fn labels(app: &App, v: &mut Value) {
     let accounts = app.pool.all();
+    // Labels by account id, the first account with an id winning as before.
+    let mut by_id: std::collections::HashMap<&str, &str> = std::collections::HashMap::with_capacity(accounts.len());
+    for a in &accounts {
+        by_id.entry(a.id.as_str()).or_insert(a.label.as_str());
+    }
+    let label = |id: &Value| id.as_str().and_then(|id| by_id.get(id).copied());
     let cfg = app.cfg();
     if let Some(items) = v.pointer_mut("/facets/accounts").and_then(Value::as_array_mut) {
         for item in items {
-            if let Some(a) = accounts.iter().find(|a| item["id"] == a.id) {
-                item["label"] = a.label.clone().into();
+            if let Some(l) = label(&item["id"]) {
+                item["label"] = l.into();
             }
         }
     }
@@ -83,8 +89,8 @@ fn labels(app: &App, v: &mut Value) {
     }
     if let Some(items) = v.get_mut("items").and_then(Value::as_array_mut) {
         for item in items {
-            if let Some(a) = accounts.iter().find(|a| item["account_id"] == a.id) {
-                item["account_label"] = a.label.clone().into();
+            if let Some(l) = label(&item["account_id"]) {
+                item["account_label"] = l.into();
             }
             if let Some(id) = item["client_id"].as_str().filter(|id| !id.is_empty()).map(String::from) {
                 item["client_label"] = crate::mgmt::client_label(&cfg, &id).into();
@@ -137,10 +143,15 @@ async fn observations(State(app): State<Arc<App>>, Query(q): Query<UsageQuery>) 
         Ok(s) => s,
         Err(r) => return *r,
     };
-    match s.details(q).await {
-        Ok(mut v) => {
-            labels(&app, &mut v);
-            Json(v).into_response()
+    // The same JSON as the labelled `details` value, written without parsing each
+    // record's pricing snapshot.
+    match s.details_page(q).await {
+        Ok(mut page) => {
+            labels(&app, &mut page.value);
+            match page.to_json() {
+                Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+                Err(e) => result(Err(e)),
+            }
         }
         Err(e) => result(Err(e)),
     }
@@ -295,50 +306,24 @@ async fn export(
         Ok(s) => s,
         Err(r) => return *r,
     };
-    let v = match s.details(q).await {
-        Ok(v) => v,
-        Err(e) => return result(Err(e)),
-    };
     let (mime, name, body) = match format.as_deref().unwrap_or("json") {
-        "json" => ("application/json", "usage.json", v.to_string()),
-        "csv" => {
-            let fields = [
-                "id",
-                "event_at_ms",
-                "source",
-                "provider",
-                "actual_model",
-                "account_id",
-                "client_id",
-                "origin_id",
-                "completeness",
-                "estimated_cost_nanos",
-            ];
-            let mut csv = fields.join(",")
-                + ",input,cache_read,cache_write,write_5m,write_1h,output,reasoning,write_30m,write_12h\r\n";
-            if let Some(items) = v["items"].as_array() {
-                for i in items {
-                    let mut cells: Vec<String> = fields.iter().map(|f| csv_cell(&i[*f])).collect();
-                    for f in [
-                        "input",
-                        "cache_read",
-                        "cache_write",
-                        "write_5m",
-                        "write_1h",
-                        "output",
-                        "reasoning",
-                        "write_30m",
-                        "write_12h",
-                    ] {
-                        cells.push(csv_cell(&i["tokens"][f]));
-                    }
-                    csv.push_str(&cells.join(","));
-                    csv.push_str("\r\n");
-                }
+        "json" => match s.details(q).await {
+            Ok(v) => ("application/json", "usage.json", v.to_string()),
+            Err(e) => return result(Err(e)),
+        },
+        // The same rows and text as a CSV made from the JSON page, read straight from
+        // the stored columns.
+        "csv" => match s.export_csv(q).await {
+            Ok(csv) => ("text/csv; charset=utf-8", "usage.csv", csv),
+            Err(e) => return result(Err(e)),
+        },
+        _ => {
+            // An invalid query still reports its own error first, as before.
+            if let Err(e) = s.details(q).await {
+                return result(Err(e));
             }
-            ("text/csv; charset=utf-8", "usage.csv", csv)
+            return error(StatusCode::BAD_REQUEST, "Export format must be csv or json");
         }
-        _ => return error(StatusCode::BAD_REQUEST, "Export format must be csv or json"),
     };
     (
         [
@@ -350,15 +335,55 @@ async fn export(
     )
         .into_response()
 }
+#[cfg(test)]
 fn csv_cell(v: &Value) -> String {
     let text = match v {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
         v => v.to_string(),
     };
-    let trimmed = text.trim_start_matches(char::is_whitespace);
-    let text = if trimmed.starts_with(['=', '+', '-', '@']) { format!("'{text}") } else { text };
-    format!("\"{}\"", text.replace('"', "\"\""))
+    let mut cell = String::new();
+    super::store::csv_cell_text(&text, &mut cell);
+    cell
+}
+/// The CSV the export made from the JSON page before reading columns directly: the
+/// reference the direct export is compared with.
+#[cfg(test)]
+pub(crate) fn csv_from_details(v: &Value) -> String {
+    let fields = [
+        "id",
+        "event_at_ms",
+        "source",
+        "provider",
+        "actual_model",
+        "account_id",
+        "client_id",
+        "origin_id",
+        "completeness",
+        "estimated_cost_nanos",
+    ];
+    let mut csv = super::store::CSV_HEADER.to_string();
+    if let Some(items) = v["items"].as_array() {
+        for i in items {
+            let mut cells: Vec<String> = fields.iter().map(|f| csv_cell(&i[*f])).collect();
+            for f in [
+                "input",
+                "cache_read",
+                "cache_write",
+                "write_5m",
+                "write_1h",
+                "output",
+                "reasoning",
+                "write_30m",
+                "write_12h",
+            ] {
+                cells.push(csv_cell(&i["tokens"][f]));
+            }
+            csv.push_str(&cells.join(","));
+            csv.push_str("\r\n");
+        }
+    }
+    csv
 }
 #[cfg(test)]
 mod tests {

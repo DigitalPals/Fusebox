@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{Frame, StreamParser, StreamRenderer, args_string, text_of};
 use crate::ir::*;
-use crate::sse::SseEvent;
 
 // ------------------------------------------------------------------ request in
 
@@ -217,6 +217,10 @@ fn append_content(left: &mut Value, right: Value) {
 
 // ----------------------------------------------------------------- request out
 
+fn image_part(image: &Image) -> Value {
+    super::object([("type", "image_url".into()), ("image_url", super::object([("url", image.to_url().into())]))])
+}
+
 pub fn build_request(req: &Request, model: &str) -> Value {
     let mut messages = Vec::new();
     for index in 0..req.system.len() {
@@ -226,13 +230,16 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         } else {
             Value::String(req.system[index].clone())
         };
-        messages.push(json!({ "role": role, "content": content }));
+        messages.push(super::object([("role", role.into()), ("content", content)]));
     }
     for m in super::openai_chat_messages(&req.messages).iter() {
         match m.role {
             Role::System | Role::Developer => {
                 let role = if m.role == Role::System { "system" } else { "developer" };
-                messages.push(json!({"role":role,"content":cached_text_parts(&m.parts)}));
+                messages.push(super::object([
+                    ("role", role.into()),
+                    ("content", Value::Array(cached_text_parts(&m.parts))),
+                ]));
             }
             Role::Assistant => {
                 // Responses reasoning items have no standalone Chat message.
@@ -256,10 +263,14 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                         _ => None,
                     })
                     .collect();
-                let mut msg = json!({ "role": "assistant", "content": if text.is_empty() { Value::Null } else { Value::String(text) } });
-                if super::has_openai_breakpoints(&m.parts) {
-                    msg["content"] = cached_text_parts(&m.parts).into();
-                }
+                let content = if super::has_openai_breakpoints(&m.parts) {
+                    Value::Array(cached_text_parts(&m.parts))
+                } else if text.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(text)
+                };
+                let mut msg = super::object([("role", "assistant".into()), ("content", content)]);
                 if !calls.is_empty() {
                     msg["tool_calls"] = Value::Array(calls);
                 }
@@ -275,15 +286,17 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                             } else {
                                 Value::String(parts_text(c))
                             };
-                            messages.push(json!({ "role": "tool", "tool_call_id": id, "content": result }));
+                            messages.push(super::object([
+                                ("role", "tool".into()),
+                                ("tool_call_id", id.as_str().into()),
+                                ("content", result),
+                            ]));
                             for img in c.iter().filter_map(|p| if let Part::Image(i) = p { Some(i) } else { None }) {
-                                content.push(json!({ "type": "image_url", "image_url": { "url": img.to_url() } }));
+                                content.push(image_part(img));
                             }
                         }
                         Part::Text(t) => content.push(json!({ "type": "text", "text": t })),
-                        Part::Image(i) => {
-                            content.push(json!({ "type": "image_url", "image_url": { "url": i.to_url() } }))
-                        }
+                        Part::Image(i) => content.push(image_part(i)),
                         Part::CacheBreakpoint(metadata) => super::mark_openai_breakpoint(&mut content, metadata),
                         _ => {}
                     }
@@ -297,18 +310,16 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 } else {
                     Value::Array(content)
                 };
-                messages.push(json!({ "role": "user", "content": value }));
+                messages.push(super::object([("role", "user".into()), ("content", value)]));
             }
         }
     }
 
-    let mut out = json!({
-        "model": model,
-        "messages": messages,
-        "stream": true,
-        "stream_options": { "include_usage": true },
-    });
-    let o = out.as_object_mut().unwrap();
+    let mut o = Map::with_capacity(14);
+    o.insert("model".into(), model.into());
+    o.insert("messages".into(), Value::Array(messages));
+    o.insert("stream".into(), true.into());
+    o.insert("stream_options".into(), json!({ "include_usage": true }));
     if let Some(verbosity) = &req.verbosity {
         o.insert("verbosity".into(), verbosity.clone().into());
     }
@@ -363,7 +374,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         }
         None => {}
     }
-    out
+    Value::Object(o)
 }
 
 fn cached_text_parts(parts: &[Part]) -> Vec<Value> {
@@ -403,8 +414,8 @@ fn usage_of(u: &Value) -> Option<Usage> {
 }
 
 impl StreamParser for Parser {
-    fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
-        if ev.data.trim() == "[DONE]" {
+    fn feed_event(&mut self, _name: Option<&str>, data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
+        if data.trim() == "[DONE]" {
             if !self.finished && !self.errored {
                 self.errored = true;
                 out.push(Event::Error { status: 502, message: "Upstream ended without a finish reason".into() });
@@ -500,6 +511,29 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
 
 // ------------------------------------------------------------- stream renderer
 
+#[derive(Serialize)]
+struct Chunk<'a, D> {
+    id: &'a str,
+    object: &'static str,
+    created: i64,
+    model: &'a str,
+    choices: [ChunkChoice<'a, D>; 1],
+}
+
+#[derive(Serialize)]
+struct ChunkChoice<'a, D> {
+    index: u8,
+    delta: D,
+    finish_reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct TextDelta<'a> {
+    content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
+}
+
 pub struct Renderer {
     id: String,
     model: String,
@@ -534,13 +568,18 @@ impl Renderer {
             self.sent_role = true;
             delta.insert("role".into(), "assistant".into());
         }
-        Frame::data(
-            json!({
-                "id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model,
-                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
-            })
-            .to_string(),
-        )
+        self.serialize_chunk(delta, finish)
+    }
+
+    fn serialize_chunk(&self, delta: impl Serialize, finish_reason: Option<&str>) -> Frame {
+        let chunk = Chunk {
+            id: &self.id,
+            object: "chat.completion.chunk",
+            created: self.created,
+            model: &self.model,
+            choices: [ChunkChoice { index: 0, delta, finish_reason }],
+        };
+        Frame::data(serde_json::to_string(&chunk).expect("serializable Chat chunk"))
     }
 }
 
@@ -575,8 +614,8 @@ impl StreamRenderer for Renderer {
     fn push(&mut self, ev: &Event, out: &mut Vec<Frame>) {
         match ev {
             Event::Text(t) => {
-                let f = self.chunk(delta("content", t.as_str().into()), None);
-                out.push(f);
+                let role = (!std::mem::replace(&mut self.sent_role, true)).then_some("assistant");
+                out.push(self.serialize_chunk(TextDelta { content: t, role }, None));
             }
             Event::Reasoning(t) => {
                 let f = self.chunk(delta("reasoning_content", t.as_str().into()), None);
