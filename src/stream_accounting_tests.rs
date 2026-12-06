@@ -102,7 +102,7 @@ fn terminal(format: Format, frame: &Frame) -> bool {
     if format == Format::Chat {
         return frame.data == "[DONE]";
     }
-    let v: Value = serde_json::from_str(&frame.data).unwrap();
+    let v: Value = serde_json::from_slice(&frame.data).unwrap();
     match format {
         Format::Responses => v["type"] == "response.completed",
         Format::Claude => v["type"] == "message_stop",
@@ -235,7 +235,7 @@ async fn upstream_errors_keep_their_status_and_usage_when_dropped() {
         loop {
             let frame = stream.next().await.unwrap();
             if frame.event.as_deref() == Some("error")
-                || serde_json::from_str::<Value>(&frame.data).unwrap()["type"] == "error"
+                || serde_json::from_slice::<Value>(&frame.data).unwrap()["type"] == "error"
             {
                 break;
             }
@@ -268,7 +268,7 @@ fn partial_messages(format: Format) -> Vec<Value> {
 }
 
 fn failed_frame(frame: &Frame) -> bool {
-    serde_json::from_str::<Value>(&frame.data)
+    serde_json::from_slice::<Value>(&frame.data)
         .is_ok_and(|body| body["error"].is_object() || body["type"] == "response.failed")
 }
 
@@ -515,7 +515,7 @@ async fn private_responses_events_reach_codex_clients_only_and_usage_is_kept() {
         let kinds: Vec<_> = frames
             .iter()
             .map(|f| {
-                let data = serde_json::from_str::<Value>(&f.data).ok();
+                let data = serde_json::from_slice::<Value>(&f.data).ok();
                 (f.event.as_deref().map(String::from), data.and_then(|v| v["type"].as_str().map(String::from)))
             })
             .collect();
@@ -547,7 +547,7 @@ async fn private_responses_events_reach_codex_clients_only_and_usage_is_kept() {
         passthrough_stream(Box::pin(response.bytes_stream()), Format::Chat, tracker, false, 16 << 20, true)
             .collect()
             .await;
-    assert!(frames[0].data.contains("response.metadata"));
+    assert!(frames[0].data_str().contains("response.metadata"));
     assert_eq!(frames.len(), 4);
     recorded(&app, 200, 20, 4, 80);
 }

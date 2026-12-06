@@ -350,7 +350,9 @@ fn stamp(values: impl IntoIterator<Item = String>) -> String {
     hex::encode(hash.finalize())
 }
 
-fn creds(acct: &Account) -> (String, Option<String>, bool, Option<String>) {
+pub(crate) type Credentials = (String, Option<String>, bool, Option<String>);
+
+pub(crate) fn creds(acct: &Account) -> Credentials {
     match &*acct.cred.read() {
         Credential::OAuth(o) => (
             o.access_token.clone(),
@@ -386,11 +388,61 @@ fn push_custom(acct: &Account, client: &HeaderMap, headers: &mut Vec<(String, St
     }
 }
 
+/// Fields the normal native preparation can leave at their original positions
+/// without inspecting or editing them. Its URL, headers and small fields still
+/// follow the same provider code as materialized requests.
+pub fn deferred_fields(
+    provider: Provider,
+    oauth: bool,
+    cfg: &Config,
+    headers: &HeaderMap,
+    format: Format,
+    body: &crate::lazy_json::LazyBody,
+) -> Vec<&'static str> {
+    let untouched = |key| body.raw(key).is_some();
+    match (provider, format) {
+        (Provider::Compat, Format::Chat) if untouched("messages") => vec!["messages"],
+        (Provider::Codex, Format::Responses) => {
+            let can_defer = body.raw("input").is_some_and(|input| {
+                !oauth
+                    || (input.starts_with('[')
+                        && !input.contains("\"id\"")
+                        && !input.contains("\"system\"")
+                        && !input.contains("cpx-")
+                        && body.get("instructions").is_none_or(|v| v.as_str().is_none_or(str::is_empty)))
+            });
+            if can_defer { vec!["input"] } else { Vec::new() }
+        }
+        (Provider::Claude, Format::Claude) if !oauth || !cfg.claude_cloak || is_claude_code(headers) => {
+            let mut fields = Vec::new();
+            if body.raw("messages").is_some_and(|messages| {
+                !messages.contains("cpx-")
+                    && crate::lazy_json::array_items(messages).all(|message| {
+                        // IndexMut in strip_foreign_thinking inserts a missing content
+                        // field. Let the original code handle those shapes.
+                        crate::lazy_json::object_field(message, "content").is_some()
+                    })
+            }) {
+                fields.push("messages");
+            }
+            if untouched("system") {
+                fields.push("system");
+            }
+            fields
+        }
+        _ => Vec::new(),
+    }
+}
+
 pub fn prepare(t: &Target, body: Value) -> Prepared {
+    prepare_with_credentials(t, body, None)
+}
+
+pub(crate) fn prepare_with_credentials(t: &Target, body: Value, credentials: Option<Credentials>) -> Prepared {
     use crate::accounts::Provider::*;
     let mut p = match t.acct.provider {
-        Claude => claude(t, body),
-        Codex => codex(t, body),
+        Claude => claude(t, body, credentials.unwrap_or_else(|| creds(t.acct))),
+        Codex => codex(t, body, credentials.unwrap_or_else(|| creds(t.acct))),
         Gemini => gemini(t, body),
         Vertex => vertex(t, body),
         Antigravity => antigravity(t, body),
@@ -405,8 +457,7 @@ pub fn prepare(t: &Target, body: Value) -> Prepared {
 
 // ---------------------------------------------------------------------- claude
 
-fn claude(t: &Target, mut body: Value) -> Prepared {
-    let (token, base, oauth, account_uuid) = creds(t.acct);
+fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Credentials) -> Prepared {
     let base = base.unwrap_or_else(|| CLAUDE_API.into());
     let path = if t.count_tokens { "/v1/messages/count_tokens" } else { "/v1/messages" };
     let url = if oauth { format!("{base}{path}?beta=true") } else { format!("{base}{path}") };
@@ -897,8 +948,7 @@ pub fn bind_codex_session(headers: &mut Vec<(String, String)>, session: &str) {
     headers.push(("session-id".into(), session.into()));
 }
 
-fn codex(t: &Target, mut body: Value) -> Prepared {
-    let (token, base, oauth, account_id) = creds(t.acct);
+fn codex(t: &Target, mut body: Value, (token, base, oauth, account_id): Credentials) -> Prepared {
     let base = base.unwrap_or_else(|| if oauth { CODEX_BACKEND.into() } else { OPENAI_API.into() });
     if oauth {
         sanitize_codex_body(&mut body, t.model, false);

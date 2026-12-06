@@ -143,10 +143,15 @@ async fn observations(State(app): State<Arc<App>>, Query(q): Query<UsageQuery>) 
         Ok(s) => s,
         Err(r) => return *r,
     };
-    match s.details(q).await {
-        Ok(mut v) => {
-            labels(&app, &mut v);
-            Json(v).into_response()
+    // The same JSON as the labelled `details` value, written without parsing each
+    // record's pricing snapshot.
+    match s.details_page(q).await {
+        Ok(mut page) => {
+            labels(&app, &mut page.value);
+            match page.to_json() {
+                Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+                Err(e) => result(Err(e)),
+            }
         }
         Err(e) => result(Err(e)),
     }

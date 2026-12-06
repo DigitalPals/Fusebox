@@ -6,7 +6,6 @@ use serde_json::{Map, Value, json};
 
 use super::{Frame, StreamParser, StreamRenderer};
 use crate::ir::*;
-use crate::sse::SseEvent;
 
 /// Accepted by Gemini in place of a real thought signature on replayed calls.
 const SKIP_SIG: &str = "skip_thought_signature_validator";
@@ -485,7 +484,7 @@ impl Parser {
 }
 
 impl StreamParser for Parser {
-    fn feed_value(&mut self, _ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
+    fn feed_event(&mut self, _name: Option<&str>, _data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
         if let Some(v) = v {
             self.chunk(unwrapped_chunk(v), out);
         }

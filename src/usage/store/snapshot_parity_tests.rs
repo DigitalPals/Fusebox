@@ -285,3 +285,140 @@ async fn the_csv_export_matches_the_csv_made_from_the_page() {
     }
     store.shutdown().await.unwrap();
 }
+
+/// `SELECT COUNT(*)` of the page's rows, straight from SQLite.
+async fn counted(store: &Store, q: &Query) -> std::result::Result<i64, String> {
+    let q = q.clone();
+    store
+        .read(move |conn| {
+            let p = page(conn, &q)?;
+            Ok(conn.query_row(
+                &format!("SELECT COUNT(*) FROM {} WHERE {}", p.table, p.where_sql),
+                rusqlite::params_from_iter(&p.values),
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Observations pages in both views, with every filter, timezone and edge.
+fn pages(now: i64) -> Vec<Query> {
+    let mut out = Vec::new();
+    for q in queries(now) {
+        out.push(Query { view: Some("combined".into()), ..q.clone() });
+        out.push(Query { view: Some("raw".into()), ..q.clone() });
+        out.push(q);
+    }
+    let utc = queries(now)[1].clone();
+    for view in ["raw", "combined"] {
+        let base = Query { view: Some(view.into()), ..utc.clone() };
+        out.extend([
+            Query { entrypoint: Some("sdk-ts".into()), source: Some("proxy".into()), ..base.clone() },
+            Query { entrypoint: Some("cli".into()), provider: Some("anthropic".into()), ..base.clone() },
+            Query { entrypoint: Some("no-such-entrypoint".into()), ..base.clone() },
+            Query { source: Some("claude_code".into()), model: Some("claude-opus-5-5".into()), ..base.clone() },
+            Query { client: Some("client-a".into()), account: Some("acct-2".into()), ..base.clone() },
+            Query { provider: Some("openai".into()), limit: Some(3), offset: Some(2), ..base.clone() },
+            // Starting inside a bucket, ending in the live tail.
+            Query {
+                start: Some(rfc(now - 50 * 60 * MINUTE - 7 * MINUTE)),
+                end: Some(rfc(now - 4 * MINUTE)),
+                timezone: Some("Asia/Kolkata".into()),
+                view: Some(view.into()),
+                ..Default::default()
+            },
+            // Entirely in the sealed past, ending inside a bucket.
+            Query {
+                start: Some(rfc(now - 70 * 60 * MINUTE)),
+                end: Some(rfc(now - 30 * 60 * MINUTE + 5 * MINUTE)),
+                view: Some(view.into()),
+                ..Default::default()
+            },
+            // Shorter than a bucket.
+            Query {
+                start: Some(rfc(now - 20 * 60 * MINUTE + MINUTE)),
+                end: Some(rfc(now - 20 * 60 * MINUTE + 9 * MINUTE)),
+                view: Some(view.into()),
+                ..Default::default()
+            },
+        ]);
+    }
+    out
+}
+
+async fn check_pages(store: &Store, now: i64, when: &str) {
+    let state = store.snapshot.clone().expect("a server store keeps a snapshot");
+    for q in pages(now) {
+        state.settle();
+        let want = counted(store, &q).await;
+        let page = store.details(q.clone()).await.map_err(|e| format!("{e:#}"));
+        match (&want, &page) {
+            (Ok(total), Ok(page)) => assert_eq!(page["total"], json!(total), "{when}: {q:?}"),
+            (Err(a), Err(b)) => assert_eq!(a, b, "{when}: {q:?}"),
+            _ => panic!("{when}: {q:?}: {want:?} vs {page:?}"),
+        }
+        // The written page is the page's own JSON, byte for byte.
+        let written = store.details_page(q.clone()).await.map_err(|e| format!("{e:#}"));
+        match (written, page) {
+            (Ok(written), Ok(page)) => {
+                assert_eq!(written.to_json().unwrap(), serde_json::to_vec(&page).unwrap(), "{when}: {q:?}");
+            }
+            (Err(a), Err(b)) => assert_eq!(a, b, "{when}: {q:?}"),
+            (a, b) => panic!("{when}: {q:?}: {:?} vs {b:?}", a.map(|p| p.value)),
+        }
+    }
+    // The snapshot's own count agrees for every page it can answer.
+    let sealed = state.current().expect("a snapshot was built");
+    for q in pages(now) {
+        let Ok(want) = counted(store, &q).await else { continue };
+        let sealed = sealed.clone();
+        let got = store
+            .read(move |conn| {
+                let p = page(conn, &q)?;
+                details_total(conn, Some(&*sealed), &q, &p)
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, want, "{when}, the snapshot's count");
+    }
+}
+
+#[tokio::test]
+async fn the_observations_page_counts_and_writes_like_sqlite() {
+    let db = temp("details");
+    let store = Store::open(&db.path, 64, 3650, None).unwrap();
+    let now = Utc::now().timestamp_millis();
+    let rows = history(now);
+    store.call(move |c| insert_batch(c, &rows)).await.unwrap();
+    check_pages(&store, now, "initial").await;
+    let state = store.snapshot.clone().unwrap();
+
+    // Live traffic, some with an entrypoint, keeps the snapshot.
+    let built = state.current().unwrap();
+    let live = (0..4_i64)
+        .map(|i| {
+            let mut o = record("proxy", &format!("live{i}"), "anthropic", "claude-opus-5-5", now - i * 5 * MINUTE);
+            o.response_id = Some(format!("live-r{i}"));
+            o.entrypoint = Some("cli".into());
+            o
+        })
+        .collect::<Vec<_>>();
+    store.call(move |c| insert_batch(c, &live)).await.unwrap();
+    check_pages(&store, now, "live tail").await;
+    assert!(Arc::ptr_eq(&built, &state.current().unwrap()), "the snapshot was kept");
+
+    // A live proxy entry that matches an old import, a suppressed import, a
+    // backdated write: each changes what the combined page counts.
+    let mut pair = record("proxy", "pair", "anthropic", "claude-opus-5-5", now - 2 * MINUTE);
+    pair.response_id = Some("r-old-import".into());
+    store.call(move |c| insert_batch(c, &[pair])).await.unwrap();
+    check_pages(&store, now, "matched import").await;
+    store.call(|c| suppress_source_event(c, "claude_code", "u3", "parity test")).await.unwrap();
+    check_pages(&store, now, "suppressed").await;
+    let late = record("proxy", "late", "openai", "gpt-6.1-sol", now - 50 * 60 * MINUTE);
+    store.call(move |c| insert_batch(c, &[late])).await.unwrap();
+    check_pages(&store, now, "backdated").await;
+
+    store.shutdown().await.unwrap();
+}

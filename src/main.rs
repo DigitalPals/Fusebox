@@ -27,6 +27,7 @@ mod inspect;
 mod ir;
 mod json_size;
 mod latency;
+mod lazy_json;
 mod media;
 mod metrics;
 mod mgmt;

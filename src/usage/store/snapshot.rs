@@ -8,7 +8,10 @@
 //! the imported entries (with whether a proxy entry matched them, decided when the
 //! snapshot was built) and the proxy entries without a price. Names are interned
 //! as numbers. A read takes whole sealed buckets from the snapshot and everything
-//! later (at most about two hours) from SQLite, into the same accumulators.
+//! later (at most about two hours) from SQLite, into the same accumulators. Reads
+//! aggregate by interned id and look a name up once per group they return. The
+//! observations page counts its sealed buckets here too (the facets rollup counts
+//! every stored record), so only its rows themselves come from SQLite.
 //!
 //! A snapshot is only trusted while nothing it copied can have changed:
 //!
@@ -30,7 +33,12 @@
 //! A builder raises `guard` before it reads the epoch and starts its transaction,
 //! so a commit it misses is accounted for against its cutoff.
 use super::*;
-use std::{cell::RefCell, collections::HashMap, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+    time::Duration,
+};
 
 /// Buckets newer than this many before the current one are live: an hour.
 const LIVE_BUCKETS: i64 = 4;
@@ -38,11 +46,15 @@ const LIVE_BUCKETS: i64 = 4;
 /// tail read from SQLite stays at most about two hours.
 const REBUILD_AFTER_BUCKETS: i64 = 4;
 /// Don't build while the past is still changing: the last bump must be this old.
+/// The writer's first accounting after startup is not a change and starts no wait,
+/// so a freshly started server builds on its first read.
 const QUIET_MS: i64 = 2_000;
 /// Above this many rows the snapshot would cost too much memory; reads use SQLite.
 pub(super) const MAX_ROWS: usize = 1_000_000;
 /// The interned id of a NULL name.
 pub(super) const NONE: u32 = u32::MAX;
+/// The interned id of the source `proxy`, always interned first.
+pub(super) const PROXY: u32 = 0;
 const CACHE_ENTRIES: usize = 32;
 const UNKNOWN: i64 = i64::MIN;
 
@@ -58,15 +70,6 @@ pub(super) struct Totals {
     pub sums: [i64; 10],
 }
 
-impl Totals {
-    pub fn counts(&self) -> [i64; 4] {
-        self.counts.map(i64::from)
-    }
-    pub fn known(&self) -> [i64; 10] {
-        self.known.map(i64::from)
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct EntrypointTotals {
     pub entrypoint: u32,
@@ -78,7 +81,68 @@ pub(super) struct Facet {
     pub bucket: i64,
     /// Provider, model, account, client and source.
     pub dims: [u32; 5],
+    /// How many stored records (`usage_observations`) the row counts.
+    pub observations: u32,
 }
+
+/// A fast hasher for the small integer keys of snapshot aggregation (interned ids,
+/// days, buckets). Not for anything an outsider chooses: no flooding protection.
+#[derive(Default, Clone, Copy)]
+pub(super) struct Fx(u64);
+
+impl Fx {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl Hasher for Fx {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.add(u64::from_le_bytes(*word));
+        }
+        if !rest.is_empty() {
+            let mut word = [0_u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.add(u64::from(n));
+    }
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.add(u64::from(n));
+    }
+    #[inline]
+    fn write_i32(&mut self, n: i32) {
+        self.add(n as u32 as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+    #[inline]
+    fn write_i64(&mut self, n: i64) {
+        self.add(n as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
+/// A map keyed by interned ids, days or buckets.
+pub(super) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+pub(super) type FastSet<K> = std::collections::HashSet<K, BuildHasherDefault<Fx>>;
 
 #[derive(Clone, Copy)]
 pub(super) struct Speed {
@@ -113,16 +177,6 @@ pub(super) struct Entry {
 impl Entry {
     pub fn amounts(&self) -> [Option<i64>; 10] {
         std::array::from_fn(|i| (self.known & (1 << i) != 0).then_some(self.amounts[i]))
-    }
-    pub fn completeness(&self) -> &'static str {
-        match self.completeness {
-            1 => "partial",
-            2 => "missing",
-            _ => "complete",
-        }
-    }
-    pub fn reason(&self) -> Option<&'static str> {
-        history::REASONS.get(usize::from(self.reason)).copied()
     }
 }
 
@@ -191,8 +245,14 @@ impl Sealed {
         self.names.get(id as usize).map(|n| n.to_string())
     }
 
-    pub fn names(&self, dims: &[u32; 4]) -> [Option<String>; 4] {
-        dims.map(|id| self.name(id))
+    /// The interned name, borrowed; None for [`NONE`].
+    pub fn name_str(&self, id: u32) -> Option<&str> {
+        self.names.get(id as usize).map(|n| &**n)
+    }
+
+    /// How many names are interned: every id but [`NONE`] is below it.
+    pub fn name_count(&self) -> usize {
+        self.names.len()
     }
 
     fn want(&self, value: &Option<String>) -> Want {
@@ -232,6 +292,66 @@ impl Sealed {
         buckets(&self.speed, |r| r.bucket, first, end)
     }
 
+    /// `SELECT COUNT(*)` of the raw observations page over whole sealed buckets
+    /// [first, end): every stored record, counted by the facets rollup. Not for a
+    /// read filtered by entrypoint, which the facets don't know.
+    pub fn count_raw(&self, want: &Filters, first: i64, end: i64) -> Result<i64> {
+        let mut total = 0_i64;
+        for (i, row) in self.facets(first, end).iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                read::check()?;
+            }
+            let dims = [row.dims[0], row.dims[1], row.dims[2], row.dims[3]];
+            if want.dims(&dims) && want.source.accepts(row.dims[4]) {
+                total += i64::from(row.observations);
+            }
+        }
+        Ok(total)
+    }
+
+    /// `SELECT COUNT(*)` of the combined observations page over whole sealed buckets
+    /// [first, end): the proxy entries (from the rollup, or the entrypoint rollup for
+    /// one entrypoint) and the imported entries no proxy entry matched.
+    pub fn count_combined(&self, want: &Filters, entrypoint: bool, first: i64, end: i64) -> Result<i64> {
+        let mut total = 0_i64;
+        // Proxy entries have source 'proxy', interned first.
+        if want.source.accepts(PROXY) {
+            if entrypoint {
+                for (i, row) in self.entrypoint_rollup(first, end).iter().enumerate() {
+                    if i.is_multiple_of(4096) {
+                        read::check()?;
+                    }
+                    if want.entrypoint.accepts(row.entrypoint) && want.dims(&row.totals.dims) {
+                        total += i64::from(row.totals.counts[0]);
+                    }
+                }
+            } else {
+                for (i, row) in self.rollup(first, end).iter().enumerate() {
+                    if i.is_multiple_of(4096) {
+                        read::check()?;
+                    }
+                    if want.dims(&row.dims) {
+                        total += i64::from(row.counts[0]);
+                    }
+                }
+            }
+        }
+        let (from, to) = (first.saturating_mul(rollup::BUCKET_MS), end.saturating_mul(rollup::BUCKET_MS));
+        for (i, row) in Self::entries(&self.imports, from, to).iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                read::check()?;
+            }
+            if !row.matched
+                && want.dims(&row.dims)
+                && want.source.accepts(row.source)
+                && want.entrypoint.accepts(row.entrypoint)
+            {
+                total += 1;
+            }
+        }
+        Ok(total)
+    }
+
     /// Entries with `start <= at < end`.
     pub fn entries(rows: &[Entry], start: i64, end: i64) -> &[Entry] {
         let from = rows.partition_point(|r| r.at < start);
@@ -260,7 +380,8 @@ impl Sealed {
             inexact: Vec::new(),
             inexact_entrypoint: Vec::new(),
         };
-        b.intern(Some("proxy"));
+        let proxy = b.intern(Some("proxy"));
+        debug_assert_eq!(proxy, PROXY);
         let numbers = (0..10).map(|i| format!("k{i}")).chain((0..10).map(|i| format!("s{i}"))).collect::<Vec<_>>();
         // Proxy rollups, with and without an entrypoint. Both are keyed by bucket first.
         for entrypoint in [false, true] {
@@ -308,13 +429,14 @@ impl Sealed {
         }
         {
             let mut statement = conn.prepare(
-                "SELECT bucket,provider,model,account_id,client,source FROM usage_facets WHERE bucket<?1 ORDER BY bucket",
+                "SELECT bucket,provider,model,account_id,client,source,observations FROM usage_facets WHERE bucket<?1 ORDER BY bucket",
             )?;
             let mut rows = statement.query([cutoff])?;
             while let Some(row) = rows.next()? {
                 b.row()?;
                 let dims = [b.get(row, 1)?, b.get(row, 2)?, b.get(row, 3)?, b.get(row, 4)?, b.get(row, 5)?];
-                sealed.facets.push(Facet { bucket: row.get(0)?, dims });
+                let observations = small(row.get(6)?)?;
+                sealed.facets.push(Facet { bucket: row.get(0)?, dims, observations });
             }
         }
         {
@@ -373,6 +495,17 @@ impl Sealed {
         }
         sealed.names = b.names;
         sealed.ids = b.ids;
+        // Kept for as long as the snapshot is current: give back the growth slack.
+        sealed.names.shrink_to_fit();
+        sealed.ids.shrink_to_fit();
+        sealed.rollup.shrink_to_fit();
+        sealed.entrypoint_rollup.shrink_to_fit();
+        sealed.facets.shrink_to_fit();
+        sealed.speed.shrink_to_fit();
+        sealed.imports.shrink_to_fit();
+        sealed.unpriced.shrink_to_fit();
+        sealed.inexact.shrink_to_fit();
+        sealed.inexact_entrypoint.shrink_to_fit();
         Ok(Some(sealed))
     }
 }
@@ -542,11 +675,16 @@ impl State {
         // then either seen by the writer's check below or not yet explained.
         let version = self.data_version();
         match conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)) {
-            Ok(own) => {
-                if self.writer_version.swap(own, Ordering::SeqCst) != own {
-                    self.bump();
+            Ok(own) => match self.writer_version.swap(own, Ordering::SeqCst) {
+                same if same == own => {}
+                // The writer's first check only sets its baseline: a snapshot built
+                // before it is still dropped (the epoch moves), but nothing is known
+                // to be changing, so the next read builds at once.
+                UNKNOWN => {
+                    self.epoch.fetch_add(1, Ordering::SeqCst);
                 }
-            }
+                _ => self.bump(),
+            },
             Err(_) => self.bump(),
         }
         if affected_from.is_some_and(|at| at < self.guard.load(Ordering::SeqCst)) {
@@ -574,7 +712,7 @@ impl State {
 
     /// A snapshot this read can use, built now when none is current. The caller's
     /// read transaction is restarted for a build, which then serves the whole read.
-    fn usable(&self, conn: &mut Connection) -> Result<Option<Arc<Sealed>>> {
+    pub(super) fn usable(&self, conn: &mut Connection) -> Result<Option<Arc<Sealed>>> {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(None);
         }

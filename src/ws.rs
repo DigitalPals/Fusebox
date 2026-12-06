@@ -20,7 +20,6 @@ use crate::accounts::{Account, Provider};
 use crate::formats::{StreamParser, responses};
 use crate::ir::{self, Event, Format, Usage};
 use crate::proxy::{self, Call, Reply, Tracker};
-use crate::sse::SseEvent;
 use crate::state::App;
 
 type Upstream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -540,6 +539,7 @@ async fn turn(
     }
 
     let call = Call {
+        raw_body: None,
         format: Format::Responses,
         body,
         headers: headers.clone(),
@@ -554,11 +554,14 @@ async fn turn(
     match proxy::execute(app.clone(), call).await {
         Reply::Stream { mut frames, .. } => {
             while let Some(f) = frames.next().await {
-                send(tx, f.data).await?;
+                send(tx, Utf8Bytes::try_from(f.data).expect("frame contains UTF-8")).await?;
             }
             Ok(())
         }
-        Reply::Json(v) => send(tx, json!({ "type": "response.completed", "response": v }).to_string()).await,
+        reply @ (Reply::Json(_) | Reply::RawJson { .. }) => {
+            let v = reply.into_json_value().expect("JSON reply");
+            send(tx, json!({ "type": "response.completed", "response": v }).to_string()).await
+        }
         Reply::Error(status, body) => send(tx, error_event(status, &body)).await,
     }
 }
@@ -888,7 +891,7 @@ async fn native_turn(
         let kind = v["type"].as_str().unwrap_or_default();
         crate::quota::observe_codex_event(&acct, &v, quota_epoch);
         // The message is already parsed; the parser reads the value, not the text.
-        parser.feed_value(&SseEvent { event: None, data: String::new() }, Some(&v), &mut evs);
+        parser.feed_event(None, "", Some(&v), &mut evs);
         let private = drop_private && proxy::private_frame(None, Some(&v), &evs);
         for ev in evs.drain(..) {
             saw_first_token |= matches!(ev, Event::Text(_) | Event::Reasoning(_) | Event::ToolStart { .. });

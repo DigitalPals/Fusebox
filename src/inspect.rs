@@ -145,6 +145,7 @@ pub async fn inspect(State(app): State<Arc<App>>, Json(b): Json<InspectBody>) ->
     Json(inspect_call(
         &app,
         Call {
+            raw_body: None,
             format,
             body: b.body,
             headers,
@@ -253,6 +254,7 @@ pub(crate) fn inspect_call(app: &App, mut call: Call) -> Value {
     let mut last = refuse(out.clone(), 404, format!("model group {group_base} lists no models"));
     for (i, model) in order.iter().enumerate() {
         let mut attempt = Call {
+            raw_body: None,
             format: call.format,
             body: call.body.clone(),
             headers: call.headers.clone(),
@@ -324,8 +326,9 @@ fn inspect_model(app: &App, cfg: &crate::config::Config, call: &Call, mut out: V
     let (cache_key, cache_scope) =
         crate::cache::key(&call.headers, &call.body, call.session.as_deref(), call.session_source, &cfg.prompt_cache);
     let input = PlanInput {
+        raw_body: None,
         format: call.format,
-        body: &call.body,
+        body: std::borrow::Cow::Borrowed(&call.body),
         headers: &call.headers,
         stream: call.stream,
         model: &model,
@@ -337,7 +340,7 @@ fn inspect_model(app: &App, cfg: &crate::config::Config, call: &Call, mut out: V
         residency,
     };
     let planned = crate::upstream::inspecting(|| {
-        crate::proxy::plan_attempt(&input, &acct, &step.upstream, PLACEHOLDER_SESSION, &mut PlanMemo::default())
+        crate::proxy::plan_attempt(input.clone(), &acct, &step.upstream, PLACEHOLDER_SESSION, &mut PlanMemo::default())
     });
     match planned {
         Ok(plan) => {

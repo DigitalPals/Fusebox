@@ -886,17 +886,8 @@ struct RequestsQuery {
 
 /// The request log, newest first; `limit` keeps a first paint small.
 async fn requests(State(app): State<Arc<App>>, Query(q): Query<RequestsQuery>) -> Response {
-    let limit = q.limit.unwrap_or(usize::MAX);
-    let snapshot: Vec<crate::state::RequestLog> = {
-        let recent = app.stats.recent.lock();
-        let take = recent.len().min(limit);
-        let mut out = Vec::with_capacity(take);
-        out.extend(recent.iter().rev().take(take).cloned());
-        out
-    };
-    let mut buf = Vec::with_capacity(snapshot.len().saturating_mul(512).max(2));
-    match serde_json::to_writer(&mut buf, &snapshot) {
-        Ok(()) => ([(axum::http::header::CONTENT_TYPE, "application/json")], buf).into_response(),
+    match app.stats.recent_json(q.limit.unwrap_or(usize::MAX)) {
+        Ok(body) => ([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not encode requests: {e}")),
     }
 }
@@ -1349,6 +1340,7 @@ async fn test_account(
     }
     headers.insert(axum::http::header::USER_AGENT, axum::http::HeaderValue::from_static("fusebox-account-test"));
     let call = crate::proxy::Call {
+        raw_body: None,
         format: crate::ir::Format::Chat,
         body: json!({
             "model": model, "max_tokens": 16, "stream": true,
@@ -1365,7 +1357,8 @@ async fn test_account(
     };
     let started = std::time::Instant::now();
     let (ok, status, text, error) = match crate::proxy::execute(app.clone(), call).await {
-        crate::proxy::Reply::Json(v) => {
+        reply @ (crate::proxy::Reply::Json(_) | crate::proxy::Reply::RawJson { .. }) => {
+            let v = reply.into_json_value().expect("JSON reply");
             (true, 200, v["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string(), Value::Null)
         }
         crate::proxy::Reply::Stream { mut frames, .. } => {
@@ -1373,7 +1366,7 @@ async fn test_account(
             let mut error = Value::Null;
             let collect = async {
                 while let Some(frame) = frames.next().await {
-                    let Ok(v) = serde_json::from_str::<Value>(&frame.data) else { continue };
+                    let Ok(v) = serde_json::from_slice::<Value>(&frame.data) else { continue };
                     if !v["error"].is_null() {
                         error = v["error"].clone();
                     }

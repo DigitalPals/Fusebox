@@ -63,7 +63,7 @@ async fn provider_cache_diagnostics_survive_passthrough_and_collected_sse_withou
     let (app, tracker) = tracker("http");
     let mut stream = passthrough_stream(bytes(&wire), Format::Responses, tracker, false, 16 << 20, false);
     let frame = stream.next().await.unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&frame.data).unwrap(), wire);
+    assert_eq!(serde_json::from_slice::<Value>(&frame.data).unwrap(), wire);
     // Dropping after the terminal event must still retain diagnostics.
     drop(stream);
     assert_eq!(app.stats.recent.lock()[0].cache_diagnostics.as_ref().unwrap().reason, Some("input_changed"));
@@ -177,5 +177,46 @@ fn provider_cache_diagnostics_allow_only_known_outcomes_reasons_and_exact_nonneg
         observer.reset();
         observer.observe(&json!({"prompt_cache_diagnostics":value}));
         assert!(observer.snapshot().is_none());
+    }
+}
+
+#[test]
+fn raw_native_reply_preserves_accounting_diagnostics_and_replay_output() {
+    use crate::usage::{capture::observe, types::Observation};
+
+    let wire = json!({
+        "id":"resp_raw", "type":"response.completed", "status":"completed", "model":"gpt-5.6",
+        "service_tier":"default", "inference_geo":"us",
+        "usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80},"output_tokens":4,
+            "server_tool_use":{"web_search_requests":99}},
+        "prompt_cache_diagnostics": miss(),
+        "output":[{"type":"web_search_call"},{"type":"message","content":[{"type":"output_text","text":"x".repeat(200_000)}]}]
+    });
+    let bytes = bytes::Bytes::from(serde_json::to_vec(&wire).unwrap());
+    let NativeJson { bytes: raw, metadata: fields, usage, response } =
+        native_json_metadata(Format::Responses, &bytes).unwrap();
+    assert_eq!(bytes.as_ptr(), raw.as_ptr());
+    assert_eq!((usage.input, usage.output, usage.cache_read), (20, 4, 80));
+    let mut baseline = Observation::new("proxy", "raw".into(), "openai", 0);
+    let mut candidate = baseline.clone();
+    observe(&mut baseline, &wire);
+    observe(&mut candidate, &fields);
+    assert_eq!(serde_json::to_value(baseline).unwrap(), serde_json::to_value(candidate).unwrap());
+    assert_eq!(fields["prompt_cache_diagnostics"], wire["prompt_cache_diagnostics"]);
+    let history = response.unwrap();
+    assert_eq!((history.id.as_str(), history.len), ("resp_raw", 2));
+    assert_eq!(serde_json::from_slice::<Value>(&history.output).unwrap(), wire["output"]);
+
+    let mut unsafe_reply = wire.clone();
+    unsafe_reply["output"][1]["internal_chat_message_metadata_passthrough"] = json!({"content_token_count":1});
+    let unsafe_bytes = serde_json::to_vec(&unsafe_reply).unwrap().into();
+    assert!(native_json_metadata(Format::Responses, &unsafe_bytes).is_none());
+    for bytes in [
+        bytes::Bytes::from_static(br#"{"status":"completed","output":[],"__fusebox_limit_headers":{}}"#),
+        bytes::Bytes::from_static(br#"{"status":"failed","output":[]}"#),
+        bytes::Bytes::from_static(br#"{"status":"completed","status":"completed","output":[]}"#),
+        bytes::Bytes::from_static(b"{\"status\":\"completed\",\"output\":[\"\xff\"]}"),
+    ] {
+        assert!(native_json_metadata(Format::Responses, &bytes).is_none());
     }
 }

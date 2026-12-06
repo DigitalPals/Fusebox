@@ -1,8 +1,8 @@
 //! One streaming pass for the metrics displayed by the Usage page. Request/attempt
 //! identities and source evidence remain available in the ledger and raw records.
-use super::snapshot::{Filters, Sealed};
+use super::snapshot::{Entry, FastMap, FastSet, Filters, NONE, Sealed};
 use super::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 const METRICS: [&str; 10] = [
     "estimated_cost_nanos",
@@ -273,9 +273,129 @@ impl Summary {
     }
 }
 
-/// Metrics of snapshot rows by local day and interned names, before they reach the
-/// summary's maps: one lookup per group instead of four per row.
-type Days = HashMap<(NaiveDate, [u32; 4]), Metrics>;
+/// Exact sums of sealed rows before they become [`Metrics`]: plain additions, no
+/// maps and no names. Sums of 64-bit numbers in i128 cannot overflow here, so the
+/// result is what adding each row to a `Metrics` gives.
+#[derive(Clone, Copy, Default)]
+struct Acc {
+    /// Observations, partial, missing and pricing_partial.
+    counts: [i64; 4],
+    known: [i64; 10],
+    sums: [i128; 10],
+    /// Unpriced records by their position in `history::REASONS`.
+    reasons: [i64; history::REASONS.len()],
+}
+
+impl Acc {
+    /// `Metrics::merge` of a rollup bucket.
+    #[inline]
+    fn merge(&mut self, counts: &[u32; 4], known: &[u32; 10], sums: &[i64; 10]) {
+        for (total, count) in self.counts.iter_mut().zip(counts) {
+            *total += i64::from(*count);
+        }
+        for i in 0..METRICS.len() {
+            if known[i] > 0 {
+                self.known[i] += i64::from(known[i]);
+                self.sums[i] += i128::from(sums[i]);
+            }
+        }
+    }
+
+    /// `Metrics::add` of one entry.
+    #[inline]
+    fn add(&mut self, entry: &Entry) {
+        self.counts[0] += 1;
+        self.counts[1] += i64::from(entry.completeness == 1);
+        self.counts[2] += i64::from(entry.completeness == 2);
+        self.counts[3] += i64::from(entry.pricing_partial);
+        for (i, amount) in entry.amounts().iter().enumerate() {
+            if let Some(amount) = amount {
+                self.known[i] += 1;
+                self.sums[i] += i128::from(*amount);
+            }
+        }
+    }
+
+    #[inline]
+    fn absorb(&mut self, other: &Acc) {
+        for i in 0..4 {
+            self.counts[i] += other.counts[i];
+        }
+        for i in 0..METRICS.len() {
+            self.known[i] += other.known[i];
+            self.sums[i] += other.sums[i];
+        }
+        for (total, count) in self.reasons.iter_mut().zip(other.reasons) {
+            *total += count;
+        }
+    }
+
+    /// The same `Metrics` adding each row would have made.
+    fn metrics(&self) -> Metrics {
+        Metrics {
+            observations: self.counts[0],
+            sums: std::array::from_fn(|i| (self.known[i] > 0).then_some(self.sums[i])),
+            overflow: [false; 10],
+            known: self.known,
+            partial: self.counts[1],
+            missing: self.counts[2],
+            pricing_partial: self.counts[3],
+            unpriced_reasons: history::REASONS
+                .iter()
+                .zip(self.reasons)
+                .filter(|(_, count)| *count > 0)
+                .map(|(reason, count)| (*reason, count))
+                .collect(),
+        }
+    }
+}
+
+/// Sealed rows by local day and interned names: one lookup per row.
+type Days = FastMap<(NaiveDate, [u32; 4]), Acc>;
+
+/// A breakdown group by interned ids.
+#[derive(Default)]
+struct IdGroup {
+    acc: Acc,
+    accounts: FastSet<u32>,
+    /// The provider `Summary::add` would keep, as an id; None before the first row.
+    provider: Option<u32>,
+}
+
+/// What sealed rows add to a summary, keyed by interned ids. Names are looked up
+/// once per group when it joins the summary, never per row.
+#[derive(Default)]
+struct IdSummary {
+    totals: Acc,
+    trends: [FastMap<(NaiveDate, u32), Acc>; 2],
+    breakdowns: [FastMap<u32, IdGroup>; 4],
+    client_models: FastMap<(u32, u32), Acc>,
+}
+
+impl IdSummary {
+    fn add(&mut self, sealed: &Sealed, date: NaiveDate, dims: &[u32; 4], acc: &Acc) {
+        self.totals.absorb(acc);
+        for (i, trend) in self.trends.iter_mut().enumerate() {
+            trend.entry((date, dims[i])).or_default().absorb(acc);
+        }
+        for (i, breakdown) in self.breakdowns.iter_mut().enumerate() {
+            let group = breakdown.entry(dims[i]).or_default();
+            group.acc.absorb(acc);
+            if dims[2] != NONE {
+                group.accounts.insert(dims[2]);
+            }
+            // `Summary::add`'s rule: the first provider, then any that sorts before it.
+            let provider = dims[0];
+            match group.provider {
+                Some(current) if current == provider => {}
+                Some(current)
+                    if sealed.name_str(current).is_some() && sealed.name_str(provider) >= sealed.name_str(current) => {}
+                _ => group.provider = Some(provider),
+            }
+        }
+        self.client_models.entry((dims[3], dims[1])).or_default().absorb(acc);
+    }
+}
 
 impl Summary {
     /// The local day a whole bucket lies in; None when it straddles a local midnight.
@@ -293,10 +413,75 @@ impl Summary {
         Ok(day)
     }
 
-    fn add_days(&mut self, sealed: &Sealed, days: Days) {
-        for ((date, dims), metrics) in days {
-            let dims = sealed.names(&dims);
-            self.add(date, &dims, |m| m.absorb(&metrics));
+    /// The local day of an entry at `at`, looked up once per 15-minute bucket: a bucket
+    /// whose first and last instants share a day lies in it whole (offsets change only
+    /// at bucket boundaries, which the rollups rely on too). Else the entry's own day.
+    fn entry_day(&mut self, cache: &mut Option<(i64, Option<NaiveDate>)>, at: i64) -> Result<NaiveDate> {
+        let bucket = at.div_euclid(rollup::BUCKET_MS);
+        let day = match *cache {
+            Some((cached, day)) if cached == bucket => day,
+            _ => {
+                let first = bucket * rollup::BUCKET_MS;
+                let day = match (self.dates.date(first), self.dates.date(first + rollup::BUCKET_MS - 1)) {
+                    (Some(a), Some(b)) if a == b => Some(a),
+                    _ => None,
+                };
+                *cache = Some((bucket, day));
+                day
+            }
+        };
+        match day {
+            Some(day) => Ok(day),
+            None => self.dates.date(at).context("usage timestamp out of bounds"),
+        }
+    }
+
+    /// Adds sealed groups, resolving each interned name once.
+    fn add_days(&mut self, sealed: &Sealed, days: Days) -> Result<()> {
+        let mut ids = IdSummary::default();
+        for (i, ((date, dims), acc)) in days.iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                read::check()?;
+            }
+            ids.add(sealed, *date, dims, acc);
+        }
+        drop(days);
+        self.add_ids(sealed, ids);
+        Ok(())
+    }
+
+    fn add_ids(&mut self, sealed: &Sealed, ids: IdSummary) {
+        let IdSummary { totals, trends, breakdowns, client_models } = ids;
+        self.totals.absorb(&totals.metrics());
+        for (target, trend) in self.trends.iter_mut().zip(trends) {
+            for ((date, id), acc) in trend {
+                update_group(target.entry(date).or_default(), &sealed.name(id), |m| m.absorb(&acc.metrics()));
+            }
+        }
+        for (target, breakdown) in self.breakdowns.iter_mut().zip(breakdowns) {
+            for (id, group) in breakdown {
+                let provider = group.provider.map(|p| sealed.name(p));
+                update_group(target, &sealed.name(id), |g| {
+                    g.metrics.absorb(&group.acc.metrics());
+                    for account in &group.accounts {
+                        if let Some(account) = sealed.name_str(*account)
+                            && !g.accounts.contains(account)
+                        {
+                            g.accounts.insert(account.to_owned());
+                        }
+                    }
+                    if let Some(provider) = provider
+                        && (g.provider.is_none() || provider < g.provider)
+                    {
+                        g.provider = provider;
+                    }
+                });
+            }
+        }
+        for ((client, model), acc) in client_models {
+            update_group(&mut self.client_models, &sealed.name(client), |models| {
+                update_group(models, &sealed.name(model), |m| m.absorb(&acc.metrics()))
+            });
         }
     }
 
@@ -313,11 +498,11 @@ impl Summary {
         if sealed.inexact(entrypoint, first, end) {
             return Ok(false);
         }
-        let mut days = Days::new();
+        let mut days = Days::default();
         let mut day = None;
         let mut add = |summary: &mut Self, totals: &super::snapshot::Totals| -> Result<bool> {
             let Some(date) = summary.bucket_day(&mut day, totals.bucket)? else { return Ok(false) };
-            days.entry((date, totals.dims)).or_default().merge(totals.counts(), &totals.known(), &totals.sums);
+            days.entry((date, totals.dims)).or_default().merge(&totals.counts, &totals.known, &totals.sums);
             Ok(true)
         };
         if entrypoint {
@@ -339,13 +524,14 @@ impl Summary {
                 }
             }
         }
-        self.add_days(sealed, days);
+        self.add_days(sealed, days)?;
         Ok(true)
     }
 
     /// `scan` of the imported entries in [start, end) of the sealed past.
     fn sealed_imports(&mut self, sealed: &Sealed, want: &Filters, start: i64, end: i64) -> Result<()> {
-        let mut days = Days::new();
+        let mut days = Days::default();
+        let mut day = None;
         for (i, row) in Sealed::entries(&sealed.imports, start, end).iter().enumerate() {
             if i.is_multiple_of(4096) {
                 read::check()?;
@@ -359,38 +545,36 @@ impl Summary {
             }
             self.history_only += 1;
             self.weak_identity += i64::from(row.weak);
-            let date = self.dates.date(row.at).context("usage timestamp out of bounds")?;
-            days.entry((date, row.dims)).or_default().add(&row.amounts(), row.completeness(), row.pricing_partial);
+            let date = self.entry_day(&mut day, row.at)?;
+            days.entry((date, row.dims)).or_default().add(row);
         }
-        self.add_days(sealed, days);
-        Ok(())
+        self.add_days(sealed, days)
     }
 
     /// `unpriced_reasons` for [start, end) of the sealed past: unmatched imports and
     /// proxy entries without a price.
     fn sealed_unpriced(&mut self, sealed: &Sealed, want: &Filters, start: i64, end: i64) -> Result<()> {
-        let mut days = Days::new();
-        let imports = Sealed::entries(&sealed.imports, start, end).iter().filter(|e| !e.matched);
-        for (i, row) in imports.chain(Sealed::entries(&sealed.unpriced, start, end)).enumerate() {
-            if i.is_multiple_of(4096) {
-                read::check()?;
-            }
-            let Some(reason) = row.reason() else { continue };
-            if !want.dims(&row.dims) || !want.source.accepts(row.source) || !want.entrypoint.accepts(row.entrypoint) {
-                continue;
-            }
-            let date = self.dates.date(row.at).context("usage timestamp out of bounds")?;
-            *days.entry((date, row.dims)).or_default().unpriced_reasons.entry(reason).or_default() += 1;
-        }
-        for ((date, dims), metrics) in days {
-            let dims = sealed.names(&dims);
-            self.add(date, &dims, |m| {
-                for (reason, count) in &metrics.unpriced_reasons {
-                    *m.unpriced_reasons.entry(reason).or_default() += count;
+        let mut days = Days::default();
+        let reasons = history::REASONS.len();
+        for rows in [Sealed::entries(&sealed.imports, start, end), Sealed::entries(&sealed.unpriced, start, end)] {
+            // Each list is in time order; the day cache follows one list at a time.
+            let mut day = None;
+            for (i, row) in rows.iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    read::check()?;
                 }
-            });
+                if row.matched || usize::from(row.reason) >= reasons {
+                    continue;
+                }
+                if !want.dims(&row.dims) || !want.source.accepts(row.source) || !want.entrypoint.accepts(row.entrypoint)
+                {
+                    continue;
+                }
+                let date = self.entry_day(&mut day, row.at)?;
+                days.entry((date, row.dims)).or_default().reasons[usize::from(row.reason)] += 1;
+            }
         }
-        Ok(())
+        self.add_days(sealed, days)
     }
 }
 
@@ -676,6 +860,28 @@ struct Calls {
     sums: [i128; 3],
 }
 impl Calls {
+    /// One bucket's sums for one entrypoint: observations, partial, missing,
+    /// pricing_partial, then the known count and sum of cost, input and output.
+    fn add_numbers(&mut self, numbers: &[i64; 10]) {
+        self.observations += numbers[0];
+        self.partial += numbers[1];
+        self.missing += numbers[2];
+        self.pricing_partial += numbers[3];
+        for i in 0..3 {
+            self.known[i] += numbers[4 + 2 * i];
+            self.sums[i] += i128::from(numbers[5 + 2 * i]);
+        }
+    }
+    fn absorb(&mut self, other: &Calls) {
+        self.observations += other.observations;
+        self.partial += other.partial;
+        self.missing += other.missing;
+        self.pricing_partial += other.pricing_partial;
+        for i in 0..3 {
+            self.known[i] += other.known[i];
+            self.sums[i] += other.sums[i];
+        }
+    }
     fn value(&self) -> Value {
         let sum = |i: usize| (self.known[i] > 0).then(|| i64::try_from(self.sums[i]).ok()).flatten();
         json!({"observations":self.observations,"unpriced":self.observations-self.known[0],"partial":self.partial,
@@ -788,7 +994,28 @@ fn entrypoints_with(conn: &Connection, q: &Query, use_rollups: bool, sealed: Opt
                         return Ok(false);
                     }
                     let want = sealed.filters(q);
-                    let mut sums: BTreeMap<(i64, u32), [i64; 10]> = BTreeMap::new();
+                    // Rows come by bucket: sum one bucket's rows per entrypoint (failing
+                    // on a sum past 64 bits, as SQLite's SUM does), then add the bucket to
+                    // its day by interned id. Names are looked up once at the end.
+                    let mut bucket_sums: Vec<(u32, [i64; 10])> = Vec::new();
+                    let mut by_id: FastMap<u32, Calls> = FastMap::default();
+                    let mut by_day: FastMap<(NaiveDate, u32), Calls> = FastMap::default();
+                    let mut flush = |bucket: i64, sums: &mut Vec<(u32, [i64; 10])>| -> Result<bool> {
+                        if sums.is_empty() {
+                            return Ok(true);
+                        }
+                        let first = bucket * rollup::BUCKET_MS;
+                        let day = date(first)?;
+                        if date(first + rollup::BUCKET_MS - 1)? != day {
+                            return Ok(false);
+                        }
+                        for (entrypoint, numbers) in sums.drain(..) {
+                            by_day.entry((day, entrypoint)).or_default().add_numbers(&numbers);
+                            by_id.entry(entrypoint).or_default().add_numbers(&numbers);
+                        }
+                        Ok(true)
+                    };
+                    let mut current = None;
                     for (i, row) in sealed.entrypoint_rollup(first, end).iter().enumerate() {
                         if i.is_multiple_of(4096) {
                             read::check()?;
@@ -797,6 +1024,14 @@ fn entrypoints_with(conn: &Connection, q: &Query, use_rollups: bool, sealed: Opt
                             continue;
                         }
                         let t = &row.totals;
+                        if current != Some(t.bucket) {
+                            if let Some(bucket) = current
+                                && !flush(bucket, &mut bucket_sums)?
+                            {
+                                return Ok(false);
+                            }
+                            current = Some(t.bucket);
+                        }
                         let row_numbers = [
                             i64::from(t.counts[0]),
                             i64::from(t.counts[1]),
@@ -809,7 +1044,14 @@ fn entrypoints_with(conn: &Connection, q: &Query, use_rollups: bool, sealed: Opt
                             i64::from(t.known[6]),
                             t.sums[6],
                         ];
-                        let numbers = sums.entry((t.bucket, row.entrypoint)).or_default();
+                        let slot = match bucket_sums.iter().position(|(id, _)| *id == row.entrypoint) {
+                            Some(slot) => slot,
+                            None => {
+                                bucket_sums.push((row.entrypoint, [0; 10]));
+                                bucket_sums.len() - 1
+                            }
+                        };
+                        let numbers = &mut bucket_sums[slot].1;
                         for (n, add) in numbers.iter_mut().zip(row_numbers) {
                             match n.checked_add(add) {
                                 Some(sum) => *n = sum,
@@ -817,11 +1059,18 @@ fn entrypoints_with(conn: &Connection, q: &Query, use_rollups: bool, sealed: Opt
                             }
                         }
                     }
-                    for ((start, entrypoint), numbers) in sums {
+                    if let Some(bucket) = current
+                        && !flush(bucket, &mut bucket_sums)?
+                    {
+                        return Ok(false);
+                    }
+                    for (entrypoint, calls) in by_id {
                         let name = sealed.name(entrypoint).unwrap_or_default();
-                        if !bucket(&mut groups, &mut days, start, name, numbers)? {
-                            return Ok(false);
-                        }
+                        groups.entry(name).or_default().absorb(&calls);
+                    }
+                    for ((day, entrypoint), calls) in by_day {
+                        let name = sealed.name(entrypoint).unwrap_or_default();
+                        days.entry((day, name)).or_default().absorb(&calls);
                     }
                     live_first = end;
                 }
@@ -1023,7 +1272,9 @@ fn facets(conn: &Connection, q: &Query, r: &Range, use_rollups: bool, sealed: Op
             let live_first = match sealed {
                 Some(sealed) if first < last.min(sealed.cutoff) => {
                     let want = sealed.filters(q);
-                    let mut seen: [HashSet<u32>; 5] = Default::default();
+                    // One flag per interned name and facet; names are copied once at the end.
+                    let names = sealed.name_count();
+                    let mut seen: [Vec<bool>; 5] = std::array::from_fn(|_| vec![false; names]);
                     for (i, row) in sealed.facets(first, last.min(sealed.cutoff)).iter().enumerate() {
                         if i.is_multiple_of(4096) {
                             read::check()?;
@@ -1031,14 +1282,20 @@ fn facets(conn: &Connection, q: &Query, r: &Range, use_rollups: bool, sealed: Op
                         let dims = [row.dims[0], row.dims[1], row.dims[2], row.dims[3]];
                         if want.dims(&dims) && want.source.accepts(row.dims[4]) {
                             for (set, id) in seen.iter_mut().zip(row.dims) {
-                                if id != super::snapshot::NONE {
-                                    set.insert(id);
+                                if let Some(flag) = set.get_mut(id as usize) {
+                                    *flag = true;
                                 }
                             }
                         }
                     }
                     for (facet, ids) in facets.iter_mut().zip(seen) {
-                        facet.extend(ids.into_iter().filter_map(|id| sealed.name(id)));
+                        for (id, _) in ids.iter().enumerate().filter(|(_, seen)| **seen) {
+                            if let Some(name) = sealed.name_str(id as u32)
+                                && !facet.contains(name)
+                            {
+                                facet.insert(name.to_owned());
+                            }
+                        }
                     }
                     last.min(sealed.cutoff).max(first)
                 }

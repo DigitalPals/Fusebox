@@ -7,7 +7,6 @@ use serde_json::{Map, Value, json};
 
 use super::{Frame, StreamParser, StreamRenderer, args_string, text_of};
 use crate::ir::*;
-use crate::sse::SseEvent;
 
 // ------------------------------------------------------------------ request in
 
@@ -415,8 +414,8 @@ fn usage_of(u: &Value) -> Option<Usage> {
 }
 
 impl StreamParser for Parser {
-    fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
-        if ev.data.trim() == "[DONE]" {
+    fn feed_event(&mut self, _name: Option<&str>, data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
+        if data.trim() == "[DONE]" {
             if !self.finished && !self.errored {
                 self.errored = true;
                 out.push(Event::Error { status: 502, message: "Upstream ended without a finish reason".into() });

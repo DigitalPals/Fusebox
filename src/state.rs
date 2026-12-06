@@ -584,12 +584,54 @@ fn last_hour(series: &VecDeque<Bucket>) -> Vec<Bucket> {
 pub struct Stats {
     pub performance: Mutex<crate::metrics::performance::Performance>,
     pub totals: Mutex<Totals>,
-    pub recent: Mutex<VecDeque<RequestLog>>,
+    pub recent: Mutex<RecentRequests>,
     pub series: Mutex<VecDeque<Bucket>>,
     /// The same minutes per account id.
     accounts: Mutex<HashMap<String, VecDeque<Bucket>>>,
     pub active: std::sync::atomic::AtomicU64,
     next_id: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+pub struct RecentRequests(VecDeque<(RequestLog, Option<Arc<str>>)>);
+
+impl RecentRequests {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &RequestLog> + ExactSizeIterator {
+        self.0.iter().map(|(log, _)| log)
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn front(&self) -> Option<&RequestLog> {
+        self.0.front().map(|(log, _)| log)
+    }
+
+    #[cfg(test)]
+    pub fn back(&self) -> Option<&RequestLog> {
+        self.0.back().map(|(log, _)| log)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<usize> for RecentRequests {
+    type Output = RequestLog;
+
+    fn index(&self, index: usize) -> &RequestLog {
+        &self.0[index].0
+    }
+}
+
+enum LoggedJson {
+    Cached(Arc<str>),
+    Pending(Box<RequestLog>),
 }
 
 const RECENT: usize = 300;
@@ -626,10 +668,67 @@ impl Stats {
             add_to_minute(accounts.entry(log.account_id.clone()).or_default(), log);
         }
         let mut r = self.recent.lock();
-        r.push_back(log.clone());
+        r.0.push_back((log.clone(), None));
         while r.len() > RECENT {
-            r.pop_front();
+            r.0.pop_front();
         }
+    }
+
+    pub fn recent_json(&self, limit: usize) -> serde_json::Result<Vec<u8>> {
+        let snapshot: Vec<_> = self
+            .recent
+            .lock()
+            .0
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|(log, cached)| match cached {
+                Some(json) => LoggedJson::Cached(json.clone()),
+                None => LoggedJson::Pending(Box::new(log.clone())),
+            })
+            .collect();
+
+        let mut updates = Vec::new();
+        let mut len = 2 + snapshot.len().saturating_sub(1);
+        let rows: Vec<Arc<str>> = snapshot
+            .into_iter()
+            .map(|row| {
+                let json = match row {
+                    LoggedJson::Cached(json) => json,
+                    LoggedJson::Pending(log) => {
+                        let json: Arc<str> = serde_json::to_string(&log)?.into();
+                        updates.push((log.id, json.clone()));
+                        json
+                    }
+                };
+                len += json.len();
+                Ok(json)
+            })
+            .collect::<serde_json::Result<_>>()?;
+
+        if !updates.is_empty() {
+            // Records are ordered by completion, so request ids aren't necessarily
+            // consecutive or ordered. Some rows may already have left the ring.
+            let updates: HashMap<_, _> = updates.into_iter().collect();
+            for (log, cached) in &mut self.recent.lock().0 {
+                if cached.is_none()
+                    && let Some(json) = updates.get(&log.id)
+                {
+                    *cached = Some(json.clone());
+                }
+            }
+        }
+
+        let mut body = Vec::with_capacity(len);
+        body.push(b'[');
+        for (index, json) in rows.iter().enumerate() {
+            if index != 0 {
+                body.push(b',');
+            }
+            body.extend_from_slice(json.as_bytes());
+        }
+        body.push(b']');
+        Ok(body)
     }
 
     pub fn series(&self) -> Vec<Bucket> {
@@ -694,6 +793,33 @@ mod tests {
             chunks: 0,
             error: None,
         }
+    }
+
+    #[test]
+    fn recent_json_caches_only_requested_rows_in_completion_order() {
+        let stats = Stats::default();
+        for id in (1..=4).rev() {
+            let mut item = log(1, id);
+            item.id = id;
+            item.error = Some("quotes: \" and unicode —".into());
+            stats.record(&item);
+        }
+        let expected = |limit| {
+            let recent = stats.recent.lock();
+            serde_json::to_vec(&recent.iter().rev().take(limit).collect::<Vec<_>>()).unwrap()
+        };
+        assert_eq!(stats.recent_json(0).unwrap(), b"[]");
+        assert_eq!(stats.recent_json(2).unwrap(), expected(2));
+        let cached = stats.recent.lock().0[3].1.clone().unwrap();
+        assert!(stats.recent.lock().0[1].1.is_none());
+        assert_eq!(stats.recent_json(8).unwrap(), expected(8));
+        assert!(Arc::ptr_eq(&cached, stats.recent.lock().0[3].1.as_ref().unwrap()));
+
+        let mut item = log(1, 42);
+        item.id = 42;
+        stats.record(&item);
+        assert!(stats.recent.lock().0.back().unwrap().1.is_none());
+        assert_eq!(stats.recent_json(8).unwrap(), expected(8));
     }
 
     #[test]

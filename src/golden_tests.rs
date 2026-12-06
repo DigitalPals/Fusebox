@@ -550,6 +550,7 @@ async fn inspection_shows_what_is_sent_and_changes_nothing() {
         let inspected = crate::inspect::inspect_call(
             &golden.app,
             crate::proxy::Call {
+                raw_body: None,
                 format: client_format(client),
                 body: body.clone(),
                 headers: map,
@@ -661,6 +662,7 @@ fn inspect_chat(app: &App, model: &str, headers: &[(&'static str, &str)]) -> Val
     crate::inspect::inspect_call(
         app,
         crate::proxy::Call {
+            raw_body: None,
             format: crate::ir::Format::Responses,
             // No user content, so no session is inferred: a balanced group would take a turn.
             body: json!({"model": model, "input": []}),
@@ -757,6 +759,7 @@ async fn inspection_follows_group_failover_and_expands_continuations() {
     let mut headers = HeaderMap::new();
     headers.insert(crate::affinity::SCOPE_HEADER, scope.parse().unwrap());
     let call = |body: Value| crate::proxy::Call {
+        raw_body: None,
         format: crate::ir::Format::Responses,
         body,
         headers: headers.clone(),
@@ -782,4 +785,63 @@ async fn inspection_follows_group_failover_and_expands_continuations() {
     );
     assert!(unknown["continuation"].as_str().unwrap().starts_with("not in"), "{unknown}");
     assert_eq!(golden.recorder.seen.lock().len(), 1, "only the real first turn was sent");
+}
+
+#[tokio::test]
+async fn large_native_requests_match_value_preparation_byte_for_byte() {
+    for (account, client) in [
+        (Account::Compat, Client::Chat),
+        (Account::CodexKey, Client::Responses),
+        (Account::CodexOAuth, Client::CodexCli),
+        (Account::ClaudeKey, Client::Messages),
+        (Account::ClaudeOAuth, Client::ClaudeCode),
+    ] {
+        let golden = golden(account).await;
+        let (path, headers, mut body) = client_request(client, account.model(), false);
+        let text = "long user content — ".repeat(512);
+        match client {
+            Client::Responses | Client::CodexCli => {
+                body["input"][0]["content"] = text.into();
+                body["instructions"] = "".into();
+            }
+            Client::Chat => body["messages"][1]["content"] = text.into(),
+            Client::Messages | Client::ClaudeCode => {
+                body["messages"][0]["content"] =
+                    json!([{"type":"text","text":text,"cache_control":{"type":"ephemeral"}}]);
+                body["metadata"] = json!({"user_id":"old-identity","caller_tag":"keep"});
+                body["messages"].as_array_mut().unwrap().push(json!({
+                    "role":"assistant",
+                    "content":[{"type":"thinking","thinking":"a thought","signature":"genuine"}]
+                }));
+            }
+            Client::Gemini => unreachable!(),
+        }
+        body["parity"] = "m".into();
+        let compact = serde_json::to_string(&body).unwrap();
+        let escaped = compact.replacen(r#""parity":"m""#, r#""parity":"\u006d""#, 1);
+        assert!(crate::lazy_json::LazyBody::parse(compact.clone().into()).unwrap().raw_safe());
+        assert!(!crate::lazy_json::LazyBody::parse(escaped.clone().into()).unwrap().raw_safe());
+        let client = reqwest::Client::new();
+        for wire in [compact, escaped] {
+            let mut request = client
+                .post(format!("{}{}", golden.proxy.url, path))
+                .bearer_auth("client-one")
+                .header("content-type", "application/json")
+                .header("x-fusebox-session-id", "wave-3-parity");
+            for (name, value) in &headers {
+                request = request.header(*name, value);
+            }
+            let response = request.body(wire).send().await.unwrap();
+            assert!(response.status().is_success(), "{}", response.text().await.unwrap());
+            assert_eq!(response.json::<Value>().await.unwrap()["error"], Value::Null);
+        }
+        let seen = golden.recorder.seen.lock();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].body, seen[1].body);
+        let logs = golden.app.stats.recent.lock();
+        assert_eq!(
+            serde_json::to_value(&logs[0].cache_policy).unwrap(),
+            serde_json::to_value(&logs[1].cache_policy).unwrap()
+        );
+    }
 }

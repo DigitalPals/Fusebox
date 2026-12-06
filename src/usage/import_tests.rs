@@ -969,3 +969,241 @@ async fn antigravity_transcripts_import_prune_deduplicate_and_price() {
     }
     store.shutdown().await.unwrap();
 }
+
+/// An observation as plain values, without the time it was read.
+fn observed(o: &Observation) -> Value {
+    let mut value = serde_json::to_value(o).unwrap();
+    value.as_object_mut().unwrap().remove("ingested_at_ms");
+    value
+}
+
+/// What a scan of one file found, without the stat it records, as plain values.
+fn outcome(file: &ParsedFile) -> Value {
+    let mut context = serde_json::to_value(&file.checkpoint.context).unwrap();
+    context.as_object_mut().unwrap().remove("stat");
+    json!({
+        "id": file.id,
+        "expected": file.expected,
+        "offset": file.checkpoint.offset,
+        "prefix_len": file.checkpoint.prefix_len,
+        "fingerprint": file.checkpoint.fingerprint,
+        "context": context,
+        "observations": file.observations.iter().map(observed).collect::<Vec<_>>(),
+        "counts": serde_json::to_value(&file.counts).unwrap(),
+    })
+}
+
+fn opened() -> usize {
+    OPENED_FOR_TEST.with(std::cell::Cell::get)
+}
+
+#[test]
+fn a_settled_unchanged_history_is_not_opened_and_any_change_is_read_as_before() {
+    for compressed in [false, true] {
+        let dir = TestDir::new();
+        let root = Root { id: "test".into(), source: "claude_code".into(), path: dir.0.clone() };
+        let path = dir.0.join(if compressed { "history.jsonl.zst" } else { "history.jsonl" });
+        let save = |bytes: &[u8]| {
+            let bytes = if compressed { zstd::stream::encode_all(bytes, 1).unwrap() } else { bytes.to_vec() };
+            fs::write(&path, bytes).unwrap();
+            // Past the file system's clock tick, so the next write gets a newer time.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let scan = |checkpoint: Option<&Checkpoint>| {
+            let mut remaining = MAX_BYTES;
+            read_file(&path, &root, checkpoint, None, &mut remaining).unwrap()
+        };
+        // The scan as it was before stats: the same checkpoint without one.
+        let unstated = |checkpoint: &Checkpoint| {
+            let mut plain = checkpoint.clone();
+            plain.context.stat = None;
+            plain
+        };
+        let rows = |ids: &[&str]| ids.iter().map(|id| format!("{}\n", claude(id, 10))).collect::<String>();
+        let mut bytes = rows(&["aaaa", "bbbb", "cccc"]).into_bytes();
+        save(&bytes);
+
+        // A file written just now hasn't settled: nothing is recorded.
+        SETTLED_FOR_TEST.with(|s| s.set(None));
+        let fresh = scan(None);
+        assert_eq!(fresh.observations.len(), 3);
+        assert_eq!(fresh.checkpoint.context.stat, None, "a fresh file is always read");
+
+        // Once settled, a scan that finds nothing records the stat (a one-time change).
+        SETTLED_FOR_TEST.with(|s| s.set(Some(0)));
+        let recorded = scan(Some(&fresh.checkpoint));
+        assert!(recorded.checkpoint.context.stat.is_some());
+        assert!(recorded.observations.is_empty() && recorded.counts.is_empty());
+        assert!(!recorded.unchanged, "the new stat is written once");
+
+        // (a) Unchanged: not opened, and the same outcome as reading it.
+        let before = opened();
+        let skipped = scan(Some(&recorded.checkpoint));
+        assert_eq!(opened(), before, "an unchanged settled file is not opened");
+        assert!(skipped.unchanged);
+        assert_eq!(skipped.checkpoint.context.stat, recorded.checkpoint.context.stat);
+        assert_eq!(outcome(&skipped), outcome(&scan(Some(&unstated(&recorded.checkpoint)))));
+
+        // A different watch tag, parser or a missing stat reads the file as before.
+        let before = opened();
+        let mut tagged = recorded.checkpoint.clone();
+        tagged.context.watch_tag = Some("watch:other".into());
+        scan(Some(&tagged));
+        let mut older = recorded.checkpoint.clone();
+        older.context.parser_version = "native-older".into();
+        scan(Some(&older));
+        assert_eq!(opened(), before + 2);
+
+        // (b) The same size with other content (inside and past the fingerprinted prefix).
+        for (from, to) in [("aaaa", "zzzz"), ("cccc", "yyyy")] {
+            let state = scan(Some(&unstated(&recorded.checkpoint)));
+            let text = String::from_utf8(bytes.clone()).unwrap().replacen(from, to, 1);
+            assert_eq!(text.len(), bytes.len());
+            save(text.as_bytes());
+            let before = opened();
+            let changed = scan(Some(&recorded.checkpoint));
+            assert_eq!(opened(), before + 1, "a rewritten file is read");
+            assert_eq!(outcome(&changed), outcome(&scan(Some(&unstated(&recorded.checkpoint)))));
+            assert_eq!(state.checkpoint.offset, recorded.checkpoint.offset);
+            save(&bytes);
+        }
+
+        // (c) Appended: read, with the new rows.
+        let settled = scan(Some(&unstated(&recorded.checkpoint)));
+        assert!(settled.checkpoint.context.stat.is_some());
+        bytes.extend_from_slice(rows(&["dddd"]).as_bytes());
+        save(&bytes);
+        let appended = scan(Some(&settled.checkpoint));
+        assert_eq!(appended.observations.len(), 1);
+        assert_eq!(appended.observations[0].response_id.as_deref(), Some("dddd"));
+        assert_eq!(outcome(&appended), outcome(&scan(Some(&unstated(&settled.checkpoint)))));
+
+        // A trailing fragment is never recorded: the next scan opens the file again.
+        let mut partial = bytes.clone();
+        partial.extend_from_slice(&rows(&["eeee"]).as_bytes()[..20]);
+        save(&partial);
+        let fragment = scan(Some(&appended.checkpoint));
+        assert_eq!(fragment.counts.deferred, 1);
+        assert_eq!(fragment.checkpoint.context.stat, None);
+        save(&bytes);
+
+        // (d) Truncated: read from the start again, as before.
+        let settled = scan(Some(&appended.checkpoint));
+        let short = rows(&["aaaa"]).into_bytes();
+        save(&short);
+        let truncated = scan(Some(&settled.checkpoint));
+        assert_eq!(truncated.checkpoint.offset, short.len() as u64);
+        assert_eq!(outcome(&truncated), outcome(&scan(Some(&unstated(&settled.checkpoint)))));
+
+        // (e) Replaced by a new file with the same content: read as before.
+        let settled = scan(Some(&truncated.checkpoint));
+        fs::remove_file(&path).unwrap();
+        save(&short);
+        let before = opened();
+        let replaced = scan(Some(&settled.checkpoint));
+        assert_eq!(opened(), before + 1);
+        assert_eq!(outcome(&replaced), outcome(&scan(Some(&unstated(&settled.checkpoint)))));
+        SETTLED_FOR_TEST.with(|s| s.set(None));
+    }
+}
+
+#[test]
+fn claude_rows_parse_exactly_as_a_full_parse_does() {
+    let good = claude("msg-good", 42).to_string();
+    let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+    let mut lines: Vec<Vec<u8>> = vec![
+        good.clone().into_bytes(),
+        // Malformed or odd JSON.
+        b"".to_vec(),
+        b"{".to_vec(),
+        b"not json".to_vec(),
+        b"[]".to_vec(),
+        b"null".to_vec(),
+        b"\"assistant\"".to_vec(),
+        format!("{good} trailing").into_bytes(),
+        format!("{good}\n").into_bytes(),
+        b"{\"type\":\"assistant\",\"message\":\"text\"}".to_vec(),
+        b"{\"type\":\"assistant\",\"message\":null}".to_vec(),
+        b"{\"type\":\"assistant\",\"message\":[1,2]}".to_vec(),
+        b"{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}".to_vec(),
+        // A failure inside the skipped text fails the row, as the full parse does.
+        good.replace("PRIVATE-PROMPT-MARKER", "bad \\x escape").into_bytes(),
+        good.replace("PRIVATE-PROMPT-MARKER", "lone \\ud800 surrogate").into_bytes(),
+        good.replace("PRIVATE-PROMPT-MARKER", "tab\there").into_bytes(),
+        good.replace("\"PRIVATE-PROMPT-MARKER\"", "1e400").into_bytes(),
+        good.replace("\"PRIVATE-PROMPT-MARKER\"", "-0").into_bytes(),
+        good.replace("\"PRIVATE-PROMPT-MARKER\"", "18446744073709551616").into_bytes(),
+        good.replace("\"PRIVATE-PROMPT-MARKER\"", &deep).into_bytes(),
+        good.replace("\"PRIVATE-PROMPT-MARKER\"", "{\"$serde_json::private::RawValue\":\"[1]\"}").into_bytes(),
+        good.replace("\"PRIVATE-PROMPT-MARKER\"", "{\"$serde_json::private::RawValue\":5}").into_bytes(),
+        good.replacen(
+            "{\"type\":\"assistant\"",
+            "{\"$serde_json::private::RawValue\":\"{}\",\"type\":\"assistant\"",
+            1,
+        )
+        .into_bytes(),
+        // Duplicate fields: the last one counts, as in a `Value`.
+        good.replacen("{\"type\":\"assistant\"", "{\"type\":\"user\",\"type\":\"assistant\"", 1).into_bytes(),
+        good.replacen("\"message\":{", "\"message\":{\"id\":\"first-id\",", 1).into_bytes(),
+        good.replacen("\"message\":{", "\"message\":\"gone\",\"message\":{", 1).into_bytes(),
+        // Unusual shapes of the read fields.
+        good.replace("\"output_tokens\":42", "\"output_tokens\":-1").into_bytes(),
+        good.replace("\"output_tokens\":42", "\"output_tokens\":4.5").into_bytes(),
+        good.replace("\"requestId\":\"request-one\"", "\"requestId\":7").into_bytes(),
+        good.replace("\"type\":\"assistant\"", "\"type\":\"assistant\",\"costUSD\":0.25").into_bytes(),
+    ];
+    let mut invalid_utf8 = good.clone().into_bytes();
+    let at = good.find("PRIVATE").unwrap();
+    invalid_utf8[at] = 0xff;
+    lines.push(invalid_utf8);
+    let deeper = format!("{}1{}", "[".repeat(120), "]".repeat(120));
+    lines.push(good.replace("\"PRIVATE-PROMPT-MARKER\"", &deeper).into_bytes());
+    for line in &lines {
+        let full = serde_json::from_slice::<Value>(line);
+        let fast = parse_line("claude_code", line);
+        assert_eq!(fast.is_ok(), full.is_ok(), "{}", String::from_utf8_lossy(line));
+        let (Ok(fast), Ok(full)) = (fast, full) else { continue };
+        let parsed = |v: &Value| {
+            parse_record("claude_code", v, &mut Context::default())
+                .map(|o| o.as_ref().map(observed))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(parsed(&fast), parsed(&full), "{}", String::from_utf8_lossy(line));
+    }
+    // Other sources keep the full parse.
+    assert_eq!(parse_line("codex", good.as_bytes()).unwrap(), serde_json::from_str::<Value>(&good).unwrap());
+}
+
+#[tokio::test]
+async fn malformed_and_settled_histories_count_alike_through_a_scan() {
+    let dir = TestDir::new();
+    let logs = dir.0.join("logs");
+    fs::create_dir(&logs).unwrap();
+    let rows = [
+        claude("first", 10).to_string(),
+        "{not json".to_string(),
+        claude("second", 20).to_string().replace("PRIVATE-PROMPT-MARKER", "bad \\x escape"),
+        "[1,2,3]".to_string(),
+        claude("third", 30).to_string(),
+    ];
+    for name in ["a.jsonl", "b.jsonl"] {
+        fs::write(logs.join(name), rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+    }
+    let store = dir.store();
+    configure(&store, "claude_code", logs.to_str().unwrap(), true).await.unwrap();
+    let report = scan(&store, Some("claude_code".into())).await.unwrap();
+    let counts = &report["scans"][0]["report"]["counts"];
+    assert_eq!(counts["imported"], json!(2), "{report}");
+    assert_eq!(counts["failed"], json!(4), "{report}");
+    assert_eq!(counts["skipped"], json!(2), "{report}");
+    assert_eq!(count(&store).await, 2);
+    // Idle rescans change nothing, in one commit.
+    for _ in 0..2 {
+        let report = scan(&store, Some("claude_code".into())).await.unwrap();
+        let counts = &report["scans"][0]["report"]["counts"];
+        assert_eq!(counts["imported"], json!(0), "{report}");
+        assert_eq!(counts["failed"], json!(0), "{report}");
+    }
+    assert_eq!(count(&store).await, 2);
+    store.shutdown().await.unwrap();
+}

@@ -18,6 +18,7 @@
 //! more than [`MAX_RATE`] tokens a second; anything faster arrived in one piece and
 //! says nothing about speed. Speed is output tokens over streaming time (total minus
 //! that start), summed over timed calls, so long answers weigh more than short ones.
+use super::snapshot::FastMap;
 use super::*;
 use std::{collections::BTreeMap, time::Instant};
 
@@ -316,6 +317,13 @@ impl Sums {
 
 type Key = (Option<String>, Option<String>, i64);
 
+/// When a group's calls happened: an entry's time, or a whole bucket's local day.
+#[derive(Clone, Copy)]
+enum When {
+    At(i64),
+    Day(NaiveDate),
+}
+
 fn speed_name(code: i64) -> &'static str {
     match code {
         2 => "fast",
@@ -354,17 +362,21 @@ fn read_with(
     // Only proxy calls are timed.
     if q.source.as_deref().is_none_or(|s| s == "proxy") {
         let dates = std::cell::RefCell::new(LocalDates::new(r.tz.clone()));
-        let date =
-            |ms: i64| -> Result<NaiveDate> { dates.borrow_mut().date(ms).context("usage timestamp out of bounds") };
-        collect(conn, q, &r, use_rollups, sealed, &mut |ms, key, sums| {
-            days.entry((date(ms)?, key.clone())).or_default().add(sums);
+        let date = |when: When| -> Result<NaiveDate> {
+            match when {
+                When::Day(day) => Ok(day),
+                When::At(ms) => dates.borrow_mut().date(ms).context("usage timestamp out of bounds"),
+            }
+        };
+        collect(conn, q, &r, use_rollups, sealed, true, &mut |when, key, sums| {
+            days.entry((date(when)?, key.clone())).or_default().add(sums);
             groups.entry(key).or_default().add(sums);
             Ok(())
         })?;
         let length = r.end - r.start;
         let before = Range { start: r.start - length, end: r.start, tz: r.tz.clone() };
         // The period before only needs its totals per model, not its days.
-        collect(conn, q, &before, use_rollups, sealed, &mut |_, key, sums| {
+        collect(conn, q, &before, use_rollups, sealed, false, &mut |_, key, sums| {
             previous.entry(key).or_default().add(sums);
             Ok(())
         })?;
@@ -389,16 +401,18 @@ fn read_with(
     }))
 }
 
-/// Calls `add` with each bucket's (or entry's) start, group and sums in `r`.
+/// Calls `add` with each bucket's day (or entry's time), group and sums in `r`.
+/// Without `by_day` the caller ignores the day: whole buckets are summed per group.
 fn collect(
     conn: &Connection,
     q: &Query,
     r: &Range,
     use_rollups: bool,
     sealed: Option<&super::snapshot::Sealed>,
-    add: &mut dyn FnMut(i64, Key, &Sums) -> Result<()>,
+    by_day: bool,
+    add: &mut dyn FnMut(When, Key, &Sums) -> Result<()>,
 ) -> Result<()> {
-    let entries = |r: &Range, add: &mut dyn FnMut(i64, Key, &Sums) -> Result<()>| -> Result<()> {
+    let entries = |r: &Range, add: &mut dyn FnMut(When, Key, &Sums) -> Result<()>| -> Result<()> {
         let (sql, values) = filter(q, r, "e");
         // Columns after the time: bucket, dims, provider, model, account, client, speed, then the sums.
         let mut statement = conn.prepare_cached(&format!(
@@ -417,7 +431,7 @@ fn collect(
                 stream_ms: row.get(10)?,
                 ttft_ms: row.get(11)?,
             };
-            add(row.get(0)?, (row.get(3)?, row.get(4)?, row.get(7)?), &sums)?;
+            add(When::At(row.get(0)?), (row.get(3)?, row.get(4)?, row.get(7)?), &sums)?;
         }
         Ok(())
     };
@@ -427,15 +441,59 @@ fn collect(
         return entries(r, add);
     };
     // Whole buckets first, checked to stay inside one local day, then the edges.
-    let mut bucketed: Vec<(i64, Key, Sums)> = Vec::new();
-    // Whole sealed buckets from the snapshot, summed as SQLite sums them.
+    let mut dates = LocalDates::new(r.tz.clone());
+    let mut cache: Option<(i64, Option<NaiveDate>)> = None;
+    // The local day of a whole bucket; None when it straddles a local midnight.
+    let mut bucket_day = |bucket: i64| -> Result<Option<NaiveDate>> {
+        if let Some((cached, day)) = cache
+            && cached == bucket
+        {
+            return Ok(day);
+        }
+        let start = bucket * rollup::BUCKET_MS;
+        let day = dates.date(start).context("usage timestamp out of bounds")?;
+        let last = dates.date(start + rollup::BUCKET_MS - 1).context("usage timestamp out of bounds")?;
+        let day = (day == last).then_some(day);
+        cache = Some((bucket, day));
+        Ok(day)
+    };
+    let mut straddles = false;
+    // Whole sealed buckets from the snapshot, summed per bucket as SQLite sums them
+    // (a sum past 64 bits fails the read), then per day by interned ids.
+    let mut sealed_days: FastMap<(NaiveDate, u32, u32, i64), Sums> = FastMap::default();
     let mut live_first = first;
     if let Some(sealed) = sealed
         && first < last.min(sealed.cutoff)
     {
         let end = last.min(sealed.cutoff);
         let want = sealed.filters(q);
-        let mut sums: BTreeMap<(i64, u32, u32, i64), [i64; 5]> = BTreeMap::new();
+        let mut bucket_sums: FastMap<(u32, u32, i64), [i64; 5]> = FastMap::default();
+        let mut flush = |bucket: i64, sums: &mut FastMap<(u32, u32, i64), [i64; 5]>| -> Result<()> {
+            if sums.is_empty() {
+                return Ok(());
+            }
+            let Some(day) = bucket_day(bucket)? else {
+                straddles = true;
+                sums.clear();
+                return Ok(());
+            };
+            if straddles {
+                sums.clear();
+                return Ok(());
+            }
+            let day = if by_day { day } else { NaiveDate::MIN };
+            for ((provider, model, speed), [calls, timed, output, stream_ms, ttft_ms]) in sums.drain() {
+                sealed_days.entry((day, provider, model, speed)).or_default().add(&Sums {
+                    calls,
+                    timed,
+                    output,
+                    stream_ms,
+                    ttft_ms,
+                });
+            }
+            Ok(())
+        };
+        let mut current = None;
         for (i, row) in sealed.speed(first, end).iter().enumerate() {
             if i.is_multiple_of(4096) {
                 read::check()?;
@@ -443,17 +501,23 @@ fn collect(
             if !want.dims(&row.dims) {
                 continue;
             }
-            let total = sums.entry((row.bucket, row.dims[0], row.dims[1], row.speed)).or_default();
+            if current != Some(row.bucket) {
+                if let Some(bucket) = current {
+                    flush(bucket, &mut bucket_sums)?;
+                }
+                current = Some(row.bucket);
+            }
+            let total = bucket_sums.entry((row.dims[0], row.dims[1], row.speed)).or_default();
             for (n, add) in total.iter_mut().zip(row.sums) {
                 *n = n.checked_add(add).ok_or_else(|| anyhow!("integer overflow"))?;
             }
         }
-        for ((bucket, provider, model, speed), [calls, timed, output, stream_ms, ttft_ms]) in sums {
-            let sums = Sums { calls, timed, output, stream_ms, ttft_ms };
-            bucketed.push((bucket * rollup::BUCKET_MS, (sealed.name(provider), sealed.name(model), speed), sums));
+        if let Some(bucket) = current {
+            flush(bucket, &mut bucket_sums)?;
         }
         live_first = end;
     }
+    let mut bucketed: Vec<(NaiveDate, Key, Sums)> = Vec::new();
     if live_first < last {
         let (sql, values) = rollup::filter(q, (live_first, last), false, false);
         let mut statement = conn.prepare_cached(&format!(
@@ -461,6 +525,7 @@ fn collect(
              FROM usage_speed_rollup WHERE {sql} GROUP BY bucket,provider,model,speed"
         ))?;
         let mut rows = statement.query(rusqlite::params_from_iter(values))?;
+        let mut live: Vec<(i64, Key, Sums)> = Vec::new();
         while let Some(row) = rows.next()? {
             read::check()?;
             let sums = Sums {
@@ -470,19 +535,26 @@ fn collect(
                 stream_ms: row.get(7)?,
                 ttft_ms: row.get(8)?,
             };
-            bucketed.push((row.get::<_, i64>(0)? * rollup::BUCKET_MS, (row.get(1)?, row.get(2)?, row.get(3)?), sums));
+            live.push((row.get::<_, i64>(0)?, (row.get(1)?, row.get(2)?, row.get(3)?), sums));
+        }
+        for (bucket, key, sums) in live {
+            match bucket_day(bucket)? {
+                Some(day) => bucketed.push((day, key, sums)),
+                None => straddles = true,
+            }
         }
     }
-    let mut dates = LocalDates::new(r.tz.clone());
-    for (start, _, _) in &bucketed {
-        let day = dates.date(*start).context("usage timestamp out of bounds")?;
-        if dates.date(start + rollup::BUCKET_MS - 1).context("usage timestamp out of bounds")? != day {
-            // A bucket that straddles a local midnight: read the entries instead.
-            return entries(r, add);
+    if straddles {
+        // A bucket that straddles a local midnight: read the entries instead.
+        return entries(r, add);
+    }
+    if let Some(sealed) = sealed {
+        for ((day, provider, model, speed), sums) in sealed_days {
+            add(When::Day(day), (sealed.name(provider), sealed.name(model), speed), &sums)?;
         }
     }
-    for (start, key, sums) in bucketed {
-        add(start, key, &sums)?;
+    for (day, key, sums) in bucketed {
+        add(When::Day(day), key, &sums)?;
     }
     for (low, high) in [(r.start, first * rollup::BUCKET_MS), (last * rollup::BUCKET_MS, r.end)] {
         if low < high {

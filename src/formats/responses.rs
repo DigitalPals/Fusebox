@@ -8,7 +8,6 @@ use serde_json::{Map, Value, json};
 
 use super::{Frame, StrOnly, StreamParser, StreamRenderer, args_string};
 use crate::ir::*;
-use crate::sse::SseEvent;
 
 /// Foreign reasoning signatures are tunnelled through `encrypted_content`
 /// so they survive a round trip through Responses clients such as Codex.
@@ -558,9 +557,9 @@ fn failure_of(response: &Value) -> Event {
 }
 
 impl StreamParser for Parser {
-    fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
+    fn feed_event(&mut self, name: Option<&str>, _data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
         let Some(v) = v else { return };
-        let kind = v["type"].as_str().or(ev.event.as_deref()).unwrap_or_default();
+        let kind = v["type"].as_str().or(name).unwrap_or_default();
         let idx = v["output_index"].as_u64().unwrap_or(0) as usize;
         match kind {
             "response.created" | "response.in_progress" if !self.started => {

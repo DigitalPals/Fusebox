@@ -5,7 +5,6 @@ use serde_json::{Map, Value, json};
 
 use super::{Frame, StreamParser, StreamRenderer, text_of};
 use crate::ir::*;
-use crate::sse::SseEvent;
 
 #[cfg(test)]
 #[path = "claude_thinking_tests.rs"]
@@ -607,9 +606,9 @@ fn status_of_error(kind: &str) -> u16 {
 }
 
 impl StreamParser for Parser {
-    fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
+    fn feed_event(&mut self, name: Option<&str>, _data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
         let Some(v) = v else { return };
-        let kind = v["type"].as_str().or(ev.event.as_deref()).unwrap_or_default();
+        let kind = v["type"].as_str().or(name).unwrap_or_default();
         match kind {
             "message_start" => {
                 let m = &v["message"];

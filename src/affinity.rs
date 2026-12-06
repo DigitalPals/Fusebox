@@ -131,8 +131,81 @@ pub fn inferred_identity(headers: &HeaderMap, format: Format, body: &Value) -> O
     if !hash_content(content, &mut hasher) {
         return None;
     }
+    Some(inferred_from_hash(headers, hasher))
+}
+
+pub fn inferred_lazy_identity(
+    headers: &HeaderMap,
+    format: Format,
+    body: &crate::lazy_json::LazyBody,
+) -> Option<SessionIdentity> {
+    use crate::lazy_json::{array_items, object_field};
+    let (key, content_key) = match format {
+        Format::Responses => ("input", "content"),
+        Format::Chat | Format::Claude => ("messages", "content"),
+        Format::Gemini => ("contents", "parts"),
+    };
+    let Some(raw) = body.raw(key) else {
+        return inferred_identity(headers, format, &body.project(|name| name == key));
+    };
+    let content = if format == Format::Responses && raw.starts_with('"') {
+        raw
+    } else {
+        let user = array_items(raw).find(|item| {
+            let role = object_field(item, "role");
+            role == Some("\"user\"") || (format == Format::Gemini && matches!(role, None | Some("null")))
+        })?;
+        object_field(user, content_key)?
+    };
+    let mut hasher = Sha256::new();
+    if let Some(text) = raw_text(content) {
+        if text.is_empty() {
+            return None;
+        }
+        hash_part(&mut hasher, text.as_bytes());
+    } else if content.starts_with('[') {
+        let mut fed = false;
+        for part in array_items(content) {
+            if let Some(text) = object_field(part, "text").and_then(raw_text) {
+                hash_part(&mut hasher, text.as_bytes());
+            } else if part.starts_with('{') {
+                if part.contains("\"cache_control\"") || part.contains("\"prompt_cache_breakpoint\"") {
+                    let part: Value = serde_json::from_str(part).expect("validated input");
+                    hash_part(&mut hasher, &serde_json::to_vec(&WithoutCacheMarkers(&part)).unwrap_or_default());
+                } else {
+                    hash_part(&mut hasher, part.as_bytes());
+                }
+            } else {
+                continue;
+            }
+            fed = true;
+        }
+        if !fed {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    Some(inferred_from_hash(headers, hasher))
+}
+
+fn raw_text(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let literal = text.strip_prefix('"')?.strip_suffix('"')?;
+    if literal.as_bytes().contains(&b'\\') {
+        serde_json::from_str::<String>(text).ok().map(std::borrow::Cow::Owned)
+    } else {
+        Some(std::borrow::Cow::Borrowed(literal))
+    }
+}
+
+fn hash_part(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn inferred_from_hash(headers: &HeaderMap, hasher: Sha256) -> SessionIdentity {
     let start = hex::encode(hasher.finalize());
-    Some(SessionIdentity { key: digest(&[&client_scope(headers), "conversation", &start]), source: INFERRED_SOURCE })
+    SessionIdentity { key: digest(&[&client_scope(headers), "conversation", &start]), source: INFERRED_SOURCE }
 }
 
 fn first_user_content(format: Format, body: &Value) -> Option<&Value> {
@@ -155,10 +228,7 @@ fn first_user_content(format: Format, body: &Value) -> Option<&Value> {
 /// Feed a message's text (and any other parts, without cache markers) to the hasher.
 /// A plain string and a single text block hash the same. Returns whether anything was fed.
 fn hash_content(content: &Value, hasher: &mut Sha256) -> bool {
-    let mut feed = |bytes: &[u8]| {
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
-    };
+    let mut feed = |bytes: &[u8]| hash_part(hasher, bytes);
     match content {
         Value::String(text) if !text.is_empty() => feed(text.as_bytes()),
         Value::Array(parts) => {
@@ -282,10 +352,11 @@ struct HistorySegment {
 
 enum Items {
     Values(Vec<Value>),
-    /// A request's input array as compact JSON, parsed back only when a later turn
-    /// continues from it. Written only from values without floating-point numbers,
-    /// so parsing gives back exactly the values it was written from.
-    Json(Vec<u8>),
+    /// A validated compact input or output array, parsed only on replay. Arrays
+    /// built from Values are encoded here only if the round trip is lossless.
+    Json(bytes::Bytes),
+    /// A single string input as sent, expanded into one user message on replay.
+    InputText(bytes::Bytes),
 }
 
 impl From<Vec<Value>> for History {
@@ -306,6 +377,18 @@ impl History {
             return;
         }
         let size = history_size(&items, &[], MAX_RESPONSE_BYTES).unwrap_or(MAX_RESPONSE_BYTES + 1);
+        let len = items.len();
+        self.append(Items::Values(items), len, size);
+    }
+
+    fn extend_raw(&mut self, json: bytes::Bytes, len: usize) {
+        if len > 0 {
+            let size = json.len().min(MAX_RESPONSE_BYTES + 1);
+            self.append(Items::Json(json), len, size);
+        }
+    }
+
+    fn append(&mut self, items: Items, len: usize, size: usize) {
         // Array brackets are shared; the joining comma is needed only when nonempty.
         let bytes = if self.len == 0 { size } else { self.bytes.saturating_add(size.saturating_sub(1)) };
         if self.depth >= 1024 {
@@ -313,10 +396,27 @@ impl History {
             self.tail = Some(Arc::new(HistorySegment { previous: None, items: Items::Values(values) }));
             self.depth = 1;
         }
-        self.len += items.len();
+        self.len += len;
         self.bytes = bytes;
         self.depth += 1;
-        self.tail = Some(Arc::new(HistorySegment { previous: self.tail.take(), items: Items::Values(items) }));
+        self.tail = Some(Arc::new(HistorySegment { previous: self.tail.take(), items }));
+    }
+
+    pub fn of_lazy_input(body: &crate::lazy_json::LazyBody) -> Self {
+        if let Some((json, len)) = body.raw_array("input") {
+            let mut history = Self::default();
+            history.extend_raw(json, len);
+            return history;
+        }
+        if let Some(text) = body.raw_string("input") {
+            // Compact length of the existing string-to-message expansion.
+            let size =
+                br#"[{"type":"message","role":"user","content":[{"type":"input_text","text":}]}]"#.len() + text.len();
+            let mut history = Self::default();
+            history.append(Items::InputText(text), 1, size.min(MAX_RESPONSE_BYTES + 1));
+            return history;
+        }
+        Self::of_input(&body.project(|key| key == "input"))
     }
 
     /// The history a request's own input starts, as `From<input_items(body)>` gives.
@@ -331,7 +431,7 @@ impl History {
         {
             let size = if json.len() > MAX_RESPONSE_BYTES { MAX_RESPONSE_BYTES + 1 } else { json.len() };
             return Self {
-                tail: Some(Arc::new(HistorySegment { previous: None, items: Items::Json(json) })),
+                tail: Some(Arc::new(HistorySegment { previous: None, items: Items::Json(json.into()) })),
                 len: items.len(),
                 bytes: size,
                 depth: 1,
@@ -353,6 +453,10 @@ impl History {
                 Items::Values(items) => values.extend(items.iter().cloned()),
                 // Written by `serde_json` from values it parses back unchanged.
                 Items::Json(json) => values.extend(serde_json::from_slice::<Vec<Value>>(json).unwrap_or_default()),
+                Items::InputText(json) => {
+                    let text: String = serde_json::from_slice(json).expect("validated input text");
+                    values.push(text_input(&text));
+                }
             }
         }
         values
@@ -1056,6 +1160,23 @@ impl Sessions {
         };
         let mut input = full_input.into();
         input.extend(output.iter().cloned().map(replayable_output).collect());
+        self.remember_history(headers, session, id, input);
+    }
+
+    pub fn remember_raw(
+        &self,
+        headers: &HeaderMap,
+        session: &str,
+        id: &str,
+        output: bytes::Bytes,
+        len: usize,
+        mut input: History,
+    ) {
+        input.extend_raw(output, len);
+        self.remember_history(headers, session, id, input);
+    }
+
+    fn remember_history(&self, headers: &HeaderMap, session: &str, id: &str, input: History) {
         let bytes = input.bytes;
         if bytes > MAX_RESPONSE_BYTES {
             return;
@@ -1127,12 +1248,14 @@ pub fn complete_output(response: &mut Value, aggregate: &crate::ir::Aggregate) {
 
 pub fn input_items(body: &Value) -> Vec<Value> {
     match &body["input"] {
-        Value::String(s) => vec![
-            serde_json::json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": s }] }),
-        ],
+        Value::String(s) => vec![text_input(s)],
         Value::Array(items) => items.clone(),
         _ => vec![],
     }
+}
+
+fn text_input(text: &str) -> Value {
+    serde_json::json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] })
 }
 
 #[cfg(test)]
@@ -1141,6 +1264,41 @@ mod tests {
     use crate::config::{KeyEntry, Routing};
     use chrono::Duration;
     use serde_json::json;
+
+    #[test]
+    fn lazy_affinity_matches_materialized_prompt_and_replay() {
+        for (format, value) in [
+            (Format::Responses, json!({"input":"a large prompt — ".repeat(512)})),
+            (
+                Format::Responses,
+                json!({"input":[
+                    {"role":"developer","content":"skip me"},
+                    {"role":"user","content":[{"type":"input_text","text":"escaped\\nquote \""}]},
+                    {"role":"assistant","content":[]}
+                ]}),
+            ),
+            (
+                Format::Claude,
+                json!({"messages":[{"role":"user","content":[
+                    {"type":"text","text":"a"},
+                    {"type":"image","source":{"data":"some image"},"cache_control":{"type":"ephemeral"}}
+                ]}]}),
+            ),
+            (Format::Gemini, json!({"contents":[{"parts":[{"inlineData":{"data":"image"}},{"text":"a"}]}]})),
+        ] {
+            let raw = crate::lazy_json::LazyBody::parse(serde_json::to_vec(&value).unwrap().into()).unwrap();
+            let headers = HeaderMap::new();
+            let old = inferred_identity(&headers, format, &value).map(|id| id.key);
+            let new = inferred_lazy_identity(&headers, format, &raw).map(|id| id.key);
+            assert_eq!(old, new);
+            if format == Format::Responses {
+                let old = History::of_input(&value);
+                let new = History::of_lazy_input(&raw);
+                assert_eq!(old.to_values(), new.to_values());
+                assert_eq!((old.len, old.bytes), (new.len, new.bytes));
+            }
+        }
+    }
 
     fn config(routing: Routing) -> Config {
         Config {

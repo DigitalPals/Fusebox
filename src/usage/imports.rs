@@ -345,6 +345,12 @@ pub(crate) struct Context {
     modern_totals: Vec<String>,
     #[serde(default)]
     watch_tag: Option<String>,
+    /// The file's size, times and identity (see [`file_stat`]) when the scan that
+    /// wrote this checkpoint read it to its end, if it had settled by then. While they
+    /// stay the same the file has nothing new and isn't opened. Releases that don't
+    /// know the field drop it, which only means the next scan reads the file again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stat: Option<String>,
 }
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct NativeTokens {
@@ -1031,6 +1037,267 @@ fn file_signature(metadata: &fs::Metadata) -> String {
             .unwrap_or_default()
     }
 }
+/// A file has settled once its newest time is this old: a write after a scan of a
+/// settled file always gives it a newer time, however coarse the file system's clock.
+const SETTLED_NS: i128 = 2_000_000_000;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests on this thread treat files as settled after this long instead.
+    static SETTLED_FOR_TEST: std::cell::Cell<Option<i128>> = const { std::cell::Cell::new(None) };
+    /// History files `read_file` opened on this thread.
+    static OPENED_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn settled_ns() -> i128 {
+    #[cfg(test)]
+    if let Some(ns) = SETTLED_FOR_TEST.with(std::cell::Cell::get) {
+        return ns;
+    }
+    SETTLED_NS
+}
+
+fn now_ns() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i128::try_from(d.as_nanos()).unwrap_or(0))
+}
+
+/// What a checkpoint records of a file to know it unchanged without opening it: its
+/// size, modification time and identity (on Unix also its change time, which every
+/// write and permission change moves and no tool can set back), and the newest of
+/// its times in nanoseconds.
+fn file_stat(metadata: &fs::Metadata) -> Option<(String, i128)> {
+    let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let modified = i128::try_from(modified).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let changed = i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
+        Some((
+            format!("{}:{modified}:{changed}:{}:{}", metadata.len(), metadata.dev(), metadata.ino()),
+            modified.max(changed),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((format!("{}:{modified}:{}", metadata.len(), file_signature(metadata)), modified))
+    }
+}
+
+/// A claude_code row with only the fields `parse_record` reads for that source; the
+/// message text and everything else is checked but never built. Every part still goes
+/// through serde_json's `deserialize_any`, as parsing into a `Value` does: the same
+/// syntax, nesting limit, string, escape and number rules, so a row fails here
+/// exactly when it fails there. Anything this can't mirror (serde_json's private
+/// raw-value key) fails here, and the caller parses the row into a `Value` instead.
+struct ClaudeRow(Value);
+
+const CLAUDE_ROW: &[&str] = &["type", "timestamp", "requestId", "uuid", "costUSD", "sessionId"];
+const CLAUDE_MESSAGE: &[&str] = &["id", "model", "usage"];
+/// The first key of an object that serde_json's `Value` reads as an embedded raw value.
+const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+
+impl<'de> Deserialize<'de> for ClaudeRow {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let prune = Prune { keep: CLAUDE_ROW, nested: Some(("message", CLAUDE_MESSAGE)) };
+        serde::de::DeserializeSeed::deserialize(prune, deserializer).map(Self)
+    }
+}
+
+/// Parses a value, keeping only an object's `keep` fields (as `Value`s) and `nested`
+/// (pruned the same way, one level down). Anything that isn't an object becomes null:
+/// a field lookup on it finds nothing, as on any non-object `Value`.
+#[derive(Clone, Copy)]
+struct Prune {
+    keep: &'static [&'static str],
+    nested: Option<(&'static str, &'static [&'static str])>,
+}
+
+enum Field {
+    Keep(String),
+    Nested(String),
+    Skip,
+}
+
+/// Reads one object key as `Value` does (as a string) and says what to do with its value.
+struct FieldSeed {
+    prune: Prune,
+    first: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for FieldSeed {
+    type Value = Field;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Field, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for FieldSeed {
+    type Value = Field;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a field name")
+    }
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> std::result::Result<Field, E> {
+        if self.first && key == RAW_VALUE_KEY {
+            return Err(E::custom("raw value key"));
+        }
+        Ok(if self.prune.keep.contains(&key) {
+            Field::Keep(key.to_owned())
+        } else if self.prune.nested.is_some_and(|(name, _)| name == key) {
+            Field::Nested(key.to_owned())
+        } else {
+            Field::Skip
+        })
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for Prune {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Prune {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_none<E>(self) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Value, A::Error> {
+        while seq.next_element::<Skip>()?.is_some() {}
+        Ok(Value::Null)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Value, A::Error> {
+        let mut out = serde_json::Map::new();
+        let mut first = true;
+        while let Some(field) = map.next_key_seed(FieldSeed { prune: self, first })? {
+            first = false;
+            match field {
+                Field::Keep(key) => {
+                    out.insert(key, map.next_value::<Value>()?);
+                }
+                Field::Nested(key) => {
+                    let keep = self.nested.map_or(&[][..], |(_, keep)| keep);
+                    out.insert(key, map.next_value_seed(Prune { keep, nested: None })?);
+                }
+                Field::Skip => {
+                    map.next_value::<Skip>()?;
+                }
+            }
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// Any JSON value, checked as `Value` checks it and dropped.
+struct Skip;
+
+impl<'de> Deserialize<'de> for Skip {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_any(SkipVisitor)
+    }
+}
+
+struct SkipVisitor;
+
+/// An object key, checked as `Value` reads one: as a string.
+struct SkipKey {
+    first: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for SkipKey {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> std::result::Result<(), D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for SkipKey {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a field name")
+    }
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> std::result::Result<(), E> {
+        if self.first && key == RAW_VALUE_KEY {
+            return Err(E::custom("raw value key"));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for SkipVisitor {
+    type Value = Skip;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Skip, E> {
+        Ok(Skip)
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Skip, E> {
+        Ok(Skip)
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Skip, E> {
+        Ok(Skip)
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Skip, E> {
+        Ok(Skip)
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Skip, E> {
+        Ok(Skip)
+    }
+    fn visit_unit<E>(self) -> std::result::Result<Skip, E> {
+        Ok(Skip)
+    }
+    fn visit_none<E>(self) -> std::result::Result<Skip, E> {
+        Ok(Skip)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Skip, A::Error> {
+        while seq.next_element::<Skip>()?.is_some() {}
+        Ok(Skip)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Skip, A::Error> {
+        let mut first = true;
+        while map.next_key_seed(SkipKey { first })?.is_some() {
+            first = false;
+            map.next_value::<Skip>()?;
+        }
+        Ok(Skip)
+    }
+}
+
+/// One history line as a `Value`, or the error parsing it into one gives. Claude Code
+/// rows skip building their message text; any row that parse refuses is parsed again
+/// in full, so the outcome is always that of the full parse.
+fn parse_line(source: &str, line: &[u8]) -> serde_json::Result<Value> {
+    if source == "claude_code"
+        && let Ok(ClaudeRow(value)) = serde_json::from_slice::<ClaudeRow>(line)
+    {
+        return Ok(value);
+    }
+    serde_json::from_slice::<Value>(line)
+}
 fn file_fingerprint(prefix: &[u8], signature: &str) -> String {
     let mut bytes = prefix.to_vec();
     bytes.extend_from_slice(signature.as_bytes());
@@ -1043,7 +1310,8 @@ fn read_file(
     watch_tag: Option<&str>,
     remaining: &mut u64,
 ) -> Result<ParsedFile> {
-    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+    let link = fs::symlink_metadata(path)?;
+    if link.file_type().is_symlink() {
         bail!("symlink skipped")
     }
     let logical = if path.extension().and_then(|v| v.to_str()) == Some("zst") {
@@ -1052,7 +1320,29 @@ fn read_file(
         path.to_path_buf()
     };
     let id = hash(logical.as_os_str().as_encoded_bytes());
-    let signature = file_signature(&fs::metadata(path)?);
+    // A file read to its end, settled, and unchanged since: the scan below would find
+    // nothing and keep the same checkpoint, so it isn't opened at all.
+    if let Some(old) = checkpoint
+        && let Some(stat) = old.context.stat.as_deref()
+        && old.context.parser_version == PARSER
+        && old.context.watch_tag.as_deref() == watch_tag
+        && (root.source != "antigravity" || old.context.session == antigravity_conversation_uuid(path))
+        && file_stat(&link).is_some_and(|(now, _)| now == stat)
+    {
+        return Ok(ParsedFile {
+            id,
+            expected: Some(old.offset),
+            checkpoint: old.clone(),
+            observations: Vec::new(),
+            counts: Counts::default(),
+            unchanged: true,
+        });
+    }
+    #[cfg(test)]
+    OPENED_FOR_TEST.with(|n| n.set(n.get() + 1));
+    let started_ns = now_ns();
+    let before = fs::metadata(path)?;
+    let signature = file_signature(&before);
     let mut cp = checkpoint.cloned().unwrap_or_default();
     let expected = checkpoint.map(|c| c.offset);
     if cp.context.parser_version != PARSER || (watch_tag.is_some() && cp.context.watch_tag.as_deref() != watch_tag) {
@@ -1098,6 +1388,8 @@ fn read_file(
     let mut counts = Counts::default();
     let start = cp.offset;
     let mut line = Vec::new();
+    // Whether the loop stopped at the end of the file, not at a bound or a fragment.
+    let mut at_end = false;
     loop {
         if *remaining == 0 || observations.len() >= MAX_ROWS || cp.offset.saturating_sub(start) >= 8 * 1024 * 1024 {
             break;
@@ -1131,6 +1423,7 @@ fn read_file(
             }
         }
         if consumed == 0 {
+            at_end = true;
             break;
         }
         if !complete {
@@ -1154,7 +1447,7 @@ fn read_file(
             counts.unsupported += 1;
             continue;
         }
-        match serde_json::from_slice::<Value>(&line) {
+        match parse_line(&root.source, &line) {
             Ok(v) => match parse_record(&root.source, &v, &mut cp.context) {
                 Ok(Some(o)) => {
                     for superseded in &cp.context.superseded {
@@ -1181,12 +1474,28 @@ fn read_file(
     let mut input = reader(path)?;
     let mut current_prefix = vec![0; cp.prefix_len as usize];
     input.read_exact(&mut current_prefix)?;
-    if file_signature(&fs::metadata(path)?) != signature
-        || prefix.get(..cp.prefix_len as usize) != Some(current_prefix.as_slice())
-    {
+    let after = fs::metadata(path)?;
+    if file_signature(&after) != signature || prefix.get(..cp.prefix_len as usize) != Some(current_prefix.as_slice()) {
         bail!("history changed during scan")
     }
     cp.fingerprint = file_fingerprint(&current_prefix, &signature);
+    // Recorded only when this scan read the whole file as it still is, nothing was
+    // left over, and the file had settled before the scan began; else cleared.
+    let plain = path.extension().and_then(|v| v.to_str()) != Some("zst");
+    cp.context.stat = match (file_stat(&before), file_stat(&after)) {
+        (Some((stat, newest)), Some((now, _)))
+            if at_end
+                && stat == now
+                && counts.deferred == 0
+                && counts.unsupported == 0
+                && cp.offset <= MAX_FILE
+                && (!plain || cp.offset == before.len())
+                && started_ns.saturating_sub(newest) >= settled_ns() =>
+        {
+            Some(stat)
+        }
+        _ => None,
+    };
     let unchanged = checkpoint.is_some_and(|old| {
         observations.is_empty()
             && cp.context.superseded.is_empty()
@@ -1313,13 +1622,17 @@ async fn scan_mode(
         .await?;
         let root_id = root.id.clone();
         let result=store.call(move |conn| {
+            // One durable commit for the whole root: each file still commits or rolls
+            // back on its own savepoint inside it. Taking the write lock first keeps a
+            // later write from failing on another connection's commit in between.
+            conn.execute_batch("BEGIN IMMEDIATE")?;
             let mut counts=Counts::default();let mut error=None;
             match parsed {
                 Err(_)=>{counts.failed=1;error=Some("root unavailable or scan bound exceeded")},
                 Ok(files)=>for file in files {
                     if file.counts.failed>0 && file.checkpoint.offset==0 && file.observations.is_empty() {counts.failed+=file.counts.failed;continue}
-                    let enabled:bool=conn.query_row("SELECT enabled FROM usage_import_roots WHERE id=?1",[&root_id],|r|r.get(0))?;if !enabled{break}
-                    let offset:Option<u64>=conn.query_row("SELECT offset FROM usage_import_checkpoints WHERE root_id=?1 AND file_id=?2",params![root_id,file.id],|r|r.get(0)).optional()?;
+                    let enabled:bool=conn.prepare_cached("SELECT enabled FROM usage_import_roots WHERE id=?1")?.query_row([&root_id],|r|r.get(0))?;if !enabled{break}
+                    let offset:Option<u64>=conn.prepare_cached("SELECT offset FROM usage_import_checkpoints WHERE root_id=?1 AND file_id=?2")?.query_row(params![root_id,file.id],|r|r.get(0)).optional()?;
                     if offset!=file.expected {counts.deferred+=1;continue}
                     // An idle history adds nothing and would rewrite its own checkpoint.
                     // The outbox path still runs, because its bound check can fail.
@@ -1356,6 +1669,7 @@ async fn scan_mode(
             }
             if counts.failed>0 && error.is_none(){error=Some("one or more records unavailable or invalid")}
             conn.execute("UPDATE usage_import_roots SET last_scan_at_ms=?2,last_error=?3,imported=imported+?4,duplicate=duplicate+?5,skipped=skipped+?6,unsupported=unsupported+?7,failed=failed+?8 WHERE id=?1",params![root_id,chrono::Utc::now().timestamp_millis(),error,counts.imported,counts.duplicate,counts.skipped,counts.unsupported,counts.failed])?;
+            conn.execute_batch("COMMIT")?;
             Ok(json!({"counts":counts,"last_error":error}))
         }).await?;
         all.push(json!({"source":root.source,"report":result}));

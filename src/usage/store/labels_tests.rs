@@ -139,7 +139,7 @@ fn journal_query() -> Query {
 }
 
 fn assert_page_labels(conn: &mut Connection, query: &Query, known: Option<&str>, revoked: Option<&str>) {
-    let page = details(conn, query).unwrap();
+    let page = details(conn, None, query, false).unwrap().value;
     assert_eq!(page["total"], 6);
     for value in page["items"].as_array().unwrap() {
         let origin = value["origin_id"].as_str().unwrap();
@@ -179,7 +179,7 @@ fn collector_labels_details_and_facets_refresh_between_reads() {
     conn.execute("INSERT INTO usage_collectors(id,label) VALUES('missing','Newly enrolled')", []).unwrap();
     for view in ["raw", "combined"] {
         let query = Query { view: Some(view.into()), ..journal_query() };
-        let page = details(&mut conn, &query).unwrap();
+        let page = details(&mut conn, None, &query, false).unwrap().value;
         for value in page["items"].as_array().unwrap() {
             let expected = collector_label(&conn, value["origin_id"].as_str().unwrap()).unwrap();
             assert_eq!(value.get("collector_label"), expected.map(Value::String).as_ref());

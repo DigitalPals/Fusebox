@@ -464,7 +464,8 @@ impl Store {
             historical_rejected,
             historical_errors,
             prior_unclosed,
-            database: Mutex::new(compact::stats(&conn, path, true, retention_days).ok()),
+            // Measured by the writer as it starts, so opening never waits on it.
+            database: Mutex::new(None),
             ..Default::default()
         });
         let snapshot = byte_limit.is_none().then(|| Arc::new(snapshot::State::new(path)));
@@ -494,6 +495,8 @@ impl Store {
                 if let Some(state) = state {
                     state.explain(&conn, None);
                 }
+                // Size and growth walk the whole database; the store is open before they're known.
+                refresh_stats(&conn, true);
                 let stop = loop {
                     // Wake sooner while the compactor has work, so it keeps its pace.
                     let wait = if compactor.busy() || speed_backfill.busy() {
@@ -849,7 +852,14 @@ impl Store {
         self.read(move |conn| dashboard::summary_scan(conn, &q)).await
     }
     pub async fn details(&self, q: Query) -> Result<Value> {
-        self.read(move |conn| details(conn, &q)).await
+        let state = self.snapshot.clone();
+        self.read(move |conn| details(conn, state.as_deref(), &q, false).map(|page| page.value)).await
+    }
+    /// The observations page ready to serialize: the same JSON as `details`, with
+    /// each record's pricing snapshot written as stored instead of parsed per row.
+    pub async fn details_page(&self, q: Query) -> Result<DetailsPage> {
+        let state = self.snapshot.clone();
+        self.read(move |conn| details(conn, state.as_deref(), &q, true)).await
     }
     /// The observations page as CSV: the export's 19 columns straight from SQLite,
     /// the same rows, order and text as the CSV made from `details`.
@@ -1678,13 +1688,108 @@ fn placeholders(n: usize) -> String {
     vec!["?"; n].join(",")
 }
 type DetailRow = (i64, SqlValue, Option<i64>, String, SqlValue, String, i64, bool, String);
-fn details(conn: &mut Connection, q: &Query) -> Result<Value> {
-    let Page { table, join, x, where_sql, mut values, limit, offset, combined: combined_view } = page(conn, q)?;
-    let total: i64 = conn.query_row(
-        &format!("SELECT COUNT(*) FROM {table} WHERE {where_sql}"),
-        rusqlite::params_from_iter(&values),
-        |row| row.get(0),
-    )?;
+/// An observations page: `value` is what `details` returns, except that with
+/// `snapshots` each item's `pricing_snapshot` is a placeholder for the JSON text there.
+pub struct DetailsPage {
+    pub value: Value,
+    /// Per item, its pricing snapshot as serde_json writes it; empty when `value` holds them.
+    snapshots: Vec<Arc<str>>,
+}
+impl DetailsPage {
+    /// The page as JSON: exactly `serde_json::to_vec` of the page `details` returns
+    /// (after the same changes to `value`), without parsing each pricing snapshot.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        let items = self.value.get("items").and_then(Value::as_array);
+        let (Value::Object(top), Some(items)) = (&self.value, items) else {
+            return Ok(serde_json::to_vec(&self.value)?);
+        };
+        if items.len() != self.snapshots.len() || items.iter().any(|item| !item.is_object()) {
+            return Ok(serde_json::to_vec(&self.value)?);
+        }
+        let mut out = Vec::with_capacity(4096 + items.len() * 2048);
+        out.push(b'{');
+        for (i, (key, value)) in top.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut out, key)?;
+            out.push(b':');
+            if key != "items" {
+                serde_json::to_writer(&mut out, value)?;
+                continue;
+            }
+            out.push(b'[');
+            for (j, (item, snapshot)) in items.iter().zip(&self.snapshots).enumerate() {
+                if j > 0 {
+                    out.push(b',');
+                }
+                let Value::Object(fields) = item else { unreachable!("checked above") };
+                out.push(b'{');
+                for (k, (name, field)) in fields.iter().enumerate() {
+                    if k > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut out, name)?;
+                    out.push(b':');
+                    if name == "pricing_snapshot" {
+                        out.extend_from_slice(snapshot.as_bytes());
+                    } else {
+                        serde_json::to_writer(&mut out, field)?;
+                    }
+                }
+                out.push(b'}');
+            }
+            out.push(b']');
+        }
+        out.push(b'}');
+        Ok(out)
+    }
+}
+/// The page's `total`: `SELECT COUNT(*)` of its rows. Whole buckets of the sealed past
+/// are counted from the snapshot (the facets rollup counts every stored record, the
+/// rollups every proxy entry, and the snapshot knows which imports a proxy entry
+/// matched); only the partial bucket at the start and everything after the sealed
+/// past are counted in SQLite. A raw page filtered by entrypoint is counted in SQLite.
+fn details_total(conn: &Connection, sealed: Option<&snapshot::Sealed>, q: &Query, p: &Page) -> Result<i64> {
+    let count = |where_sql: &str, values: &[SqlValue]| -> Result<i64> {
+        Ok(conn.query_row(
+            &format!("SELECT COUNT(*) FROM {} WHERE {where_sql}", p.table),
+            rusqlite::params_from_iter(values),
+            |row| row.get(0),
+        )?)
+    };
+    let r = range(q)?;
+    let split = sealed.filter(|_| p.combined || q.entrypoint.is_none()).and_then(|sealed| {
+        let (first, last) = rollup::whole_buckets(r.start, r.end)?;
+        let end = last.min(sealed.cutoff);
+        (first < end).then_some((sealed, first, end))
+    });
+    let Some((sealed, first, end)) = split else { return count(&p.where_sql, &p.values) };
+    let want = sealed.filters(q);
+    let mut total = if p.combined {
+        sealed.count_combined(&want, q.entrypoint.is_some(), first, end)?
+    } else {
+        sealed.count_raw(&want, first, end)?
+    };
+    for (low, high) in [(r.start, first * rollup::BUCKET_MS), (end * rollup::BUCKET_MS, r.end)] {
+        if low < high {
+            let (sql, values) = filter(q, &Range { start: low, end: high, tz: r.tz.clone() }, "o");
+            let sql = if p.combined { combined(conn, &sql)? } else { sql };
+            total += count(&sql, &values)?;
+        }
+    }
+    Ok(total)
+}
+fn details(conn: &mut Connection, state: Option<&snapshot::State>, q: &Query, raw: bool) -> Result<DetailsPage> {
+    // The snapshot first: building one restarts this read's transaction.
+    let sealed = match state {
+        Some(state) if range(q).is_ok() => state.usable(conn)?,
+        _ => None,
+    };
+    let p = page(conn, q)?;
+    let total = details_total(conn, sealed.as_deref(), q, &p)?;
+    drop(sealed);
+    let Page { table, join, x, where_sql, mut values, limit, offset, combined: combined_view } = p;
     values.push(i64::from(limit).into());
     values.push(i64::from(offset).into());
     // Without any suppression no record is superseded: skip the lookup per row.
@@ -1763,6 +1868,9 @@ fn details(conn: &mut Connection, q: &Query) -> Result<Value> {
     let mut items = Vec::with_capacity(rows.len());
     let mut decoder = codec::Decoder::new(conn);
     let mut collector_labels = CollectorLabels::default();
+    // Records priced alike share their snapshot text: parse each distinct one once.
+    let mut parsed: HashMap<String, (Value, Arc<str>)> = HashMap::new();
+    let mut snapshots: Vec<Arc<str>> = Vec::new();
     for (id, payload, cost, basis, snapshot, key, ingested, suppressed, association) in rows {
         read::check()?;
         let mut value: Value = serde_json::from_str(&decoder.decode((&payload).into())?)?;
@@ -1770,7 +1878,20 @@ fn details(conn: &mut Connection, q: &Query) -> Result<Value> {
         value["ingested_at_ms"] = json!(ingested);
         value["estimated_cost_nanos"] = json!(cost);
         value["pricing_basis"] = json!(basis);
-        value["pricing_snapshot"] = serde_json::from_str(&decoder.decode((&snapshot).into())?)?;
+        let text = decoder.decode((&snapshot).into())?;
+        if !parsed.contains_key(&text) {
+            let pricing: Value = serde_json::from_str(&text)?;
+            let written: Arc<str> = serde_json::to_string(&pricing)?.into();
+            parsed.insert(text.clone(), (pricing, written));
+        }
+        let (pricing, written) = &parsed[&text];
+        if raw {
+            // A placeholder in the same place; `DetailsPage::to_json` writes the text.
+            value["pricing_snapshot"] = Value::Null;
+            snapshots.push(written.clone());
+        } else {
+            value["pricing_snapshot"] = pricing.clone();
+        }
         if let Some(records) = revisions.remove(&id) {
             value["pricing_revisions"] = json!(records);
         }
@@ -1798,7 +1919,7 @@ fn details(conn: &mut Connection, q: &Query) -> Result<Value> {
         items.push(value);
     }
     read::check()?;
-    Ok(json!({"items":items,"total":total,"limit":limit,"offset":offset}))
+    Ok(DetailsPage { value: json!({"items":items,"total":total,"limit":limit,"offset":offset}), snapshots })
 }
 /// The export's CSV columns, in order: the record's own fields, then its tokens.
 pub(crate) const CSV_HEADER: &str = "id,event_at_ms,source,provider,actual_model,account_id,client_id,origin_id,completeness,estimated_cost_nanos,input,cache_read,cache_write,write_5m,write_1h,output,reasoning,write_30m,write_12h\r\n";

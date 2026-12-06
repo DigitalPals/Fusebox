@@ -20,6 +20,10 @@ impl Context {
         // Only the bucket matters: count serialized bytes without allocating, and
         // stop once the largest bucket boundary is passed.
         let len = serialized_len(body, 1 << 20);
+        Self::with_len(body, transport, cache_intent, len)
+    }
+
+    pub fn with_len(body: &Value, transport: &str, cache_intent: &'static str, len: usize) -> Self {
         let (_, suffix) = crate::ir::split_model_suffix(body["model"].as_str().unwrap_or_default());
         let suffix_effort = suffix.and_then(|r| r.effort_level());
         let effort = suffix_effort

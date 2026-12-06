@@ -24,6 +24,8 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::ir::{Aggregate, CacheTextBlock, Event, Format, Message, Part, Request, Role, Usage};
+use crate::sse::ByteEvent;
+#[cfg(test)]
 use crate::sse::SseEvent;
 
 fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
@@ -68,9 +70,9 @@ pub fn generation_controls(body: &mut Value, wire: Format, openai: bool, allow_t
 /// One outgoing stream frame. `event` is the SSE event name (also used as the
 /// websocket message type for the Responses API).
 #[derive(Debug, Clone)]
-pub struct Frame {
+pub struct Frame<T = String> {
     pub event: Option<Cow<'static, str>>,
-    pub data: String,
+    pub data: T,
 }
 
 impl Frame {
@@ -80,6 +82,26 @@ impl Frame {
     pub fn named(event: &'static str, data: impl Into<String>) -> Self {
         Self { event: Some(Cow::Borrowed(event)), data: data.into() }
     }
+    pub fn into_bytes(self) -> WireFrame {
+        WireFrame { event: self.event, data: self.data.into() }
+    }
+}
+
+pub type WireFrame = Frame<bytes::Bytes>;
+
+impl WireFrame {
+    pub fn from_data(data: impl Into<bytes::Bytes>) -> Self {
+        Self { event: None, data: data.into() }
+    }
+
+    pub fn named_bytes(event: &'static str, data: impl Into<bytes::Bytes>) -> Self {
+        Self { event: Some(Cow::Borrowed(event)), data: data.into() }
+    }
+
+    pub fn data_str(&self) -> &str {
+        std::str::from_utf8(&self.data).expect("frame contains UTF-8")
+    }
+
     /// Appends the SSE encoding to a buffer that may already hold other frames.
     pub fn write_sse(&self, out: &mut Vec<u8>) {
         if let Some(event) = &self.event {
@@ -88,7 +110,7 @@ impl Frame {
             out.push(b'\n');
         }
         out.extend_from_slice(b"data: ");
-        out.extend_from_slice(self.data.as_bytes());
+        out.extend_from_slice(&self.data);
         out.extend_from_slice(b"\n\n");
     }
 }
@@ -96,7 +118,16 @@ impl Frame {
 pub trait StreamParser: Send {
     /// One event whose data the caller already parsed (`None` when it isn't JSON), so
     /// a stream that also reads usage and quota from each event parses it once.
-    fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>);
+    fn feed_event(&mut self, name: Option<&str>, data: &str, v: Option<&Value>, out: &mut Vec<Event>);
+
+    fn feed_bytes(&mut self, ev: &ByteEvent, v: Option<&Value>, out: &mut Vec<Event>) {
+        self.feed_event(ev.event.as_deref(), ev.data_str(), v, out);
+    }
+
+    #[cfg(test)]
+    fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
+        self.feed_event(ev.event.as_deref(), &ev.data, v, out);
+    }
 
     /// Parses the data itself; production paths always hold the parsed value already.
     #[cfg(test)]
