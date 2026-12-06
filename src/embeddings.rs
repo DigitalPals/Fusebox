@@ -6,14 +6,18 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use bytes::Bytes;
 use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::accounts::{Account, Credential, Only, Provider};
 use crate::ir::{Format, Usage};
-use crate::media::{Outcome, fail, openai_base, read_json, send};
+#[cfg(test)]
+use crate::media::Outcome;
+use crate::media::{fail, openai_base, read_json, send};
 use crate::proxy::Tracker;
 use crate::state::App;
 use crate::upstream::{self, Target};
@@ -41,8 +45,7 @@ impl Config {
     }
 }
 struct Cached {
-    value: Arc<Value>,
-    bytes: usize,
+    payload: Bytes,
     created: std::time::Instant,
     expires: std::time::Instant,
     used: std::time::Instant,
@@ -57,21 +60,45 @@ pub struct Cache {
     limits: Option<(u64, usize)>,
 }
 impl Cache {
-    fn key(headers: &HeaderMap, acct: &Account, model: &str, body: &Value) -> String {
-        // Read each lock on its own: a guard inside the loop's array would be held
-        // for the whole loop, including while the credential lock is taken.
+    fn key(headers: &HeaderMap, acct: &Account, model: &str, requested: &str, body: &Value) -> String {
+        struct HashWriter<'a> {
+            hash: &'a mut Sha256,
+            bytes: u64,
+        }
+        impl std::io::Write for HashWriter<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.hash.update(buf);
+                self.bytes = self.bytes.saturating_add(buf.len() as u64);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // Read each lock on its own: a guard would otherwise stay held while
+        // the credential lock is taken inside `backend_stamp`.
         let identity = acct.state.lock().credential_identity.clone();
         let backend = upstream::backend_stamp(acct);
+        let scope = crate::affinity::client_scope(headers);
         let mut hash = Sha256::new();
-        for part in
-            [crate::affinity::client_scope(headers), acct.id.clone(), identity, backend, model.into(), body.to_string()]
-        {
+        for part in [
+            scope.as_bytes(),
+            acct.id.as_bytes(),
+            identity.as_bytes(),
+            backend.as_bytes(),
+            model.as_bytes(),
+            requested.as_bytes(),
+        ] {
             hash.update((part.len() as u64).to_le_bytes());
-            hash.update(part.as_bytes());
+            hash.update(part);
         }
+        let mut writer = HashWriter { hash: &mut hash, bytes: 0 };
+        let _ = serde_json::to_writer(&mut writer, body);
+        let body_len = writer.bytes;
+        hash.update(body_len.to_le_bytes());
         hex::encode(hash.finalize())
     }
-    fn get(&mut self, key: &str, cfg: &Config) -> Option<Arc<Value>> {
+    fn get(&mut self, key: &str, cfg: &Config) -> Option<Bytes> {
         let now = std::time::Instant::now();
         self.trim(cfg, now);
         let Some(cached) = self.entries.get_mut(key) else {
@@ -80,7 +107,7 @@ impl Cache {
         };
         self.hits = self.hits.saturating_add(1);
         cached.used = now;
-        Some(cached.value.clone())
+        Some(cached.payload.clone())
     }
     fn trim(&mut self, cfg: &Config, now: std::time::Instant) {
         let limits = (cfg.cache_seconds, cfg.cache_bytes);
@@ -94,8 +121,9 @@ impl Cache {
             self.entries.retain(|_, e| {
                 let expires = e.expires.min(e.created + std::time::Duration::from_secs(cfg.cache_seconds));
                 if expires <= now {
-                    debug_assert!(self.bytes >= e.bytes);
-                    self.bytes -= e.bytes;
+                    let len = e.payload.len();
+                    debug_assert!(self.bytes >= len);
+                    self.bytes -= len;
                     false
                 } else {
                     self.next_expiry = Some(self.next_expiry.map_or(expires, |next| next.min(expires)));
@@ -109,23 +137,26 @@ impl Cache {
                 break;
             };
             let removed = self.entries.remove(&old).unwrap();
-            debug_assert!(self.bytes >= removed.bytes);
-            self.bytes -= removed.bytes;
+            let len = removed.payload.len();
+            debug_assert!(self.bytes >= len);
+            self.bytes -= len;
         }
         if self.entries.is_empty() {
             self.bytes = 0;
             self.next_expiry = None;
         }
     }
-    fn insert(&mut self, key: String, value: Arc<Value>, bytes: usize, cfg: &Config) {
+    fn insert(&mut self, key: String, payload: Bytes, cfg: &Config) {
+        let bytes = payload.len();
         if cfg.cache_seconds == 0 || bytes > cfg.cache_bytes {
             return;
         }
         let now = std::time::Instant::now();
         let expires = now + std::time::Duration::from_secs(cfg.cache_seconds);
-        if let Some(old) = self.entries.insert(key, Cached { value, bytes, created: now, expires, used: now }) {
-            debug_assert!(self.bytes >= old.bytes);
-            self.bytes -= old.bytes;
+        if let Some(old) = self.entries.insert(key, Cached { payload, created: now, expires, used: now }) {
+            let old_len = old.payload.len();
+            debug_assert!(self.bytes >= old_len);
+            self.bytes -= old_len;
         }
         self.bytes += bytes;
         self.next_expiry = Some(self.next_expiry.map_or(expires, |next| next.min(expires)));
@@ -142,6 +173,37 @@ impl Cache {
     }
 }
 
+/// Serialize `value` directly to `Bytes` if its encoded JSON fits within `limit`.
+/// Oversized values stop early without allocating a full buffer.
+fn serialize_bounded(value: &Value, limit: usize, capacity_hint: Option<usize>) -> Option<Bytes> {
+    if limit == 0 {
+        return None;
+    }
+    struct BoundedVec {
+        buf: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for BoundedVec {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.buf.len()) {
+                return Err(std::io::Error::other("JSON exceeds size limit"));
+            }
+            self.buf.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let reserve = match capacity_hint {
+        Some(hint) if hint.saturating_add(64) <= limit => hint.saturating_add(64),
+        _ => crate::json_size::serialized_size(value, limit).ok()?,
+    };
+    let mut out = BoundedVec { buf: Vec::with_capacity(reserve), limit };
+    serde_json::to_writer(&mut out, value).ok()?;
+    Some(Bytes::from(out.buf))
+}
+
 #[cfg(test)]
 mod cache_tests {
     use super::*;
@@ -150,11 +212,11 @@ mod cache_tests {
     fn shorter_ttl_and_capacity_apply_to_existing_results() {
         let mut cache = Cache::default();
         let mut cfg = Config { cache_seconds: 60, cache_bytes: 1024, ..Default::default() };
-        cache.insert("old".into(), Arc::new(json!({"data":[]})), 11, &cfg);
+        cache.insert("old".into(), Bytes::from_static(br#"{"data":[]}"#), &cfg);
         cache.entries.get_mut("old").unwrap().created -= std::time::Duration::from_secs(10);
         cfg.cache_seconds = 5;
         assert!(cache.get("old", &cfg).is_none());
-        cache.insert("new".into(), Arc::new(json!({"data":[]})), 11, &cfg);
+        cache.insert("new".into(), Bytes::from_static(br#"{"data":[]}"#), &cfg);
         assert!(cache.get("new", &cfg).is_some());
         cfg.cache_bytes = 0;
         assert!(cache.get("new", &cfg).is_none());
@@ -165,10 +227,10 @@ mod cache_tests {
     fn expiry_boundary_and_longer_ttl_preserve_original_deadline() {
         let mut cache = Cache::default();
         let mut cfg = Config { cache_seconds: 2, cache_bytes: 1024, ..Default::default() };
-        cache.insert("short".into(), Arc::new(json!([])), 2, &cfg);
+        cache.insert("short".into(), Bytes::from_static(b"[]"), &cfg);
         let deadline = cache.entries["short"].expires;
         cfg.cache_seconds = 60;
-        cache.insert("long".into(), Arc::new(json!([1])), 3, &cfg);
+        cache.insert("long".into(), Bytes::from_static(b"[1]"), &cfg);
         assert_eq!(cache.next_expiry, Some(deadline));
         cache.trim(&cfg, deadline - std::time::Duration::from_nanos(1));
         assert_eq!(cache.bytes, 5);
@@ -182,19 +244,19 @@ mod cache_tests {
     fn replacement_eviction_disable_and_clear_keep_byte_accounting_exact() {
         let mut cache = Cache::default();
         let mut cfg = Config { cache_seconds: 60, cache_bytes: 10, ..Default::default() };
-        cache.insert("a".into(), Arc::new(json!([1])), 3, &cfg);
-        cache.insert("b".into(), Arc::new(json!([2])), 3, &cfg);
+        cache.insert("a".into(), Bytes::from_static(b"[1]"), &cfg);
+        cache.insert("b".into(), Bytes::from_static(b"[2]"), &cfg);
         cache.entries.get_mut("a").unwrap().used -= std::time::Duration::from_secs(1);
-        cache.insert("b".into(), Arc::new(json!([2, 3, 4])), 7, &cfg);
+        cache.insert("b".into(), Bytes::from_static(b"[2,3,4]"), &cfg);
         assert_eq!(cache.bytes, 10);
-        cache.insert("c".into(), Arc::new(json!([5])), 3, &cfg);
+        cache.insert("c".into(), Bytes::from_static(b"[5]"), &cfg);
         assert!(!cache.entries.contains_key("a"));
         assert_eq!(cache.bytes, 10);
         cfg.cache_seconds = 0;
         assert_eq!(cache.stats(&cfg), (0, 0, 0, 0));
         assert!(cache.next_expiry.is_none());
         cfg.cache_seconds = 60;
-        cache.insert("fresh".into(), Arc::new(json!([])), 2, &cfg);
+        cache.insert("fresh".into(), Bytes::from_static(b"[]"), &cfg);
         assert!(cache.get("fresh", &cfg).is_some());
         cache.clear();
         assert_eq!(cache.stats(&cfg), (1, 0, 0, 0));
@@ -207,10 +269,10 @@ mod cache_tests {
             cache.entries.retain(|_, e| {
                 cfg.cache_seconds > 0 && e.expires > now && now.duration_since(e.created).as_secs() < cfg.cache_seconds
             });
-            cache.bytes = cache.entries.values().map(|e| e.bytes).sum();
+            cache.bytes = cache.entries.values().map(|e| e.payload.len()).sum();
             while cache.bytes > cfg.cache_bytes || cache.entries.len() > 1000 {
                 let oldest = cache.entries.iter().min_by_key(|(_, e)| e.used).unwrap().0.clone();
-                cache.bytes -= cache.entries.remove(&oldest).unwrap().bytes;
+                cache.bytes -= cache.entries.remove(&oldest).unwrap().payload.len();
             }
         }
         let start = std::time::Instant::now();
@@ -222,7 +284,7 @@ mod cache_tests {
                 let bytes = index % 11;
                 cache.entries.insert(
                     index.to_string(),
-                    Cached { value: Arc::new(Value::Null), bytes, created, expires, used: created },
+                    Cached { payload: Bytes::from(vec![0u8; bytes]), created, expires, used: created },
                 );
                 cache.bytes += bytes;
                 cache.next_expiry = Some(cache.next_expiry.map_or(expires, |next| next.min(expires)));
@@ -245,6 +307,24 @@ mod cache_tests {
                 assert!(actual.entries.keys().all(|key| expected.entries.contains_key(key)));
             }
         }
+    }
+
+    #[test]
+    fn serialize_bounded_matches_json_bytes_and_enforces_limit() {
+        let value = json!({"object":"list","model":"text-embedding-3-small","data":[{"embedding":[0.25,-0.5]}],"usage":{"prompt_tokens":0,"total_tokens":0},"fusebox_cache_hit":true});
+        let expected = serde_json::to_vec(&value).unwrap();
+        assert_eq!(serialize_bounded(&value, expected.len(), None).as_deref(), Some(expected.as_slice()));
+        assert_eq!(
+            serialize_bounded(&value, expected.len(), Some(expected.len())).as_deref(),
+            Some(expected.as_slice())
+        );
+        assert_eq!(
+            serialize_bounded(&value, expected.len() + 128, Some(expected.len())).as_deref(),
+            Some(expected.as_slice())
+        );
+        assert!(serialize_bounded(&value, expected.len() - 1, None).is_none());
+        assert!(serialize_bounded(&value, expected.len() - 1, Some(expected.len() - 1)).is_none());
+        assert!(serialize_bounded(&value, 0, None).is_none());
     }
 }
 
@@ -306,7 +386,29 @@ fn failure(error: (u16, Value), completed: bool) -> Failure {
     Failure { error, completed }
 }
 
-pub async fn embeddings(app: Arc<App>, headers: HeaderMap, mut body: Value) -> Outcome {
+enum EmbedReply {
+    Value(Value),
+    Bytes(Bytes),
+}
+
+/// Zero-copy HTTP response path for `/v1/embeddings`: cache hits return their
+/// pre-serialized JSON `Bytes` directly without cloning or re-encoding vectors.
+pub async fn embeddings_response(app: Arc<App>, headers: HeaderMap, body: Value) -> Response {
+    match run(app, headers, body, true).await {
+        Ok(EmbedReply::Bytes(b)) => ([(header::CONTENT_TYPE, "application/json")], b).into_response(),
+        Ok(EmbedReply::Value(v)) => axum::Json(v).into_response(),
+        Err((status, body)) => {
+            (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), axum::Json(body)).into_response()
+        }
+    }
+}
+
+async fn run(
+    app: Arc<App>,
+    headers: HeaderMap,
+    mut body: Value,
+    pre_serialized: bool,
+) -> Result<EmbedReply, (u16, Value)> {
     if crate::upstream::residency_requirement(&headers).map_err(|message| fail(400, message))?.is_some() {
         return Err(fail(400, "Codex subscription residency is unavailable on the embeddings endpoint"));
     }
@@ -350,16 +452,13 @@ pub async fn embeddings(app: Arc<App>, headers: HeaderMap, mut body: Value) -> O
     for acct in candidates.into_iter().take(attempts) {
         let upstream = acct.resolve(&model).unwrap_or_else(|| model.clone());
         let cache_cfg = app.cfg().embeddings.clone();
-        let cache_key = (cache_cfg.cache_seconds > 0).then(|| Cache::key(&headers, &acct, &upstream, &body));
+        let cache_key =
+            (cache_cfg.cache_seconds > 0).then(|| Cache::key(&headers, &acct, &upstream, &requested, &body));
         let cached = cache_key.as_deref().and_then(|key| app.embedding_cache.lock().get(key, &cache_cfg));
-        if let Some(value) = cached {
-            // Copy the vectors after releasing the shared cache lock.
-            let mut value = (*value).clone();
-            value["usage"] = json!({"prompt_tokens":0,"total_tokens":0});
-            value["fusebox_cache_hit"] = true.into();
+        if let Some(payload) = cached {
             tracker.cached(&acct);
             tracker.finish(200, &Usage::default(), None);
-            return Ok(value);
+            return Ok(EmbedReply::Bytes(payload));
         }
         let result = match acct.provider {
             Provider::Gemini => google(&app, &acct, &headers, &upstream, &body, &mut tracker, false).await,
@@ -369,19 +468,59 @@ pub async fn embeddings(app: Arc<App>, headers: HeaderMap, mut body: Value) -> O
         match result {
             Ok((mut v, usage)) => {
                 v["model"] = requested.into();
-                if let Some(key) = cache_key
-                    && let Ok(bytes) = crate::json_size::serialized_size(&v, cache_cfg.cache_bytes)
-                {
-                    let value = Arc::new(v.clone());
-                    let mut cache = app.embedding_cache.lock();
-                    // A completed request must not repopulate a cache disabled
-                    // or resized while that request was running.
-                    if app.cfg().embeddings == cache_cfg {
-                        cache.insert(key, value, bytes, &cache_cfg);
+                if let Some(key) = cache_key {
+                    let (reply, hit_bytes) = if pre_serialized {
+                        if let Ok(miss_bytes) = serde_json::to_vec(&v) {
+                            let hint = miss_bytes.len();
+                            v["usage"] = json!({"prompt_tokens": 0, "total_tokens": 0});
+                            v["fusebox_cache_hit"] = true.into();
+                            let hit_bytes = serialize_bounded(&v, cache_cfg.cache_bytes, Some(hint));
+                            (EmbedReply::Bytes(Bytes::from(miss_bytes)), hit_bytes)
+                        } else {
+                            (EmbedReply::Value(v), None)
+                        }
+                    } else {
+                        let hit_bytes = if let Some(obj) = v.as_object_mut() {
+                            let prev_usage = obj.insert("usage".into(), json!({"prompt_tokens": 0, "total_tokens": 0}));
+                            let prev_hit = obj.insert("fusebox_cache_hit".into(), true.into());
+                            let encoded = serialize_bounded(&v, cache_cfg.cache_bytes, None);
+                            if let Some(obj) = v.as_object_mut() {
+                                match prev_usage {
+                                    Some(u) => {
+                                        obj.insert("usage".into(), u);
+                                    }
+                                    None => {
+                                        obj.remove("usage");
+                                    }
+                                }
+                                match prev_hit {
+                                    Some(h) => {
+                                        obj.insert("fusebox_cache_hit".into(), h);
+                                    }
+                                    None => {
+                                        obj.remove("fusebox_cache_hit");
+                                    }
+                                }
+                            }
+                            encoded
+                        } else {
+                            serialize_bounded(&v, cache_cfg.cache_bytes, None)
+                        };
+                        (EmbedReply::Value(v), hit_bytes)
+                    };
+                    if let Some(hit_bytes) = hit_bytes {
+                        let mut cache = app.embedding_cache.lock();
+                        // A completed request must not repopulate a cache disabled
+                        // or resized while that request was running.
+                        if app.cfg().embeddings == cache_cfg {
+                            cache.insert(key, hit_bytes, &cache_cfg);
+                        }
                     }
+                    tracker.finish(200, &usage, None);
+                    return Ok(reply);
                 }
                 tracker.finish(200, &usage, None);
-                return Ok(v);
+                return Ok(EmbedReply::Value(v));
             }
             Err(Failure { error: (status, err), completed: false })
                 if status != 504 && (status == 429 || status >= 500) =>

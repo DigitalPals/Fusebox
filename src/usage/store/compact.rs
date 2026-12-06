@@ -445,7 +445,7 @@ pub fn downgrade(path: &Path) -> Result<Value> {
          DROP TABLE usage_dictionaries;
          DROP INDEX usage_entries_imported;
          DROP INDEX IF EXISTS usage_entries_unpriced_time;
-         DELETE FROM usage_meta WHERE key IN ('database_id','active_dictionary','compact_cursor','speed_backfill_below');
+         DELETE FROM usage_meta WHERE key IN ('database_id','active_dictionary','compact_cursor','speed_backfill_below','reprice_checked');
          ALTER TABLE usage_observations DROP COLUMN pricing_partial;
          ALTER TABLE usage_observations DROP COLUMN write_30m;
          ALTER TABLE usage_observations DROP COLUMN write_12h;

@@ -304,11 +304,21 @@ pub fn observe_trusted(headers: &HeaderMap, source: Option<&str>) -> bool {
     if !plausible(client, builtin(client), &version) {
         return false;
     }
+    // Nearly every request repeats what is already known: decide that under the shared
+    // lock, so requests never queue on the exclusive one for nothing. The checks are
+    // those below, which make no change when none of them holds.
+    {
+        let state = state().read();
+        if !learns_version(&state, client, &version)
+            && !stale_profile(&state)
+            && (client != CLAUDE_CODE || learned_profile(&state, headers, &version).is_none())
+        {
+            return false;
+        }
+    }
     let mut state = state().write();
     let mut changed = false;
-    if parse(&version) > parse(builtin(client))
-        && state.seen.get(client).is_none_or(|seen| parse(&seen.version) < parse(&version))
-    {
+    if learns_version(&state, client, &version) {
         tracing::info!("{client} {version} learned from a trusted named client");
         state.seen.insert(client, Observation { version: version.clone(), source: source.to_string() });
         changed = true;
@@ -333,33 +343,50 @@ fn valid_profile_value(name: &str, value: &str) -> bool {
     }
 }
 
-fn discard_stale_profile(state: &mut State) -> bool {
+/// Whether `version` is newer than both the bundled one and the one seen so far.
+fn learns_version(state: &State, client: &'static str, version: &str) -> bool {
+    parse(version) > parse(builtin(client))
+        && state.seen.get(client).is_none_or(|seen| parse(&seen.version) < parse(version))
+}
+
+/// Whether the learned profile describes a release other than the newest known.
+fn stale_profile(state: &State) -> bool {
     let effective = newest_in(state, CLAUDE_CODE, CC_VERSION.to_string());
-    if state.profile.as_ref().is_some_and(|profile| profile.observation.version != effective) {
+    state.profile.as_ref().is_some_and(|profile| profile.observation.version != effective)
+}
+
+fn discard_stale_profile(state: &mut State) -> bool {
+    if stale_profile(state) {
         state.profile = None;
         return true;
     }
     false
 }
 
-fn learn_profile(state: &mut State, headers: &HeaderMap, version: &str, source: &str) -> bool {
+/// The profile these headers teach, when they teach one that differs from the one kept.
+fn learned_profile(state: &State, headers: &HeaderMap, version: &str) -> Option<Vec<String>> {
     // Profiles describe exactly the release claimed. A newer version without a
     // valid complete profile discards the old profile and uses bundled defaults.
     if version != newest_in(state, CLAUDE_CODE, CC_VERSION.to_string())
         || !plausible(CLAUDE_CODE, CC_VERSION, version)
         || (headers.contains_key("x-stainless-runtime") && header(headers, "x-stainless-runtime") != Some("node"))
     {
-        return false;
+        return None;
     }
     let values: Option<Vec<String>> = PROFILE
         .iter()
         .map(|(name, _)| header(headers, name).filter(|v| valid_profile_value(name, v)).map(String::from))
         .collect();
-    let Some(values) = values else { return false };
+    let values = values?;
     if state.profile.as_ref().is_some_and(|profile| profile.observation.version == version && profile.values == values)
     {
-        return false;
+        return None;
     }
+    Some(values)
+}
+
+fn learn_profile(state: &mut State, headers: &HeaderMap, version: &str, source: &str) -> bool {
+    let Some(values) = learned_profile(state, headers, version) else { return false };
     state.profile =
         Some(Profile { observation: Observation { version: version.to_string(), source: source.to_string() }, values });
     true

@@ -762,7 +762,8 @@ pub fn sanitize_codex_body(body: &mut Value, model: &str, websocket: bool) {
             }
         }
         // The ChatGPT backend only takes a list ("Input must be a list").
-        if let Some(Value::String(text)) = o.get("input").cloned() {
+        // Only a string is read: the (possibly very large) input array is never copied.
+        if let Some(text) = o.get("input").and_then(Value::as_str).map(str::to_owned) {
             o.insert(
                 "input".into(),
                 json!([{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] }]),

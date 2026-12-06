@@ -1,6 +1,7 @@
 //! Anthropic Messages API.
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use super::{Frame, StreamParser, StreamRenderer, text_of};
 use crate::ir::*;
@@ -385,8 +386,8 @@ pub fn normalize_disabled_thinking(body: &mut Value, model: &str) {
 }
 
 pub fn build_request(req: &Request, model: &str) -> Value {
-    let mut out = json!({ "model": model });
-    let o = out.as_object_mut().unwrap();
+    let mut o = Map::with_capacity(11);
+    o.insert("model".into(), model.into());
 
     let max_tokens = req.max_tokens.unwrap_or_else(|| default_max_tokens(model));
     if let Some(r) = &req.reasoning {
@@ -416,6 +417,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         }
     }
 
+    let mut out = Value::Object(o);
     normalize_disabled_thinking(&mut out, model);
     let mut thinking_on = matches!(out["thinking"]["type"].as_str(), Some("enabled" | "adaptive" | "between_tools"));
     let manual_thinking = out["thinking"]["type"] == "enabled";
@@ -460,7 +462,11 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                             _ => None,
                         })
                         .collect();
-                    let mut r = json!({ "type": "tool_result", "tool_use_id": sanitize_tool_id(id), "content": inner });
+                    let mut r = super::object([
+                        ("type", "tool_result".into()),
+                        ("tool_use_id", sanitize_tool_id(id).into()),
+                        ("content", Value::Array(inner)),
+                    ]);
                     if *is_error {
                         r["is_error"] = true.into();
                     }
@@ -475,9 +481,9 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             continue;
         }
         let role = if m.role == Role::Assistant { "assistant" } else { "user" };
-        messages.push(json!({ "role": role, "content": results }));
+        messages.push(super::object([("role", role.into()), ("content", Value::Array(results))]));
     }
-    o.insert("messages".into(), messages.into());
+    o.insert("messages".into(), Value::Array(messages));
 
     if !req.tools.is_empty() && req.tool_choice != ToolChoice::None {
         o.insert(
@@ -521,6 +527,31 @@ pub fn build_request(req: &Request, model: &str) -> Value {
 }
 
 // --------------------------------------------------------------- stream parser
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PassthroughTextDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(rename = "index")]
+    _index: u64,
+    #[serde(borrow, deserialize_with = "super::deserialize_object")]
+    delta: TextDelta<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(rename = "text", borrow)]
+    _text: super::StrOnly<'a>,
+}
+
+pub(super) fn is_passthrough_text_delta(data: &str) -> bool {
+    super::text_delta_object::<PassthroughTextDelta<'_>>(data)
+        .is_some_and(|delta| delta.kind == "content_block_delta" && delta.delta.kind == "text_delta")
+}
 
 #[derive(Default)]
 pub struct Parser {
@@ -703,6 +734,21 @@ enum Block {
     Tool(usize),
 }
 
+#[derive(Serialize)]
+struct BlockDelta<D> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: usize,
+    delta: D,
+}
+
+#[derive(Serialize)]
+struct TextDeltaFrame<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
 pub struct Renderer {
     id: String,
     model: String,
@@ -773,11 +819,9 @@ impl Renderer {
         self.block = block;
     }
 
-    fn delta(&self, d: Value, out: &mut Vec<Frame>) {
-        out.push(Frame::named(
-            "content_block_delta",
-            json!({ "type": "content_block_delta", "index": self.index, "delta": d }).to_string(),
-        ));
+    fn delta(&self, delta: impl Serialize, out: &mut Vec<Frame>) {
+        let frame = BlockDelta { kind: "content_block_delta", index: self.index, delta };
+        out.push(Frame::named(frame.kind, serde_json::to_string(&frame).expect("serializable Claude delta")));
     }
 }
 
@@ -805,7 +849,7 @@ impl StreamRenderer for Renderer {
                 if self.block != Block::Text {
                     self.open(Block::Text, json!({ "type": "text", "text": "" }), out);
                 }
-                self.delta(json!({ "type": "text_delta", "text": t }), out);
+                self.delta(TextDeltaFrame { kind: "text_delta", text: t }, out);
             }
             Event::Reasoning(t) => {
                 if self.block != Block::Thinking {
@@ -841,10 +885,8 @@ impl StreamRenderer for Renderer {
                 if self.block != Block::Text {
                     self.open(Block::Text, json!({ "type": "text", "text": "" }), out);
                 }
-                self.delta(
-                    json!({ "type": "text_delta", "text": format!("![image](data:{mime};base64,{data})") }),
-                    out,
-                );
+                let text = format!("![image](data:{mime};base64,{data})");
+                self.delta(TextDeltaFrame { kind: "text_delta", text: &text }, out);
             }
             Event::Finish(f) => self.finish = Some(*f),
             Event::Error { status, message } => {

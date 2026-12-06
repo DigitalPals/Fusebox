@@ -121,6 +121,9 @@ fn limit_encoded_body(req: Request, limit: usize) -> Request {
     Request::from_parts(parts, Body::new(Limited::new(body, limit)))
 }
 
+/// How much decoded output one body chunk holds at most.
+const DECODED_CHUNK: usize = 64 << 10;
+
 /// Stream a validated gzip or zstd body and remove its encoded representation headers.
 ///
 /// Read every member or frame so trailing data and corruption reach the collector.
@@ -136,14 +139,16 @@ fn decode_body(req: Request) -> Request {
     let reader = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
     // HTTP gzip bodies may contain multiple members, and zstd may contain multiple
     // frames. Read to EOF so neither remaining data nor trailing corruption is lost.
+    // Decoded output comes in large chunks: each chunk takes the admission lock and is
+    // copied once more when the body is collected, so 4 KiB chunks cost 256 of each per MiB.
     let body = if gzip {
         let mut decoder = GzipDecoder::new(reader);
         decoder.multiple_members(true);
-        Body::from_stream(ReaderStream::new(decoder))
+        Body::from_stream(ReaderStream::with_capacity(decoder, DECODED_CHUNK))
     } else {
         let mut decoder = ZstdDecoder::new(reader);
         decoder.multiple_members(true);
-        Body::from_stream(ReaderStream::new(decoder))
+        Body::from_stream(ReaderStream::with_capacity(decoder, DECODED_CHUNK))
     };
     Request::from_parts(parts, body)
 }

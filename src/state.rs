@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -205,7 +205,8 @@ impl App {
 
 pub struct Http {
     default_proxy: Mutex<String>,
-    clients: Mutex<HashMap<ClientPool, reqwest::Client>>,
+    /// Read on every upstream request; written only when a new pool is built.
+    clients: RwLock<HashMap<ClientPool, reqwest::Client>>,
     account_tls: Mutex<HashMap<AccountPool, Arc<crate::tls::AccountTls>>>,
 }
 
@@ -247,7 +248,7 @@ impl Http {
     fn new(proxy: &str) -> Self {
         Self {
             default_proxy: Mutex::new(proxy.to_string()),
-            clients: Mutex::new(HashMap::new()),
+            clients: RwLock::new(HashMap::new()),
             account_tls: Mutex::new(HashMap::new()),
         }
     }
@@ -309,7 +310,7 @@ impl Http {
                 (AccountPool::new(a), proxy)
             })
             .collect();
-        self.clients.lock().retain(|key, _| {
+        self.clients.write().retain(|key, _| {
             key.account.as_ref().is_none_or(|a| current.get(a).is_some_and(|proxy| proxy == &key.proxy))
         });
         self.account_tls.lock().retain(|key, _| current.contains_key(key));
@@ -324,7 +325,11 @@ impl Http {
         };
         let http1 = matches!(pool, Sharing::Http1(_));
         let key = ClientPool { proxy: proxy.clone(), account, http1, reset, control };
-        let mut clients = self.clients.lock();
+        if let Some(c) = self.clients.read().get(&key) {
+            return c.clone();
+        }
+        let mut clients = self.clients.write();
+        // Another request may have built it between the two locks.
         if let Some(c) = clients.get(&key) {
             return c.clone();
         }
@@ -710,7 +715,7 @@ mod tests {
             });
         }
         let http = Http::new("");
-        let count = || http.clients.lock().len();
+        let count = || http.clients.read().len();
         http.for_account(&accounts[0]);
         http.for_account(&accounts[1]);
         assert_eq!(count(), 2, "each subscription has its own pool");
@@ -723,7 +728,7 @@ mod tests {
         assert_eq!(http.account_tls.lock().len(), 2);
         http.retain_accounts(&accounts[1..]);
         assert_eq!(count(), 2);
-        assert!(http.clients.lock().keys().all(|k| k.account.as_ref().is_none_or(|a| a.id != accounts[0].id)));
+        assert!(http.clients.read().keys().all(|k| k.account.as_ref().is_none_or(|a| a.id != accounts[0].id)));
         assert_eq!(http.account_tls.lock().len(), 1);
         http.retain_accounts(&[]);
         assert_eq!(count(), 1, "shared pools are never pruned");
@@ -871,7 +876,7 @@ mod tests {
         assert_ne!(inference, peer(http.for_account(&accounts[0])).await);
         assert_ne!(control, peer(http.control_for_account(&accounts[0])).await);
         assert!(!Arc::ptr_eq(&tls, &http.websocket_tls_for_account(&accounts[0])));
-        assert_eq!(http.clients.lock().len(), 4, "obsolete identity pools were removed");
+        assert_eq!(http.clients.read().len(), 4, "obsolete identity pools were removed");
         assert_eq!(http.account_tls.lock().len(), 2);
         server.abort();
     }
@@ -906,15 +911,15 @@ mod tests {
         let tls = app.http.websocket_tls_for_account(&account);
         write("fake-workspace-a", "FAKE_ROTATED_ACCESS_A");
         app.reload_accounts();
-        assert_eq!(app.http.clients.lock().len(), 3);
+        assert_eq!(app.http.clients.read().len(), 3);
         assert!(Arc::ptr_eq(&tls, &app.http.websocket_tls_for_account(&app.pool.all()[0])));
         cfg.oauth_excluded_models.insert("codex".into(), vec!["unused-model".into()]);
         app.set_config(cfg);
-        assert_eq!(app.http.clients.lock().len(), 3);
+        assert_eq!(app.http.clients.read().len(), 3);
         assert!(Arc::ptr_eq(&tls, &app.http.websocket_tls_for_account(&app.pool.all()[0])));
         write("fake-workspace-b", "FAKE_ACCESS_B");
         app.reload_accounts();
-        assert!(app.http.clients.lock().is_empty());
+        assert!(app.http.clients.read().is_empty());
         assert!(app.http.account_tls.lock().is_empty());
         let replacement = app.pool.all().pop().unwrap();
         assert_ne!(AccountPool::new(&account).identity, AccountPool::new(&replacement).identity);
@@ -928,7 +933,7 @@ mod tests {
         app.http.control_for_account(&replacement);
         std::fs::remove_file(&path).unwrap();
         app.reload_accounts();
-        assert!(app.http.clients.lock().is_empty());
+        assert!(app.http.clients.read().is_empty());
         assert!(app.http.account_tls.lock().is_empty());
     }
 

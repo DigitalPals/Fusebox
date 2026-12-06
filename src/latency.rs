@@ -11,6 +11,12 @@ pub struct Context {
 }
 impl Context {
     pub fn new(body: &Value, transport: &str) -> Self {
+        Self::with_intent(body, transport, crate::cache::Requested::of(body).intent)
+    }
+
+    /// `new`, for a caller that already read the body's cache intent
+    /// (`cache::Requested::of`), which walks the whole body.
+    pub fn with_intent(body: &Value, transport: &str, cache_intent: &'static str) -> Self {
         // Only the bucket matters: count serialized bytes without allocating, and
         // stop once the largest bucket boundary is passed.
         let len = serialized_len(body, 1 << 20);
@@ -34,7 +40,7 @@ impl Context {
                 3
             },
             effort,
-            cache_intent: crate::cache::Requested::of(body).intent,
+            cache_intent,
             ws: transport == "ws",
         }
     }

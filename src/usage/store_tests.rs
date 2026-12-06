@@ -368,22 +368,41 @@ async fn inserting_records_does_not_prepare_the_entry_rebuild_again() {
         .map(|i| {
             let mut o = event("proxy", &i.to_string());
             o.logical_request_id = Some(format!("request-{i}"));
+            o.response_id = Some(format!("resp-{i}"));
             o
         })
         .collect::<Vec<_>>();
     store.call(move |c| insert_batch(c, &events)).await.unwrap();
-    let counts = store
+    // Second observation for each canonical key exercises the full winner-rebuild path too.
+    let duplicates = (0..200)
+        .map(|i| {
+            let mut o = event("proxy", &format!("dup-{i}"));
+            o.logical_request_id = Some(format!("request-{i}"));
+            o.response_id = Some(format!("resp-{i}"));
+            o
+        })
+        .collect::<Vec<_>>();
+    store.call(move |c| insert_batch(c, &duplicates)).await.unwrap();
+    let (first_counts, rebuild_counts) = store
         .call(|c| {
-            let statement = c.prepare_cached(&entry_rebuild_sql())?;
-            Ok((
-                statement.get_status(rusqlite::StatementStatus::Run),
-                statement.get_status(rusqlite::StatementStatus::RePrepare),
-            ))
+            let first = c.prepare_cached(&ENTRY_FIRST_SQL)?;
+            let first_counts = (
+                first.get_status(rusqlite::StatementStatus::Run),
+                first.get_status(rusqlite::StatementStatus::RePrepare),
+            );
+            let rebuild = c.prepare_cached(&ENTRY_REBUILD_SQL)?;
+            let rebuild_counts = (
+                rebuild.get_status(rusqlite::StatementStatus::Run),
+                rebuild.get_status(rusqlite::StatementStatus::RePrepare),
+            );
+            Ok((first_counts, rebuild_counts))
         })
         .await
         .unwrap();
-    assert!(counts.0 >= 200, "the cached rebuild ran for each record: {counts:?}");
-    assert_eq!(counts.1, 0, "prepared again on new values: {counts:?}");
+    assert!(first_counts.0 >= 200, "the fast-path first-entry insert ran for each record: {first_counts:?}");
+    assert_eq!(first_counts.1, 0, "first-entry insert prepared again on new values: {first_counts:?}");
+    assert!(rebuild_counts.0 >= 200, "the cached rebuild ran for each duplicate record: {rebuild_counts:?}");
+    assert_eq!(rebuild_counts.1, 0, "rebuild prepared again on new values: {rebuild_counts:?}");
 }
 #[tokio::test]
 async fn generated_history_measurement() {
@@ -1630,7 +1649,8 @@ async fn a_failing_record_drops_only_itself() {
                  BEGIN SELECT RAISE(ABORT,'refused'); END;",
             )?;
             let batch: Vec<_> = ["a", "poison", "b", "c"].iter().map(|id| event("proxy", id)).collect();
-            write_batch(c, &batch, &counters);
+            let mut checkpoint = HealthCheckpoint::default();
+            write_batch(c, &batch, &counters, &mut checkpoint, "poison-test-session");
             let rows: i64 = c.query_row("SELECT COUNT(*) FROM usage_observations", [], |r| r.get(0))?;
             Ok((counters.written.load(Ordering::Relaxed), rows))
         })

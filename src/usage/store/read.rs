@@ -6,9 +6,10 @@ use rusqlite::{Connection, ErrorCode, InterruptHandle};
 use std::{
     cell::RefCell,
     fmt,
+    path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -123,6 +124,67 @@ fn busy(attempt: i32) -> bool {
     check().is_ok()
 }
 
+/// Read-only connections kept open between reads, at most one per read slot, so a
+/// read reuses its prepared statements, page cache and dictionaries instead of
+/// opening the database again. Collector outboxes keep a connection per read.
+pub(super) struct Pool {
+    idle: parking_lot::Mutex<Vec<Connection>>,
+    /// Set by shutdown: nothing is kept afterwards, every read opens its own.
+    closed: AtomicBool,
+    enabled: bool,
+}
+
+impl Pool {
+    pub(super) const SIZE: usize = 4;
+
+    pub(super) fn new(enabled: bool) -> Self {
+        Self { idle: parking_lot::Mutex::new(Vec::new()), closed: AtomicBool::new(false), enabled }
+    }
+
+    fn take(&self) -> Option<Connection> {
+        if !self.enabled || self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.idle.lock().pop()
+    }
+
+    /// Keeps a connection whose read ended cleanly; anything else is closed.
+    fn put(&self, conn: Connection) {
+        if !self.enabled || self.closed.load(Ordering::Acquire) || !conn.is_autocommit() {
+            return;
+        }
+        let mut idle = self.idle.lock();
+        // Checked again under the lock: shutdown sets `closed` before draining.
+        if idle.len() < Self::SIZE && !self.closed.load(Ordering::Acquire) {
+            idle.push(conn);
+        }
+    }
+
+    /// Closes every kept connection; later reads open and close their own.
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let connections = std::mem::take(&mut *self.idle.lock());
+        drop(connections);
+    }
+}
+
+fn open(path: &Path, pooled: bool) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    super::configure_connection(&conn)?;
+    #[cfg(test)]
+    super::register_aggregates(&conn)?;
+    conn.execute_batch("PRAGMA query_only=ON;")?;
+    if pooled {
+        // A bounded page cache per kept reader; no mmap, which would map the whole
+        // file into each reader and can fault (SIGBUS) when the file shrinks.
+        conn.execute_batch("PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY;")?;
+    }
+    Ok(conn)
+}
+
 pub(super) async fn run<F, R>(store: &Store, f: F) -> Result<R>
 where
     F: FnOnce(&mut Connection) -> Result<R> + Send + 'static,
@@ -149,28 +211,31 @@ where
     let mut cancellation = CancelOnDrop { control: control.clone(), abort: None, complete: false };
     let path = store.path.clone();
     let health = store.health.clone();
+    let pool = store.readers.clone();
     let worker_control = control.clone();
     let worker = tokio::task::spawn_blocking(move || {
+        // Declared first so it is released last, after the connection is back.
         let _permit = worker_control.pending_permit.lock().take();
         worker_control.check()?;
         let _scope = Scope::enter(worker_control.clone());
+        let mut connection: Option<Connection> = None;
         let result = (|| {
-            let mut conn = Connection::open_with_flags(
-                path.as_path(),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
+            let conn = match pool.take() {
+                Some(conn) => connection.insert(conn),
+                None => connection.insert(open(path.as_path(), pool.enabled)?),
+            };
             *worker_control.interrupt.lock() = Some(conn.get_interrupt_handle());
             let progress = worker_control.clone();
             conn.progress_handler(1000, Some(move || progress.check().is_err()))?;
             conn.busy_handler(Some(busy))?;
-            super::configure_connection(&conn)?;
-            #[cfg(test)]
-            super::register_aggregates(&conn)?;
             worker_control.check()?;
-            conn.execute_batch("PRAGMA query_only=ON; BEGIN;")?;
+            conn.execute_batch("BEGIN;")?;
             worker_control.check()?;
-            f(&mut conn)
+            f(conn)
         })();
+        if let Some(conn) = connection.take() {
+            release(&pool, &worker_control, conn, result.is_ok());
+        }
         // Preserve genuine storage failures. Expected cancellation/timeout may
         // surface as SQLITE_INTERRUPT or SQLITE_BUSY (inside the busy handler).
         let result = match worker_control.check() {
@@ -194,6 +259,22 @@ where
             control.stop(EXPIRED);
             Err(ReadError::ExecutionTimeout.into())
         }
+    }
+}
+
+/// Ends the read and returns the connection to the pool, or closes it. A connection
+/// goes back only after a clean read whose transaction is gone, without this read's
+/// interrupt handle or progress handler, so it can never pin the WAL or be stopped
+/// by a later cancellation of this read.
+fn release(pool: &Pool, control: &Control, mut conn: Connection, succeeded: bool) {
+    let rolled_back = conn.is_autocommit() || conn.execute_batch("ROLLBACK").is_ok();
+    // Detach under the lock: once cleared, `stop` can no longer reach this connection.
+    *control.interrupt.lock() = None;
+    let detached = conn.progress_handler(0, None::<fn() -> bool>).is_ok();
+    // A stop that raced the end of the read may have interrupted the connection.
+    let reusable = succeeded && rolled_back && detached && conn.is_autocommit() && control.check().is_ok();
+    if reusable {
+        pool.put(conn);
     }
 }
 

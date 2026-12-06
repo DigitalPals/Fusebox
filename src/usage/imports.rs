@@ -435,12 +435,25 @@ pub(crate) struct Counts {
     pub failed: u64,
     pub deferred: u64,
 }
+impl Counts {
+    fn is_empty(&self) -> bool {
+        self.imported == 0
+            && self.duplicate == 0
+            && self.skipped == 0
+            && self.unsupported == 0
+            && self.failed == 0
+            && self.deferred == 0
+    }
+}
 struct ParsedFile {
     id: String,
     expected: Option<u64>,
     checkpoint: Checkpoint,
     observations: Vec<Observation>,
     counts: Counts,
+    /// The scan found nothing and would store the same checkpoint again, so
+    /// committing it would only cost a WAL write and an fsync.
+    unchanged: bool,
 }
 fn label(value: Option<&Value>) -> Option<String> {
     value?
@@ -513,6 +526,11 @@ fn validated_native(v: &Value) -> Result<NativeTokens> {
 
 /// Converts an allowlisted native row only. No transcript/path/credential fields survive.
 pub(crate) fn parse_record(source: &str, v: &Value, context: &mut Context) -> Result<Option<Observation>> {
+    if !mutates_context(source, v) {
+        // Only Codex rows can change the context, and only these few kinds of them;
+        // everything else reads it at most, so a failure has nothing to roll back.
+        return parse_record_inner(source, v, context);
+    }
     let mut candidate = context.clone();
     let result = parse_record_inner(source, v, &mut candidate);
     if result.is_ok() {
@@ -523,6 +541,21 @@ pub(crate) fn parse_record(source: &str, v: &Value, context: &mut Context) -> Re
         context.legacy_reset = true;
     }
     result
+}
+
+/// True for the rows whose `parse_record_inner` branch may write to the context.
+fn mutates_context(source: &str, v: &Value) -> bool {
+    if source != "codex" {
+        return false;
+    }
+    let Some(payload) = v.get("payload") else { return false };
+    match v.get("type").and_then(Value::as_str) {
+        Some("session_meta" | "turn_context" | "token_usage_record") => true,
+        Some("event_msg") => {
+            matches!(payload.get("type").and_then(Value::as_str), Some("thread_settings_applied" | "token_count"))
+        }
+        _ => false,
+    }
 }
 
 fn parse_record_inner(source: &str, v: &Value, context: &mut Context) -> Result<Option<Observation>> {
@@ -1064,11 +1097,12 @@ fn read_file(
     let mut observations = BTreeMap::<String, Observation>::new();
     let mut counts = Counts::default();
     let start = cp.offset;
+    let mut line = Vec::new();
     loop {
         if *remaining == 0 || observations.len() >= MAX_ROWS || cp.offset.saturating_sub(start) >= 8 * 1024 * 1024 {
             break;
         }
-        let mut line = Vec::new();
+        line.clear();
         let mut complete = false;
         let mut overflow = false;
         let mut consumed = 0_u64;
@@ -1153,7 +1187,26 @@ fn read_file(
         bail!("history changed during scan")
     }
     cp.fingerprint = file_fingerprint(&current_prefix, &signature);
-    Ok(ParsedFile { id, expected, checkpoint: cp, observations: observations.into_values().collect(), counts })
+    let unchanged = checkpoint.is_some_and(|old| {
+        observations.is_empty()
+            && cp.context.superseded.is_empty()
+            && counts.is_empty()
+            && cp.offset == old.offset
+            && cp.prefix_len == old.prefix_len
+            && cp.fingerprint == old.fingerprint
+            && matches!(
+                (serde_json::to_string(&cp.context), serde_json::to_string(&old.context)),
+                (Ok(now), Ok(before)) if now == before
+            )
+    });
+    Ok(ParsedFile {
+        id,
+        expected,
+        checkpoint: cp,
+        observations: observations.into_values().collect(),
+        counts,
+        unchanged,
+    })
 }
 
 pub async fn scan(store: &Store, source: Option<String>) -> Result<Value> {
@@ -1251,6 +1304,7 @@ async fn scan_mode(
                         checkpoint: Checkpoint::default(),
                         observations: Vec::new(),
                         counts: Counts { failed: 1, ..Counts::default() },
+                        unchanged: false,
                     }),
                 }
             }
@@ -1267,6 +1321,9 @@ async fn scan_mode(
                     let enabled:bool=conn.query_row("SELECT enabled FROM usage_import_roots WHERE id=?1",[&root_id],|r|r.get(0))?;if !enabled{break}
                     let offset:Option<u64>=conn.query_row("SELECT offset FROM usage_import_checkpoints WHERE root_id=?1 AND file_id=?2",params![root_id,file.id],|r|r.get(0)).optional()?;
                     if offset!=file.expected {counts.deferred+=1;continue}
+                    // An idle history adds nothing and would rewrite its own checkpoint.
+                    // The outbox path still runs, because its bound check can fail.
+                    if file.unchanged && !outbox && !reimport {continue}
                     conn.execute_batch("SAVEPOINT usage_import_commit")?;
                     let commit=(||->Result<Value>{
                         if outbox {

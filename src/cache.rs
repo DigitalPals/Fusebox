@@ -229,6 +229,7 @@ impl Policy {
         }
     }
 
+    #[cfg(test)]
     pub fn new(
         original: &Value,
         prepared: &Value,

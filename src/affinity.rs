@@ -277,7 +277,15 @@ impl Default for History {
 
 struct HistorySegment {
     previous: Option<Arc<HistorySegment>>,
-    items: Vec<Value>,
+    items: Items,
+}
+
+enum Items {
+    Values(Vec<Value>),
+    /// A request's input array as compact JSON, parsed back only when a later turn
+    /// continues from it. Written only from values without floating-point numbers,
+    /// so parsing gives back exactly the values it was written from.
+    Json(Vec<u8>),
 }
 
 impl From<Vec<Value>> for History {
@@ -302,13 +310,34 @@ impl History {
         let bytes = if self.len == 0 { size } else { self.bytes.saturating_add(size.saturating_sub(1)) };
         if self.depth >= 1024 {
             let values = self.to_values();
-            self.tail = Some(Arc::new(HistorySegment { previous: None, items: values }));
+            self.tail = Some(Arc::new(HistorySegment { previous: None, items: Items::Values(values) }));
             self.depth = 1;
         }
         self.len += items.len();
         self.bytes = bytes;
         self.depth += 1;
-        self.tail = Some(Arc::new(HistorySegment { previous: self.tail.take(), items }));
+        self.tail = Some(Arc::new(HistorySegment { previous: self.tail.take(), items: Items::Values(items) }));
+    }
+
+    /// The history a request's own input starts, as `From<input_items(body)>` gives.
+    /// An input array is kept as the JSON it serializes to rather than copied: its
+    /// exact size comes with it, and most turns never continue from it, so it is
+    /// parsed only when one does.
+    pub fn of_input(body: &Value) -> Self {
+        if let Value::Array(items) = &body["input"]
+            && !items.is_empty()
+            && !items.iter().any(has_float)
+            && let Ok(json) = serde_json::to_vec(items)
+        {
+            let size = if json.len() > MAX_RESPONSE_BYTES { MAX_RESPONSE_BYTES + 1 } else { json.len() };
+            return Self {
+                tail: Some(Arc::new(HistorySegment { previous: None, items: Items::Json(json) })),
+                len: items.len(),
+                bytes: size,
+                depth: 1,
+            };
+        }
+        Self::from(input_items(body))
     }
 
     pub fn to_values(&self) -> Vec<Value> {
@@ -320,9 +349,24 @@ impl History {
         }
         let mut values = Vec::with_capacity(self.len);
         for segment in segments.into_iter().rev() {
-            values.extend(segment.items.iter().cloned());
+            match &segment.items {
+                Items::Values(items) => values.extend(items.iter().cloned()),
+                // Written by `serde_json` from values it parses back unchanged.
+                Items::Json(json) => values.extend(serde_json::from_slice::<Vec<Value>>(json).unwrap_or_default()),
+            }
         }
         values
+    }
+}
+
+/// Whether a value holds a floating-point number anywhere, which JSON text need not
+/// give back bit for bit.
+fn has_float(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.is_f64(),
+        Value::Array(items) => items.iter().any(has_float),
+        Value::Object(map) => map.values().any(has_float),
+        _ => false,
     }
 }
 
@@ -344,9 +388,20 @@ struct Registry {
     /// When the request path last pruned; it prunes at most every few seconds.
     last_prune: i64,
     /// Binding keys per owner, for releasing a lease without scanning every binding.
-    /// Rebuilt when invalidated or when the number of bindings changed.
+    /// Kept current as bindings are added and removed; rebuilt only when invalidated,
+    /// or when the number of bindings changed without it (tests edit `bindings` directly).
     by_session: HashMap<String, Vec<String>>,
     indexed: Option<usize>,
+}
+
+/// Takes `key` out of `owner`'s entry in the owner index.
+fn unindex(by_session: &mut HashMap<String, Vec<String>>, owner: &str, key: &str) {
+    if let Some(keys) = by_session.get_mut(owner) {
+        keys.retain(|k| k != key);
+        if keys.is_empty() {
+            by_session.remove(owner);
+        }
+    }
 }
 
 /// How often the request path sweeps expired assignments. The binding a request
@@ -354,7 +409,7 @@ struct Registry {
 const PRUNE_EVERY_SECONDS: i64 = 5;
 
 impl Registry {
-    fn session_keys(&mut self, owner: &str) -> Vec<String> {
+    fn ensure_index(&mut self) {
         if self.indexed != Some(self.bindings.len()) {
             self.by_session.clear();
             for (key, b) in &self.bindings {
@@ -362,11 +417,50 @@ impl Registry {
             }
             self.indexed = Some(self.bindings.len());
         }
+    }
+
+    fn session_keys(&mut self, owner: &str) -> Vec<String> {
+        self.ensure_index();
         self.by_session.get(owner).cloned().unwrap_or_default()
     }
 
     fn invalidate_index(&mut self) {
         self.indexed = None;
+    }
+
+    /// Adds or replaces a binding, keeping the owner index current.
+    fn insert_binding(&mut self, key: String, binding: Binding) -> Option<Binding> {
+        if self.indexed != Some(self.bindings.len()) {
+            self.indexed = None;
+            return self.bindings.insert(key, binding);
+        }
+        let owner = binding.session.clone();
+        let previous = self.bindings.insert(key.clone(), binding);
+        match &previous {
+            Some(old) if old.session == owner => {}
+            Some(old) => {
+                unindex(&mut self.by_session, &old.session, &key);
+                self.by_session.entry(owner).or_default().push(key);
+            }
+            None => self.by_session.entry(owner).or_default().push(key),
+        }
+        self.indexed = Some(self.bindings.len());
+        previous
+    }
+
+    /// Removes a binding, keeping the owner index current.
+    fn remove_binding(&mut self, key: &str) -> Option<Binding> {
+        let current = self.indexed == Some(self.bindings.len());
+        let removed = self.bindings.remove(key);
+        match &removed {
+            Some(b) if current => {
+                unindex(&mut self.by_session, &b.session, key);
+                self.indexed = Some(self.bindings.len());
+            }
+            Some(_) => self.indexed = None,
+            None => {}
+        }
+        removed
     }
 
     fn account_load(&self, cfg: &Config) -> HashMap<String, usize> {
@@ -442,11 +536,15 @@ impl Drop for Lease {
             }
         }
         let now = Utc::now().timestamp();
-        for key in registry.session_keys(&self.session) {
-            if let Some(binding) = registry.bindings.get_mut(&key)
-                && binding.session == self.session
-            {
-                binding.last_seen = now;
+        registry.ensure_index();
+        let Registry { by_session, bindings, .. } = &mut *registry;
+        if let Some(keys) = by_session.get(&self.session) {
+            for key in keys {
+                if let Some(binding) = bindings.get_mut(key)
+                    && binding.session == self.session
+                {
+                    binding.last_seen = now;
+                }
             }
         }
         registry.dirty = true;
@@ -510,7 +608,10 @@ impl Sessions {
     pub fn hold(self: &Arc<Self>, session: &str, idle: u64) -> Lease {
         let session = digest(&["owner", session]);
         let mut registry = self.registry.lock();
-        Self::prune_locked(&mut registry, idle);
+        // The full sweep runs every few seconds; this session's own assignments are
+        // checked now, before the call in flight keeps them alive.
+        Self::prune_due(&mut registry, idle);
+        Self::expire_owner(&mut registry, &session, idle);
         *registry.active.entry(session.clone()).or_default() += 1;
         Lease { sessions: self.clone(), session }
     }
@@ -632,9 +733,8 @@ impl Sessions {
         Self::prune_due(&mut registry, cfg.session_affinity_idle_seconds);
         // The sweep runs every few seconds; this request's own assignment is checked now.
         if registry.bindings.get(&key).is_some_and(|b| Self::expired(&registry, b, cfg.session_affinity_idle_seconds)) {
-            registry.bindings.remove(&key);
+            registry.remove_binding(&key);
             registry.dirty = true;
-            registry.invalidate_index();
         }
         let mut excluded = exclude.to_vec();
         // Why an existing assignment has to move, if it does.
@@ -699,8 +799,7 @@ impl Sessions {
                 .map(|(k, _)| k.clone());
             match oldest {
                 Some(oldest) => {
-                    registry.bindings.remove(&oldest);
-                    registry.invalidate_index();
+                    registry.remove_binding(&oldest);
                 }
                 // Every assignment is in use: route this request on its own rather than fail it.
                 None => {
@@ -726,7 +825,7 @@ impl Sessions {
             context.filter(|_| moving.is_none() && exclude.is_empty()),
         );
         let (acct, upstream) = selection(or_paused(pick, paused), model)?;
-        let previous = registry.bindings.insert(
+        let previous = registry.insert_binding(
             key,
             Binding {
                 session: digest(&["owner", session]),
@@ -826,13 +925,41 @@ impl Sessions {
         }
     }
 
+    /// Drops `owner`'s expired assignments as a full sweep would, before a call in
+    /// flight keeps them alive. Other owners' wait for the periodic sweep: their own
+    /// lookups check expiry exactly.
+    fn expire_owner(registry: &mut Registry, owner: &str, idle: u64) {
+        if registry.active.contains_key(owner) {
+            return;
+        }
+        let cutoff = Self::cutoff(idle);
+        let mut removed = false;
+        for key in registry.session_keys(owner) {
+            if registry.bindings.get(&key).is_some_and(|b| b.session == owner && b.last_seen <= cutoff) {
+                registry.remove_binding(&key);
+                removed = true;
+            }
+        }
+        if removed {
+            registry.dirty = true;
+        }
+    }
+
     fn prune_locked(registry: &mut Registry, idle: u64) {
         let cutoff = Self::cutoff(idle);
         let count = registry.bindings.len();
-        registry.bindings.retain(|_, b| b.last_seen > cutoff || registry.active.contains_key(&b.session));
+        let current = registry.indexed == Some(count);
+        let Registry { bindings, active, by_session, .. } = &mut *registry;
+        bindings.retain(|key, b| {
+            let keep = b.last_seen > cutoff || active.contains_key(&b.session);
+            if !keep && current {
+                unindex(by_session, &b.session, key);
+            }
+            keep
+        });
         if count != registry.bindings.len() {
             registry.dirty = true;
-            registry.invalidate_index();
+            registry.indexed = current.then_some(registry.bindings.len());
         }
         let responses = registry.responses.len();
         registry.responses.retain(|_, c| c.last_seen > cutoff);
@@ -1918,5 +2045,181 @@ mod optimization_measurements {
                 "{{\"seed_bytes\":{size},\"turns\":64,\"deep_copy_and_full_measure_us\":{old_us},\"shared_append_us\":{shared_us}}}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod lazy_input_and_index_tests {
+    use super::*;
+    use crate::config::{KeyEntry, Routing};
+    use serde_json::json;
+
+    fn config(routing: Routing) -> Config {
+        Config {
+            auth_dir: "/nonexistent".into(),
+            routing,
+            codex_api_key: ["a", "b"].map(|key| KeyEntry { api_key: key.into(), ..Default::default() }).to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn kept_as_json(history: &History) -> bool {
+        matches!(history.tail.as_deref().map(|segment| &segment.items), Some(Items::Json(_)))
+    }
+
+    #[test]
+    fn an_input_kept_as_json_is_the_history_a_copy_would_be() {
+        let body = json!({"input":[
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"caf\u{e9} \"q\" \n\t \u{2014} \u{1f980} \\ \u{7f}"}]},
+            {"type":"function_call_output","call_id":"c","output":"{\"a\":1}"},
+            {"n":12,"m":-3,"big":u64::MAX,"small":i64::MIN,"flag":true,"none":null,"z":"","a":[[],{}]}
+        ]});
+        let kept = History::of_input(&body);
+        let copied = History::from(input_items(&body));
+        assert!(kept_as_json(&kept));
+        assert_eq!(kept.to_values(), copied.to_values());
+        assert_eq!((kept.len(), kept.bytes, kept.depth), (copied.len(), copied.bytes, copied.depth));
+        // Later turns add to both alike.
+        let (mut kept, mut copied) = (kept.clone(), copied.clone());
+        let output = vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]})];
+        kept.extend(output.clone());
+        copied.extend(output);
+        assert_eq!(kept.to_values(), copied.to_values());
+        assert_eq!((kept.len(), kept.bytes), (copied.len(), copied.bytes));
+
+        // Floats, a string input and an empty or missing one are copied as before.
+        for body in [
+            json!({"input":[{"t":1.5}]}),
+            json!({"input":[{"deep":[{"t":-0.0}]}]}),
+            json!({"input":"hi"}),
+            json!({"input":[]}),
+            json!({}),
+        ] {
+            let kept = History::of_input(&body);
+            let copied = History::from(input_items(&body));
+            assert!(!kept_as_json(&kept), "{body}");
+            assert_eq!(kept.to_values(), copied.to_values());
+            assert_eq!((kept.len(), kept.bytes, kept.depth), (copied.len(), copied.bytes, copied.depth));
+        }
+
+        // Past the entry limit both say so the same way.
+        let large = json!({"input":[{"text":"x".repeat(MAX_RESPONSE_BYTES)}]});
+        let (kept, copied) = (History::of_input(&large), History::from(input_items(&large)));
+        assert!(kept_as_json(&kept));
+        assert_eq!((kept.bytes, copied.bytes), (MAX_RESPONSE_BYTES + 1, MAX_RESPONSE_BYTES + 1));
+    }
+
+    #[test]
+    fn a_lazily_kept_input_continues_like_a_copied_one() {
+        let sessions = Sessions::memory();
+        let headers = HeaderMap::new();
+        let body = json!({"input":[{"type":"message","role":"user","content":"first"}]});
+        let response = json!({"id":"resp_1","output":[{"type":"message","role":"assistant","content":"answer"}]});
+        sessions.remember(&headers, "s", &response, History::of_input(&body));
+        let (_, kept) = sessions.previous(&headers, "resp_1", Some("s")).unwrap();
+        let copied = {
+            let mut copied = History::from(input_items(&body));
+            copied.extend(response["output"].as_array().unwrap().clone());
+            copied
+        };
+        assert_eq!(kept.to_values(), copied.to_values());
+        assert_eq!(kept.bytes, copied.bytes);
+    }
+
+    /// Every (owner, binding key) pair in the owner index, sorted.
+    fn owner_pairs(registry: &Registry) -> Vec<(String, String)> {
+        let mut pairs: Vec<_> = registry
+            .by_session
+            .iter()
+            .flat_map(|(owner, keys)| keys.iter().map(move |key| (owner.clone(), key.clone())))
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    type OwnerPairs = Vec<(String, String)>;
+
+    /// The owner index as kept, and as a rebuild from the bindings gives it.
+    fn owner_index(sessions: &Sessions) -> (OwnerPairs, OwnerPairs) {
+        let mut registry = sessions.registry.lock();
+        assert_eq!(registry.indexed, Some(registry.bindings.len()), "kept current without a rebuild");
+        let kept = owner_pairs(&registry);
+        registry.invalidate_index();
+        registry.ensure_index();
+        (kept, owner_pairs(&registry))
+    }
+
+    #[test]
+    fn the_owner_index_stays_current_as_assignments_come_and_go() {
+        let cfg = config(Routing::RoundRobin);
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let idle = cfg.session_affinity_idle_seconds;
+        let sessions = Arc::new(Sessions::memory());
+        sessions.pick(&pool, &cfg, "gpt-6.1-sol", Some("a"), &[], None).unwrap();
+        let lease = sessions.hold("a", idle);
+        for task in ["b", "c"] {
+            sessions.pick(&pool, &cfg, "gpt-6.1-sol", Some(task), &[], None).unwrap();
+        }
+        let (kept, rebuilt) = owner_index(&sessions);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept, rebuilt);
+
+        let age = |task: &str, seconds: i64| {
+            let owner = owner_of(task);
+            let mut registry = sessions.registry.lock();
+            registry.bindings.values_mut().filter(|b| b.session == owner).for_each(|b| b.last_seen -= seconds);
+        };
+        // A sweep removes "b".
+        age("b", idle as i64 + 1);
+        sessions.prune(idle);
+        let (kept, rebuilt) = owner_index(&sessions);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept, rebuilt);
+
+        // "c" expired between sweeps: its lookup replaces it.
+        age("c", idle as i64 + 1);
+        sessions.registry.lock().last_prune = Utc::now().timestamp();
+        sessions.pick(&pool, &cfg, "gpt-6.1-sol", Some("c"), &[], None).unwrap();
+        let (kept, rebuilt) = owner_index(&sessions);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept, rebuilt);
+
+        // Ending the held call refreshes its own assignment through the index.
+        age("a", 100);
+        let before = Utc::now().timestamp() - 1;
+        drop(lease);
+        let owner = owner_of("a");
+        assert!(
+            sessions.registry.lock().bindings.values().filter(|b| b.session == owner).all(|b| b.last_seen >= before)
+        );
+        let (kept, rebuilt) = owner_index(&sessions);
+        assert_eq!(kept, rebuilt);
+    }
+
+    #[test]
+    fn a_held_session_drops_its_own_expired_assignment_between_sweeps() {
+        let cfg = config(Routing::RoundRobin);
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let idle = cfg.session_affinity_idle_seconds;
+        let sessions = Arc::new(Sessions::memory());
+        for task in ["task", "other"] {
+            sessions.pick(&pool, &cfg, "gpt-6.1-sol", Some(task), &[], None).unwrap();
+        }
+        {
+            let mut registry = sessions.registry.lock();
+            registry.bindings.values_mut().for_each(|b| b.last_seen -= idle as i64 + 1);
+            // The next sweep isn't due.
+            registry.last_prune = Utc::now().timestamp();
+        }
+        let lease = sessions.hold("task", idle);
+        let owner = owner_of("task");
+        {
+            let registry = sessions.registry.lock();
+            assert!(!registry.bindings.values().any(|b| b.session == owner), "expired before the call kept it");
+            assert_eq!(registry.bindings.len(), 1, "another session waits for the sweep");
+        }
+        drop(lease);
     }
 }

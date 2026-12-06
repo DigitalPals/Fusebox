@@ -522,7 +522,11 @@ pub(crate) async fn auth(
         return resp;
     }
     let provided = bearer.or(query);
-    if provided.as_deref().is_some_and(|k| management_key_matches(k, &key)) {
+    let matched = match provided.as_deref() {
+        Some(k) => management_key_matches_async(k, &key).await,
+        None => false,
+    };
+    if matched {
         app.key_guesses.forget(ip);
         return next.run(req).await;
     }
@@ -621,23 +625,71 @@ fn proxied(headers: &axum::http::HeaderMap) -> bool {
     ["forwarded", "x-forwarded-for", "x-real-ip", "tailscale-user-login"].iter().any(|h| headers.contains_key(*h))
 }
 
-/// Plain keys compare in constant time; bcrypt hashes (CLIProxyAPI hashes
-/// `secret-key` on first start) are verified once per key and remembered.
-fn management_key_matches(provided: &str, configured: &str) -> bool {
+static VERIFIED_BCRYPT: parking_lot::Mutex<Vec<[u8; 32]>> = parking_lot::Mutex::new(Vec::new());
+
+enum KeyCheck {
+    Known(bool),
+    NeedsBcrypt([u8; 32]),
+}
+
+fn bcrypt_cache_id(provided: &str, configured: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    static VERIFIED: parking_lot::Mutex<Vec<[u8; 32]>> = parking_lot::Mutex::new(Vec::new());
+    let mut hasher = Sha256::new();
+    hasher.update(configured.as_bytes());
+    hasher.update([0]);
+    hasher.update(provided.as_bytes());
+    hasher.finalize().into()
+}
+
+fn check_management_key_fast(provided: &str, configured: &str) -> KeyCheck {
     if !["$2a$", "$2b$", "$2y$"].iter().any(|p| configured.starts_with(p)) {
-        return constant_eq(provided, configured);
+        return KeyCheck::Known(constant_eq(provided, configured));
     }
-    let id: [u8; 32] = Sha256::digest(format!("{configured}\0{provided}").as_bytes()).into();
-    if VERIFIED.lock().contains(&id) {
-        return true;
+    let id = bcrypt_cache_id(provided, configured);
+    if VERIFIED_BCRYPT.lock().contains(&id) {
+        return KeyCheck::Known(true);
     }
-    let ok = bcrypt::verify(provided, configured).unwrap_or(false);
-    if ok {
-        VERIFIED.lock().push(id);
+    KeyCheck::NeedsBcrypt(id)
+}
+
+/// Plain keys compare in constant time; bcrypt hashes (CLIProxyAPI hashes
+/// `secret-key` on first start) are verified once per key on a blocking thread
+/// and remembered so wrong keys never stall Tokio workers.
+async fn management_key_matches_async(provided: &str, configured: &str) -> bool {
+    match check_management_key_fast(provided, configured) {
+        KeyCheck::Known(ok) => ok,
+        KeyCheck::NeedsBcrypt(id) => {
+            let provided = provided.to_string();
+            let configured = configured.to_string();
+            let ok = tokio::task::spawn_blocking(move || bcrypt::verify(&provided, &configured).unwrap_or(false))
+                .await
+                .unwrap_or(false);
+            if ok {
+                let mut verified = VERIFIED_BCRYPT.lock();
+                if !verified.contains(&id) {
+                    verified.push(id);
+                }
+            }
+            ok
+        }
     }
-    ok
+}
+
+#[cfg(test)]
+fn management_key_matches(provided: &str, configured: &str) -> bool {
+    match check_management_key_fast(provided, configured) {
+        KeyCheck::Known(ok) => ok,
+        KeyCheck::NeedsBcrypt(id) => {
+            let ok = bcrypt::verify(provided, configured).unwrap_or(false);
+            if ok {
+                let mut verified = VERIFIED_BCRYPT.lock();
+                if !verified.contains(&id) {
+                    verified.push(id);
+                }
+            }
+            ok
+        }
+    }
 }
 
 pub fn constant_eq(a: &str, b: &str) -> bool {
@@ -655,36 +707,55 @@ fn ok() -> Response {
 async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
     let cfg = app.cfg();
     let accounts = app.pool.all();
+    let now = chrono::Utc::now();
     let (mut active, mut cooling, mut disabled, mut signin) = (0, 0, 0, 0);
     let mut providers = std::collections::BTreeMap::<&str, usize>::new();
+    let mut seen_models = std::collections::HashSet::<String>::new();
     for a in &accounts {
         *providers.entry(a.provider.as_str()).or_default() += 1;
         let held = a.held_out();
         // Google's hold isn't a sign-in to redo: the account sits out like a paused one.
         let google = a.google_hold().is_some();
-        let st = a.state.lock();
-        if st.disabled {
-            disabled += 1;
-        } else if google {
-            cooling += 1;
-        } else if held {
-            // Out of rotation until a sign-in.
-            signin += 1;
-        } else if st.quota_refreshing
-            || st.cooldowns.get("*").is_some_and(|t| *t > chrono::Utc::now())
-            || st.quota_cooldowns.get("*").is_some_and(|t| *t > chrono::Utc::now())
-            || st.quota.exhausted_until("").is_some()
-        {
-            cooling += 1;
-        } else {
-            active += 1;
+        let is_disabled = {
+            let st = a.state.lock();
+            if st.disabled {
+                disabled += 1;
+                true
+            } else {
+                if google {
+                    cooling += 1;
+                } else if held {
+                    // Out of rotation until a sign-in.
+                    signin += 1;
+                } else if st.quota_refreshing
+                    || st.cooldowns.get("*").is_some_and(|t| *t > now)
+                    || st.quota_cooldowns.get("*").is_some_and(|t| *t > now)
+                    || st.quota.exhausted_until("").is_some()
+                {
+                    cooling += 1;
+                } else {
+                    active += 1;
+                }
+                false
+            }
+        };
+        if !is_disabled {
+            for m in a.public_models() {
+                if let Some(p) = &a.prefix {
+                    seen_models.insert(format!("{p}/{m}"));
+                    if cfg.force_model_prefix {
+                        continue;
+                    }
+                }
+                seen_models.insert(m);
+            }
         }
     }
     let host = if cfg.host == "0.0.0.0" || cfg.host.is_empty() { "127.0.0.1".to_string() } else { cfg.host.clone() };
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "started_at": app.started.to_rfc3339(),
-        "uptime_secs": (chrono::Utc::now() - app.started).num_seconds(),
+        "uptime_secs": (now - app.started).num_seconds(),
         "base_url": format!("http://{host}:{}", cfg.port),
         "client_keys": cfg.api_keys,
         // With named clients and no shared key, clients still need a key: their own.
@@ -703,7 +774,7 @@ async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
         // Each provider's subscriptions together, per window, as the pace faults see them.
         // Older iOS and Android builds still draw them.
         "pools": crate::push::current_pools(&app),
-        "models": app.pool.models().len(),
+        "models": seen_models.len(),
         "config_path": app.cfg_path.display().to_string(),
         "auth_dir": cfg.auth_dir().display().to_string(),
     }))
@@ -814,10 +885,20 @@ struct RequestsQuery {
 }
 
 /// The request log, newest first; `limit` keeps a first paint small.
-async fn requests(State(app): State<Arc<App>>, Query(q): Query<RequestsQuery>) -> Json<Value> {
-    let recent = app.stats.recent.lock();
+async fn requests(State(app): State<Arc<App>>, Query(q): Query<RequestsQuery>) -> Response {
     let limit = q.limit.unwrap_or(usize::MAX);
-    Json(serde_json::to_value(recent.iter().rev().take(limit).collect::<Vec<_>>()).unwrap_or_default())
+    let snapshot: Vec<crate::state::RequestLog> = {
+        let recent = app.stats.recent.lock();
+        let take = recent.len().min(limit);
+        let mut out = Vec::with_capacity(take);
+        out.extend(recent.iter().rev().take(take).cloned());
+        out
+    };
+    let mut buf = Vec::with_capacity(snapshot.len().saturating_mul(512).max(2));
+    match serde_json::to_writer(&mut buf, &snapshot) {
+        Ok(()) => ([(axum::http::header::CONTENT_TYPE, "application/json")], buf).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not encode requests: {e}")),
+    }
 }
 
 /// What has tripped: expired sign-ins, used-up limits, rate limits, account errors,
@@ -957,34 +1038,66 @@ async fn account_activity(State(app): State<Arc<App>>, Path(id): Path<String>) -
 }
 
 /// For every public model, the accounts new sessions would try, in order.
-async fn routes(State(app): State<Arc<App>>) -> Json<Value> {
+async fn routes(State(app): State<Arc<App>>) -> Response {
+    struct MapPairs<V>(Vec<(String, V)>);
+    impl<V: Serialize> Serialize for MapPairs<V> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(Some(self.0.len()))?;
+            for (k, v) in &self.0 {
+                map.serialize_entry(k, v)?;
+            }
+            map.end()
+        }
+    }
+    #[derive(Serialize)]
+    struct GroupView<'a> {
+        models: &'a [String],
+        balance: bool,
+    }
+    #[derive(Serialize)]
+    struct RoutesReply<'a> {
+        routing: crate::config::Routing,
+        session_affinity: bool,
+        request_retry: u32,
+        models: MapPairs<Vec<crate::accounts::RouteStep>>,
+        groups: std::collections::BTreeMap<&'a str, GroupView<'a>>,
+        background_model: &'a Option<String>,
+        removed_models: Vec<crate::discovery::Removed>,
+    }
     let cfg = app.cfg();
     let load = app.sessions.account_load(&cfg);
-    let models: serde_json::Map<String, Value> = app
-        .pool
-        .models()
-        .into_iter()
-        .map(|(id, _)| {
-            let (only, model) = app.pool.route(&id);
-            let model = app.pool.canonical(&model, only.as_ref());
-            let steps = app.pool.route_order(&model, &cfg, only.as_ref(), &load);
-            (id, serde_json::to_value(steps).unwrap_or_default())
-        })
-        .collect();
-    let groups: serde_json::Map<String, Value> = cfg
+    let models = MapPairs(
+        app.pool
+            .models()
+            .into_iter()
+            .map(|(id, _)| {
+                let (only, model) = app.pool.route(&id);
+                let model = app.pool.canonical(&model, only.as_ref());
+                let steps = app.pool.route_order(&model, &cfg, only.as_ref(), &load);
+                (id, steps)
+            })
+            .collect(),
+    );
+    let groups = cfg
         .model_groups
         .iter()
-        .map(|(name, g)| (name.clone(), json!({ "models": g.models, "balance": g.balance })))
+        .map(|(name, g)| (name.as_str(), GroupView { models: &g.models, balance: g.balance }))
         .collect();
-    Json(json!({
-        "routing": cfg.routing,
-        "session_affinity": cfg.session_affinity,
-        "request_retry": cfg.request_retry.max(1),
-        "models": models,
-        "groups": groups,
-        "background_model": cfg.background_model,
-        "removed_models": app.models.removed(),
-    }))
+    let reply = RoutesReply {
+        routing: cfg.routing,
+        session_affinity: cfg.session_affinity,
+        request_retry: cfg.request_retry.max(1),
+        models,
+        groups,
+        background_model: &cfg.background_model,
+        removed_models: app.models.removed(),
+    };
+    let mut buf = Vec::with_capacity(4096);
+    match serde_json::to_writer(&mut buf, &reply) {
+        Ok(()) => ([(axum::http::header::CONTENT_TYPE, "application/json")], buf).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not encode routes: {e}")),
+    }
 }
 
 /// Public models; `prefix` marks ids that only reach the accounts carrying that prefix,
@@ -995,20 +1108,35 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
 
 /// What `/api/models` returns; its fingerprint decides when dashboards refetch it.
 pub fn model_list(app: &App) -> Value {
-    let models = app.pool.models().into_iter().map(|(m, p)| {
-        let mut v = json!({ "id": m, "provider": p, "capabilities": crate::model_catalog::capabilities(app, &m),
-            "codex_catalog": crate::model_catalog::codex_template(app, &m).is_some() });
-        match app.pool.route(&m) {
-            (Some(Only::Prefix(prefix)), _) => v["prefix"] = prefix.into(),
-            (_, base) if crate::discovery::added(app, p, &base) => v["added"] = true.into(),
+    let catalog = crate::model_catalog::CatalogSnapshot::new(app);
+    let pool_models = app.pool.models();
+    let mut seen = std::collections::HashSet::with_capacity(pool_models.len());
+    let mut models: Vec<Value> = Vec::with_capacity(pool_models.len() + catalog.cfg().model_groups.len());
+    for (m, p) in pool_models {
+        let (only, base) = app.pool.route(&m);
+        let (capabilities, codex_catalog) = catalog.describe(app, &m, only.as_ref(), &base);
+        let mut v = json!({
+            "id": &m,
+            "provider": p,
+            "capabilities": capabilities,
+            "codex_catalog": codex_catalog,
+        });
+        match only {
+            Some(Only::Prefix(prefix)) => v["prefix"] = prefix.into(),
+            _ if crate::discovery::added_in(app, catalog.cfg(), p, &base) => v["added"] = true.into(),
             _ => {}
         }
-        v
-    });
-    let mut models: Vec<Value> = models.collect();
-    for id in app.cfg().model_groups.keys() {
-        if !models.iter().any(|m| m["id"] == *id) {
-            models.push(json!({ "id": id, "provider": "fusebox", "capabilities": crate::model_catalog::capabilities(app, id), "codex_catalog": false }));
+        seen.insert(m);
+        models.push(v);
+    }
+    for id in catalog.cfg().model_groups.keys() {
+        if !seen.contains(id) {
+            models.push(json!({
+                "id": id,
+                "provider": "fusebox",
+                "capabilities": catalog.capabilities(app, id),
+                "codex_catalog": false,
+            }));
         }
     }
     Value::Array(models)

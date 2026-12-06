@@ -61,9 +61,30 @@ pub struct Listed {
     pub codex: Option<Value>,
 }
 
+mod arc_vec {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serializer, ser::SerializeSeq};
+
+    use super::Listed;
+
+    pub fn serialize<S: Serializer>(items: &[Arc<Listed>], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(items.len()))?;
+        for item in items {
+            seq.serialize_element(item.as_ref())?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Arc<Listed>>, D::Error> {
+        Ok(Vec::<Listed>::deserialize(deserializer)?.into_iter().map(Arc::new).collect())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Entry {
-    models: Vec<Listed>,
+    #[serde(with = "arc_vec")]
+    models: Vec<Arc<Listed>>,
     #[serde(default)]
     provider: Option<String>,
     /// Last attempt, successful or not.
@@ -132,7 +153,7 @@ impl Drop for RefreshPermit<'_> {
 }
 
 /// What the provider lists say about Claude models, for request building.
-static CAPS: LazyLock<RwLock<HashMap<String, Listed>>> = LazyLock::new(Default::default);
+static CAPS: LazyLock<RwLock<HashMap<String, Arc<Listed>>>> = LazyLock::new(Default::default);
 
 /// The provider says thinking can't be turned off for `model`.
 pub fn thinking_always_on(model: &str) -> bool {
@@ -156,14 +177,14 @@ pub fn valid_model_id(s: &str) -> bool {
 /// Signed-in Claude and Codex accounts on the official endpoints, and Antigravity sign-ins,
 /// have a model list. An account Google holds out (suspended, or to be verified) is not asked.
 fn eligible(acct: &Account) -> bool {
+    if !matches!(acct.provider, Provider::Claude | Provider::Codex | Provider::Antigravity) {
+        return false;
+    }
     let official = match &*acct.cred.read() {
         Credential::OAuth(o) => o.base_url.is_none() || acct.provider == Provider::Antigravity,
         Credential::ApiKey { .. } => false,
     };
-    matches!(acct.provider, Provider::Claude | Provider::Codex | Provider::Antigravity)
-        && official
-        && !acct.state.lock().disabled
-        && acct.google_hold().is_none()
+    official && !acct.state.lock().disabled && acct.google_hold().is_none()
 }
 
 fn next_after_success(now: DateTime<Utc>) -> DateTime<Utc> {
@@ -176,7 +197,8 @@ fn next_after_failure(now: DateTime<Utc>, failures: u32) -> DateTime<Utc> {
 }
 
 impl Store {
-    pub fn listed(&self, account: &Account, model: &str) -> Option<Listed> {
+    #[cfg(test)]
+    pub fn listed(&self, account: &Account, model: &str) -> Option<Arc<Listed>> {
         if !eligible(account) {
             return None;
         }
@@ -186,6 +208,52 @@ impl Store {
             return None;
         }
         entry.models.iter().find(|m| m.id.eq_ignore_ascii_case(model)).cloned()
+    }
+
+    /// Look up discovered entries for a batch of `(account, canonical_model)` pairs
+    /// under a single store lock, returning `Arc<Listed>` without deep-cloning templates.
+    pub(crate) fn listed_batch(&self, matched: &[(Arc<Account>, String)]) -> Vec<(Provider, Option<Arc<Listed>>)> {
+        let eligible_flags: Vec<bool> = matched.iter().map(|(a, _)| eligible(a)).collect();
+        let stored = self.stored.lock();
+        matched
+            .iter()
+            .zip(eligible_flags)
+            .map(|((account, canonical), ok)| {
+                let found = if ok {
+                    stored
+                        .accounts
+                        .get(&account.id)
+                        .filter(|entry| {
+                            entry.provider.as_deref().is_none_or(|p| Provider::parse(p) == Some(account.provider))
+                        })
+                        .and_then(|entry| entry.models.iter().find(|m| m.id.eq_ignore_ascii_case(canonical)).cloned())
+                } else {
+                    None
+                };
+                (account.provider, found)
+            })
+            .collect()
+    }
+
+    /// Snapshot each eligible account's `Arc<Listed>` vector under one lock for
+    /// multi-model catalog construction without repeated locking or template clones.
+    pub(crate) fn snapshot_for(&self, accounts: &[Arc<Account>]) -> Vec<Option<Vec<Arc<Listed>>>> {
+        let eligible_flags: Vec<bool> = accounts.iter().map(|a| eligible(a)).collect();
+        let stored = self.stored.lock();
+        accounts
+            .iter()
+            .zip(eligible_flags)
+            .map(|(account, ok)| {
+                if !ok {
+                    return None;
+                }
+                let entry = stored.accounts.get(&account.id)?;
+                if entry.provider.as_deref().is_some_and(|p| Provider::parse(p) != Some(account.provider)) {
+                    return None;
+                }
+                Some(entry.models.clone())
+            })
+            .collect()
     }
     pub fn load(auth_dir: &Path) -> Self {
         let path = auth_dir.join(STATE_FILE);
@@ -326,6 +394,7 @@ impl Store {
         entry.checked_at = Some(now);
         let outcome = match result {
             Ok((models, etag)) => {
+                let models: Vec<Arc<Listed>> = models.into_iter().map(Arc::new).collect();
                 let changed = entry.models != models;
                 entry.models = models;
                 entry.fetched_at = Some(now);
@@ -612,13 +681,11 @@ fn redundant(app: &App) -> Vec<(String, String)> {
 }
 
 /// True when `model` was added from the dashboard and Fusebox doesn't know it yet.
-pub fn added(app: &App, provider: Provider, model: &str) -> bool {
-    !app.pool.knows(provider, model)
-        && app
-            .cfg()
-            .extra_models
-            .iter()
-            .any(|(k, ms)| Provider::parse(k) == Some(provider) && ms.iter().any(|m| m.eq_ignore_ascii_case(model)))
+pub(crate) fn added_in(app: &App, cfg: &crate::config::Config, provider: Provider, model: &str) -> bool {
+    cfg.extra_models
+        .iter()
+        .any(|(k, ms)| Provider::parse(k) == Some(provider) && ms.iter().any(|m| m.eq_ignore_ascii_case(model)))
+        && !app.pool.knows(provider, model)
 }
 
 /// Removes `extra-models` entries that this release or a provider list now has.

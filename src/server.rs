@@ -572,7 +572,7 @@ async fn video_create(
 
 async fn embeddings(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
     match parse_body(&app, Format::Chat, &headers, &body) {
-        Ok(v) => outcome(crate::embeddings::embeddings(app, headers, v).await),
+        Ok(v) => crate::embeddings::embeddings_response(app, headers, v).await,
         Err(r) => *r,
     }
 }

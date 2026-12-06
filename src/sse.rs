@@ -40,30 +40,46 @@ impl SseDecoder {
         if self.failed {
             return out;
         }
-        for piece in chunk.split_inclusive(|&b| b == b'\n') {
-            if self.buf.len().saturating_add(piece.len()) > self.limit {
+        // A valid chunk with no carried bytes can use the string search and
+        // share one UTF-8 check across all its lines. The byte path still
+        // validates each reassembled line separately.
+        let text =
+            if self.buf.is_empty() && chunk.len() <= self.limit { std::str::from_utf8(chunk).ok() } else { None };
+        let mut offset = 0;
+        while offset < chunk.len() {
+            let rest = &chunk[offset..];
+            let newline = match text {
+                Some(text) => text[offset..].find('\n'),
+                None => rest.iter().position(|&b| b == b'\n'),
+            };
+            let consumed = newline.map_or(rest.len(), |n| n + 1);
+            if self.buf.len().saturating_add(consumed) > self.limit {
                 self.fail();
                 break;
             }
-            if piece.last() != Some(&b'\n') {
-                self.buf.extend_from_slice(piece);
-                continue;
-            }
-            // Most lines arrive complete. Borrow them directly from the network
-            // chunk; only fragmented lines need copying into the carry buffer.
-            let bytes = if self.buf.is_empty() {
-                &piece[..piece.len() - 1]
-            } else {
-                self.buf.extend_from_slice(piece);
-                &self.buf[..self.buf.len() - 1]
+            let Some(newline) = newline else {
+                self.buf.extend_from_slice(rest);
+                break;
             };
-            let line = String::from_utf8_lossy(bytes);
+            let line = if let Some(text) = text {
+                std::borrow::Cow::Borrowed(&text[offset..offset + newline])
+            } else {
+                let piece = &rest[..newline];
+                let bytes = if self.buf.is_empty() {
+                    piece
+                } else {
+                    self.buf.extend_from_slice(piece);
+                    &self.buf
+                };
+                String::from_utf8_lossy(bytes)
+            };
             if self.data.len().saturating_add(line.len()) > self.limit {
                 self.fail();
                 break;
             }
             Self::line(&mut self.event, &mut self.data, &mut self.has_data, line.trim_end_matches('\r'), &mut out);
             self.buf.clear();
+            offset += consumed;
         }
         out
     }
@@ -92,23 +108,19 @@ impl SseDecoder {
             Self::dispatch(event, data, has_data, out);
             return;
         }
-        if line.starts_with(':') {
-            return;
-        }
-        let (field, value) = match line.split_once(':') {
-            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
-            None => (line, ""),
-        };
-        match field {
-            "event" => *event = Some(value.to_string()),
-            "data" => {
-                if *has_data {
-                    data.push('\n');
-                }
+        if let Some(value) = line.strip_prefix("data:").or_else(|| (line == "data").then_some("")) {
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            if *has_data {
+                data.push('\n');
                 data.push_str(value);
+            } else {
+                *data = value.to_owned();
                 *has_data = true;
             }
-            _ => {}
+        } else if let Some(value) = line.strip_prefix("event:").or_else(|| (line == "event").then_some("")) {
+            let name = event.get_or_insert_with(String::new);
+            name.clear();
+            name.push_str(value.strip_prefix(' ').unwrap_or(value));
         }
     }
 
@@ -116,6 +128,9 @@ impl SseDecoder {
         if !*has_data {
             *event = None;
             return;
+        }
+        if out.capacity() == 0 {
+            out.reserve_exact(1);
         }
         out.push(SseEvent { event: event.take(), data: std::mem::take(data) });
         *has_data = false;

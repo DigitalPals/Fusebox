@@ -328,15 +328,25 @@ fn speed_name(code: i64) -> &'static str {
 /// equally long period before it. SQLite sums the rollup by bucket; only the
 /// partial buckets at either end, or a read filtered by entrypoint, read entries.
 pub(super) fn read(conn: &Connection, q: &Query) -> Result<Value> {
-    read_with(conn, q, true)
+    read_with(conn, q, true, None)
+}
+
+/// The same read with whole buckets of the sealed past taken from `sealed`.
+pub(super) fn read_sealed(conn: &Connection, q: &Query, sealed: &super::snapshot::Sealed) -> Result<Option<Value>> {
+    read_with(conn, q, true, Some(sealed)).map(Some)
 }
 
 #[cfg(test)]
 pub(super) fn read_scan(conn: &Connection, q: &Query) -> Result<Value> {
-    read_with(conn, q, false)
+    read_with(conn, q, false, None)
 }
 
-fn read_with(conn: &Connection, q: &Query, use_rollups: bool) -> Result<Value> {
+fn read_with(
+    conn: &Connection,
+    q: &Query,
+    use_rollups: bool,
+    sealed: Option<&super::snapshot::Sealed>,
+) -> Result<Value> {
     let r = range(q)?;
     let mut groups: BTreeMap<Key, Sums> = BTreeMap::new();
     let mut days: BTreeMap<(NaiveDate, Key), Sums> = BTreeMap::new();
@@ -346,14 +356,15 @@ fn read_with(conn: &Connection, q: &Query, use_rollups: bool) -> Result<Value> {
         let dates = std::cell::RefCell::new(LocalDates::new(r.tz.clone()));
         let date =
             |ms: i64| -> Result<NaiveDate> { dates.borrow_mut().date(ms).context("usage timestamp out of bounds") };
-        collect(conn, q, &r, use_rollups, &mut |ms, key, sums| {
+        collect(conn, q, &r, use_rollups, sealed, &mut |ms, key, sums| {
             days.entry((date(ms)?, key.clone())).or_default().add(sums);
             groups.entry(key).or_default().add(sums);
             Ok(())
         })?;
         let length = r.end - r.start;
         let before = Range { start: r.start - length, end: r.start, tz: r.tz.clone() };
-        collect(conn, q, &before, use_rollups, &mut |_, key, sums| {
+        // The period before only needs its totals per model, not its days.
+        collect(conn, q, &before, use_rollups, sealed, &mut |_, key, sums| {
             previous.entry(key).or_default().add(sums);
             Ok(())
         })?;
@@ -384,6 +395,7 @@ fn collect(
     q: &Query,
     r: &Range,
     use_rollups: bool,
+    sealed: Option<&super::snapshot::Sealed>,
     add: &mut dyn FnMut(i64, Key, &Sums) -> Result<()>,
 ) -> Result<()> {
     let entries = |r: &Range, add: &mut dyn FnMut(i64, Key, &Sums) -> Result<()>| -> Result<()> {
@@ -416,8 +428,34 @@ fn collect(
     };
     // Whole buckets first, checked to stay inside one local day, then the edges.
     let mut bucketed: Vec<(i64, Key, Sums)> = Vec::new();
+    // Whole sealed buckets from the snapshot, summed as SQLite sums them.
+    let mut live_first = first;
+    if let Some(sealed) = sealed
+        && first < last.min(sealed.cutoff)
     {
-        let (sql, values) = rollup::filter(q, (first, last), false, false);
+        let end = last.min(sealed.cutoff);
+        let want = sealed.filters(q);
+        let mut sums: BTreeMap<(i64, u32, u32, i64), [i64; 5]> = BTreeMap::new();
+        for (i, row) in sealed.speed(first, end).iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                read::check()?;
+            }
+            if !want.dims(&row.dims) {
+                continue;
+            }
+            let total = sums.entry((row.bucket, row.dims[0], row.dims[1], row.speed)).or_default();
+            for (n, add) in total.iter_mut().zip(row.sums) {
+                *n = n.checked_add(add).ok_or_else(|| anyhow!("integer overflow"))?;
+            }
+        }
+        for ((bucket, provider, model, speed), [calls, timed, output, stream_ms, ttft_ms]) in sums {
+            let sums = Sums { calls, timed, output, stream_ms, ttft_ms };
+            bucketed.push((bucket * rollup::BUCKET_MS, (sealed.name(provider), sealed.name(model), speed), sums));
+        }
+        live_first = end;
+    }
+    if live_first < last {
+        let (sql, values) = rollup::filter(q, (live_first, last), false, false);
         let mut statement = conn.prepare_cached(&format!(
             "SELECT bucket,provider,model,speed,SUM(calls),SUM(timed),SUM(output),SUM(stream_ms),SUM(ttft_ms)
              FROM usage_speed_rollup WHERE {sql} GROUP BY bucket,provider,model,speed"

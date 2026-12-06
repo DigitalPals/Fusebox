@@ -87,8 +87,7 @@ pub fn clean_response(schema: &Value) -> Value {
 
 /// Only resolves local `$ref`s (and drops the definitions); everything else is kept.
 pub fn inline_only(schema: &Value) -> Value {
-    let defs = collect_defs(schema);
-    let mut out = inline_refs(schema, &defs, &mut Vec::new());
+    let mut out = inline_refs(schema, schema, &mut Vec::new());
     if let Some(o) = out.as_object_mut() {
         o.remove("$defs");
         o.remove("definitions");
@@ -96,22 +95,13 @@ pub fn inline_only(schema: &Value) -> Value {
     out
 }
 
-fn collect_defs(schema: &Value) -> Map<String, Value> {
-    let mut defs = Map::new();
-    for k in ["$defs", "definitions"] {
-        if let Some(Value::Object(d)) = schema.get(k) {
-            for (name, v) in d {
-                defs.insert(format!("#/{k}/{name}"), v.clone());
-            }
-        }
-    }
-    defs
+fn definition<'a>(schema: &'a Value, reference: &str) -> Option<&'a Value> {
+    let (section, name) = reference.strip_prefix("#/")?.split_once('/')?;
+    if matches!(section, "$defs" | "definitions") { schema.get(section)?.as_object()?.get(name) } else { None }
 }
 
 fn clean_root(schema: &Value, opts: Opts) -> Value {
-    let defs = collect_defs(schema);
-    let inlined = inline_refs(schema, &defs, &mut Vec::new());
-    let mut out = clean(&inlined, opts);
+    let mut out = clean(inline_refs(schema, schema, &mut Vec::new()), opts);
     if !out.is_object() {
         out = json!({ "type": "object", "properties": {} });
     }
@@ -124,32 +114,32 @@ fn clean_root(schema: &Value, opts: Opts) -> Value {
     out
 }
 
-fn inline_refs(v: &Value, defs: &Map<String, Value>, stack: &mut Vec<String>) -> Value {
+fn inline_refs<'a>(v: &'a Value, schema: &'a Value, stack: &mut Vec<&'a str>) -> Value {
     match v {
         Value::Object(m) => {
             if let Some(r) = m.get("$ref").and_then(Value::as_str) {
-                if stack.iter().any(|s| s == r) {
+                if stack.contains(&r) {
                     let name = r.rsplit('/').next().unwrap_or(r);
                     return json!({ "type": "object", "description": format!("(recursive reference to {name})") });
                 }
-                if let Some(target) = defs.get(r) {
-                    stack.push(r.to_string());
-                    let mut resolved = inline_refs(target, defs, stack);
+                if let Some(target) = definition(schema, r) {
+                    stack.push(r);
+                    let mut resolved = inline_refs(target, schema, stack);
                     stack.pop();
                     // Sibling keywords (usually a description) win over the target's.
                     if let Value::Object(rm) = &mut resolved {
                         for (k, sv) in m {
                             if k != "$ref" {
-                                rm.insert(k.clone(), inline_refs(sv, defs, stack));
+                                rm.insert(k.clone(), inline_refs(sv, schema, stack));
                             }
                         }
                     }
                     return resolved;
                 }
             }
-            Value::Object(m.iter().map(|(k, v)| (k.clone(), inline_refs(v, defs, stack))).collect())
+            Value::Object(m.iter().map(|(k, v)| (k.clone(), inline_refs(v, schema, stack))).collect())
         }
-        Value::Array(a) => Value::Array(a.iter().map(|x| inline_refs(x, defs, stack)).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(|x| inline_refs(x, schema, stack)).collect()),
         other => other.clone(),
     }
 }
@@ -160,9 +150,9 @@ fn hint(m: &mut Map<String, Value>, text: String) {
     m.insert("description".into(), merged.into());
 }
 
-fn scalar(v: &Value) -> String {
+fn scalar(v: Value) -> String {
     match v {
-        Value::String(s) => s.clone(),
+        Value::String(s) => s,
         other => other.to_string(),
     }
 }
@@ -198,7 +188,7 @@ fn best_branch(items: &[Value]) -> (usize, Vec<String>) {
     (best.0, types)
 }
 
-fn clean(v: &Value, opts: Opts) -> Value {
+fn clean(v: Value, opts: Opts) -> Value {
     let mut out = clean_branch(v, opts);
     // Placeholder items come last, so a branch without items never hides another's.
     if let Value::Object(m) = &mut out
@@ -210,17 +200,16 @@ fn clean(v: &Value, opts: Opts) -> Value {
 }
 
 /// `clean` without placeholder items: `allOf` and `anyOf` branches are merged first.
-fn clean_branch(v: &Value, opts: Opts) -> Value {
-    let Value::Object(src) = v else {
+fn clean_branch(v: Value, opts: Opts) -> Value {
+    let Value::Object(mut m) = v else {
         // `true` / `{}`-like schemas: accept anything.
-        return if v == &Value::Bool(false) { json!({ "type": "string" }) } else { json!({}) };
+        return if v == Value::Bool(false) { json!({ "type": "string" }) } else { json!({}) };
     };
-    let mut m = src.clone();
 
     // allOf: merge every branch into this node.
     if let Some(Value::Array(all)) = m.remove("allOf") {
         for branch in all {
-            let Value::Object(b) = clean_branch(&branch, opts) else { continue };
+            let Value::Object(b) = clean_branch(branch, opts) else { continue };
             for (k, bv) in b {
                 match (k.as_str(), m.get_mut(&k)) {
                     ("properties", Some(Value::Object(p))) => {
@@ -231,9 +220,11 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
                         }
                     }
                     ("required", Some(Value::Array(r))) => {
-                        for x in bv.as_array().into_iter().flatten() {
-                            if !r.contains(x) {
-                                r.push(x.clone());
+                        if let Value::Array(required) = bv {
+                            for x in required {
+                                if !r.contains(&x) {
+                                    r.push(x);
+                                }
                             }
                         }
                     }
@@ -254,16 +245,17 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
         }
         let has_null = items.iter().any(|i| type_of(i) == Some("null"));
         if let Some(Value::Object(props)) = m.get_mut("properties") {
-            for it in &items {
-                if let Some(Value::Object(bp)) = it.get("properties") {
+            for mut it in items {
+                if let Some(Value::Object(bp)) = it.get_mut("properties").map(Value::take) {
                     for (pk, pv) in bp {
-                        props.entry(pk.clone()).or_insert_with(|| pv.clone());
+                        props.entry(pk).or_insert(pv);
                     }
                 }
             }
         } else {
             let (idx, types) = best_branch(&items);
-            if let Value::Object(b) = clean_branch(&items[idx], opts) {
+            let branch = items.into_iter().nth(idx).expect("a branch from a nonempty union");
+            if let Value::Object(b) = clean_branch(branch, opts) {
                 for (k, bv) in b {
                     if k == "description" && m.contains_key("description") {
                         continue;
@@ -275,13 +267,13 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
                 hint(&mut m, format!("Accepts: {}", types.join(" | ")));
             }
         }
-        if has_null && type_of(&Value::Object(m.clone())) != Some("null") {
+        if has_null && m.get("type").and_then(Value::as_str) != Some("null") {
             m.insert("nullable".into(), true.into());
         }
     }
 
     // ["string", "null"] -> "string" + nullable.
-    if let Some(Value::Array(ts)) = m.get("type").cloned() {
+    if let Some(Value::Array(ts)) = m.get_mut("type").filter(|ty| ty.is_array()).map(Value::take) {
         let non_null: Vec<&str> = ts.iter().filter_map(Value::as_str).filter(|t| *t != "null").collect();
         if ts.iter().any(|t| t == "null") {
             m.insert("nullable".into(), true.into());
@@ -293,11 +285,11 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
     }
 
     if let Some(c) = m.remove("const") {
-        m.entry("enum").or_insert_with(|| json!([c]));
+        m.entry("enum").or_insert_with(|| Value::Array(vec![c]));
     }
     if let Some(Value::Array(vals)) = m.remove("enum") {
-        let vals: Vec<String> = vals.iter().map(scalar).collect();
-        let boolean = type_of(&Value::Object(m.clone())) == Some("boolean");
+        let vals: Vec<String> = vals.into_iter().map(scalar).collect();
+        let boolean = m.get("type").and_then(Value::as_str) == Some("boolean");
         if opts.drop_enums || boolean {
             hint(&mut m, format!("Allowed: {}", vals.join(", ")));
             m.entry("type").or_insert_with(|| "string".into());
@@ -309,7 +301,7 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
 
     for k in CONSTRAINTS {
         if let Some(c) = m.remove(*k) {
-            hint(&mut m, format!("{k}: {}", scalar(&c)));
+            hint(&mut m, format!("{k}: {}", scalar(c)));
         }
     }
     if let Some(n) = m.remove("not") {
@@ -322,7 +314,7 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
         m.insert("additionalProperties".into(), false.into());
     }
     if let Some(r) = m.remove("$ref") {
-        hint(&mut m, format!("see {}", scalar(&r)));
+        hint(&mut m, format!("see {}", scalar(r)));
         m.entry("type").or_insert_with(|| "object".into());
     }
     for k in UNSUPPORTED {
@@ -334,24 +326,24 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
     m.retain(|k, _| !k.starts_with("x-"));
 
     if let Some(Value::Object(props)) = m.remove("properties") {
-        let cleaned: Map<String, Value> = props.iter().map(|(k, pv)| (k.clone(), clean(pv, opts))).collect();
+        let cleaned: Map<String, Value> = props.into_iter().map(|(k, pv)| (k, clean(pv, opts))).collect();
         m.insert("properties".into(), Value::Object(cleaned));
         m.entry("type").or_insert_with(|| "object".into());
     }
     match m.remove("items") {
         Some(Value::Array(list)) => {
-            let first = list.first().cloned().unwrap_or_else(|| json!({ "type": "string" }));
-            m.insert("items".into(), clean(&first, opts));
+            let first = list.into_iter().next().unwrap_or_else(|| json!({ "type": "string" }));
+            m.insert("items".into(), clean(first, opts));
         }
         Some(Value::Bool(_)) => {
             m.insert("items".into(), json!({ "type": "string" }));
         }
         Some(items) => {
-            m.insert("items".into(), clean(&items, opts));
+            m.insert("items".into(), clean(items, opts));
         }
         None => {}
     }
-    match type_of(&Value::Object(m.clone())) {
+    match m.get("type").and_then(Value::as_str) {
         Some("array") => {}
         None if m.contains_key("items") => {
             m.insert("type".into(), "array".into());
@@ -363,11 +355,9 @@ fn clean_branch(v: &Value, opts: Opts) -> Value {
     }
 
     // `required` may only name existing properties.
-    let names: Vec<String> =
-        m.get("properties").and_then(Value::as_object).map(|p| p.keys().cloned().collect()).unwrap_or_default();
-    if let Some(Value::Array(req)) = m.remove("required") {
-        let req: Vec<Value> =
-            req.into_iter().filter(|r| r.as_str().is_some_and(|r| names.iter().any(|n| n == r))).collect();
+    if let Some(Value::Array(mut req)) = m.remove("required") {
+        let props = m.get("properties").and_then(Value::as_object);
+        req.retain(|r| r.as_str().is_some_and(|name| props.is_some_and(|p| p.contains_key(name))));
         if !req.is_empty() {
             m.insert("required".into(), req.into());
         }

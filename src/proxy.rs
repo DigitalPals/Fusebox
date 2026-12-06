@@ -1439,9 +1439,7 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
     let lease = session.as_deref().map(|s| app.sessions.hold(s, app.cfg().session_affinity_idle_seconds));
     let end_session = crate::affinity::ends_session(&headers);
     let mut full = continuation_history.unwrap_or_else(|| {
-        crate::affinity::History::from(
-            capture.as_ref().map(|_| crate::affinity::input_items(&call.body)).unwrap_or_default(),
-        )
+        capture.as_ref().map(|_| crate::affinity::History::of_input(&call.body)).unwrap_or_default()
     });
     let (cutoff, format) = (app.cutoff.clone(), call.format);
     let reply = match execute_models(app.clone(), call).await {
@@ -1524,6 +1522,7 @@ fn ends_answer(format: Format, frame: &Frame) -> bool {
             Format::Gemini => frame.data.contains("\"finishReason\""),
             Format::Claude | Format::Responses => {
                 LAST.iter().any(|last| frame.data.contains(last))
+                    && !formats::is_fast_passthrough_text_delta(format, None, &frame.data)
                     && serde_json::from_str::<Value>(&frame.data)
                         .is_ok_and(|event| event["type"].as_str().is_some_and(|kind| LAST.contains(&kind)))
             }
@@ -1580,7 +1579,9 @@ impl History {
         let wanted = named.is_none_or(|e| {
             matches!(e, "response.output_item.done" | "response.completed" | "response.incomplete" | "response.done")
         });
-        if !wanted {
+        // An unnamed plain text delta is one by its shape: it needs no parse to be buffered.
+        if !wanted || (named.is_none() && formats::is_fast_passthrough_text_delta(Format::Responses, None, &frame.data))
+        {
             self.buffer_delta(frame);
             return None;
         }
@@ -2139,7 +2140,9 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
     tracker.requested_speed(&call.body);
     tracker.session(call.session.as_deref(), call.session_source, &cfg);
     let requested_cache = crate::cache::Requested::of(&call.body);
-    tracker.latency_context = cfg.latency_routing.then(|| crate::latency::Context::new(&call.body, call.transport));
+    tracker.latency_context = cfg
+        .latency_routing
+        .then(|| crate::latency::Context::with_intent(&call.body, call.transport, requested_cache.intent));
 
     let mut preparation_cache: PreparationCache = None;
     let mut memo = PlanMemo::default();
@@ -2810,13 +2813,21 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                 v = crate::antigravity::unwrap(v);
             }
             tracker.observe_wire(&v);
-            let mut agg = Aggregate::default();
-            checked_full_events(native, &v).iter().for_each(|e| agg.push(e));
-            if let Some((status, message)) = &agg.error {
-                tracker.finish(*status, &agg.usage, Some(message.clone()));
+            // The body goes back as it came: only its usage and error count here, so
+            // its content isn't gathered up as an `Aggregate` would.
+            let (mut usage, mut error) = (Usage::default(), None);
+            for event in checked_full_events(native, &v) {
+                match event {
+                    Event::Usage(u) => usage.merge(&u),
+                    Event::Error { status, message } => error = Some((status, message)),
+                    _ => {}
+                }
+            }
+            if let Some((status, message)) = &error {
+                tracker.finish(*status, &usage, Some(message.clone()));
                 return error_reply(call.format, *status, message);
             }
-            tracker.finish(status, &agg.usage, None);
+            tracker.finish(status, &usage, None);
             return Reply::Json(v);
         }
 
@@ -3006,6 +3017,11 @@ async fn bootstrap(
                 && events[before..].iter().any(|e| matches!(e, Event::Error { .. }))
             {
                 *first_error = parsed.as_ref().and_then(FirstError::of);
+            }
+            // The first content, error or end decides the stream; the events after it in
+            // this chunk reach the client unread from `held`, so they aren't parsed here.
+            if events[before..].iter().any(opens) {
+                break;
             }
         }
         if dec.failed() {
@@ -3271,6 +3287,13 @@ pub(crate) fn private_frame(event: Option<&str>, data: Option<&Value>, events: &
         && (event.is_some_and(private_event) || data.and_then(|v| v["type"].as_str()).is_some_and(private_event))
 }
 
+/// One upstream event `passthrough_stream` received: a plain text delta relayed as it
+/// came, or an event read for accounting, with what its parser made of it.
+enum Relayed {
+    Delta(crate::sse::SseEvent),
+    Parsed(crate::sse::SseEvent, Option<Value>, Vec<Event>),
+}
+
 /// Forwards upstream SSE events untouched while tapping usage. With `drop_private`, a
 /// native Responses stream leaves out the private events of `private_event`.
 fn passthrough_stream(
@@ -3282,6 +3305,13 @@ fn passthrough_stream(
     drop_private: bool,
 ) -> FrameStream {
     let drop_private = drop_private && native == Format::Responses;
+    // Once the first token was counted, a plain text delta changes nothing Fusebox
+    // records (usage, quota, cache diagnostics, errors, the end), so it is relayed
+    // without being parsed. Antigravity rewrites every event, and Meta reads its
+    // usage from frames, so their events are always parsed.
+    let fast_deltas = !unwrap
+        && matches!(native, Format::Responses | Format::Claude)
+        && !tracker.acct.as_ref().is_some_and(|acct| acct.provider == Provider::Meta);
     Box::pin(async_stream::stream! {
         let mut dec = SseDecoder::with_limit(event_limit);
         let mut parser = formats::parser(native);
@@ -3303,6 +3333,13 @@ fn passthrough_stream(
             // state tied to forwarded events so an early disconnect stays 499.
             let mut received = Vec::with_capacity(batch.len());
             for sse in batch {
+                if fast_deltas
+                    && tracker.log.ttft_ms.is_some()
+                    && formats::is_fast_passthrough_text_delta(native, sse.event.as_deref(), &sse.data)
+                {
+                    received.push(Relayed::Delta(sse));
+                    continue;
+                }
                 let done = native == Format::Chat && sse.data.trim() == "[DONE]";
                 let parsed = serde_json::from_str::<Value>(&sse.data).ok();
                 if let Some(v) = &parsed {
@@ -3315,10 +3352,17 @@ fn passthrough_stream(
                         tracker.stream_usage.merge(usage);
                     }
                 }
-                received.push((sse, parsed, std::mem::take(&mut evs)));
+                received.push(Relayed::Parsed(sse, parsed, std::mem::take(&mut evs)));
                 if done { break; }
             }
-            for (sse, parsed, events) in received {
+            for relayed in received {
+                let (sse, parsed, events) = match relayed {
+                    Relayed::Delta(sse) => {
+                        yield Frame { event: sse.event.map(std::borrow::Cow::Owned), data: sse.data };
+                        continue;
+                    }
+                    Relayed::Parsed(sse, parsed, events) => (sse, parsed, events),
+                };
                 if native == Format::Chat && sse.data.trim() == "[DONE]" {
                     if !tracker.stream_finished && tracker.stream_error.is_none() {
                         tracker.observe_stream_event(&premature_end());
@@ -3917,5 +3961,184 @@ mod tests {
             assert!(quota_exhausted(&account, "gpt-6.1-sol", 429, &json!({"error":{"code":code}}).to_string()));
         }
         assert!(!quota_exhausted(&account, "gpt-6.1-sol", 400, "context length exceeded"));
+    }
+}
+
+#[cfg(test)]
+mod fast_relay_tests {
+    //! Plain text deltas are relayed without being parsed once the first token was
+    //! counted; what reaches the client and what is recorded stay as they were.
+    use super::*;
+    use crate::config::{Config, KeyEntry};
+
+    type Events = Vec<(&'static str, Value)>;
+
+    fn tracker(format: Format) -> (Arc<App>, Tracker) {
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![KeyEntry { api_key: "mock-only".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        let mut tracker = Tracker::new(&app, format, true, "http", "model-x");
+        tracker.attempt(&app.pool.all()[0]);
+        (app, tracker)
+    }
+
+    fn body(chunks: &[Events], named: bool) -> ByteStream {
+        let chunks: Vec<reqwest::Result<bytes::Bytes>> = chunks
+            .iter()
+            .map(|events| {
+                let text: String =
+                    events
+                        .iter()
+                        .map(|(name, data)| {
+                            if named { format!("event: {name}\ndata: {data}\n\n") } else { format!("data: {data}\n\n") }
+                        })
+                        .collect();
+                Ok(bytes::Bytes::from(text))
+            })
+            .collect();
+        Box::pin(futures::stream::iter(chunks))
+    }
+
+    /// A Claude answer in three upstream chunks: its start and first delta, fifty
+    /// deltas (some mentioning endings), and its end with the usage.
+    fn claude_answer() -> Vec<Events> {
+        let delta = |text: String| {
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+            )
+        };
+        vec![
+            vec![
+                (
+                    "message_start",
+                    json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"model-x","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}),
+                ),
+                (
+                    "content_block_start",
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                ),
+                delta("Hel".into()),
+            ],
+            (0..50).map(|i| delta(format!("w{i} \"quoted\" \u{2014} an error, message_stop \\n "))).collect(),
+            vec![
+                ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+                (
+                    "message_delta",
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":51}}),
+                ),
+                ("message_stop", json!({"type":"message_stop"})),
+            ],
+        ]
+    }
+
+    fn responses_answer() -> Vec<Events> {
+        let delta = |text: String| {
+            (
+                "response.output_text.delta",
+                json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":text}),
+            )
+        };
+        vec![
+            vec![
+                (
+                    "response.created",
+                    json!({"type":"response.created","response":{"id":"resp_1","model":"model-x","status":"in_progress","output":[]}}),
+                ),
+                (
+                    "response.output_item.added",
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}),
+                ),
+                delta("Hel".into()),
+            ],
+            (0..50).map(|i| delta(format!("w{i} \"quoted\" \u{2014} response.completed error "))).collect(),
+            vec![(
+                "response.completed",
+                json!({"type":"response.completed","response":{"id":"resp_1","model":"model-x","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":51}}}),
+            )],
+        ]
+    }
+
+    #[tokio::test]
+    async fn relayed_text_deltas_reach_the_client_unchanged_and_the_answer_still_counts() {
+        for (format, chunks, named) in [
+            (Format::Claude, claude_answer(), true),
+            (Format::Responses, responses_answer(), true),
+            (Format::Responses, responses_answer(), false),
+        ] {
+            let (app, tracker) = tracker(format);
+            let frames: Vec<Frame> =
+                passthrough_stream(body(&chunks, named), format, tracker, false, 16 << 20, false).collect().await;
+            let sent: Vec<_> = chunks
+                .iter()
+                .flatten()
+                .map(|(name, data)| (named.then(|| name.to_string()), data.to_string()))
+                .collect();
+            let got: Vec<_> = frames.iter().map(|f| (f.event.as_deref().map(String::from), f.data.clone())).collect();
+            assert_eq!(got, sent, "{format:?}");
+            let log = app.stats.recent.lock()[0].clone();
+            assert_eq!((log.status, log.input_tokens, log.output_tokens), (200, 10, 51), "{format:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn leaving_while_deltas_are_relayed_is_still_a_disconnect() {
+        let (app, tracker) = tracker(Format::Claude);
+        let mut frames =
+            passthrough_stream(body(&claude_answer(), true), Format::Claude, tracker, false, 16 << 20, false);
+        // The first chunk, then one delta of the second.
+        for _ in 0..4 {
+            frames.next().await.unwrap();
+        }
+        drop(frames);
+        let log = app.stats.recent.lock()[0].clone();
+        assert_eq!((log.status, log.input_tokens, log.output_tokens), (499, 10, 1));
+    }
+
+    #[test]
+    fn a_text_delta_that_mentions_an_ending_does_not_end_the_answer() {
+        let frame = |v: Value| Frame::data(v.to_string());
+        let text = json!({"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"response.completed error message_stop"});
+        assert!(!ends_answer(Format::Responses, &frame(text)));
+        let text = json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"an error: message_stop"}});
+        assert!(!ends_answer(Format::Claude, &frame(text)));
+        assert!(ends_answer(Format::Responses, &frame(json!({"type":"response.completed","response":{}}))));
+        assert!(ends_answer(Format::Claude, &frame(json!({"type":"error","error":{"type":"overloaded_error"}}))));
+        assert!(ends_answer(Format::Claude, &frame(json!({"type":"message_stop"}))));
+    }
+
+    #[test]
+    fn unnamed_deltas_are_buffered_for_the_rebuild_as_named_ones_are() {
+        let mut history = History::default();
+        let chunks = responses_answer();
+        for (_, data) in chunks.iter().flatten().take(chunks[0].len() + chunks[1].len()) {
+            assert!(history.observe(&Frame::data(data.to_string())).is_none());
+        }
+        // `response.created` and the item's start are buffered too, as before.
+        assert_eq!(history.deltas.len(), chunks[0].len() + chunks[1].len());
+        let response = history.observe(&Frame::data(chunks[2][0].1.to_string())).unwrap();
+        let text: String = (0..50).map(|i| format!("w{i} \"quoted\" \u{2014} response.completed error ")).collect();
+        assert_eq!(response["output"][0]["content"][0]["text"], format!("Hel{text}"));
+    }
+
+    async fn boot(events: Events) -> Boot {
+        let limits = crate::stream_limits::Limits::default();
+        let mut first_error = None;
+        bootstrap(body(&[events], true), Format::Claude, None, &limits, "model-x", &mut first_error).await
+    }
+
+    #[tokio::test]
+    async fn the_first_content_error_or_end_in_a_chunk_decides_the_stream() {
+        let answer = claude_answer();
+        let (start, text) = (answer[0][0].clone(), answer[0][2].clone());
+        let overloaded = ("error", json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}));
+        let mut late_error = vec![start.clone(), text.clone(), overloaded.clone()];
+        late_error.extend(answer[1].iter().cloned());
+        assert!(matches!(boot(late_error).await, Boot::Ready(..)));
+        let early_error = vec![start, overloaded, text];
+        assert!(matches!(boot(early_error).await, Boot::Failed { status: 529, .. }));
     }
 }

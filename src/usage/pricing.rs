@@ -16,6 +16,63 @@ pub struct Catalogue {
     pub local_override: bool,
     #[serde(default = "usd")]
     pub currency: String,
+    /// Lookup tables built from `rates` on first use. Never serialized, so the stored
+    /// and wire JSON stay exactly what they were; a clone starts without one.
+    #[serde(skip)]
+    index: RateIndex,
+}
+/// Rates by provider and model, exact and normalized, with their periods parsed once.
+/// `price` asked every rate on every call before, normalizing each model name again.
+#[derive(Default)]
+struct RateIndex(std::sync::OnceLock<Index>);
+impl Clone for RateIndex {
+    /// A clone may change its rates before use, so it builds its own index.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl std::fmt::Debug for RateIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RateIndex")
+    }
+}
+type ModelRates = std::collections::HashMap<String, std::collections::HashMap<String, Vec<usize>>>;
+struct Index {
+    /// Rate positions by provider and model name as listed, in catalogue order.
+    exact: ModelRates,
+    /// The same by normalized model name.
+    normalized: ModelRates,
+    /// Per rate: its start (None when unparseable, which never matches) and its end
+    /// (None when unparseable; Some(None) when open-ended).
+    periods: Vec<(Option<i64>, Option<Option<i64>>)>,
+    /// The catalogue's verification day, when it parses.
+    verified_at: Option<i64>,
+}
+impl Index {
+    fn build(c: &Catalogue) -> Self {
+        let mut exact = ModelRates::new();
+        let mut normalized = ModelRates::new();
+        for (i, rate) in c.rates.iter().enumerate() {
+            for model in &rate.models {
+                for (map, key) in [(&mut exact, model.clone()), (&mut normalized, normalize_model(model).into_owned())]
+                {
+                    let list = map.entry(rate.provider.clone()).or_default().entry(key).or_default();
+                    if list.last() != Some(&i) {
+                        list.push(i);
+                    }
+                }
+            }
+        }
+        let periods = c
+            .rates
+            .iter()
+            .map(|r| (r.start().ok(), r.effective_until.as_deref().map(date_ms).transpose().ok()))
+            .collect();
+        Self { exact, normalized, periods, verified_at: date_ms(&c.verified_at).ok() }
+    }
+    fn get<'a>(map: &'a ModelRates, provider: &str, model: &str) -> Option<&'a [usize]> {
+        map.get(provider).and_then(|m| m.get(model)).map(Vec::as_slice)
+    }
 }
 /// Legacy organization catalogues retain their provider-specific calculation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -277,7 +334,19 @@ impl Catalogue {
         }
         Ok(catalogue)
     }
+    fn index(&self) -> Option<&Index> {
+        let cached = self.index.0.get_or_init(|| Index::build(self));
+        (cached.periods.len() == self.rates.len()).then_some(cached)
+    }
     pub fn price(&self, o: &Observation) -> Snapshot {
+        self.price_with(o, true)
+    }
+    /// Only the estimated cost: the same as `price(o).cost_nanos`, without copying
+    /// the rate into a snapshot. For the live proxy path, which needs only the number.
+    pub fn price_cost_only(&self, o: &Observation) -> Option<i64> {
+        self.price_with(o, false).cost_nanos
+    }
+    fn price_with(&self, o: &Observation, keep_rate: bool) -> Snapshot {
         let mut snapshot = Snapshot {
             cost_nanos: None,
             catalogue_version: self.version.clone(),
@@ -305,26 +374,33 @@ impl Catalogue {
         let (provider, actual_model, assumption) = rate_key(&o.provider, actual_model);
         let actual_model = &actual_model;
         let model = normalize_model(actual_model);
-        // Custom identifiers retain their exact match before display-only aliases are normalized.
-        let exact = self.rates.iter().any(|r| r.provider == provider && r.models.contains(actual_model));
-        let matches = |r: &Rate| {
-            r.provider == provider
-                && r.models.iter().any(|m| if exact { m == actual_model } else { normalize_model(m) == model })
+        let rebuilt;
+        let index = match self.index() {
+            Some(cached) => cached,
+            None => {
+                rebuilt = Index::build(self);
+                &rebuilt
+            }
         };
-        let mut rates = self.rates.iter().filter(|r| matches(r));
-        let Some(rate) = rates.find(|r| {
-            r.start().is_ok_and(|s| s <= o.event_at_ms)
-                && r.effective_until
-                    .as_deref()
-                    .map(date_ms)
-                    .transpose()
-                    .is_ok_and(|end| end.is_none_or(|e| o.event_at_ms < e))
-        }) else {
-            snapshot.basis =
-                if self.rates.iter().any(matches) { "outside_effective_period" } else { "unknown_model" }.into();
+        // Custom identifiers retain their exact match before display-only aliases are normalized.
+        let candidates = Index::get(&index.exact, provider, actual_model)
+            .or_else(|| Index::get(&index.normalized, provider, &model))
+            .unwrap_or(&[]);
+        let Some(rate) = candidates
+            .iter()
+            .find(|i| {
+                let (start, end) = index.periods[**i];
+                start.is_some_and(|s| s <= o.event_at_ms)
+                    && end.is_some_and(|end| end.is_none_or(|e| o.event_at_ms < e))
+            })
+            .map(|i| &self.rates[*i])
+        else {
+            snapshot.basis = if candidates.is_empty() { "unknown_model" } else { "outside_effective_period" }.into();
             return snapshot;
         };
-        snapshot.rate = Some(rate.clone());
+        if keep_rate {
+            snapshot.rate = Some(rate.clone());
+        }
         if let Some(assumption) = assumption {
             snapshot.assumptions.push(assumption.into());
             snapshot.partial = true;
@@ -367,8 +443,7 @@ impl Catalogue {
         };
         let documented_regional_model = if o.provider == "anthropic" {
             model.split('-').nth(2) == Some("5")
-                || ["claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-4-6"]
-                    .contains(&model.as_str())
+                || ["claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-4-6"].contains(&&*model)
         } else {
             model.starts_with("gpt-6")
                 || model.starts_with("gpt-5.6")
@@ -482,7 +557,11 @@ impl Catalogue {
         // Today's rates applied to older usage: a labelled equivalent, never historical spend.
         snapshot.backdated = cost.is_some()
             && rate.effective_from.is_none()
-            && date_ms(&self.verified_at).is_ok_and(|v| o.event_at_ms < v);
+            && self
+                .index()
+                .and_then(|i| i.verified_at)
+                .or_else(|| date_ms(&self.verified_at).ok())
+                .is_some_and(|v| o.event_at_ms < v);
         snapshot.basis = if snapshot.cost_nanos.is_some() {
             if rate.effective_from.is_some() { "api_rate_estimate" } else { "current_rate_equivalent" }
         } else if write > 0 && (lifetime_pricing || write_rate.is_none()) && known_writes != Some(write) {
@@ -574,7 +653,11 @@ impl Catalogue {
         snapshot.partial |= !matches!(o.provider.as_str(), "anthropic" | "meta") && o.requested_speed().is_none();
         snapshot.backdated = snapshot.cost_nanos.is_some()
             && rate.effective_from.is_none()
-            && date_ms(&self.verified_at).is_ok_and(|v| o.event_at_ms < v);
+            && self
+                .index()
+                .and_then(|i| i.verified_at)
+                .or_else(|| date_ms(&self.verified_at).ok())
+                .is_some_and(|v| o.event_at_ms < v);
         snapshot.basis = if snapshot.cost_nanos.is_some() {
             if rate.effective_from.is_some() { "t3_api_rate_estimate" } else { "t3_current_rate_equivalent" }
         } else {
@@ -666,9 +749,14 @@ fn rate_key<'a>(provider: &'a str, model: &str) -> (&'a str, String, Option<&'st
     }
 }
 
-fn normalize_model(model: &str) -> String {
-    let lower = model.trim().to_ascii_lowercase();
-    lower.split('[').next().unwrap_or(&lower).trim().to_owned()
+fn normalize_model(model: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = model.trim();
+    // Most names are already normal: lowercase, trimmed, without a `[…]` suffix.
+    if trimmed.len() == model.len() && !model.contains('[') && !model.bytes().any(|b| b.is_ascii_uppercase()) {
+        return std::borrow::Cow::Borrowed(model);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    std::borrow::Cow::Owned(lower.split('[').next().unwrap_or(&lower).trim().to_owned())
 }
 impl Rate {
     /// A rate without `effective_from` has no start date and applies to any earlier event.
@@ -682,6 +770,11 @@ pub fn date_ms(s: &str) -> Result<i64> {
 
 /// Bundled provenance; configured override provenance is also returned by Store queries.
 pub fn catalogue_info() -> serde_json::Value {
+    // The bundled catalogue never changes while running: build its description once.
+    static INFO: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(catalogue_info_uncached);
+    INFO.clone()
+}
+fn catalogue_info_uncached() -> serde_json::Value {
     match Catalogue::load(None) {
         Ok(c) => {
             serde_json::json!({"version":c.version,"verified_at":c.verified_at,"calculation":c.calculation,"currency":"USD","unit":"integer nanodollars","rate_count":c.rates.len(),"effective_dates":"null effective_from means no start date: usage older than the catalogue is priced at today's published rates, labelled a current-rate equivalent (backdated), and is not what was actually paid at the time; rates with an explicit effective_from leave earlier events unpriced","basis":c.basis(),"sources":c.rates.iter().map(|r|r.source_url.clone()).collect::<std::collections::BTreeSet<_>>(),"server_tool_fees":ServerToolFees::bundled().map(|f| serde_json::json!({"version":f.version,"verified_at":f.verified_at,"fees":f.fees.iter().map(|fee| serde_json::json!({"provider":fee.provider,"tool":fee.tool,"usd_per_call":fee.nanos_per_call as f64 / 1e9,"source":fee.source_url})).collect::<Vec<_>>()}))})
