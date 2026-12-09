@@ -72,22 +72,30 @@ android/scripts/build-release --version 1.0.8 --code 9
 
 ### In-app updates (sideload builds)
 
-Sideloaded builds update themselves from `DigitalPals/Fusebox` GitHub releases (`android-v*`). They
-check every 6 hours in the background (WorkManager, with a network), when the app comes to the
-foreground (at most every 6 hours) and on demand under **Settings → Updates**. A newer `.apk` is
-downloaded, checked against the release notes' `SHA-256` line, checked to be Fusebox with a higher
-version code signed with the installed app's key, and installed through a `PackageInstaller`
+Sideloaded builds update themselves from a signed static manifest at
+`https://download.cybex.net/fusebox/android/latest.json` (hosted on Cloudflare R2, no GitHub API
+calls). They check every 6 hours in the background (WorkManager, with a network), when the app comes
+to the foreground (at most every 6 hours) and on demand under **Settings → Updates**. The manifest
+signature (ECDSA P-256) is verified against the pinned release key before anything is trusted. A
+newer `.apk` is downloaded, checked against the manifest's `sha256`, checked to be Fusebox with a
+higher version code signed with the installed app's key, and installed through a `PackageInstaller`
 session that asks for no user action (Android 12+, `UPDATE_PACKAGES_WITHOUT_USER_ACTION`; on
 Android 14+ it also requests update ownership, `ENFORCE_UPDATE_OWNERSHIP`).
 
 Android installs without asking only when Fusebox is the installer of record of the installed copy.
 After a manual install (browser, file manager, `adb`), the first update therefore asks once: on the
 Android installer screen when the app is open, or through a "ready to install" notification when it
-isn't. Every update after that installs by itself, with an "Updated to X" notification. A release
-without a `SHA-256` line is only offered in the banner, never installed by itself; a version that
+isn't. Every update after that installs by itself, with an "Updated to X" notification. A manifest
+without a valid SHA-256 is only offered in the banner, never installed by itself; a version that
 fails to download or install is tried again after a day. **Settings → Updates → Install updates
 automatically** turns it off (the banner then offers new versions as before). Test builds can read
-another release list with `-PfuseboxReleasesUrl=<url>`.
+another manifest URL with `-PfuseboxReleasesUrl=<url>`.
+
+Publish a sideload release to `download.cybex.net` with:
+
+```sh
+android/scripts/publish-r2 --apk path/to/fusebox-1.0.9-sideload.apk --version 1.0.9 --code 10
+```
 
 Play Store builds (`-PfuseboxPlayStore=true` / `--play`) and any app installed from Google Play
 (`com.android.vending`) automatically disable self-updates and strip `REQUEST_INSTALL_PACKAGES`,

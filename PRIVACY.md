@@ -28,10 +28,10 @@ they are encrypted with an Android Keystore AES-256-GCM key and excluded from cl
   the name of your device, so you can tell your devices apart in its settings.
 - **The Fusebox push relay**, only if notifications are on and your server sends them through
   the relay.
-- **GitHub Releases (`api.github.com`)**, on sideloaded Android builds only, to check for newer
-  `android-v*` releases every 6 hours and download and install a newer APK (or, with automatic updates
-  turned off in Settings → Updates, when you tap Update). Builds installed from Google Play do not
-  contact GitHub.
+- **Fusebox update CDN (`download.cybex.net`)**, on sideloaded Android builds only, to check a
+  signed update manifest every 6 hours and download and install a newer APK (or, with automatic
+  updates turned off in Settings → Updates, when you tap Update). Builds installed from Google Play
+  do not contact `download.cybex.net`.
 
 The apps have no analytics, advertising, tracking or crash reporting, and ask for no account.
 They don't track you across apps or websites.

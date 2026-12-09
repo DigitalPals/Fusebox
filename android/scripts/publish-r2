@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Publish a Fusebox Android sideload APK and signed manifest to Cloudflare R2.
+
+Standard library only (uses openssl CLI for ECDSA P-256 signing and verification).
+Targets bucket `cybexos-downloads` behind `https://download.cybex.net/fusebox/android/`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import hashlib
+import hmac
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BUCKET = "cybexos-downloads"
+PUBLIC_BASE = "https://download.cybex.net"
+PREFIX = "fusebox/android"
+CREDENTIALS = Path.home() / ".config/cloudflare-r2/credentials.env"
+SIGNING_KEY = Path.home() / ".config/fusebox-android/manifest-signing.key"
+KEY_ID = "fusebox-android-1"
+REPO = "DigitalPals/Fusebox"
+REGION, SERVICE = "auto", "s3"
+TIMEOUT = 120
+CHUNK = 1024 * 1024
+SEMVER = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+class PublishError(RuntimeError):
+    pass
+
+
+class Credentials:
+    __slots__ = ("endpoint", "access_key", "secret_key")
+
+    def __init__(self, endpoint: str, access_key: str, secret_key: str):
+        self.endpoint, self.access_key, self.secret_key = endpoint, access_key, secret_key
+
+    def __repr__(self) -> str:
+        return "<Credentials>"
+
+
+def load_credentials(path: Path) -> Credentials:
+    path = Path(path)
+    try:
+        meta = path.lstat()
+    except FileNotFoundError:
+        raise PublishError(f"No R2 credentials file at {path}") from None
+    if not stat.S_ISREG(meta.st_mode):
+        raise PublishError(f"{path} must be a regular file")
+    if meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+        raise PublishError(f"{path} must be owned by you with mode 0600")
+    values: dict[str, str] = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, val = line.removeprefix("export ").partition("=")
+        if not sep:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        values[key.strip()] = val
+    for req in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+        if not values.get(req):
+            raise PublishError(f"{path} lacks {req}")
+    acct = values.get("R2_ACCOUNT_ID", "")
+    # cybexos-downloads lives in the account's default jurisdiction (not the EU endpoint).
+    endpoint = f"https://{acct}.r2.cloudflarestorage.com" if acct else values.get("R2_ENDPOINT", "")
+    if not endpoint:
+        raise PublishError(f"{path} lacks R2_ACCOUNT_ID or R2_ENDPOINT")
+    return Credentials(endpoint, values["R2_ACCESS_KEY_ID"], values["R2_SECRET_ACCESS_KEY"])
+
+
+def checked_base(url: str, label: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    try:
+        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if (parts.scheme != "https" and not (parts.scheme == "http" and loopback)) or not host \
+            or parts.username or parts.password or parts.query or parts.fragment:
+        raise PublishError(f"The {label} must be an https URL without credentials, query or fragment")
+    return url.rstrip("/")
+
+
+def _hmac(key: bytes, text: str) -> bytes:
+    return hmac.new(key, text.encode(), hashlib.sha256).digest()
+
+
+def _quote(text: str, safe: str = "/") -> str:
+    return urllib.parse.quote(text, safe=safe)
+
+
+def signature_v4(
+    method: str,
+    path: str,
+    query: dict[str, str],
+    headers: dict[str, str],
+    payload_sha256: str,
+    access_key: str,
+    secret_key: str,
+    amz_date: str,
+) -> str:
+    date_stamp = amz_date[:8]
+    canonical_query = "&".join(f"{_quote(k, '')}={_quote(v, '')}" for k, v in sorted(query.items()))
+    lower = {k.lower(): " ".join(v.strip().split()) for k, v in headers.items()}
+    signed_names = sorted(lower)
+    canonical_headers = "".join(f"{k}:{lower[k]}\n" for k in signed_names)
+    signed_headers = ";".join(signed_names)
+    canonical = "\n".join([method, _quote(path, "/"), canonical_query, canonical_headers, signed_headers, payload_sha256])
+    scope = f"{date_stamp}/{REGION}/{SERVICE}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+    k = _hmac(_hmac(_hmac(_hmac(("AWS4" + secret_key).encode(), date_stamp), REGION), SERVICE), "aws4_request")
+    sig = hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()
+    return f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+
+
+def put_object(
+    endpoint: str,
+    bucket: str,
+    key: str,
+    data_path: Path | None,
+    data_bytes: bytes | None,
+    content_type: str,
+    cache_control: str,
+    credentials: Credentials,
+) -> None:
+    if data_path is not None:
+        size = data_path.stat().st_size
+        h = hashlib.sha256()
+        with data_path.open("rb") as f:
+            while chunk := f.read(CHUNK):
+                h.update(chunk)
+        digest = h.hexdigest()
+    else:
+        assert data_bytes is not None
+        size = len(data_bytes)
+        digest = hashlib.sha256(data_bytes).hexdigest()
+
+    parsed = urllib.parse.urlsplit(checked_base(endpoint, "R2 endpoint"))
+    path = f"/{bucket}/{key.lstrip('/')}"
+    amz_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    headers = {
+        "host": parsed.netloc,
+        "x-amz-content-sha256": digest,
+        "x-amz-date": amz_date,
+        "content-type": content_type,
+        "cache-control": cache_control,
+    }
+    headers["authorization"] = signature_v4(
+        "PUT", path, {}, headers, digest, credentials.access_key, credentials.secret_key, amz_date
+    )
+    headers["content-length"] = str(size)
+
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(parsed.netloc, timeout=TIMEOUT)
+    try:
+        conn.putrequest("PUT", _quote(path, "/"))
+        for k, v in headers.items():
+            if k != "host":
+                conn.putheader(k, v)
+        conn.endheaders()
+        if data_path is not None:
+            with data_path.open("rb") as f:
+                while chunk := f.read(CHUNK):
+                    conn.send(chunk)
+        else:
+            assert data_bytes is not None
+            conn.send(data_bytes)
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status not in (200, 201, 204):
+            raise PublishError(f"R2 PUT {key} failed with HTTP {resp.status}: {body.decode('utf-8', 'replace')[:300]}")
+    finally:
+        conn.close()
+
+
+def sha256_file(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as f:
+        while chunk := f.read(CHUNK):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def sign_payload(payload_text: str, key_path: Path) -> str:
+    key_path = Path(key_path)
+    if not key_path.is_file():
+        raise PublishError(f"Signing key not found at {key_path}")
+    with tempfile.TemporaryDirectory(prefix="fusebox-sign.") as tmp:
+        msg = Path(tmp, "payload.json")
+        sig = Path(tmp, "payload.sig")
+        pub = Path(tmp, "key.pub")
+        msg.write_bytes(payload_text.encode("utf-8"))
+        res = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(key_path), "-out", str(sig), str(msg)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if res.returncode != 0:
+            raise PublishError(f"openssl sign failed: {res.stderr.strip()}")
+        pub_res = subprocess.run(
+            ["openssl", "pkey", "-in", str(key_path), "-pubout", "-out", str(pub)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if pub_res.returncode != 0:
+            raise PublishError(f"openssl pubout failed: {pub_res.stderr.strip()}")
+        ver = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-verify", str(pub), "-signature", str(sig), str(msg)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if ver.returncode != 0:
+            raise PublishError(f"Signature self-check failed: {ver.stderr.strip()}")
+        return base64.b64encode(sig.read_bytes()).decode("ascii")
+
+
+def verify_manifest(manifest_bytes: bytes, pub_pem_path: Path) -> dict:
+    envelope = json.loads(manifest_bytes.decode("utf-8"))
+    if envelope.get("schema") != 1:
+        raise PublishError("Invalid manifest schema")
+    payload = envelope.get("payload")
+    sig_b64 = envelope.get("signature")
+    if not isinstance(payload, str) or not isinstance(sig_b64, str):
+        raise PublishError("Manifest missing payload or signature")
+    with tempfile.TemporaryDirectory(prefix="fusebox-verify.") as tmp:
+        msg = Path(tmp, "payload.json")
+        sig = Path(tmp, "payload.sig")
+        msg.write_bytes(payload.encode("utf-8"))
+        sig.write_bytes(base64.b64decode(sig_b64))
+        res = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-verify", str(pub_pem_path), "-signature", str(sig), str(msg)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if res.returncode != 0:
+            raise PublishError(f"Manifest signature invalid: {res.stderr.strip()}")
+    return json.loads(payload)
+
+
+def build_manifest(
+    *,
+    version: str,
+    version_code: int,
+    download_url: str,
+    size_bytes: int,
+    sha256_hex: str,
+    key_path: Path,
+    key_id: str = KEY_ID,
+    release_notes: str | None = None,
+    html_url: str | None = None,
+    published_at: str | None = None,
+) -> bytes:
+    if not SEMVER.fullmatch(version):
+        raise PublishError(f"Invalid version: {version!r}")
+    if version_code <= 0:
+        raise PublishError("versionCode must be positive")
+    if size_bytes <= 0:
+        raise PublishError("APK size must be positive")
+    if not HEX64.fullmatch(sha256_hex):
+        raise PublishError(f"Invalid SHA-256: {sha256_hex!r}")
+    now = published_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tag = f"android-v{version}"
+    payload_obj: dict[str, object] = {
+        "version": version,
+        "versionCode": version_code,
+        "tagName": tag,
+        "downloadUrl": download_url,
+        "sizeBytes": size_bytes,
+        "sha256": sha256_hex.lower(),
+        "publishedAt": now,
+    }
+    if release_notes and release_notes.strip():
+        payload_obj["releaseNotes"] = release_notes.strip()
+    if html_url and html_url.strip():
+        payload_obj["htmlUrl"] = html_url.strip()
+    payload_str = json.dumps(payload_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    sig = sign_payload(payload_str, key_path)
+    envelope = {
+        "schema": 1,
+        "keyId": key_id,
+        "signature": sig,
+        "payload": payload_str,
+    }
+    return (json.dumps(envelope, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def fetch_github_release(tag: str, repo: str, work_dir: Path) -> tuple[Path, str, str, str | None, str | None]:
+    res = subprocess.run(
+        ["gh", "release", "view", tag, "--repo", repo, "--json", "tagName,body,url,publishedAt,assets"],
+        capture_output=True, text=True, timeout=60,
+    )
+    if res.returncode != 0:
+        raise PublishError(f"gh release view {tag} failed: {res.stderr.strip()}")
+    data = json.loads(res.stdout)
+    assets = data.get("assets") or []
+    apk_asset = next((a for a in assets if a.get("name", "").lower().endswith("-sideload.apk")), None) or \
+        next((a for a in assets if a.get("name", "").lower().endswith(".apk")), None)
+    if not apk_asset:
+        raise PublishError(f"Release {tag} has no .apk asset")
+    dl = subprocess.run(
+        ["gh", "release", "download", tag, "--repo", repo, "--pattern", apk_asset["name"], "--dir", str(work_dir)],
+        capture_output=True, text=True, timeout=300,
+    )
+    if dl.returncode != 0:
+        raise PublishError(f"gh release download {tag} failed: {dl.stderr.strip()}")
+    apk_path = work_dir / apk_asset["name"]
+    version = tag.removeprefix("android-v").removeprefix("v")
+    return apk_path, version, data.get("publishedAt") or "", data.get("body"), data.get("url")
+
+
+def verify_public_readback(public_base: str, manifest_key: str, apk_key: str, expected_manifest: bytes, expected_size: int) -> None:
+    manifest_url = f"{public_base}/{manifest_key}"
+    with urllib.request.urlopen(urllib.request.Request(manifest_url, headers={"User-Agent": "fusebox-publish-r2/1"}), timeout=30) as r:
+        got = r.read()
+        if got != expected_manifest:
+            raise PublishError(f"Public readback of {manifest_url} did not match uploaded manifest")
+    apk_url = f"{public_base}/{apk_key}"
+    req = urllib.request.Request(apk_url, method="HEAD", headers={"User-Agent": "fusebox-publish-r2/1"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        cl = int(r.headers.get("Content-Length", "0"))
+        if cl != expected_size:
+            raise PublishError(f"Public HEAD of {apk_url} returned size {cl}, expected {expected_size}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--apk", type=Path, help="Local signed sideload APK to upload")
+    ap.add_argument("--from-github-tag", help="Mirror an existing GitHub release tag (e.g. android-v1.0.8)")
+    ap.add_argument("--repo", default=REPO, help=f"GitHub repo for --from-github-tag (default: {REPO})")
+    ap.add_argument("--version", help="Semantic version (e.g. 1.0.9); inferred with --from-github-tag")
+    ap.add_argument("--code", type=int, default=1, help="Android versionCode (default: 1)")
+    ap.add_argument("--notes", help="Release notes string")
+    ap.add_argument("--notes-file", type=Path, help="Read release notes from file")
+    ap.add_argument("--html-url", help="Optional release page URL")
+    ap.add_argument("--bucket", default=BUCKET)
+    ap.add_argument("--public-base", default=PUBLIC_BASE)
+    ap.add_argument("--prefix", default=PREFIX)
+    ap.add_argument("--endpoint", help="Override R2 S3 endpoint")
+    ap.add_argument("--credentials", type=Path, default=CREDENTIALS)
+    ap.add_argument("--signing-key", type=Path, default=Path(os.environ.get("FUSEBOX_MANIFEST_SIGNING_KEY", str(SIGNING_KEY))))
+    ap.add_argument("--key-id", default=KEY_ID)
+    ap.add_argument("--dry-run", action="store_true", help="Build and verify manifest locally without uploading")
+    args = ap.parse_args(argv)
+
+    if bool(args.apk) == bool(args.from_github_tag):
+        raise PublishError("Pass exactly one of --apk or --from-github-tag")
+
+    with tempfile.TemporaryDirectory(prefix="fusebox-r2-pub.") as tmp:
+        published_at = None
+        notes = args.notes
+        html_url = args.html_url
+        if args.notes_file:
+            notes = args.notes_file.read_text(encoding="utf-8")
+        if args.from_github_tag:
+            apk_path, inferred_version, gh_pub, gh_body, gh_url = fetch_github_release(
+                args.from_github_tag, args.repo, Path(tmp)
+            )
+            version = args.version or inferred_version
+            published_at = gh_pub or None
+            if notes is None:
+                notes = gh_body
+            if html_url is None:
+                html_url = gh_url
+        else:
+            apk_path = args.apk
+            if not apk_path.is_file():
+                raise PublishError(f"APK not found: {apk_path}")
+            if not args.version:
+                raise PublishError("--version is required with --apk")
+            version = args.version
+
+        sha256_hex, size_bytes = sha256_file(apk_path)
+        public_base = checked_base(args.public_base, "public base URL")
+        prefix = args.prefix.strip("/")
+        apk_key = f"{prefix}/fusebox-{version}-sideload.apk"
+        manifest_key = f"{prefix}/latest.json"
+        download_url = f"{public_base}/{apk_key}"
+
+        manifest_bytes = build_manifest(
+            version=version,
+            version_code=args.code,
+            download_url=download_url,
+            size_bytes=size_bytes,
+            sha256_hex=sha256_hex,
+            key_path=args.signing_key,
+            key_id=args.key_id,
+            release_notes=notes,
+            html_url=html_url,
+            published_at=published_at,
+        )
+
+        if args.dry_run:
+            print(f"[dry-run] would upload {apk_path} ({size_bytes} bytes, sha256={sha256_hex}) -> s3://{args.bucket}/{apk_key}")
+            print(f"[dry-run] would upload signed manifest -> s3://{args.bucket}/{manifest_key}")
+            print(manifest_bytes.decode("utf-8"))
+            return 0
+
+        creds = load_credentials(args.credentials)
+        endpoint = args.endpoint or creds.endpoint
+        put_object(
+            endpoint, args.bucket, apk_key, apk_path, None,
+            "application/vnd.android.package-archive",
+            "public, max-age=31536000, immutable",
+            creds,
+        )
+        put_object(
+            endpoint, args.bucket, manifest_key, None, manifest_bytes,
+            "application/json",
+            "public, max-age=60",
+            creds,
+        )
+        verify_public_readback(public_base, manifest_key, apk_key, manifest_bytes, size_bytes)
+        print(f"Published Fusebox Android {version} ({size_bytes} bytes, sha256={sha256_hex})")
+        print(f"  APK:      {download_url}")
+        print(f"  Manifest: {public_base}/{manifest_key}")
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except PublishError as err:
+        print(f"publish-r2: {err}", file=sys.stderr)
+        raise SystemExit(1)
