@@ -80,6 +80,15 @@ class SecureStorage(context: Context) {
         get() = prefs.getLong("last_update_check_ms", 0L)
         set(value) { prefs.edit().putLong("last_update_check_ms", value).apply() }
 
+    /** Last ETag and body returned by the update manifest endpoint for 304 caching. */
+    var updateManifestEtag: String?
+        get() = prefs.getString("update_manifest_etag", null)
+        set(value) = putOrRemove("update_manifest_etag", value)
+
+    var updateManifestBody: String?
+        get() = prefs.getString("update_manifest_body", null)
+        set(value) = putOrRemove("update_manifest_body", value)
+
     var dismissedUpdateVersion: String?
         get() = prefs.getString("dismissed_update_version", null)
         set(value) = putOrRemove("dismissed_update_version", value)

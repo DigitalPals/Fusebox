@@ -22,11 +22,16 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.security.KeyFactory
 import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 /** Semantic version parser for `1.0.2`, `v1.0.2`, or `android-v1.0.2`. */
@@ -96,77 +101,125 @@ data class UpdateUiState(
 }
 
 @Serializable
-internal data class GitHubReleaseDto(
-    @SerialName("tag_name") val tagName: String = "",
-    val name: String? = null,
-    val draft: Boolean = false,
-    val prerelease: Boolean = false,
-    val body: String? = null,
-    @SerialName("html_url") val htmlUrl: String? = null,
-    val assets: List<AssetDto> = emptyList(),
-) {
-    @Serializable
-    data class AssetDto(
-        val name: String = "",
-        val size: Long = 0L,
-        @SerialName("browser_download_url") val browserDownloadUrl: String = "",
-    )
-}
+internal data class SignedUpdateManifestDto(
+    val schema: Int = 0,
+    val keyId: String = "",
+    val signature: String = "",
+    val payload: String = "",
+)
+
+@Serializable
+internal data class AndroidManifestPayloadDto(
+    val version: String = "",
+    val versionCode: Int = 0,
+    val tagName: String = "",
+    val downloadUrl: String = "",
+    val sizeBytes: Long = 0L,
+    val sha256: String? = null,
+    val releaseNotes: String? = null,
+    val htmlUrl: String? = null,
+    val publishedAt: String? = null,
+)
 
 object ReleasePicker {
-    private val SHA_REGEX = Regex("""SHA-?256[^0-9a-fA-F]{0,12}([0-9a-fA-F]{64})""", RegexOption.IGNORE_CASE)
+    private val HEX64 = Regex("""^[0-9a-fA-F]{64}$""")
 
-    fun extractSha256(body: String?): String? =
-        body?.let { SHA_REGEX.find(it)?.groupValues?.getOrNull(1)?.lowercase() }
+    /** Pinned ECDSA P-256 SPKI public keys (base64 DER) for Fusebox Android update manifests. */
+    val DEFAULT_TRUSTED_KEYS: Map<String, String> = mapOf(
+        "fusebox-android-1" to
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEuN860Tlk0eJu52/8x72ENwjHtZIp" +
+            "75iX8AEbiX3NMyXzFUzcS1mlt1J3J3o9uTwu7D2cPe/HQJITyH2H9xbyTA==",
+    )
+
+    val DEFAULT_ALLOWED_DOWNLOAD_HOSTS: Set<String> = setOf(
+        "download.cybex.net",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    )
+
+    fun normalizeSha256(raw: String?): String? =
+        raw?.trim()?.takeIf { HEX64.matches(it) }?.lowercase()
+
+    fun verifySignature(
+        payload: String,
+        signatureBase64: String,
+        publicKeyBase64: String,
+    ): Boolean = runCatching {
+        val spki = Base64.getDecoder().decode(publicKeyBase64.replace(Regex("""\s+"""), ""))
+        val pubKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(spki))
+        val sigBytes = Base64.getDecoder().decode(signatureBase64.trim())
+        val verifier = Signature.getInstance("SHA256withECDSA")
+        verifier.initVerify(pubKey)
+        verifier.update(payload.toByteArray(Charsets.UTF_8))
+        verifier.verify(sigBytes)
+    }.getOrDefault(false)
+
+    private fun isAllowedDownloadUrl(
+        rawUrl: String,
+        allowedHosts: Set<String>,
+        allowInsecureLoopback: Boolean,
+    ): Boolean {
+        val url = rawUrl.toHttpUrlOrNull() ?: return false
+        if (url.username.isNotEmpty() || url.password.isNotEmpty() || url.fragment != null) return false
+        val host = url.host.lowercase()
+        val isLoopback = host == "localhost" || host == "127.0.0.1" || host == "::1"
+        val schemeOk = url.scheme == "https" || (allowInsecureLoopback && url.scheme == "http" && isLoopback)
+        return schemeOk && (host in allowedHosts || (allowInsecureLoopback && isLoopback))
+    }
 
     /**
-     * Parses a GitHub Releases JSON array and returns the highest `android-vX.Y.Z` release
-     * strictly newer than [currentVersion] that attaches an `.apk` asset.
+     * Verifies a signed Fusebox Android update manifest and returns [AppUpdateInfo] if it names
+     * a version strictly newer than [currentVersion]. Throws [IllegalStateException] if the
+     * manifest is malformed, unsigned, tampered, or points to an untrusted download URL.
      */
-    fun pickUpdate(releasesJson: String, currentVersion: String): AppUpdateInfo? {
+    fun pickUpdate(
+        manifestJson: String,
+        currentVersion: String,
+        trustedKeys: Map<String, String> = DEFAULT_TRUSTED_KEYS,
+        allowedDownloadHosts: Set<String> = DEFAULT_ALLOWED_DOWNLOAD_HOSTS,
+        allowInsecureLoopback: Boolean = false,
+    ): AppUpdateInfo? {
         val current = AppVersion.parse(currentVersion) ?: return null
-        val releases = FuseboxJson.decodeFromString(
-            kotlinx.serialization.builtins.ListSerializer(GitHubReleaseDto.serializer()),
-            releasesJson,
-        )
-        var bestVersion: AppVersion? = null
-        var bestInfo: AppUpdateInfo? = null
-
-        for (rel in releases) {
-            if (rel.draft) continue
-            if (!rel.tagName.startsWith("android-v")) continue
-            val parsed = AppVersion.parse(rel.tagName) ?: continue
-            if (parsed <= current) continue
-
-            val apk = rel.assets.firstOrNull {
-                it.name.endsWith("-sideload.apk", ignoreCase = true) && it.browserDownloadUrl.isNotBlank()
-            } ?: rel.assets.firstOrNull {
-                it.name.endsWith(".apk", ignoreCase = true) && it.browserDownloadUrl.isNotBlank()
-            } ?: continue
-
-            if (bestVersion == null || parsed > bestVersion) {
-                bestVersion = parsed
-                bestInfo = AppUpdateInfo(
-                    version = parsed.toString(),
-                    tagName = rel.tagName,
-                    downloadUrl = apk.browserDownloadUrl,
-                    sizeBytes = apk.size,
-                    expectedSha256 = extractSha256(rel.body),
-                    releaseNotes = rel.body?.trim()?.takeIf { it.isNotEmpty() },
-                    htmlUrl = rel.htmlUrl,
-                )
-            }
+        val envelope = FuseboxJson.decodeFromString(SignedUpdateManifestDto.serializer(), manifestJson)
+        if (envelope.schema != 1) error("Unsupported update manifest schema (${envelope.schema})")
+        val pubKey = trustedKeys[envelope.keyId]
+            ?: error("Unknown update signing key (${envelope.keyId})")
+        if (envelope.payload.isBlank() || envelope.signature.isBlank()) {
+            error("Update manifest is missing its signature")
         }
-        return bestInfo
+        if (!verifySignature(envelope.payload, envelope.signature, pubKey)) {
+            error("Update manifest signature check failed")
+        }
+
+        val payload = FuseboxJson.decodeFromString(AndroidManifestPayloadDto.serializer(), envelope.payload)
+        val parsed = AppVersion.parse(payload.version)
+            ?: error("Update manifest has an invalid version (${payload.version})")
+        if (!isAllowedDownloadUrl(payload.downloadUrl, allowedDownloadHosts, allowInsecureLoopback)) {
+            error("Update download URL is outside trusted hosts")
+        }
+        if (payload.sizeBytes <= 0L) error("Update manifest has an invalid file size")
+        if (parsed <= current) return null
+
+        return AppUpdateInfo(
+            version = parsed.toString(),
+            tagName = payload.tagName.ifBlank { "android-v$parsed" },
+            downloadUrl = payload.downloadUrl,
+            sizeBytes = payload.sizeBytes,
+            expectedSha256 = normalizeSha256(payload.sha256),
+            releaseNotes = payload.releaseNotes?.trim()?.takeIf { it.isNotEmpty() },
+            htmlUrl = payload.htmlUrl?.trim()?.takeIf { it.isNotEmpty() },
+        )
     }
 }
 
 /**
- * Checks GitHub Releases (`android-v*`) for newer sideload APKs, downloads them with SHA-256
- * verification, checks they are Fusebox signed with the installed app's key, and installs them
- * through [SelfInstaller]. With automatic updates on (the default), it does all of that by itself:
- * when the app comes to the foreground and every 6 hours in the background ([UpdateWorker]).
- * Automatically disabled on Google Play installs and Play Store builds.
+ * Checks the signed Fusebox Android manifest (`download.cybex.net`) for newer sideload APKs,
+ * verifies its ECDSA P-256 signature, downloads the APK with SHA-256 verification, checks it is
+ * Fusebox signed with the installed app's key, and installs it through [SelfInstaller]. With
+ * automatic updates on (the default), it does all of that by itself: when the app comes to the
+ * foreground and every 6 hours in the background ([UpdateWorker]). Automatically disabled on
+ * Google Play installs and Play Store builds.
  */
 class AppUpdater(
     context: Context,
@@ -174,6 +227,9 @@ class AppUpdater(
     private val releasesUrl: String = DEFAULT_RELEASES_URL,
     private val currentVersion: String = BuildConfig.VERSION_NAME,
     selfUpdateEnabled: Boolean = BuildConfig.SELF_UPDATE_ENABLED,
+    private val trustedKeys: Map<String, String> = ReleasePicker.DEFAULT_TRUSTED_KEYS,
+    private val allowedDownloadHosts: Set<String> = ReleasePicker.DEFAULT_ALLOWED_DOWNLOAD_HOSTS,
+    private val allowInsecureLoopback: Boolean = false,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -272,7 +328,13 @@ class AppUpdater(
         return try {
             val body = withContext(Dispatchers.IO) { fetchReleasesJson() }
             storage.lastUpdateCheckMs = System.currentTimeMillis()
-            val update = ReleasePicker.pickUpdate(body, currentVersion)
+            val update = ReleasePicker.pickUpdate(
+                manifestJson = body,
+                currentVersion = currentVersion,
+                trustedKeys = trustedKeys,
+                allowedDownloadHosts = allowedDownloadHosts,
+                allowInsecureLoopback = allowInsecureLoopback,
+            )
             _state.update {
                 it.copy(
                     checking = false,
@@ -417,15 +479,35 @@ class AppUpdater(
     }
 
     private fun fetchReleasesJson(): String {
-        val req = Request.Builder()
+        val cachedEtag = storage.updateManifestEtag
+        val cachedBody = storage.updateManifestBody
+        val reqBuilder = Request.Builder()
             .url(releasesUrl)
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", "application/json")
             .header("User-Agent", "Fusebox-Android/$currentVersion")
             .get()
-            .build()
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("GitHub returned HTTP ${resp.code}")
-            return resp.body?.string() ?: error("Empty response from GitHub")
+        if (!cachedEtag.isNullOrBlank() && !cachedBody.isNullOrBlank()) {
+            reqBuilder.header("If-None-Match", cachedEtag)
+        }
+        http.newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.code == 304 && !cachedBody.isNullOrBlank()) {
+                return cachedBody
+            }
+            if (!resp.isSuccessful) error("Update server returned HTTP ${resp.code}")
+            val body = resp.body ?: error("Empty response from update server")
+            val bytes = body.source().use { source ->
+                if (source.request(MAX_MANIFEST_BYTES + 1L)) {
+                    error("Update manifest exceeds size limit")
+                }
+                source.readByteArray()
+            }
+            val text = bytes.toString(Charsets.UTF_8)
+            val etag = resp.header("ETag")
+            if (!etag.isNullOrBlank()) {
+                storage.updateManifestEtag = etag
+                storage.updateManifestBody = text
+            }
+            return text
         }
     }
 
@@ -535,8 +617,9 @@ class AppUpdater(
     }
 
     companion object {
-        /** GitHub's releases list, or `-PfuseboxReleasesUrl` for a test build. */
+        /** Signed update manifest URL, or `-PfuseboxReleasesUrl` for a test build. */
         val DEFAULT_RELEASES_URL: String = BuildConfig.RELEASES_URL
+        private const val MAX_MANIFEST_BYTES = 256 * 1024
         private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
         private const val PLAY_STORE_PACKAGE = "com.android.vending"
         internal const val CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L // 6 hours
