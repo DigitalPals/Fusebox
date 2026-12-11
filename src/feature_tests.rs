@@ -460,6 +460,211 @@ async fn model_capabilities_and_codex_catalogs_follow_aliases_prefixes_and_clien
 }
 
 #[tokio::test]
+async fn codex_gateway_models_endpoint_serves_codex_catalog_without_breaking_openai_list() {
+    use crate::model_catalog::Capabilities;
+    let s = setup(|cfg, _| {
+        // Keep one OpenAI API key alongside a ChatGPT OAuth account and a Claude key.
+        cfg.claude_api_key.push(KeyEntry {
+            api_key: "claude-key".into(),
+            models: vec![crate::config::ModelAlias { name: "claude-opus-5-5".into(), alias: None }],
+            ..Default::default()
+        });
+        cfg.named_clients = vec![
+            NamedClient { id: "all".into(), label: "All".into(), key: "all-key".into(), ..Default::default() },
+            NamedClient {
+                id: "astra-only".into(),
+                label: "Astra only".into(),
+                key: "astra-key".into(),
+                models: vec!["gpt-6.3-astra".into()],
+                ..Default::default()
+            },
+        ];
+        std::fs::write(
+            std::path::Path::new(&cfg.auth_dir).join("codex-pro.json"),
+            json!({
+                "type": "codex",
+                "access_token": "synthetic-provider-secret",
+                "expired": "2099-01-01T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    let oauth =
+        s.app.pool.all().into_iter().find(|a| a.provider == crate::accounts::Provider::Codex && a.is_oauth()).unwrap();
+    let astra = crate::discovery::Listed {
+        id: "gpt-6.3-astra".into(),
+        capabilities: Capabilities {
+            context_window: Some(272_000),
+            input_modalities: Some(vec!["text".into(), "image".into(), "audio".into()]),
+            ..Default::default()
+        },
+        codex: Some(json!({
+            "slug": "gpt-6.3-astra",
+            "display_name": "GPT-6.3-Astra",
+            "description": "Most capable model",
+            "priority": 1,
+            "visibility": "list",
+            "context_window": 272_000,
+            "input_modalities": ["text", "image", "audio"],
+            "minimal_client_version": "0.175.0",
+            "supported_reasoning_levels": [
+                {"effort": "low", "description": "Fast"},
+                {"effort": "high", "description": "Deep"}
+            ],
+            "model_messages": {"instructions_template": "You are Codex."}
+        })),
+        ..Default::default()
+    };
+    let sol = crate::discovery::Listed {
+        id: "gpt-6.2-sol".into(),
+        capabilities: Capabilities {
+            context_window: Some(500_000),
+            input_modalities: Some(vec!["text".into(), "image".into()]),
+            ..Default::default()
+        },
+        codex: Some(json!({
+            "slug": "gpt-6.2-sol",
+            "display_name": "GPT-6.2-Sol",
+            "description": "Everyday model",
+            "priority": 2,
+            "visibility": "list",
+            "context_window": 500_000,
+            "input_modalities": ["text", "image"],
+            "minimal_client_version": "0.166.0",
+            "supported_reasoning_levels": [{"effort": "medium", "description": "Balanced"}],
+            "model_messages": {"instructions_template": "You are Codex."}
+        })),
+        ..Default::default()
+    };
+    s.app.models.record(&oauth, chrono::Utc::now(), Ok((vec![sol, astra], Some("W/\"up\"".into())))).unwrap();
+    s.app.models.apply(&s.app.pool);
+
+    let http = reqwest::Client::new();
+    // 1. OpenAI-style /v1/models without client_version stays {"object":"list","data":[...]}.
+    let openai: Value = http
+        .get(format!("{}/v1/models", s.proxy.url))
+        .bearer_auth("all-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(openai["object"], "list");
+    let ids: Vec<&str> = openai["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+    assert!(ids.contains(&"gpt-6.3-astra"));
+    assert!(ids.contains(&"claude-opus-5-5"));
+
+    // 2. Codex gateway /v1/models?client_version=0.177.1 returns {"models":[...]} sorted by priority with ETag.
+    let resp = http
+        .get(format!("{}/v1/models?client_version=0.177.1", s.proxy.url))
+        .bearer_auth("all-key")
+        .header("originator", "codex_cli_rs")
+        .header("user-agent", "T3 Code/0.177.1 (Debian 13.0.0; x86_64) dumb")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("etag").and_then(|v| v.to_str().ok()).is_some_and(|e| e.starts_with("W/\"")));
+    let catalog: Value = resp.json().await.unwrap();
+    assert!(catalog.get("data").is_none());
+    let models = catalog["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["slug"], "gpt-6.3-astra");
+    assert_eq!(models[0]["context_window"], 272_000);
+    assert_eq!(models[0]["model_messages"]["instructions_template"], "You are Codex.");
+    assert_eq!(models[1]["slug"], "gpt-6.2-sol");
+
+    // 3. Older client_version filters out models requiring a newer client.
+    let older: Value = http
+        .get(format!("{}/v1/models?client_version=0.170.0", s.proxy.url))
+        .bearer_auth("all-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let older_slugs: Vec<&str> =
+        older["models"].as_array().unwrap().iter().filter_map(|m| m["slug"].as_str()).collect();
+    assert_eq!(older_slugs, vec!["gpt-6.2-sol"]);
+
+    // 4. Native Codex path /backend-api/codex/models returns the same catalog and enforces client policies.
+    let limited: Value = http
+        .get(format!("{}/backend-api/codex/models?client_version=0.177.1", s.proxy.url))
+        .bearer_auth("astra-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let limited_slugs: Vec<&str> =
+        limited["models"].as_array().unwrap().iter().filter_map(|m| m["slug"].as_str()).collect();
+    assert_eq!(limited_slugs, vec!["gpt-6.3-astra"]);
+
+    // 5. Auth is enforced on both routes.
+    assert_eq!(
+        http.get(format!("{}/v1/models?client_version=0.177.1", s.proxy.url)).send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        http.get(format!("{}/backend-api/codex/models?client_version=0.177.1", s.proxy.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 6. When oversized (> 1 MiB), gateway /v1/models?client_version=... trims to fit 1 MiB,
+    // while /v1/codex/models.json keeps its 422 response.
+    let big_instr = "x".repeat(400_000);
+    let oversized: Vec<crate::discovery::Listed> = (1..=4)
+        .map(|i| crate::discovery::Listed {
+            id: format!("gpt-big-{i}"),
+            codex: Some(json!({
+                "slug": format!("gpt-big-{i}"),
+                "display_name": format!("Big {i}"),
+                "priority": i,
+                "visibility": "list",
+                "context_window": 272_000,
+                "input_modalities": ["text"],
+                "supported_reasoning_levels": [{"effort": "medium", "description": "Balanced"}],
+                "base_instructions": big_instr
+            })),
+            ..Default::default()
+        })
+        .collect();
+    s.app.models.record(&oauth, chrono::Utc::now(), Ok((oversized, None))).unwrap();
+    s.app.models.apply(&s.app.pool);
+
+    let gw = http
+        .get(format!("{}/v1/models?client_version=0.177.1", s.proxy.url))
+        .bearer_auth("all-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gw.status(), 200);
+    let gw_bytes = gw.bytes().await.unwrap();
+    assert!(gw_bytes.len() <= 1_048_576, "gateway catalog must fit in 1 MiB");
+    let gw_json: Value = serde_json::from_slice(&gw_bytes).unwrap();
+    let gw_slugs: Vec<&str> = gw_json["models"].as_array().unwrap().iter().filter_map(|m| m["slug"].as_str()).collect();
+    assert_eq!(gw_slugs, vec!["gpt-big-1", "gpt-big-2"]);
+
+    let legacy_over = http
+        .get(format!("{}/v1/codex/models.json?client_version=0.177.1", s.proxy.url))
+        .bearer_auth("all-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_over.status(), 422);
+}
+
+#[tokio::test]
 async fn model_groups_move_on_and_background_calls_go_elsewhere() {
     let s = setup(|cfg, _| {
         cfg.model_groups = BTreeMap::from([(

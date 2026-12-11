@@ -95,15 +95,33 @@ struct Entry {
     failures: u32,
     /// Codex's list version, compared with the `x-models-etag` responses carry.
     etag: Option<String>,
+    /// Codex `client_version` this list was fetched with; a newer release triggers a refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_version: Option<String>,
     /// The credential the list was read for: a file signed in as someone else starts afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<String>,
 }
 
+/// Ordering key for preferring the freshest Codex discovery entry across accounts.
+pub(crate) type Freshness = (Option<(u32, u32, u32)>, Option<DateTime<Utc>>);
+pub(crate) type RouteEntry = (Provider, Option<(Arc<Listed>, Freshness)>);
+pub(crate) type AccountSnapshot = Option<(Vec<Arc<Listed>>, Freshness)>;
+
 impl Entry {
     /// Read for the credential the account has now (lists saved before this was kept count).
     fn belongs(&self, identity: &str) -> bool {
         self.identity.as_deref().is_none_or(|id| id == identity)
+    }
+
+    fn freshness(&self) -> Freshness {
+        (self.client_version.as_deref().and_then(crate::clients::parse), self.fetched_at)
+    }
+
+    fn codex_version_stale(&self, acct: &Account) -> bool {
+        acct.provider == Provider::Codex
+            && self.client_version.as_deref().and_then(crate::clients::parse)
+                < crate::clients::parse(&crate::clients::codex_version())
     }
 }
 
@@ -212,7 +230,7 @@ impl Store {
 
     /// Look up discovered entries for a batch of `(account, canonical_model)` pairs
     /// under a single store lock, returning `Arc<Listed>` without deep-cloning templates.
-    pub(crate) fn listed_batch(&self, matched: &[(Arc<Account>, String)]) -> Vec<(Provider, Option<Arc<Listed>>)> {
+    pub(crate) fn listed_batch(&self, matched: &[(Arc<Account>, String)]) -> Vec<RouteEntry> {
         let eligible_flags: Vec<bool> = matched.iter().map(|(a, _)| eligible(a)).collect();
         let stored = self.stored.lock();
         matched
@@ -226,7 +244,10 @@ impl Store {
                         .filter(|entry| {
                             entry.provider.as_deref().is_none_or(|p| Provider::parse(p) == Some(account.provider))
                         })
-                        .and_then(|entry| entry.models.iter().find(|m| m.id.eq_ignore_ascii_case(canonical)).cloned())
+                        .and_then(|entry| {
+                            let listed = entry.models.iter().find(|m| m.id.eq_ignore_ascii_case(canonical)).cloned()?;
+                            Some((listed, entry.freshness()))
+                        })
                 } else {
                     None
                 };
@@ -237,7 +258,7 @@ impl Store {
 
     /// Snapshot each eligible account's `Arc<Listed>` vector under one lock for
     /// multi-model catalog construction without repeated locking or template clones.
-    pub(crate) fn snapshot_for(&self, accounts: &[Arc<Account>]) -> Vec<Option<Vec<Arc<Listed>>>> {
+    pub(crate) fn snapshot_for(&self, accounts: &[Arc<Account>]) -> Vec<AccountSnapshot> {
         let eligible_flags: Vec<bool> = accounts.iter().map(|a| eligible(a)).collect();
         let stored = self.stored.lock();
         accounts
@@ -251,7 +272,7 @@ impl Store {
                 if entry.provider.as_deref().is_some_and(|p| Provider::parse(p) != Some(account.provider)) {
                     return None;
                 }
-                Some(entry.models.clone())
+                Some((entry.models.clone(), entry.freshness()))
             })
             .collect()
     }
@@ -332,6 +353,12 @@ impl Store {
         let identity = identity(acct);
         let stored = self.stored.lock();
         let Some(e) = stored.accounts.get(&acct.id).filter(|e| e.belongs(&identity)) else { return true };
+        // A bundled or learned Codex client upgrade needs a fresh catalog right away,
+        // without waiting 6 hours (or MIN_GAP) for the old version's cache to expire.
+        // Failed retries fall through to normal MIN_GAP and exponential backoff.
+        if e.failures == 0 && e.codex_version_stale(acct) {
+            return true;
+        }
         if e.checked_at.is_some_and(|t| (now - t).num_seconds() < MIN_GAP) {
             return false;
         }
@@ -348,6 +375,10 @@ impl Store {
         }
         let mut stored = self.stored.lock();
         match stored.accounts.get_mut(&acct.id) {
+            Some(e) if e.failures == 0 && e.codex_version_stale(acct) => {
+                e.next_at = Some(now);
+                true
+            }
             Some(e) if e.checked_at.is_some_and(|t| (now - t).num_seconds() < MIN_GAP) => false,
             Some(e) => {
                 e.next_at = Some(now);
@@ -377,11 +408,22 @@ impl Store {
         Some(RefreshPermit { store: self, account: &acct.id, _slot: slot })
     }
 
+    #[cfg(test)]
     pub(crate) fn record(
         &self,
         acct: &Account,
         now: DateTime<Utc>,
         result: Result<(Vec<Listed>, Option<String>)>,
+    ) -> Result<bool> {
+        let client_version = (acct.provider == Provider::Codex).then(crate::clients::codex_version);
+        self.record_versioned(acct, now, result.map(|(models, etag)| (models, etag, client_version)))
+    }
+
+    pub(crate) fn record_versioned(
+        &self,
+        acct: &Account,
+        now: DateTime<Utc>,
+        result: Result<(Vec<Listed>, Option<String>, Option<String>)>,
     ) -> Result<bool> {
         let identity = identity(acct);
         let mut stored = self.stored.lock();
@@ -393,7 +435,7 @@ impl Store {
         entry.provider = Some(acct.provider.as_str().into());
         entry.checked_at = Some(now);
         let outcome = match result {
-            Ok((models, etag)) => {
+            Ok((models, etag, client_version)) => {
                 let models: Vec<Arc<Listed>> = models.into_iter().map(Arc::new).collect();
                 let changed = entry.models != models;
                 entry.models = models;
@@ -402,6 +444,7 @@ impl Store {
                 entry.next_at = Some(next_after_success(now));
                 // Without a header, keep the version the responses reported, so they stop hinting.
                 entry.etag = etag.or_else(|| acct.state.lock().models_etag.clone());
+                entry.client_version = client_version;
                 Ok(changed)
             }
             Err(e) => {
@@ -476,17 +519,17 @@ async fn refresh(app: &App, acct: &Arc<Account>, manual: bool) -> Option<bool> {
         };
         let http = app.http.control_for_account(acct);
         match acct.provider {
-            Provider::Claude => fetch_claude(&http, &token).await.map(|m| (m, None)),
+            Provider::Claude => fetch_claude(&http, &token).await.map(|m| (m, None, None)),
             Provider::Codex => fetch_codex(&http, &token, account_id.as_deref()).await,
             Provider::Antigravity => {
                 crate::antigravity::ensure_ready(app, acct).await?;
-                crate::antigravity::fetch_models(acct, &http).await.map(|m| (m, None))
+                crate::antigravity::fetch_models(acct, &http).await.map(|m| (m, None, None))
             }
             _ => bail!("no model list"),
         }
     }
     .await;
-    match app.models.record(acct, now, result) {
+    match app.models.record_versioned(acct, now, result) {
         Ok(changed) => {
             acct.offers_again();
             app.models.apply(&app.pool);
@@ -580,7 +623,7 @@ async fn fetch_codex(
     http: &reqwest::Client,
     token: &str,
     account_id: Option<&str>,
-) -> Result<(Vec<Listed>, Option<String>)> {
+) -> Result<(Vec<Listed>, Option<String>, Option<String>)> {
     use crate::upstream::{CODEX_BACKEND, CODEX_ORIGINATOR};
     // The list depends on the client version, so ask as the newest Codex the user runs.
     let version = crate::clients::codex_version();
@@ -600,7 +643,7 @@ async fn fetch_codex(
     if models.is_empty() {
         bail!("empty model list");
     }
-    Ok((models, etag))
+    Ok((models, etag, Some(version)))
 }
 
 /// Anthropic's `/v1/models` page: every model not yet retired.
@@ -1110,6 +1153,44 @@ mod tests {
         assert!(pool.knows(Provider::Codex, "gpt-9"));
         claude.state.lock().disabled = true;
         assert!(!reloaded.due(&claude, at(EVERY * 2)), "disabled accounts are left alone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn codex_discovery_refreshes_immediately_when_client_version_advances_and_backs_off_on_failure() {
+        let dir = std::env::temp_dir().join(format!("fusebox-models-ver-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("codex-a@x.json"),
+            json!({ "type": "codex", "access_token": "t", "email": "a@x" }).to_string(),
+        )
+        .unwrap();
+        let cfg = crate::config::Config { auth_dir: dir.display().to_string(), ..Default::default() };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let codex = pool.all().into_iter().find(|a| a.provider == Provider::Codex).unwrap();
+        let store = Store::load(&dir);
+        let now = Utc::now();
+        let at = |s: i64| now + chrono::Duration::seconds(s);
+        let list = vec![Listed { id: "gpt-6.2-sol".into(), ..Default::default() }];
+
+        // Legacy entry with no client_version (or an older one) is due immediately even inside MIN_GAP.
+        store.record_versioned(&codex, now, Ok((list.clone(), Some("e1".into()), None))).unwrap();
+        assert!(store.due(&codex, at(30)), "legacy entry without client_version must refresh immediately");
+        store.record_versioned(&codex, now, Ok((list.clone(), Some("e1".into()), Some("0.166.0".into())))).unwrap();
+        assert!(store.due(&codex, at(30)), "older client_version must refresh immediately");
+
+        // A failed upgrade attempt falls back to exponential backoff rather than tight looping.
+        assert!(store.record_versioned(&codex, at(30), Err(anyhow::anyhow!("503"))).is_err());
+        assert!(!store.due(&codex, at(60)), "failed upgrade retry obeys backoff");
+        assert!(store.due(&codex, at(30 + FIRST_RETRY)));
+
+        // Once fetched at the current codex_version, it stays fresh across restarts.
+        let current = crate::clients::codex_version();
+        store.record_versioned(&codex, at(30 + FIRST_RETRY), Ok((list, Some("e2".into()), Some(current)))).unwrap();
+        assert!(!store.due(&codex, at(30 + FIRST_RETRY + 60)));
+        let reloaded = Store::load(&dir);
+        assert!(!reloaded.due(&codex, at(30 + FIRST_RETRY + MIN_GAP + 1)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

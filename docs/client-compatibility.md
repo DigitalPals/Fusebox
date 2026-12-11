@@ -24,6 +24,18 @@ Forwarding one is a deliberate change (one header per commit), usually through
 the `upstream-header-allowlist` config escape hatch for operators who need it
 before a release allows it by default.
 
+## 2026-12-11
+
+### Codex CLI 0.177.1
+
+Inspected `openai/codex` `rust-v0.177.1` source (`codex-api/src/endpoint/{models,responses,responses_websocket}.rs`, `codex-api/src/requests/headers.rs`, `codex-api/src/common.rs`, `model-provider/src/models_endpoint.rs`) and exercised the installed `codex-cli 0.177.1` binary.
+
+- **Bundled identity required for `gpt-6.3-astra`.** ChatGPT's Codex backend rejects `gpt-6.3-astra` with `model_not_found` (`model_not_in_accessible_catalog`) and omits it from `/models?client_version=0.166.0` when requests claim `0.166.0`. Updating the bundled Codex identity to `0.177.1` allows both non-Codex/translated requests and Fusebox's own model discovery to access current models.
+- **Gateway model catalog.** For custom HTTPS providers without an explicit `model_catalog_url`, `OpenAiModelsEndpoint` automatically fetches `GET {base_url}/models?client_version=<version>` with `ClientRedirectPolicy::Reject`, a 1 MiB response limit, and strict `{"models": [ModelInfo, ...]}` decoding requiring unique non-empty slugs. Fusebox now serves its Codex catalog directly on `/v1/models?client_version=...` and `/backend-api/codex/models` while keeping OpenAI's `{"object":"list","data":[...]}` format for `/v1/models` without `client_version`.
+- **Headers and request shape.** `ResponsesApiRequest` keeps the existing routing-first field order, `session-id`/`thread-id`/`x-client-request-id`/`x-codex-turn-metadata` headers, and `codex_exec` joins the recognized Codex product names. New optional headers (`x-codex-exclude`, `x-codex-exclude-stream-fields`, `x-codex-root-turn-id`, `x-codex-cyber-access-program`, `x-openai-subagent`) stay outside the default allowlist; forwarding `x-codex-exclude` would drop usage attribution.
+
+Limits: this review inspected the `rust-v0.177.1` API/model-provider source files and local binary behavior rather than every intervening commit between `0.166.0` and `0.177.1`.
+
 ## 2026-11-20
 
 ### Antigravity build numbers

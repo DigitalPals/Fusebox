@@ -198,8 +198,10 @@ fn attribution(value: &str) -> bool {
 }
 
 fn codex_product(name: &str) -> bool {
-    matches!(name, "codex_cli_rs" | "codex-tui" | "codex_vscode" | "codex_atlas" | "codex_chatgpt_desktop")
-        || name.starts_with("Codex ")
+    matches!(
+        name,
+        "codex_cli_rs" | "codex-tui" | "codex_exec" | "codex_vscode" | "codex_atlas" | "codex_chatgpt_desktop"
+    ) || name.starts_with("Codex ")
 }
 
 /// App-server attribution is `(client name; client version)`. A desktop/editor
@@ -645,6 +647,10 @@ mod tests {
         assert_eq!(version_of(&codex), Some((CODEX, "0.170.2".into())));
         assert!(is_codex(&codex));
         assert_eq!(native_codex_version(&codex).as_deref(), Some("0.170.2"));
+        let exec =
+            headers(&[("user-agent", "codex_exec/0.177.1 (Debian 13.0.0; x86_64) dumb"), ("originator", "codex_exec")]);
+        assert!(is_codex(&exec));
+        assert_eq!(native_codex_version(&exec).as_deref(), Some("0.177.1"));
         // A Codex-looking agent without Codex's originator is some other program.
         assert!(!is_codex(&headers(&[("user-agent", "codex_cli_rs/0.170.2")])));
         assert_eq!(version_of(&headers(&[("user-agent", "curl/8.9.0")])), None);
