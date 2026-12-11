@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::StreamExt;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tower_http::cors::{AllowHeaders, Any, CorsLayer};
 
 use crate::formats::{self, WireFrame as Frame};
@@ -38,6 +39,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/videos/{kind}", post(video_create).get(video_status))
         .route("/v1/models", get(models))
+        .route("/backend-api/codex/models", get(codex_models_gateway))
         .route("/v1/codex/models.json", get(codex_models))
         .route("/v1beta/models", get(gemini_models))
         .route("/v1beta/models/{*rest}", post(gemini))
@@ -846,7 +848,15 @@ fn listed_models(app: &App) -> Vec<(String, &'static str)> {
     list
 }
 
-async fn models(State(app): State<Arc<App>>, Extension(auth): Extension<ClientAuth>) -> Response {
+async fn models(
+    State(app): State<Arc<App>>,
+    Extension(auth): Extension<ClientAuth>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+) -> Response {
+    if query.get("client_version").is_some_and(|v| !v.trim().is_empty()) {
+        return codex_catalog(&app, &auth, &headers, &query, true);
+    }
     let created = app.started.timestamp();
     let cfg = app.cfg();
     let data: Vec<Value> = listed_models(&app)
@@ -900,41 +910,108 @@ async fn gemini_models(State(app): State<Arc<App>>, Extension(auth): Extension<C
     axum::Json(json!({ "models": models })).into_response()
 }
 
+/// Codex's native `/backend-api/codex/models` catalog endpoint.
+async fn codex_models_gateway(
+    State(app): State<Arc<App>>,
+    Extension(auth): Extension<ClientAuth>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+) -> Response {
+    codex_catalog(&app, &auth, &headers, &query, true)
+}
+
 /// Codex needs its full provider template for custom aliases, rather than an
 /// OpenAI model-name list. Cached discovery supplies the versioned template.
 async fn codex_models(
     State(app): State<Arc<App>>,
     Extension(auth): Extension<ClientAuth>,
+    headers: HeaderMap,
     Query(query): Query<std::collections::BTreeMap<String, String>>,
 ) -> Response {
+    codex_catalog(&app, &auth, &headers, &query, false)
+}
+
+const CODEX_CATALOG_MAX_BYTES: usize = 1_048_576;
+
+fn codex_catalog(
+    app: &App,
+    auth: &ClientAuth,
+    headers: &HeaderMap,
+    query: &std::collections::BTreeMap<String, String>,
+    fit_budget: bool,
+) -> Response {
     let cfg = app.cfg();
-    let version = |s: &str| -> Option<Vec<u64>> { s.split('.').map(str::parse).collect::<Result<Vec<_>, _>>().ok() };
+    if crate::clients::observe_trusted(headers, crate::policy::trusted_identity_source(&cfg, headers)) {
+        app.models.save_clients();
+    }
+    let version = |s: &str| -> Option<Vec<u64>> {
+        s.split(['-', '+']).next().unwrap_or(s).split('.').map(str::parse).collect::<Result<Vec<_>, _>>().ok()
+    };
     let requested_version = query.get("client_version").and_then(|s| version(s));
-    let models: Vec<Value> = listed_models(&app)
+    let snapshot = crate::model_catalog::CatalogSnapshot::new(app);
+    let mut seen_slugs = std::collections::HashSet::new();
+    let mut models: Vec<Value> = listed_models(app)
         .into_iter()
         .filter(|(id, _)| query.get("model").is_none_or(|selected| selected == id))
         .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| crate::policy::model_allowed(client, id)))
-        .filter_map(|(id, _)| crate::model_catalog::codex_template(&app, &id))
+        .filter_map(|(id, _)| snapshot.codex_template(app, &id))
         .filter(|m| {
             requested_version.as_ref().is_none_or(|requested| {
                 m["minimal_client_version"].as_str().and_then(version).is_none_or(|min| requested >= &min)
             })
         })
+        .filter(|m| m["slug"].as_str().is_some_and(|s| !s.trim().is_empty() && seen_slugs.insert(s.to_string())))
         .collect();
     if models.is_empty() {
         return (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(json!({"error":"No complete Codex model metadata is available for the selected models/client version. Check for new models in Fusebox or use the client's built-in catalog."}))).into_response();
     }
-    let body = serde_json::to_vec(&json!({ "models": models })).unwrap();
-    if body.len() > 1_048_576 {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            axum::Json(
-                json!({"error":"Codex catalogs must fit in 1 MiB. Select one model with the model query parameter."}),
-            ),
-        )
-            .into_response();
+    fn codex_sort_key(m: &Value) -> (i64, bool, &str) {
+        let slug = m["slug"].as_str().unwrap_or_default();
+        (m["priority"].as_i64().unwrap_or(i64::MAX), slug.contains('/'), slug)
     }
-    ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "private, no-cache")], body).into_response()
+    models.sort_by(|a, b| codex_sort_key(a).cmp(&codex_sort_key(b)));
+    let mut body = serde_json::to_vec(&json!({ "models": &models })).unwrap();
+    if body.len() > CODEX_CATALOG_MAX_BYTES {
+        if !fit_budget {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                axum::Json(json!({"error":"Codex catalogs must fit in 1 MiB. Select one model with the model query parameter."})),
+            )
+                .into_response();
+        }
+        // Automatic gateway probes cannot pass `?model=`: keep the highest-priority
+        // models that fit within Codex's 1 MiB gateway catalog limit.
+        let mut lo = 0usize;
+        let mut hi = models.len();
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let candidate = serde_json::to_vec(&json!({ "models": &models[..mid] })).unwrap();
+            if candidate.len() <= CODEX_CATALOG_MAX_BYTES {
+                lo = mid;
+                body = candidate;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if lo == 0 {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                axum::Json(json!({"error":"Codex catalogs must fit in 1 MiB. Select one model with the model query parameter."})),
+            )
+                .into_response();
+        }
+    }
+    let digest = Sha256::digest(&body);
+    let etag = format!("W/\"{}\"", hex::encode(&digest[..16]));
+    (
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::CACHE_CONTROL, "private, no-cache".to_string()),
+            (header::ETAG, etag),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 // -------------------------------------------------------------------- replies
