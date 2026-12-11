@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::accounts::{Account, Only, Provider};
-use crate::discovery::Listed;
+use crate::discovery::{AccountSnapshot, Freshness, RouteEntry};
 use crate::state::App;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -164,17 +164,13 @@ fn combine(caps: &[Capabilities]) -> Capabilities {
     combine_refs(&refs)
 }
 
-fn combine_routes(routes: &[(Provider, Option<Arc<Listed>>)]) -> Capabilities {
+fn combine_routes(routes: &[RouteEntry]) -> Capabilities {
     let refs: Vec<&Capabilities> =
-        routes.iter().map(|(_, m)| m.as_deref().map_or(&EMPTY_CAPS, |l| &l.capabilities)).collect();
+        routes.iter().map(|(_, m)| m.as_ref().map_or(&EMPTY_CAPS, |(l, _)| &l.capabilities)).collect();
     combine_refs(&refs)
 }
 
-fn capabilities_from_routes(
-    cfg: &crate::config::Config,
-    public: &str,
-    routes: &[(Provider, Option<Arc<Listed>>)],
-) -> Capabilities {
+fn capabilities_from_routes(cfg: &crate::config::Config, public: &str, routes: &[RouteEntry]) -> Capabilities {
     let mut caps = combine_routes(routes);
     if let Some(overrides) = cfg.model_capabilities.get(public) {
         caps.overlay(overrides);
@@ -182,22 +178,48 @@ fn capabilities_from_routes(
     caps
 }
 
-fn shared_codex_template(routes: &[(Provider, Option<Arc<Listed>>)]) -> Option<&Value> {
-    let mut template: Option<&Value> = None;
-    for (provider, listed) in routes {
+fn shared_codex_template(routes: &[RouteEntry]) -> Option<&Value> {
+    let mut best: Option<(&Value, Freshness, &str)> = None;
+    for (provider, entry) in routes {
         if *provider != Provider::Codex {
             return None;
         }
-        let raw = listed.as_ref()?.codex.as_ref()?;
-        if template.is_some_and(|t| t != raw) {
-            return None;
+        let Some((listed, freshness)) = entry else {
+            continue;
+        };
+        let Some(raw) = listed.codex.as_ref() else {
+            continue;
+        };
+        let slug = raw["slug"].as_str()?;
+        if let Some((_, best_freshness, best_slug)) = best {
+            if !best_slug.eq_ignore_ascii_case(slug) {
+                return None;
+            }
+            if *freshness > best_freshness {
+                best = Some((raw, *freshness, slug));
+            }
+        } else {
+            best = Some((raw, *freshness, slug));
         }
-        template = Some(raw);
     }
-    template
+    best.map(|(raw, _, _)| raw)
 }
 
-fn routes(app: &App, public: &str) -> Vec<(Provider, Option<Arc<Listed>>)> {
+fn codex_template_from_routes(cfg: &crate::config::Config, public: &str, routes: &[RouteEntry]) -> Option<Value> {
+    let mut template = shared_codex_template(routes)?.clone();
+    template["slug"] = public.into();
+    template["upgrade"] = Value::Null;
+    let caps = capabilities_from_routes(cfg, public, routes);
+    if let Some(n) = caps.context_window {
+        template["context_window"] = n.into();
+    }
+    if let Some(modalities) = caps.input_modalities {
+        template["input_modalities"] = serde_json::json!(modalities);
+    }
+    Some(template)
+}
+
+fn routes(app: &App, public: &str) -> Vec<RouteEntry> {
     let (only, model) = app.pool.route(public);
     let matched: Vec<(Arc<Account>, String)> = app
         .pool
@@ -234,31 +256,22 @@ pub fn capabilities(app: &App, public: &str) -> Capabilities {
 
 /// Preserve the provider's complete Codex template. Inventing a sparse template
 /// can silently drop tools/instructions. Mixed routes cannot share one template.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn codex_template(app: &App, public: &str) -> Option<Value> {
     let cfg = app.cfg();
     if cfg.model_groups.contains_key(public) {
         return None;
     }
     let routes = routes(app, public);
-    let mut template = shared_codex_template(&routes)?.clone();
-    template["slug"] = public.into();
-    template["upgrade"] = Value::Null;
-    let caps = capabilities_from_routes(&cfg, public, &routes);
-    if let Some(n) = caps.context_window {
-        template["context_window"] = n.into();
-    }
-    if let Some(modalities) = caps.input_modalities {
-        template["input_modalities"] = serde_json::json!(modalities);
-    }
-    Some(template)
+    codex_template_from_routes(&cfg, public, &routes)
 }
 
 /// Reusable snapshot of enabled accounts and their discovered `Arc<Listed>` entries
-/// so `/api/models` computes capabilities and Codex catalog presence in a single pass.
+/// so `/api/models` and Codex catalogs compute metadata in a single pass.
 pub(crate) struct CatalogSnapshot {
     cfg: Arc<crate::config::Config>,
     accounts: Vec<Arc<Account>>,
-    listed: Vec<Option<Vec<Arc<Listed>>>>,
+    listed: Vec<AccountSnapshot>,
 }
 
 impl CatalogSnapshot {
@@ -273,15 +286,16 @@ impl CatalogSnapshot {
         &self.cfg
     }
 
-    fn routes_for(&self, app: &App, only: Option<&Only>, model: &str) -> Vec<(Provider, Option<Arc<Listed>>)> {
+    fn routes_for(&self, app: &App, only: Option<&Only>, model: &str) -> Vec<RouteEntry> {
         self.accounts
             .iter()
             .zip(&self.listed)
             .filter_map(|(a, models)| {
                 let canonical = app.pool.resolve_account(a, model, only)?;
-                let listed = models
-                    .as_ref()
-                    .and_then(|list| list.iter().find(|m| m.id.eq_ignore_ascii_case(&canonical)).cloned());
+                let listed = models.as_ref().and_then(|(list, freshness)| {
+                    let found = list.iter().find(|m| m.id.eq_ignore_ascii_case(&canonical)).cloned()?;
+                    Some((found, *freshness))
+                });
                 Some((a.provider, listed))
             })
             .collect()
@@ -320,11 +334,22 @@ impl CatalogSnapshot {
         let has_codex = shared_codex_template(&routes).is_some();
         (caps, has_codex)
     }
+
+    /// Resolves a model's Codex catalog template using the already-locked snapshot.
+    pub(crate) fn codex_template(&self, app: &App, public: &str) -> Option<Value> {
+        if self.cfg.model_groups.contains_key(public) {
+            return None;
+        }
+        let (only, model) = app.pool.route(public);
+        let routes = self.routes_for(app, only.as_ref(), &model);
+        codex_template_from_routes(&self.cfg, public, &routes)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::Listed;
     use serde_json::json;
 
     #[test]
@@ -347,5 +372,44 @@ mod tests {
         assert_eq!(caps.context_window, Some(128000));
         assert_eq!(caps.input_modalities, Some(vec!["text".into()]));
         assert!(combine(&[a, Capabilities::default()]).is_empty(), "an unreported route is unknown");
+    }
+
+    #[test]
+    fn shared_codex_template_handles_partial_discovery_and_prefers_freshest_version() {
+        let old_tpl = json!({"slug":"gpt-6.3-astra","context_window":272000,"version_tag":"old"});
+        let new_tpl = json!({"slug":"gpt-6.3-astra","context_window":272000,"version_tag":"new"});
+        let other_tpl = json!({"slug":"gpt-6-astra","context_window":272000});
+        let make =
+            |slug: &str, tpl: Value| Arc::new(Listed { id: slug.into(), codex: Some(tpl), ..Default::default() });
+        let t1 = chrono::DateTime::from_timestamp(1_700_000_000, 0);
+        let t2 = chrono::DateTime::from_timestamp(1_700_000_100, 0);
+
+        // Codex OAuth + OpenAI API key (no discovery entry) keeps the Codex template.
+        let routes = vec![
+            (Provider::Codex, Some((make("gpt-6.3-astra", new_tpl.clone()), (Some((0, 177, 1)), t2)))),
+            (Provider::Codex, None),
+        ];
+        assert_eq!(shared_codex_template(&routes), Some(&new_tpl));
+
+        // Two Codex accounts at different discovery versions pick the newer client_version.
+        let routes = vec![
+            (Provider::Codex, Some((make("gpt-6.3-astra", old_tpl.clone()), (Some((0, 166, 0)), t2)))),
+            (Provider::Codex, Some((make("gpt-6.3-astra", new_tpl.clone()), (Some((0, 177, 1)), t1)))),
+        ];
+        assert_eq!(shared_codex_template(&routes), Some(&new_tpl));
+
+        // Two different upstream Codex models behind one alias cannot share one template.
+        let routes = vec![
+            (Provider::Codex, Some((make("gpt-6.3-astra", new_tpl.clone()), (Some((0, 177, 1)), t2)))),
+            (Provider::Codex, Some((make("gpt-6-astra", other_tpl), (Some((0, 177, 1)), t2)))),
+        ];
+        assert_eq!(shared_codex_template(&routes), None);
+
+        // Mixing in a non-Codex provider refuses a Codex template.
+        let routes = vec![
+            (Provider::Codex, Some((make("gpt-6.3-astra", new_tpl), (Some((0, 177, 1)), t2)))),
+            (Provider::Claude, None),
+        ];
+        assert_eq!(shared_codex_template(&routes), None);
     }
 }
