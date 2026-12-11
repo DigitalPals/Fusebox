@@ -1231,6 +1231,38 @@ mod tier_tests {
         }
     }
     #[test]
+    fn astra_63_prices_fast_cache_and_long_prompts_without_ultrafast() {
+        let provider = Catalogue::provider_fixture();
+        let t3 = Catalogue::load(None).unwrap();
+        let mut o = event("openai", "gpt-6.3-astra");
+        o.event_at_ms = date_ms("2026-12-11").unwrap();
+        let standard = 1000 * 8000 + 200 * 400 + 100 * 10_000 + 100 * 40_000;
+        for tier in ["ultrafast", "flex"] {
+            o.service_tier = Some(tier.into());
+            assert_eq!(provider.price(&o).basis, "unsupported_service_tier");
+        }
+        o.service_tier = Some("batch".into());
+        assert_eq!(provider.price(&o).cost_nanos, Some(standard / 2));
+        for (tier, factor) in [("standard", 1), ("fast", 2), ("priority", 2)] {
+            o.service_tier = Some(tier.into());
+            for catalogue in [&provider, &t3] {
+                o.tokens.input = Some(1000);
+                assert_eq!(catalogue.price(&o).cost_nanos, Some(standard * factor));
+                o.tokens.input = Some(271_700);
+                assert_eq!(catalogue.price(&o).cost_nanos, Some((standard + 270_700 * 8000) * factor));
+                o.tokens.input = Some(271_701);
+                let long = 271_701 * 16_000 + 200 * 800 + 100 * 20_000 + 100 * 60_000;
+                assert_eq!(catalogue.price(&o).cost_nanos, Some(long * factor));
+                assert!(!catalogue.price(&o).rate.unwrap().tier_multipliers.contains_key("ultrafast"));
+            }
+        }
+        o.service_tier = Some("standard".into());
+        o.tokens.write_30m = Some(0);
+        o.tokens.write_12h = Some(100);
+        assert_eq!(provider.price(&o).cost_nanos, Some(271_701 * 16_000 + 200 * 800 + 100 * 40_000 + 100 * 60_000));
+    }
+
+    #[test]
     fn gpt_6_2_prices_and_ultrafast_triples_until_march_2027_then_goes_to_six_times() {
         // 1,000 input, 200 cache reads, 100 thirty-minute writes, 100 output.
         let provider = Catalogue::provider_fixture();

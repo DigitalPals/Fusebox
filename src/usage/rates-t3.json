@@ -1,6 +1,6 @@
 {
-  "version": "t3-2026-11-20.2",
-  "verified_at": "2026-11-20",
+  "version": "t3-2026-12-11.1",
+  "verified_at": "2026-12-11",
   "calculation": "t3",
   "rates": [
     {
@@ -1078,6 +1078,31 @@
       "above_threshold_read_nanos_per_token": 200,
       "above_threshold_write_nanos_per_token": 5000,
       "above_threshold_output_nanos_per_token": 15000
+    },
+    {
+      "provider": "openai",
+      "models": [
+        "gpt-6.3-astra"
+      ],
+      "effective_from": null,
+      "effective_until": null,
+      "source_url": "https://developers.openai.com/api/docs/pricing",
+      "input_nanos_per_token": 8000,
+      "cache_read_nanos_per_token": 400,
+      "cache_write_nanos_per_token": 10000,
+      "cache_write_5m_nanos_per_token": null,
+      "cache_write_1h_nanos_per_token": null,
+      "output_nanos_per_token": 40000,
+      "tier_multipliers": {
+        "fast": [
+          2,
+          1
+        ]
+      },
+      "threshold_input_tokens": 272000,
+      "above_threshold_input_nanos_per_token": 16000,
+      "above_threshold_read_nanos_per_token": 800,
+      "above_threshold_output_nanos_per_token": 60000
     }
   ],
   "currency": "USD"
