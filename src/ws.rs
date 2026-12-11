@@ -744,6 +744,7 @@ async fn native_turn(
     {
         payload["reasoning"]["effort"] = e.into();
     }
+    crate::upstream::codex_effort(&mut payload, &upstream_model);
     payload["type"] = "response.create".into();
     crate::upstream::order_codex_body(&mut payload);
 

@@ -944,7 +944,19 @@ pub fn bind_codex_session(headers: &mut Vec<(String, String)>, session: &str) {
     headers.push(("session-id".into(), session.into()));
 }
 
+/// Native Responses skip the translation step. Apply the same effort floor
+/// after any model suffix, without adding an effort to requests that omit it.
+pub fn codex_effort(body: &mut Value, model: &str) {
+    if let Some(effort @ ("none" | "minimal")) = body["reasoning"]["effort"].as_str() {
+        let normalized = crate::formats::responses::normalize_reasoning_effort(effort, model);
+        if normalized != effort {
+            body["reasoning"]["effort"] = normalized.into();
+        }
+    }
+}
+
 fn codex(t: &Target, mut body: Value, (token, base, oauth, account_id): Credentials) -> Prepared {
+    codex_effort(&mut body, t.model);
     let base = base.unwrap_or_else(|| if oauth { CODEX_BACKEND.into() } else { OPENAI_API.into() });
     if oauth {
         sanitize_codex_body(&mut body, t.model, false);

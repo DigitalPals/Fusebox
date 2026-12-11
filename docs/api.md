@@ -100,6 +100,8 @@ When more than one provider has a model, the vendor's own accounts answer first 
 
 ## New models
 
+For [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), request `gpt-6.3-astra` or `openai/gpt-6-3-astra` with an eligible Codex account or OpenAI API key. If the key has an explicit model list, include the new ID. Choose `low`, `medium`, `high`, `xhigh` or `max`, for example `gpt-6.3-astra(high)`. Fusebox maps `none` and `minimal` to `low`. For Fast mode, use `service_tier: "fast"` in Responses. Remove Ultrafast, Flex and Pro settings when switching to this model.
+
 A [model support review dated 2026-10-27](model-support-2026-10-27.md) adds GPT-6.1 Terra and verified releases from the other providers, with their request compatibility rules and source evidence.
 
 A model a provider releases after your Fusebox version usually works straight away: requests go by name family, so `claude-*` reaches Claude, `gpt-*` reaches Codex, `gemini-*` Gemini, and so on.

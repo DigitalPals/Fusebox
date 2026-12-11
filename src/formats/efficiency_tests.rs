@@ -137,6 +137,7 @@ fn responses_preserves_max_on_documented_gpt_families() {
     };
     let opts = responses::BuildOpts { chatgpt_backend: false, custom_tools: true, default_reasoning: false };
     for model in [
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-6.1-terra",
@@ -152,7 +153,7 @@ fn responses_preserves_max_on_documented_gpt_families() {
     assert_eq!(responses::build_request(&req, "grok-4.7", &opts)["reasoning"]["effort"], "xhigh");
 }
 
-/// GPT-6.2 Astra and Sol, GPT-6.1 Sol and GPT-6 Astra take low to max: OpenAI
+/// These models support low through max. OpenAI
 /// rejects `none`, so turned-off thinking asks for the shortest pass instead.
 #[test]
 fn responses_sends_low_for_gpt_models_without_a_none_effort() {
@@ -168,7 +169,7 @@ fn responses_sends_low_for_gpt_models_without_a_none_effort() {
         };
         responses::build_request(&req, model, &opts)["reasoning"]["effort"].clone()
     };
-    for model in ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra"] {
+    for model in ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra"] {
         assert_eq!(effort("none", model), "low", "{model}");
         assert_eq!(effort("minimal", model), "low", "{model}");
         assert_eq!(effort("medium", model), "medium", "{model}");
