@@ -482,6 +482,65 @@ fn answer(response: &Value) -> &str {
 }
 
 #[tokio::test]
+async fn astra_63_lists_and_routes_with_fast_and_a_low_effort_floor() {
+    for oauth in [false, true] {
+        let f = Fixture::new(Routing::default(), oauth).await;
+        let client = reqwest::Client::new();
+        let models: Value = client
+            .get(format!("{}/v1/models", f.proxy.url))
+            .bearer_auth("client-one")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(models["data"].as_array().unwrap().iter().any(|m| m["id"] == "gpt-6.3-astra"));
+        let (status, _) = f
+            .request(
+                None,
+                json!({"model":"openai/gpt-6-3-astra","input":"hello",
+            "reasoning":{"effort":"none","summary":"auto"},"service_tier":"fast"}),
+            )
+            .await;
+        assert_eq!(status, 200);
+        {
+            let calls = f.mock.calls.lock();
+            let (_, body, _) = calls.last().unwrap();
+            assert_eq!(body["model"], "gpt-6.3-astra");
+            assert_eq!(body["reasoning"], json!({"effort":"low","summary":"auto"}));
+            assert_eq!(body["service_tier"], "fast");
+        }
+        let chat = client.post(format!("{}/v1/chat/completions", f.proxy.url))
+            .bearer_auth("client-one")
+            .json(&json!({"model":"gpt-6-3-astra","messages":[{"role":"user","content":"hello"}],
+                "reasoning_effort":"minimal","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}))
+            .send().await.unwrap();
+        assert_eq!(chat.status(), StatusCode::OK);
+        {
+            let calls = f.mock.calls.lock();
+            let (_, body, _) = calls.last().unwrap();
+            assert_eq!(body["model"], "gpt-6.3-astra");
+            assert_eq!(body["reasoning"]["effort"], "low");
+            assert_eq!(body["tools"][0]["name"], "lookup");
+        }
+        if oauth {
+            let mut socket = f.socket("astra-websocket").await;
+            for (suffix, expected) in [("none", "low"), ("max", "max")] {
+                let response =
+                    turn(&mut socket, json!({"model":format!("gpt-6.3-astra({suffix})"),"input":"hello"})).await;
+                assert_eq!(response["status"], "completed");
+                let calls = f.mock.calls.lock();
+                let (_, body, transport) = calls.last().unwrap();
+                assert_eq!(*transport, "ws");
+                assert_eq!(body["model"], "gpt-6.3-astra");
+                assert_eq!(body["reasoning"]["effort"], expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn terra_lists_and_routes_native_translated_and_websocket_tools() {
     for native in [false, true] {
         let f = Fixture::new(Routing::default(), native).await;
