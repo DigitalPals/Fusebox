@@ -73,9 +73,10 @@ pub enum CollectorCommand {
 /// machine (see [`QuotaReport`]).
 #[derive(Debug, Clone, clap::Args)]
 pub struct QuotaArgs {
-    /// Also read Antigravity quota with Google's own `agy usage --json` CLI (Antigravity
-    /// CLI 1.5.22+, read-only, starts no agent turn) and send it with the usage metadata.
-    /// The CLI uses its own Google sign-in; the collector never reads it.
+    /// Also read Antigravity quota with Google's own `agy` CLI (`agy acp` `/usage` 1.5.31+
+    /// for T3 Code profiles, or `agy usage --json` 1.5.22+ otherwise; sends no prompt to a
+    /// model) and send it with the usage metadata. The CLI uses its own Google sign-in; the
+    /// collector never reads it.
     #[arg(long)]
     pub antigravity_quota: bool,
     /// The `agy` program.
@@ -94,7 +95,8 @@ pub struct QuotaArgs {
 pub struct T3Args {
     /// T3 Code's local userdata directory (e.g. `/data/agent-state/t3/userdata`).
     /// Automatically discovers `statev2.sqlite`, every enabled Antigravity instance's
-    /// `usage-home` (when `--antigravity-quota` is set), and `providers/antigravity` history.
+    /// `antigravity-acp` profile (falling back to `usage-home`, when `--antigravity-quota`
+    /// is set), and `providers/antigravity` history.
     #[arg(long)]
     pub t3_dir: Option<PathBuf>,
     /// Read live activity (and token usage when no native history root covers the provider,
@@ -237,16 +239,20 @@ fn quota_text_ok(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= MAX_QUOTA_TEXT && !s.chars().any(char::is_control)
 }
 
+fn quota_storage_key(source: QuotaSource, account_key: Option<&str>) -> String {
+    let key = t3::canonical_watch_key(account_key);
+    if source == QuotaSource::Antigravity && key == "antigravity" {
+        source.name().to_string()
+    } else {
+        format!("{}:{key}", source.name())
+    }
+}
+
 impl QuotaReport {
     /// Storage key in `usage_collector_quota`: keeps `"antigravity"` for legacy/default
     /// readings so existing rows update in place, and keys extra instances distinctly.
     pub fn storage_key(&self) -> String {
-        let key = t3::canonical_watch_key(self.account_key.as_deref());
-        if self.source == QuotaSource::Antigravity && key == "antigravity" {
-            self.source.name().to_string()
-        } else {
-            format!("{}:{key}", self.source.name())
-        }
+        quota_storage_key(self.source, self.account_key.as_deref())
     }
 
     /// Bounds a reading from another machine before it is stored or shown.
@@ -1448,9 +1454,10 @@ const AGY_TIMEOUT: Duration = Duration::from_secs(45);
 const AGY_STDOUT_MAX: usize = 256 * 1024;
 const AGY_STDERR_MAX: usize = 16 * 1024;
 
-/// Google's own Antigravity CLI, run via its dedicated read-only `agy usage --json`
-/// subcommand (Antigravity CLI 1.5.22+), which starts no conversation and spends no quota.
-/// It uses its own sign-in; the collector never reads or holds it.
+/// Google's own Antigravity CLI, run via `agy acp` `/usage` (1.5.31+) against T3 Code's
+/// `antigravity-acp` profiles, or `agy usage --json` (1.5.22+) for standalone homes and
+/// legacy `usage-home` folders. Neither sends a prompt to a model, and the collector never
+/// reads, copies, or holds any Google sign-in token.
 pub struct Agy {
     program: PathBuf,
     home: Option<PathBuf>,
@@ -1458,6 +1465,8 @@ pub struct Agy {
     t3_dir: Option<PathBuf>,
     /// An empty folder of the collector's own to run in, so the CLI never sees a project.
     work: PathBuf,
+    /// Private folder for ephemeral per-run `agy acp --log-file` logs (deleted right after).
+    log_dir: PathBuf,
     every: Duration,
     timeout: Duration,
 }
@@ -1475,11 +1484,14 @@ impl Agy {
         }
         let work = state_dir.join("agy");
         secure_dir(&work)?;
+        let log_dir = state_dir.join("agy-logs");
+        secure_dir(&log_dir)?;
         Ok(Self {
             program: args.agy,
             home: args.agy_home,
             t3_dir,
             work,
+            log_dir,
             every: Duration::from_secs(args.quota_every),
             timeout: AGY_TIMEOUT,
         })
@@ -1497,6 +1509,25 @@ impl Agy {
             cmd.env("HOME", home);
             #[cfg(windows)]
             cmd.env("USERPROFILE", home);
+        }
+        cmd
+    }
+
+    /// `agy acp` pointed at a T3 Code instance's own profile (`--gemini-dir` +
+    /// `--app-data-dir antigravity-acp`), using the same sign-in T3 Code uses without the
+    /// collector ever reading or copying token files.
+    fn acp_profile_command(&self, profile_dir: &Path, log_file: &Path) -> tokio::process::Command {
+        let mut cmd = self.command(None);
+        cmd.arg("acp")
+            .arg("--gemini-dir")
+            .arg(profile_dir)
+            .args(["--app-data-dir", "antigravity-acp", "--log-file"])
+            .arg(log_file)
+            .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+            .env("GEMINI_HOME", profile_dir)
+            .env("TZ", "UTC");
+        if std::env::var_os("SSH_CONNECTION").is_none() {
+            cmd.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
         }
         cmd
     }
@@ -1597,6 +1628,160 @@ impl Agy {
         }
     }
 
+    /// Reads quota, plan, and authenticated email from `agy acp`'s built-in `/usage`
+    /// command (Antigravity CLI 1.5.31+) against a T3 Code profile directory. Reuses
+    /// `saved_session` via `session/resume` when possible, and refuses to send `/usage`
+    /// unless the server advertises it in `available_commands_update`.
+    /// Also returns the active session UUID (when one was opened or resumed) so callers can
+    /// persist and reuse it instead of accumulating empty conversations.
+    async fn acp_usage_for(&self, profile_dir: &Path, saved_session: Option<&str>) -> (AcpUsage, Option<String>) {
+        let Some(cwd) = std::path::absolute(&self.work).ok().and_then(|cwd| cwd.to_str().map(String::from)) else {
+            return (AcpUsage::Unavailable, None);
+        };
+        let Ok(log_dir) = std::path::absolute(&self.log_dir) else {
+            return (AcpUsage::Unavailable, None);
+        };
+        let log_path = log_dir.join(format!("acp-{}.log", Uuid::new_v4()));
+        let _log_guard = RemoveFileOnDrop(log_path.clone());
+        let mut cmd = self.acp_profile_command(profile_dir, &log_path);
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let Ok(mut child) = cmd.spawn() else { return (AcpUsage::Unavailable, None) };
+        let (Some(mut input), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill().await;
+            return (AcpUsage::Unavailable, None);
+        };
+        let stderr_task = child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                read_bounded(Some(&mut stderr), &mut buf, AGY_STDERR_MAX).await;
+                buf
+            })
+        });
+        let mut output = tokio::io::BufReader::new(stdout);
+        let mut active_session: Option<String> = None;
+        let mut init_closed = false;
+        let saved_valid = saved_session.filter(|s| Uuid::parse_str(s).is_ok());
+        let cmd_wait = self.timeout.min(ACP_COMMANDS_WAIT);
+        let close_wait = self.timeout.min(ACP_CLOSE_WAIT);
+        let exchange = async {
+            let mut state = AcpState::default();
+            let hello = acp_client_hello();
+            if acp_send(&mut input, 1, "initialize", hello).await.is_none() {
+                init_closed = true;
+                return AcpUsage::Unavailable;
+            }
+            let init = match acp_wait_reply(&mut output, 1, &mut state).await {
+                AcpReply::Ok(res) => res,
+                AcpReply::RpcErr(err) if is_auth_required(&err) => return AcpUsage::SignedOut,
+                AcpReply::RpcErr(_) => return AcpUsage::Unavailable,
+                AcpReply::Closed => {
+                    init_closed = true;
+                    return AcpUsage::Unavailable;
+                }
+            };
+            let can_resume = init["agentCapabilities"]["sessionCapabilities"]["resume"].is_object()
+                || init["agentCapabilities"]["session_capabilities"]["resume"].is_object();
+            let mut session = None;
+            if can_resume && let Some(sid) = saved_valid {
+                state = AcpState { session_id: Some(sid.to_string()), ..AcpState::default() };
+                if acp_send(&mut input, 2, "session/resume", json!({"sessionId": sid, "cwd": cwd, "mcpServers": []}))
+                    .await
+                    .is_some()
+                {
+                    match acp_wait_reply(&mut output, 2, &mut state).await {
+                        AcpReply::Ok(res) => session = Some(res),
+                        AcpReply::RpcErr(err) if is_auth_required(&err) => return AcpUsage::SignedOut,
+                        AcpReply::RpcErr(_) => state = AcpState::default(),
+                        AcpReply::Closed => return AcpUsage::Unavailable,
+                    }
+                }
+            }
+            let session = match session {
+                Some(res) => res,
+                None => {
+                    if acp_send(&mut input, 3, "session/new", json!({"cwd": cwd, "mcpServers": []})).await.is_none() {
+                        return AcpUsage::Unavailable;
+                    }
+                    match acp_wait_reply(&mut output, 3, &mut state).await {
+                        AcpReply::Ok(res) => res,
+                        AcpReply::RpcErr(err) if is_auth_required(&err) => return AcpUsage::SignedOut,
+                        AcpReply::RpcErr(_) | AcpReply::Closed => return AcpUsage::Unavailable,
+                    }
+                }
+            };
+            let Some(sid) = session["sessionId"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+                return AcpUsage::Unavailable;
+            };
+            let sid = sid.hyphenated().to_string();
+            state.session_id = Some(sid.clone());
+            active_session = Some(sid.clone());
+            let plan = acp_plan(&session);
+            if !acp_wait_for_usage_cmd(&mut output, &mut state, cmd_wait).await {
+                acp_close_session(&mut input, &mut output, &sid, &mut state, close_wait).await;
+                return AcpUsage::Unsupported;
+            }
+            state.collect_text = true;
+            let prompt = json!({"sessionId": sid, "prompt": [{"type": "text", "text": "/usage"}]});
+            if acp_send(&mut input, 4, "session/prompt", prompt).await.is_none() {
+                return AcpUsage::Unavailable;
+            }
+            let prompt_reply = acp_wait_reply(&mut output, 4, &mut state).await;
+            state.collect_text = false;
+            acp_close_session(&mut input, &mut output, &sid, &mut state, close_wait).await;
+            match prompt_reply {
+                AcpReply::Ok(_) => {}
+                AcpReply::RpcErr(err) if is_auth_required(&err) => return AcpUsage::SignedOut,
+                AcpReply::RpcErr(_) | AcpReply::Closed => return AcpUsage::Unavailable,
+            }
+            let groups = parse_acp_usage(&state.text);
+            if groups.is_empty() {
+                let lower = state.text.to_ascii_lowercase();
+                if lower.contains("please sign in")
+                    || lower.contains("authentication required")
+                    || lower.contains("not logged in")
+                {
+                    return AcpUsage::SignedOut;
+                }
+                return AcpUsage::Unavailable;
+            }
+            AcpUsage::Ok { groups, plan, email: None }
+        };
+        let mut outcome = tokio::time::timeout(self.timeout, exchange).await.unwrap_or(AcpUsage::Unavailable);
+        drop(input);
+        if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+        }
+        let err_bytes = match stderr_task {
+            Some(handle) => {
+                let abort = handle.abort_handle();
+                match tokio::time::timeout(Duration::from_secs(1), handle).await {
+                    Ok(Ok(buf)) => buf,
+                    _ => {
+                        abort.abort();
+                        Vec::new()
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+        if init_closed && matches!(outcome, AcpUsage::Unavailable) {
+            let err_lower = String::from_utf8_lossy(&err_bytes).to_ascii_lowercase();
+            if err_lower.contains("flag provided but not defined")
+                || err_lower.contains("unknown flag")
+                || err_lower.contains("unexpected argument")
+            {
+                outcome = AcpUsage::Unsupported;
+            }
+        }
+        if let AcpUsage::Ok { email, .. } = &mut outcome {
+            *email = t3::read_agy_email_file(&log_path);
+        }
+        (outcome, active_session)
+    }
+
     /// The `data` (and optional authenticated Google email from `cli.log`) of one
     /// `agy usage --json` call against `home_override` (or `self.home`), or how it failed.
     async fn usage_for(
@@ -1683,6 +1868,106 @@ fn agy_home(effective_home: Option<&Path>) -> Option<PathBuf> {
 
 /// How much `agy acp` may print while answering one request.
 const ACP_OUTPUT_MAX: usize = 1024 * 1024;
+/// How long to wait for `available_commands_update` after opening or resuming an ACP session.
+const ACP_COMMANDS_WAIT: Duration = Duration::from_secs(5);
+/// Grace period after an `available_commands_update` without `usage` in case a second arrives.
+const ACP_COMMANDS_SETTLE: Duration = Duration::from_millis(500);
+/// Best-effort wait for `session/close` to acknowledge.
+const ACP_CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+struct RemoveFileOnDrop(PathBuf);
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+enum AcpUsage {
+    Ok {
+        groups: Vec<QuotaGroup>,
+        plan: Option<QuotaPlan>,
+        email: Option<String>,
+    },
+    SignedOut,
+    /// `agy acp` did not advertise `/usage` or rejected the ACP invocation (e.g. older CLI).
+    Unsupported,
+    Unavailable,
+}
+
+struct AcpRpcError {
+    code: i64,
+    message: String,
+}
+
+enum AcpReply {
+    Ok(Value),
+    RpcErr(AcpRpcError),
+    Closed,
+}
+
+#[derive(Default)]
+struct AcpState {
+    session_id: Option<String>,
+    has_usage_cmd: bool,
+    saw_commands: bool,
+    collect_text: bool,
+    text: String,
+}
+
+impl AcpState {
+    fn handle_notification(&mut self, message: &Value) {
+        if message["method"] != "session/update" {
+            return;
+        }
+        let params = &message["params"];
+        if let (Some(want), Some(got)) = (self.session_id.as_deref(), params["sessionId"].as_str())
+            && got != want
+        {
+            return;
+        }
+        let update = &params["update"];
+        match update["sessionUpdate"].as_str() {
+            Some("available_commands_update") => {
+                self.saw_commands = true;
+                if update["availableCommands"].as_array().is_some_and(|cmds| {
+                    cmds.iter().any(|c| c["name"].as_str().is_some_and(|n| n.trim_start_matches('/') == "usage"))
+                }) {
+                    self.has_usage_cmd = true;
+                }
+            }
+            Some("agent_message_chunk") if self.collect_text => {
+                if update["content"]["type"] == "text"
+                    && let Some(chunk) = update["content"]["text"].as_str()
+                {
+                    let room = AGY_STDOUT_MAX.saturating_sub(self.text.len());
+                    if room > 0 {
+                        let mut end = room.min(chunk.len());
+                        while !chunk.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        self.text.push_str(&chunk[..end]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn acp_client_hello() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+        "clientInfo": {"name": "fusebox-collector", "version": env!("CARGO_PKG_VERSION")},
+    })
+}
+
+fn is_auth_required(err: &AcpRpcError) -> bool {
+    let msg = err.message.to_ascii_lowercase();
+    (err.code == -32000 && (msg.contains("auth") || msg.contains("sign in") || msg.contains("logged in")))
+        || msg.contains("authentication required")
+        || msg.contains("please sign in")
+}
 
 /// Sends one JSON-RPC request to `agy acp`.
 async fn acp_send<W: tokio::io::AsyncWrite + Unpin>(input: &mut W, id: u64, method: &str, params: Value) -> Option<()> {
@@ -1693,35 +1978,332 @@ async fn acp_send<W: tokio::io::AsyncWrite + Unpin>(input: &mut W, id: u64, meth
     input.flush().await.ok()
 }
 
-/// Waits for the `result` of `agy acp`'s answer to request `id`: `None` for an error
-/// answer, the end of its output, or more than [`ACP_OUTPUT_MAX`] bytes. Notifications and
-/// the agent's own requests in between are skipped.
-async fn acp_wait<R: tokio::io::AsyncBufRead + Unpin>(output: &mut R, id: u64) -> Option<Value> {
+/// Reads the next JSON line from `agy acp` within `budget` bytes, returning `None` on EOF,
+/// read error, or budget exhaustion.
+async fn acp_read_line<R: tokio::io::AsyncBufRead + Unpin>(output: &mut R, budget: &mut usize) -> Option<Vec<u8>> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    if *budget == 0 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let n = (&mut *output).take(*budget as u64).read_until(b'\n', &mut buf).await.ok()?;
+    if n == 0 || n >= *budget {
+        return None;
+    }
+    *budget -= n;
+    Some(buf)
+}
+
+/// Waits for `agy acp`'s answer to request `id`, feeding `session/update` notifications
+/// into `state` along the way.
+async fn acp_wait_reply<R: tokio::io::AsyncBufRead + Unpin>(output: &mut R, id: u64, state: &mut AcpState) -> AcpReply {
     let mut budget = ACP_OUTPUT_MAX;
-    loop {
-        let mut buf = Vec::new();
-        let n = (&mut *output).take(budget as u64).read_until(b'\n', &mut buf).await.ok()?;
-        if n == 0 || n >= budget {
-            return None;
-        }
-        budget -= n;
+    while let Some(buf) = acp_read_line(output, &mut budget).await {
         let Ok(message) = serde_json::from_slice::<Value>(&buf) else { continue };
-        if message.get("method").is_none() && message["id"] == id {
-            return message.get("result").filter(|r| r.is_object()).cloned();
+        if message.get("method").is_some() {
+            state.handle_notification(&message);
+        } else if message["id"] == id {
+            if let Some(result) = message.get("result").filter(|r| r.is_object()) {
+                return AcpReply::Ok(result.clone());
+            }
+            if let Some(err) = message.get("error").filter(|e| e.is_object()) {
+                return AcpReply::RpcErr(AcpRpcError {
+                    code: err["code"].as_i64().unwrap_or(0),
+                    message: err["message"].as_str().unwrap_or_default().to_string(),
+                });
+            }
+            return AcpReply::Closed;
+        }
+    }
+    AcpReply::Closed
+}
+
+/// Waits until `agy acp` advertises `/usage` in `available_commands_update`, returning
+/// `false` if the wait expires without seeing it (so `/usage` is never sent to a model).
+async fn acp_wait_for_usage_cmd<R: tokio::io::AsyncBufRead + Unpin>(
+    output: &mut R,
+    state: &mut AcpState,
+    wait: Duration,
+) -> bool {
+    let mut budget = ACP_OUTPUT_MAX;
+    let initial = tokio::time::Instant::now() + wait;
+    let mut settled: Option<tokio::time::Instant> = None;
+    loop {
+        if state.has_usage_cmd {
+            return true;
+        }
+        if state.saw_commands && settled.is_none() {
+            settled = Some(initial.min(tokio::time::Instant::now() + ACP_COMMANDS_SETTLE));
+        }
+        let deadline = settled.unwrap_or(initial);
+        let Ok(Some(buf)) = tokio::time::timeout_at(deadline, acp_read_line(output, &mut budget)).await else {
+            return state.has_usage_cmd;
+        };
+        if let Ok(message) = serde_json::from_slice::<Value>(&buf)
+            && message.get("method").is_some()
+        {
+            state.handle_notification(&message);
         }
     }
 }
 
-/// `_meta.antigravity.tier` of a `session/new` answer, held to a reading's text bounds.
+async fn acp_close_session<W, R>(input: &mut W, output: &mut R, sid: &str, state: &mut AcpState, wait: Duration)
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    if acp_send(input, 5, "session/close", json!({"sessionId": sid})).await.is_some() {
+        let _ = tokio::time::timeout(wait, acp_wait_reply(output, 5, state)).await;
+    }
+}
+
+/// Waits for the `result` of `agy acp`'s answer to request `id`: `None` for an error
+/// answer, the end of its output, or more than [`ACP_OUTPUT_MAX`] bytes. Notifications and
+/// the agent's own requests in between are skipped.
+async fn acp_wait<R: tokio::io::AsyncBufRead + Unpin>(output: &mut R, id: u64) -> Option<Value> {
+    let mut state = AcpState::default();
+    match acp_wait_reply(output, id, &mut state).await {
+        AcpReply::Ok(result) => Some(result),
+        AcpReply::RpcErr(_) | AcpReply::Closed => None,
+    }
+}
+
+/// `_meta.antigravity.tier` of a `session/new` or `session/resume` answer, held to a
+/// reading's text bounds.
 fn acp_plan(session: &Value) -> Option<QuotaPlan> {
     let tier = &session["_meta"]["antigravity"]["tier"];
     Some(QuotaPlan { id: quota_clip(&tier["id"])?, name: quota_clip(&tier["name"]) })
 }
 
-fn quota_clip(value: &Value) -> Option<String> {
-    let text = value.as_str()?.trim();
+fn quota_clip_str(text: &str) -> Option<String> {
+    let text = text.trim();
     quota_text_ok(text).then(|| text.to_string())
+}
+
+fn quota_clip(value: &Value) -> Option<String> {
+    quota_clip_str(value.as_str()?)
+}
+
+/// Parses `agy acp`'s `/usage` markdown response (`### Quota` section) into [`QuotaGroup`]s.
+fn parse_acp_usage(text: &str) -> Vec<QuotaGroup> {
+    parse_acp_usage_with_latest(text, chrono::Utc::now().timestamp_millis() + 400 * 86_400_000)
+}
+
+fn parse_acp_usage_with_latest(text: &str, latest: i64) -> Vec<QuotaGroup> {
+    let mut in_quota = false;
+    let mut groups: Vec<QuotaGroup> = Vec::new();
+    let mut current: Option<QuotaGroup> = None;
+    let flush = |groups: &mut Vec<QuotaGroup>, current: &mut Option<QuotaGroup>| {
+        if let Some(group) = current.take()
+            && !group.buckets.is_empty()
+            && groups.len() < MAX_QUOTA_GROUPS
+        {
+            groups.push(group);
+        }
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            let heading = trimmed.trim_start_matches('#').trim();
+            if heading.eq_ignore_ascii_case("quota") {
+                in_quota = true;
+            } else if in_quota {
+                break;
+            }
+            continue;
+        }
+        if !in_quota || trimmed.is_empty() {
+            continue;
+        }
+        if let Some(bold) = trimmed.strip_prefix("- **").or_else(|| trimmed.strip_prefix("* **"))
+            && let Some(name) = bold.strip_suffix("**")
+        {
+            flush(&mut groups, &mut current);
+            current = quota_clip_str(name).map(|name| QuotaGroup { name, buckets: Vec::new() });
+            continue;
+        }
+        let Some(group) = current.as_mut() else { continue };
+        if group.buckets.len() >= MAX_QUOTA_BUCKETS {
+            continue;
+        }
+        if let Some(bucket) = parse_acp_bucket(trimmed, &group.name, &group.buckets, latest) {
+            group.buckets.push(bucket);
+        }
+    }
+    flush(&mut groups, &mut current);
+    groups
+}
+
+fn parse_acp_bucket(trimmed: &str, group_name: &str, existing: &[QuotaBucket], latest: i64) -> Option<QuotaBucket> {
+    let item = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* "))?;
+    let (label, rest) = item.split_once(':')?;
+    let (pct_str, after_pct) = rest.trim().split_once('%')?;
+    let pct: f64 = pct_str.trim().parse().ok()?;
+    if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+        return None;
+    }
+    let lower = label.trim().to_ascii_lowercase();
+    let mut remaining = (pct / 100.0).clamp(0.0, 1.0);
+    if has_word(&lower, "used") && !has_word(&lower, "remaining") && !has_word(&lower, "left") {
+        remaining = (1.0 - remaining).clamp(0.0, 1.0);
+    }
+    let resets_at_ms = extract_acp_reset(after_pct).and_then(|s| parse_acp_reset_time(s, latest));
+    let window = parse_acp_window(label)?;
+    let id = derive_acp_bucket_id(group_name, label, &window, existing)?;
+    Some(QuotaBucket { id, window, remaining, resets_at_ms })
+}
+
+fn extract_acp_reset(after_pct: &str) -> Option<&str> {
+    let open = after_pct.find('(')?;
+    let inside = &after_pct[open + 1..];
+    let close = inside.find(')')?;
+    let inside = inside[..close].trim();
+    let lower = inside.to_ascii_lowercase();
+    let rest = if lower.starts_with("resets at ") {
+        &inside["resets at ".len()..]
+    } else if lower.starts_with("resets ") {
+        &inside["resets ".len()..]
+    } else {
+        return None;
+    };
+    let rest = rest.trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn parse_acp_reset_time(raw: &str, latest: i64) -> Option<i64> {
+    let s = raw.trim();
+    let ms = chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+        .or_else(|| {
+            let utc = s.strip_suffix(" UTC").or_else(|| s.strip_suffix(" GMT")).or_else(|| s.strip_suffix('Z'))?.trim();
+            chrono::NaiveDateTime::parse_from_str(utc, "%Y-%m-%d %H:%M")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(utc, "%Y-%m-%d %H:%M:%S"))
+                .ok()
+                .map(|dt| dt.and_utc().timestamp_millis())
+        })
+        .or_else(|| {
+            ["%Y-%m-%d %H:%M %z", "%Y-%m-%d %H:%M %:z", "%Y-%m-%d %H:%M:%S %z", "%Y-%m-%d %H:%M:%S %:z"]
+                .into_iter()
+                .find_map(|fmt| chrono::DateTime::parse_from_str(s, fmt).ok())
+                .map(|dt| dt.timestamp_millis())
+        })?;
+    (EARLIEST_MS..=latest).contains(&ms).then_some(ms)
+}
+
+fn has_word(lower: &str, word: &str) -> bool {
+    lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == word)
+}
+
+fn parse_acp_window(label: &str) -> Option<String> {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.contains("weekly") || has_word(&lower, "week") {
+        return Some("weekly".into());
+    }
+    if lower.contains("daily") || has_word(&lower, "day") {
+        return Some("daily".into());
+    }
+    if lower.contains("monthly") || has_word(&lower, "month") {
+        return Some("monthly".into());
+    }
+    if lower.contains("five hour") || lower.contains("five-hour") {
+        return Some("5h".into());
+    }
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let digits = &lower[start..i];
+            let mut j = i;
+            if j < bytes.len() && matches!(bytes[j], b' ' | b'-') {
+                j += 1;
+            }
+            let rest = &lower[j..];
+            let unit_len = if rest.starts_with("hours") {
+                Some(5)
+            } else if rest.starts_with("hour") {
+                Some(4)
+            } else if rest.starts_with('h') {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(len) = unit_len
+                && rest.as_bytes().get(len).is_none_or(|b| !b.is_ascii_alphanumeric())
+                && let Ok(n) = digits.parse::<u32>()
+                && n > 0
+            {
+                return Some(format!("{n}h"));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    quota_clip_str(label)
+}
+
+fn slugify_ascii(text: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() {
+            if dash && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(b.to_ascii_lowercase() as char);
+            dash = false;
+        } else {
+            dash = true;
+        }
+    }
+    out
+}
+
+fn derive_acp_bucket_id(group_name: &str, label: &str, window: &str, existing: &[QuotaBucket]) -> Option<String> {
+    let g = group_name.to_ascii_lowercase();
+    let l = label.to_ascii_lowercase();
+    let prefix = if g.contains("gemini") || l.contains("gemini") {
+        if g.contains("argon") || l.contains("argon") {
+            "gemini-argon".to_string()
+        } else if g.contains("carbon") || l.contains("carbon") {
+            "gemini-carbon".to_string()
+        } else {
+            "gemini".to_string()
+        }
+    } else if g.contains("claude") || g.contains("gpt") || has_word(&g, "3p") {
+        "3p".to_string()
+    } else {
+        slugify_ascii(&g)
+    };
+    let win = slugify_ascii(window);
+    let mut base = if prefix.is_empty() {
+        win
+    } else if win.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}-{win}")
+    };
+    base.truncate(MAX_QUOTA_TEXT);
+    if !quota_text_ok(&base) {
+        return None;
+    }
+    if !existing.iter().any(|b| b.id == base) {
+        return Some(base);
+    }
+    for n in 2..=MAX_QUOTA_BUCKETS + 1 {
+        let suffix = format!("-{n}");
+        let mut candidate = base.clone();
+        candidate.truncate(MAX_QUOTA_TEXT.saturating_sub(suffix.len()));
+        candidate.push_str(&suffix);
+        if quota_text_ok(&candidate) && !existing.iter().any(|b| b.id == candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// The CLI's `usage --json` groups: `{groups: [{name, buckets: [{id, window,
@@ -1816,6 +2398,8 @@ struct AccountRead {
     home: Option<PathBuf>,
     /// The Google email agy's own log names: whose plan it is.
     email: Option<String>,
+    /// True when `report` came from `agy acp`, which already returns the live plan.
+    plan_from_acp: bool,
 }
 
 /// How long a plan read stays good: plans rarely change, and each read opens (and deletes)
@@ -1829,6 +2413,14 @@ const PLAN_NEW_ACCOUNT_MS: i64 = 600_000;
 const PLAN_FORGET_MS: i64 = 3 * 24 * 3_600_000;
 /// Where the [`PlanBook`] is kept in `usage_collector_local_meta`.
 const PLAN_BOOK_KEY: &str = "antigravity_plans";
+/// Where the [`SessionBook`] is kept in `usage_collector_local_meta`.
+const ACP_SESSION_BOOK_KEY: &str = "antigravity_acp_sessions";
+
+/// Reusable empty `agy acp` probe session UUID per account (by [`QuotaReport::storage_key`]),
+/// kept in the collector's own database so periodic `/usage` reads resume one session instead
+/// of creating a new empty conversation every few minutes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+struct SessionBook(std::collections::BTreeMap<String, String>);
 
 /// The plan last read for each account (by [`QuotaReport::storage_key`]), kept in the
 /// collector's own database so a restart or a `--once` run doesn't read it again.
@@ -1872,7 +2464,7 @@ impl PlanBook {
     /// that answer is as old.
     fn attach(&mut self, reads: &mut [AccountRead], now: i64) {
         self.0.retain(|_, e| now - e.checked_at_ms < PLAN_FORGET_MS);
-        for read in reads.iter_mut().filter(|r| r.report.state == QuotaState::Ok) {
+        for read in reads.iter_mut().filter(|r| r.report.state == QuotaState::Ok && !r.plan_from_acp) {
             read.report.plan = self
                 .0
                 .get(&read.report.storage_key())
@@ -1890,7 +2482,7 @@ impl PlanBook {
     async fn refresh(&mut self, agy: &Agy, reads: &[AccountRead], now: i64) {
         let due = reads
             .iter()
-            .filter(|r| r.report.state == QuotaState::Ok && r.email.is_some())
+            .filter(|r| r.report.state == QuotaState::Ok && !r.plan_from_acp && r.email.is_some())
             .filter(|r| self.0.get(&r.report.storage_key()).is_none_or(|e| e.due(r.email.as_deref(), now)))
             .min_by_key(|r| self.0.get(&r.report.storage_key()).map_or(i64::MIN, |e| e.checked_at_ms));
         let Some(read) = due else { return };
@@ -1913,11 +2505,11 @@ impl PlanBook {
     }
 }
 
-async fn load_plans(store: &Store) -> PlanBook {
+async fn load_meta_json<T: serde::de::DeserializeOwned + Default>(store: &Store, key: &'static str) -> T {
     let saved = store
-        .call(|conn| {
+        .call(move |conn| {
             Ok(conn
-                .query_row("SELECT value FROM usage_collector_local_meta WHERE key=?1", [PLAN_BOOK_KEY], |r| {
+                .query_row("SELECT value FROM usage_collector_local_meta WHERE key=?1", [key], |r| {
                     r.get::<_, String>(0)
                 })
                 .optional()?)
@@ -1926,22 +2518,38 @@ async fn load_plans(store: &Store) -> PlanBook {
     saved.ok().flatten().and_then(|saved| serde_json::from_str(&saved).ok()).unwrap_or_default()
 }
 
-async fn save_plans(store: &Store, book: &PlanBook) -> Result<()> {
-    let value = serde_json::to_string(book)?;
+async fn save_meta_json<T: Serialize>(store: &Store, key: &'static str, value: &T) -> Result<()> {
+    let value = serde_json::to_string(value)?;
     store
         .call(move |conn| {
             conn.execute(
                 "INSERT INTO usage_collector_local_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![PLAN_BOOK_KEY, value],
+                params![key, value],
             )?;
             Ok(())
         })
         .await
 }
 
+async fn load_plans(store: &Store) -> PlanBook {
+    load_meta_json(store, PLAN_BOOK_KEY).await
+}
+
+async fn save_plans(store: &Store, book: &PlanBook) -> Result<()> {
+    save_meta_json(store, PLAN_BOOK_KEY, book).await
+}
+
+async fn load_sessions(store: &Store) -> SessionBook {
+    load_meta_json(store, ACP_SESSION_BOOK_KEY).await
+}
+
+async fn save_sessions(store: &Store, sessions: &SessionBook) -> Result<()> {
+    save_meta_json(store, ACP_SESSION_BOOK_KEY, sessions).await
+}
+
 /// Reads quota for every discovered T3 Code Antigravity instance (when `--t3-dir` is set),
 /// or the single default `agy` home otherwise.
-async fn read_all_quotas(agy: &Agy) -> Vec<AccountRead> {
+async fn read_all_quotas(agy: &Agy, sessions: &mut SessionBook) -> Vec<AccountRead> {
     let unread = |account_key: String, display_name: Option<String>, state| AccountRead {
         report: QuotaReport {
             source: QuotaSource::Antigravity,
@@ -1955,12 +2563,74 @@ async fn read_all_quotas(agy: &Agy) -> Vec<AccountRead> {
         },
         home: None,
         email: None,
+        plan_from_acp: false,
     };
     if let Some(t3_dir) = &agy.t3_dir {
         let instances = t3::discover_antigravity_instances(t3_dir);
         if !instances.is_empty() {
+            let active_keys: std::collections::HashSet<String> = instances
+                .iter()
+                .map(|inst| quota_storage_key(QuotaSource::Antigravity, Some(&inst.instance_id)))
+                .collect();
+            sessions.0.retain(|k, v| active_keys.contains(k) && Uuid::parse_str(v).is_ok());
             let mut out = Vec::with_capacity(instances.len());
             for inst in instances {
+                let mut acp_unsupported = false;
+                match t3::check_no_symlink_dir(&inst.acp_dir) {
+                    t3::DirCheck::Ok => {
+                        let key = quota_storage_key(QuotaSource::Antigravity, Some(&inst.instance_id));
+                        let saved = sessions.0.get(&key).cloned();
+                        let (outcome, next_session) = agy.acp_usage_for(&inst.profile_dir, saved.as_deref()).await;
+                        if let Some(sid) = next_session {
+                            sessions.0.insert(key, sid);
+                        }
+                        match outcome {
+                            AcpUsage::Ok { groups, plan, email } => {
+                                let email = email.and_then(|s| t3::clip_account_label(&s));
+                                let account_label = email
+                                    .clone()
+                                    .or_else(|| inst.display_name.and_then(|s| t3::clip_account_label(&s)));
+                                out.push(AccountRead {
+                                    report: QuotaReport {
+                                        source: QuotaSource::Antigravity,
+                                        account_key: Some(inst.instance_id),
+                                        account_label,
+                                        state: QuotaState::Ok,
+                                        read_at_ms: chrono::Utc::now().timestamp_millis(),
+                                        groups,
+                                        credits: None,
+                                        plan,
+                                    },
+                                    home: None,
+                                    email,
+                                    plan_from_acp: true,
+                                });
+                                continue;
+                            }
+                            AcpUsage::SignedOut => {
+                                out.push(unread(inst.instance_id, inst.display_name, QuotaState::SignedOut));
+                                continue;
+                            }
+                            AcpUsage::Unavailable => {
+                                out.push(unread(inst.instance_id, inst.display_name, QuotaState::Unavailable));
+                                continue;
+                            }
+                            AcpUsage::Unsupported => {
+                                tracing::warn!(
+                                    account = %inst.instance_id,
+                                    "agy acp does not advertise /usage; update Antigravity CLI to 1.5.31 or newer"
+                                );
+                                acp_unsupported = true;
+                            }
+                        }
+                    }
+                    t3::DirCheck::Invalid => {
+                        // Symlink / reparse point / non-directory anywhere in chain: refuse to launch `agy`.
+                        out.push(unread(inst.instance_id, inst.display_name, QuotaState::Unavailable));
+                        continue;
+                    }
+                    t3::DirCheck::Missing => {}
+                }
                 let home = match t3::check_no_symlink_dir(&inst.usage_home) {
                     t3::DirCheck::Ok => Some(inst.usage_home.as_path()),
                     t3::DirCheck::Invalid => {
@@ -1970,18 +2640,22 @@ async fn read_all_quotas(agy: &Agy) -> Vec<AccountRead> {
                     }
                     t3::DirCheck::Missing if inst.instance_id == "antigravity" => agy.home.as_deref(),
                     t3::DirCheck::Missing => {
-                        out.push(unread(inst.instance_id, inst.display_name, QuotaState::SignedOut));
+                        let state = if acp_unsupported { QuotaState::Unavailable } else { QuotaState::SignedOut };
+                        out.push(unread(inst.instance_id, inst.display_name, state));
                         continue;
                     }
                 };
-                let (report, email) = read_quota_for(agy, home, Some(inst.instance_id), inst.display_name).await;
-                out.push(AccountRead { report, home: home.map(PathBuf::from), email });
+                let (mut report, email) = read_quota_for(agy, home, Some(inst.instance_id), inst.display_name).await;
+                if acp_unsupported && report.state == QuotaState::SignedOut {
+                    report.state = QuotaState::Unavailable;
+                }
+                out.push(AccountRead { report, home: home.map(PathBuf::from), email, plan_from_acp: false });
             }
             return out;
         }
     }
     let (report, email) = read_quota_for(agy, None, None, None).await;
-    vec![AccountRead { report, home: None, email }]
+    vec![AccountRead { report, home: None, email, plan_from_acp: false }]
 }
 
 /// The last read's outcome, for `collector status`.
@@ -2034,10 +2708,17 @@ impl OncePlans {
 /// unpacks ~1 GB), waking the sync loop as soon as fresh readings land.
 async fn quota_loop(store: Store, agy: Agy, slot: QuotaSlot, done: std::sync::Arc<tokio::sync::Notify>) {
     let mut book = load_plans(&store).await;
+    let mut sessions = load_sessions(&store).await;
     loop {
         let next = tokio::time::Instant::now() + agy.every;
         let before = book.clone();
-        let mut reads = read_all_quotas(&agy).await;
+        let sessions_before = sessions.clone();
+        let mut reads = read_all_quotas(&agy, &mut sessions).await;
+        if sessions != sessions_before
+            && let Err(e) = save_sessions(&store, &sessions).await
+        {
+            tracing::warn!("could not keep the Antigravity ACP probe sessions: {e:#}");
+        }
         book.attach(&mut reads, chrono::Utc::now().timestamp_millis());
         let reports: Vec<QuotaReport> = reads.iter().map(|r| r.report.clone()).collect();
         for report in &reports {
@@ -2239,7 +2920,14 @@ async fn run_loop(
         Some(agy) if once => {
             let mut book = load_plans(store).await;
             let before = book.clone();
-            let mut reads = read_all_quotas(&agy).await;
+            let mut sessions = load_sessions(store).await;
+            let sessions_before = sessions.clone();
+            let mut reads = read_all_quotas(&agy, &mut sessions).await;
+            if sessions != sessions_before
+                && let Err(e) = save_sessions(store, &sessions).await
+            {
+                tracing::warn!("could not keep the Antigravity ACP probe sessions: {e:#}");
+            }
             book.attach(&mut reads, chrono::Utc::now().timestamp_millis());
             let reports: Vec<QuotaReport> = reads.iter().map(|r| r.report.clone()).collect();
             record_quotas(store, &reports).await?;

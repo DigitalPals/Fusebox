@@ -65,15 +65,28 @@ show it as **Antigravity · Ultra**.
    Options: `--agy <path>` (default `agy` on the `PATH`; give the full path in a systemd
    unit, whose `PATH` often lacks `~/.local/bin`), `--agy-home <dir>` (the `HOME` given to
    `agy`), `--t3-dir <dir>` (T3 Code's userdata folder, e.g. `/data/agent-state/t3/userdata`:
-   discovers every enabled Antigravity instance's `usage-home`, `statev2.sqlite`, and
-   `providers/antigravity` history automatically), and `--quota-every <seconds>` (default 300,
-   at least 60). Each read has 45 seconds; a signed-out `agy usage --json` exits immediately
-   and is reported as signed out. `agy` runs in `<state-dir>/agy` with automatic updates off
-   (`AGY_CLI_DISABLE_AUTO_UPDATE=true`), reads the signed-in Google email from `agy`'s own
-   `cli.log` (never from any token file), and sends fresh readings right away without waiting
-   for the next 30-second sync tick. `collector status` shows the last read. A Fusebox server
-   older than this feature refuses the reading; the collector then sends its usage without it.
-   A server that takes readings but predates plans gets them without the plan.
+   discovers every enabled Antigravity instance, `statev2.sqlite`, and `providers/antigravity`
+   history automatically), and `--quota-every <seconds>` (default 300, at least 60).
+
+   When `--t3-dir` is set and an instance's `antigravity-acp` folder exists, the collector runs
+   `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp` (Antigravity CLI 1.5.31+) —
+   the same profile and sign-in T3 Code uses — and calls ACP's built-in `/usage` command only
+   after the server advertises `usage` in `available_commands_update` (no prompt is sent to a
+   model and no quota is spent). It reuses one empty probe session per account (saved in the
+   collector's own database), reads the plan from `_meta.antigravity.tier` in the same call,
+   and reads the signed-in Google email from a temporary `--log-file` under
+   `<state-dir>/agy-logs` that is removed right after. If `antigravity-acp` is absent or an
+   older `agy` does not advertise `/usage`, it falls back to `usage-home` with
+   `agy usage --json`.
+
+   Each read has 45 seconds; a signed-out `agy` exits immediately (or returns ACP
+   `Authentication required`) and is reported as signed out. `agy` runs in `<state-dir>/agy`
+   with automatic updates off (`AGY_CLI_DISABLE_AUTO_UPDATE=true`), reads the signed-in Google
+   email from `agy`'s own log (never from any token file), and sends fresh readings right away
+   without waiting for the next 30-second sync tick. `collector status` shows the last read. A
+   Fusebox server older than this feature refuses the reading; the collector then sends its
+   usage without it. A server that takes readings but predates plans gets them without the
+   plan.
 3. Show the reading on an account, either way:
    - **Usage → Collection**, under the collector: **Show as a new account** makes a new watch-only account
      (`antigravity-watch-<id>.json` in the auth folder), or
