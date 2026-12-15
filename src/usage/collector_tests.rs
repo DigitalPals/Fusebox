@@ -1147,11 +1147,14 @@ fn fake_agy(dir: &Path, script: &str) -> Agy {
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
     let work = dir.join("work");
     fs::create_dir_all(&work).unwrap();
+    let log_dir = dir.join("agy-logs");
+    fs::create_dir_all(&log_dir).unwrap();
     Agy {
         program,
         home: Some(dir.join("home")),
         t3_dir: None,
         work,
+        log_dir,
         every: Duration::from_secs(300),
         timeout: Duration::from_secs(3),
     }
@@ -1310,7 +1313,8 @@ fn sessions(dir: &Path) -> usize {
 /// One round as `quota_loop` runs it: the readings it hands on, then the plans that are due.
 #[cfg(unix)]
 async fn round(agy: &Agy, book: &mut PlanBook, now: i64) -> Vec<QuotaReport> {
-    let mut reads = read_all_quotas(agy).await;
+    let mut sessions = SessionBook::default();
+    let mut reads = read_all_quotas(agy, &mut sessions).await;
     book.attach(&mut reads, now);
     book.refresh(agy, &reads, now).await;
     reads.into_iter().map(|r| r.report).collect()
@@ -1702,7 +1706,8 @@ async fn t3_dir_reads_multiple_antigravity_instances_with_emails_and_rejects_dup
     let mut agy =
         fake_agy(&d.0, &format!("echo \"$HOME\" >> \"{}\"\nprintf '%s\\n' '{answer}'", d.0.join("homes").display()));
     agy.t3_dir = Some(t3_dir);
-    let reports: Vec<QuotaReport> = read_all_quotas(&agy).await.into_iter().map(|r| r.report).collect();
+    let mut sessions = SessionBook::default();
+    let reports: Vec<QuotaReport> = read_all_quotas(&agy, &mut sessions).await.into_iter().map(|r| r.report).collect();
     assert_eq!(reports.len(), 2);
     assert_eq!(reports[0].account_key.as_deref(), Some("antigravity"));
     assert_eq!(reports[0].account_label.as_deref(), Some("alice@gmail.com"));
@@ -1933,10 +1938,333 @@ async fn symlinked_usage_home_returns_unavailable_without_launching_agy() {
     let marker = d.0.join("agy-launched");
     let mut agy = fake_agy(&d.0, &format!("touch \"{}\"\nexit 0", marker.display()));
     agy.t3_dir = Some(t3_dir);
-    let reports: Vec<QuotaReport> = read_all_quotas(&agy).await.into_iter().map(|r| r.report).collect();
+    let mut sessions = SessionBook::default();
+    let reports: Vec<QuotaReport> = read_all_quotas(&agy, &mut sessions).await.into_iter().map(|r| r.report).collect();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].state, QuotaState::Unavailable);
     assert!(!marker.exists(), "agy must never be launched against a symlinked usage-home");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn symlinked_acp_dir_returns_unavailable_without_launching_agy() {
+    let d = TestDir::new();
+    let t3_dir = d.0.join("t3-userdata");
+    let outside = d.0.join("outside-acp");
+    fs::create_dir_all(&t3_dir).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        t3_dir.join("settings.json"),
+        json!({
+            "providerInstances": {
+                "antigravity_evil": {"driver": "antigravity", "displayName": "Evil", "enabled": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let h = imports::hash(b"antigravity_evil");
+    let inst_dir = t3_dir.join("providers/antigravity").join(&h);
+    fs::create_dir_all(&inst_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, inst_dir.join("antigravity-acp")).unwrap();
+
+    let marker = d.0.join("agy-launched");
+    let mut agy = fake_agy(&d.0, &format!("touch \"{}\"\nexit 0", marker.display()));
+    agy.t3_dir = Some(t3_dir);
+    let mut sessions = SessionBook::default();
+    let reports: Vec<QuotaReport> = read_all_quotas(&agy, &mut sessions).await.into_iter().map(|r| r.report).collect();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].state, QuotaState::Unavailable);
+    assert!(!marker.exists(), "agy must never be launched against a symlinked antigravity-acp");
+}
+
+#[test]
+fn parse_acp_usage_extracts_groups_ids_windows_and_resets() {
+    let latest = chrono::DateTime::parse_from_rfc3339("2028-01-01T00:00:00Z").unwrap().timestamp_millis();
+    let text = "\
+### Session
+- Context: 0 / 1048576 tokens (0%)
+- Total tokens: 0
+
+### Quota
+- **Gemini Models**
+  - Weekly Limit Remaining: 81% (resets 2026-12-20 05:30 UTC)
+  - Five Hour Limit Remaining: 92% (resets 2026-12-15 19:27 UTC)
+  - Gemini Carbon Weekly Limit Remaining: 50% (resets 2026-12-21T00:00:00Z)
+- **Claude and GPT models**
+  - Weekly Limit Remaining: 100%
+  - 5-hour Limit Used: 25% (resets 2026-12-15 21:00 +01:00)
+- **Empty Group**
+  - Disabled: not available
+- **Custom Pool**
+  - Burst Limit Remaining: 40%
+  - Extra Limit Remaining: 60%
+  - Extra Limit Remaining: 70%
+
+### Notes
+- **Ignored**
+  - Weekly Limit Remaining: 10%
+";
+    let groups = parse_acp_usage_with_latest(text, latest);
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].name, "Gemini Models");
+    assert_eq!(groups[0].buckets.len(), 3);
+    assert_eq!(groups[0].buckets[0].id, "gemini-weekly");
+    assert_eq!(groups[0].buckets[0].window, "weekly");
+    assert!((groups[0].buckets[0].remaining - 0.81).abs() < 1e-9);
+    assert_eq!(
+        groups[0].buckets[0].resets_at_ms,
+        Some(chrono::DateTime::parse_from_rfc3339("2026-12-20T05:30:00Z").unwrap().timestamp_millis())
+    );
+    assert_eq!(groups[0].buckets[1].id, "gemini-5h");
+    assert_eq!(groups[0].buckets[1].window, "5h");
+    assert!((groups[0].buckets[1].remaining - 0.92).abs() < 1e-9);
+    assert_eq!(groups[0].buckets[2].id, "gemini-carbon-weekly");
+    assert_eq!(
+        groups[0].buckets[2].resets_at_ms,
+        Some(chrono::DateTime::parse_from_rfc3339("2026-12-21T00:00:00Z").unwrap().timestamp_millis())
+    );
+
+    assert_eq!(groups[1].name, "Claude and GPT models");
+    assert_eq!(groups[1].buckets[0].id, "3p-weekly");
+    assert_eq!(groups[1].buckets[0].resets_at_ms, None);
+    assert_eq!(groups[1].buckets[1].id, "3p-5h");
+    assert!((groups[1].buckets[1].remaining - 0.75).abs() < 1e-9);
+    assert_eq!(
+        groups[1].buckets[1].resets_at_ms,
+        Some(chrono::DateTime::parse_from_rfc3339("2026-12-15T20:00:00Z").unwrap().timestamp_millis())
+    );
+
+    assert_eq!(groups[2].name, "Custom Pool");
+    assert_eq!(groups[2].buckets[1].id, "custom-pool-extra-limit-remaining");
+    assert_eq!(groups[2].buckets[2].id, "custom-pool-extra-limit-remaining-2");
+
+    // Epoch/out-of-range/ambiguous reset timestamps are dropped instead of guessed.
+    let weird = "### Quota\n- **Gemini Models**\n  - 15h Limit Remaining: 10% (resets 1970-01-01 00:00 UTC)\n  - Daily Limit Remaining: 20% (resets 2026-12-16 00:00 CET)\n";
+    let weird_groups = parse_acp_usage_with_latest(weird, latest);
+    assert_eq!(weird_groups[0].buckets[0].window, "15h");
+    assert_eq!(weird_groups[0].buckets[0].resets_at_ms, None);
+    assert_eq!(weird_groups[0].buckets[1].window, "daily");
+    assert_eq!(weird_groups[0].buckets[1].resets_at_ms, None);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn t3_dir_reads_quota_and_plan_via_agy_acp_and_reuses_probe_session() {
+    let d = TestDir::new();
+    let t3_dir = d.0.join("t3-userdata");
+    fs::create_dir_all(&t3_dir).unwrap();
+    fs::write(
+        t3_dir.join("settings.json"),
+        json!({
+            "providerInstances": {
+                "antigravity": {"driver": "antigravity", "displayName": "Google1", "enabled": true},
+                "antigravity_2": {"driver": "antigravity", "displayName": "Google2", "enabled": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let p1 = t3_dir.join("providers/antigravity").join(imports::hash(b"antigravity"));
+    let p2 = t3_dir.join("providers/antigravity").join(imports::hash(b"antigravity_2"));
+    fs::create_dir_all(p1.join("antigravity-acp")).unwrap();
+    fs::create_dir_all(p2.join("antigravity-acp")).unwrap();
+    fs::write(p1.join("email"), "one@example.com").unwrap();
+    // Second instance writes no auth email to log so it falls back to displayName.
+
+    let script = r####"
+[ "$1" = "acp" ] || { echo "unexpected $1" >&2; exit 9; }
+shift
+gdir=""; adir=""; lfile=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --gemini-dir) gdir="$2"; shift 2 ;;
+    --app-data-dir) adir="$2"; shift 2 ;;
+    --log-file) lfile="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ "$adir" = "antigravity-acp" ] || exit 8
+[ "$AGY_ACP_FORCE_FILE_STORAGE" = "1" ] || exit 7
+[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ] || exit 6
+[ "$GEMINI_HOME" = "$gdir" ] || exit 5
+[ "$TZ" = "UTC" ] || exit 4
+[ -n "$SSH_CONNECTION" ] || exit 3
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}},"_meta":{"antigravity":{"tier":true}}}}}'
+      ;;
+    *'"method":"session/resume"'*)
+      echo "resume|$gdir" >> "DIR/events"
+      if [ -f "DIR/fail-resume" ]; then
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Failed to read session"}}'
+      else
+        sid=$(cat "$gdir/sid")
+        [ -f "$gdir/email" ] && echo "I1215 19:00:00.000 1 server_oauth.go:340] OAuth: authenticated successfully as $(cat "$gdir/email")" >> "$lfile"
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"$sid\",\"_meta\":{\"antigravity\":{\"tier\":{\"id\":\"g1-ultra-tier\",\"name\":\"Google AI Ultra\"}}}}}"
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$sid\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"compact\"},{\"name\":\"usage\"}]}}}"
+      fi
+      ;;
+    *'"method":"session/new"'*)
+      echo "new|$gdir" >> "DIR/events"
+      n=$(cat "DIR/seq" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "DIR/seq"
+      sid="11111111-1111-4111-8111-00000000000$n"
+      echo "$sid" > "$gdir/sid"
+      [ -f "$gdir/email" ] && echo "I1215 19:00:00.000 1 server_oauth.go:340] OAuth: authenticated successfully as $(cat "$gdir/email")" >> "$lfile"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"sessionId\":\"$sid\",\"_meta\":{\"antigravity\":{\"tier\":{\"id\":\"g1-ultra-tier\",\"name\":\"Google AI Ultra\"}}}}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$sid\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"replay ignored\"}}}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$sid\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"usage\"}]}}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      echo "prompt|$gdir" >> "DIR/events"
+      sid=$(cat "$gdir/sid")
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$sid\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"### Session\\n- Total tokens: 0\\n\\n### Quota\\n- **Gemini Models**\\n  - Weekly Limit Remaining: 81% (resets 2027-01-10 05:30 UTC)\\n\"}}}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$sid\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"  - Five Hour Limit Remaining: 92%\\n- **Claude and GPT models**\\n  - Weekly Limit Remaining: 100%\\n\"}}}}"
+      printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+      ;;
+    *'"method":"session/close"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{}}'
+      ;;
+  esac
+done
+"####
+    .replace("DIR", &d.0.display().to_string());
+
+    let mut agy = fake_agy(&d.0, &script);
+    agy.t3_dir = Some(t3_dir);
+    let mut sessions = SessionBook::default();
+    let mut book = PlanBook::default();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    // Round 1: opens one session per account, gets quota + plan + email directly.
+    let mut reads = read_all_quotas(&agy, &mut sessions).await;
+    book.attach(&mut reads, now);
+    book.refresh(&agy, &reads, now).await;
+    assert_eq!(reads.len(), 2);
+    assert!(reads[0].report.valid() && reads[1].report.valid());
+    assert_eq!(reads[0].report.account_key.as_deref(), Some("antigravity"));
+    assert_eq!(reads[0].report.account_label.as_deref(), Some("one@example.com"));
+    assert_eq!(reads[0].report.plan, Some(ultra()));
+    assert_eq!(reads[0].report.groups.len(), 2);
+    assert_eq!(reads[0].report.groups[0].buckets[0].id, "gemini-weekly");
+    assert_eq!(reads[0].report.groups[0].buckets[1].id, "gemini-5h");
+    assert_eq!(reads[0].report.groups[1].buckets[0].id, "3p-weekly");
+    assert_eq!(reads[1].report.account_key.as_deref(), Some("antigravity_2"));
+    assert_eq!(reads[1].report.account_label.as_deref(), Some("Google2"));
+    assert_eq!(reads[1].report.plan, Some(ultra()));
+    assert_eq!(sessions.0.len(), 2);
+    assert_eq!(fs::read_dir(&agy.log_dir).unwrap().count(), 0, "ephemeral log files are removed");
+
+    // Persist and reload SessionBook through SQLite.
+    let local = local_store(d.0.join("collector")).await.unwrap();
+    save_sessions(&local, &sessions).await.unwrap();
+    let mut reloaded = load_sessions(&local).await;
+    assert_eq!(reloaded, sessions);
+
+    // Round 2: resumes existing sessions without calling session/new again.
+    let reads2 = read_all_quotas(&agy, &mut reloaded).await;
+    assert!(reads2.iter().all(|r| r.report.state == QuotaState::Ok));
+    let events = fs::read_to_string(d.0.join("events")).unwrap();
+    assert_eq!(events.lines().filter(|l| l.starts_with("new|")).count(), 2, "{events}");
+    assert_eq!(events.lines().filter(|l| l.starts_with("resume|")).count(), 2, "{events}");
+    assert_eq!(events.lines().filter(|l| l.starts_with("prompt|")).count(), 4, "{events}");
+
+    // Round 3: when resume fails with a missing session error, falls back to session/new.
+    fs::write(d.0.join("fail-resume"), "").unwrap();
+    let prev = reloaded.0.clone();
+    let reads3 = read_all_quotas(&agy, &mut reloaded).await;
+    assert!(reads3.iter().all(|r| r.report.state == QuotaState::Ok));
+    assert_ne!(reloaded.0, prev);
+
+    local.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn t3_dir_acp_reports_signed_out_and_never_prompts_without_usage_command() {
+    let d = TestDir::new();
+    let t3_dir = d.0.join("t3-userdata");
+    fs::create_dir_all(&t3_dir).unwrap();
+    fs::write(
+        t3_dir.join("settings.json"),
+        json!({
+            "providerInstances": {
+                "antigravity": {"driver": "antigravity", "displayName": "Google1", "enabled": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let profile = t3_dir.join("providers/antigravity").join(imports::hash(b"antigravity"));
+    fs::create_dir_all(profile.join("antigravity-acp")).unwrap();
+
+    // 1. Signed out in ACP (-32000 Authentication required) -> SignedOut.
+    let signed_out_script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}' ;;
+    *'"method":"session/new"'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Authentication required"}}' ;;
+  esac
+done
+"#;
+    let mut agy = fake_agy(&d.0, signed_out_script);
+    agy.t3_dir = Some(t3_dir.clone());
+    let mut sessions = SessionBook::default();
+    let reports: Vec<QuotaReport> = read_all_quotas(&agy, &mut sessions).await.into_iter().map(|r| r.report).collect();
+    assert_eq!(reports[0].state, QuotaState::SignedOut);
+    assert!(sessions.0.is_empty());
+
+    // 2. ACP does not advertise /usage -> must NOT call session/prompt; falls back to usage-home.
+    fs::create_dir_all(profile.join("usage-home/.gemini/antigravity-cli")).unwrap();
+    let answer = agy_quota_answer().to_string();
+    let no_usage_script = format!(
+        r#"
+if [ "$1" = "usage" ]; then
+  if [ -f "{dir}/usage-signed-out" ]; then
+    echo 'Error: Please sign in to view account usage.' >&2
+    exit 1
+  fi
+  printf '%s\n' '{answer}'
+  exit 0
+fi
+if [ -f "{dir}/bad-flag" ]; then
+  echo 'flag provided but not defined: -log-file' >&2
+  exit 2
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}' ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"sessionId":"22222222-2222-4222-8222-000000000001"}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"22222222-2222-4222-8222-000000000001","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"compact"}}]}}}}}}'
+      ;;
+    *'"method":"session/prompt"'*) touch "{dir}/prompted" ;;
+    *'"method":"session/close"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":5,"result":{{}}}}' ;;
+  esac
+done
+"#,
+        dir = d.0.display(),
+        answer = answer,
+    );
+    let mut agy = fake_agy(&d.0, &no_usage_script);
+    agy.t3_dir = Some(t3_dir.clone());
+    let mut sessions = SessionBook::default();
+    let reports: Vec<QuotaReport> = read_all_quotas(&agy, &mut sessions).await.into_iter().map(|r| r.report).collect();
+    assert_eq!(reports[0].state, QuotaState::Ok, "falls back to legacy usage-home when ACP lacks /usage");
+    assert!(!d.0.join("prompted").exists(), "must never send /usage as a model prompt when unadvertised");
+    assert_eq!(sessions.0.get("antigravity").map(String::as_str), Some("22222222-2222-4222-8222-000000000001"));
+
+    // When legacy usage-home is signed out AND ACP lacks /usage, report Unavailable (not false SignedOut).
+    fs::write(d.0.join("usage-signed-out"), "").unwrap();
+    let reports: Vec<QuotaReport> = read_all_quotas(&agy, &mut sessions).await.into_iter().map(|r| r.report).collect();
+    assert_eq!(reports[0].state, QuotaState::Unavailable);
+
+    // Unknown ACP flag also falls back cleanly to usage-home.
+    fs::remove_file(d.0.join("usage-signed-out")).unwrap();
+    fs::write(d.0.join("bad-flag"), "").unwrap();
+    let reports: Vec<QuotaReport> = read_all_quotas(&agy, &mut sessions).await.into_iter().map(|r| r.report).collect();
+    assert_eq!(reports[0].state, QuotaState::Ok);
 }
 
 #[tokio::test]

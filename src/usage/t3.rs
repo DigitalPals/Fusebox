@@ -239,6 +239,10 @@ pub struct T3AntigravityInstance {
     pub instance_id: String,
     pub display_name: Option<String>,
     pub hash: String,
+    /// `<t3_dir>/providers/antigravity/<sha256(instance_id)>` (passed as `agy acp --gemini-dir`).
+    pub profile_dir: PathBuf,
+    /// `<profile_dir>/antigravity-acp` (passed as `agy acp --app-data-dir antigravity-acp`).
+    pub acp_dir: PathBuf,
     pub usage_home: PathBuf,
     pub brain_dir: PathBuf,
 }
@@ -279,12 +283,15 @@ pub fn discover_antigravity_instances(t3_dir: &Path) -> Vec<T3AntigravityInstanc
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("antigravity"))
             .and_then(clip_account_label);
+        let acp_dir = base.join("antigravity-acp");
         out.push(T3AntigravityInstance {
             instance_id: id.to_string(),
             display_name,
             hash,
             usage_home: base.join("usage-home"),
-            brain_dir: base.join("antigravity-acp").join("brain"),
+            brain_dir: acp_dir.join("brain"),
+            acp_dir,
+            profile_dir: base,
         });
     }
     out.sort_by(|a, b| {
@@ -324,6 +331,13 @@ fn parse_agy_email_from_bytes(buf: &[u8]) -> Option<String> {
     None
 }
 
+/// Extracts the authenticated Google account email from a single `agy` log file,
+/// rejecting symlinks/reparse points and non-regular files (never reads token files).
+pub fn read_agy_email_file(path: &Path) -> Option<String> {
+    let buf = read_regular_file_bounded(path, 128 * 1024, true)?;
+    parse_agy_email_from_bytes(&buf)
+}
+
 /// Extracts the authenticated Google account email from `agy`'s own CLI logs inside
 /// `<home>/.gemini/antigravity-cli/log/cli-*.log` (or a plain regular `cli.log` file),
 /// rejecting symlinks/reparse points and non-regular files (never reads token files).
@@ -348,16 +362,12 @@ pub fn read_agy_email(home: &Path) -> Option<String> {
             .collect();
         logs.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, path) in logs.into_iter().take(4) {
-            if let Some(buf) = read_regular_file_bounded(&path, 128 * 1024, true)
-                && let Some(email) = parse_agy_email_from_bytes(&buf)
-            {
+            if let Some(email) = read_agy_email_file(&path) {
                 return Some(email);
             }
         }
     }
-    let plain_log = cli_dir.join("cli.log");
-    let buf = read_regular_file_bounded(&plain_log, 128 * 1024, true)?;
-    parse_agy_email_from_bytes(&buf)
+    read_agy_email_file(&cli_dir.join("cli.log"))
 }
 
 /// Live activity snapshot sent alongside collector usage batches.

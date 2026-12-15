@@ -532,6 +532,8 @@ fn discovers_t3_antigravity_instances_and_reads_agy_email() {
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].instance_id, "antigravity", "default instance comes first");
     assert_eq!(found[0].display_name, None, "generic 'Antigravity' displayName omitted");
+    assert_eq!(found[0].profile_dir, t3_dir.join("providers/antigravity").join(&found[0].hash));
+    assert_eq!(found[0].acp_dir, found[0].profile_dir.join("antigravity-acp"));
     assert_eq!(found[1].instance_id, "antigravity_beta");
     assert_eq!(found[1].display_name.as_deref(), Some("Beta Account"));
     let hashes = t3_instance_hash_map(&t3_dir);
@@ -547,6 +549,16 @@ fn discovers_t3_antigravity_instances_and_reads_agy_email() {
     )
     .unwrap();
     assert_eq!(read_agy_email(&home).as_deref(), Some("latest@example.com"));
+    assert_eq!(
+        read_agy_email_file(&home.join(".gemini/antigravity-cli/cli.log")).as_deref(),
+        Some("latest@example.com")
+    );
+    #[cfg(unix)]
+    {
+        let link = tmp.0.join("linked.log");
+        std::os::unix::fs::symlink(home.join(".gemini/antigravity-cli/cli.log"), &link).unwrap();
+        assert_eq!(read_agy_email_file(&link), None);
+    }
 }
 
 #[test]
