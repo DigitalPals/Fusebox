@@ -55,6 +55,18 @@ sealed interface DeepLink {
             }
         }
 
+        /**
+         * The account's page in the web dashboard (`<server>/#/accounts/<id>`), its id encoded as
+         * the dashboard's `encodeURIComponent` does.
+         */
+        fun dashboardAccountUrl(serverUrl: String, id: String): String {
+            val base = serverUrl.substringBefore('#').trimEnd('/')
+            val encoded = URLEncoder.encode(id, StandardCharsets.UTF_8.name())
+                .replace("+", "%20").replace("%21", "!").replace("%27", "'")
+                .replace("%28", "(").replace("%29", ")").replace("%7E", "~")
+            return "$base/#/accounts/$encoded"
+        }
+
         fun accountUri(id: String): String {
             val encoded = URLEncoder.encode(id, StandardCharsets.UTF_8.name()).replace("+", "%20")
             return "fusebox://accounts/$encoded"
