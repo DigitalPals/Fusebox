@@ -9,6 +9,8 @@ public enum Provider {
         "kimi": "Kimi", "xai": "Grok", "meta": "Meta", "devin": "Devin", "openai-compat": "Compatible",
     ]
     static let deviceCode: Set<String> = ["kimi", "xai", "meta"]
+    /// Providers the web dashboard signs in to (ui/app.js `LOGIN`, plus Vertex's service-account panel).
+    static let signIn: Set<String> = ["claude", "codex", "antigravity", "devin", "kimi", "xai", "meta", "vertex"]
 
     public static func name(_ provider: String?) -> String {
         guard let provider, !provider.isEmpty else { return "—" }
@@ -262,6 +264,12 @@ extension Account {
 
     public var logo: String { Provider.logo(provider: provider, group: group, kind: kind) }
     public var logoProvider: String { provider }
+
+    /// Whether the account page offers "Sign in again" (ui/app.js `canSignIn`): any sign-in the web
+    /// dashboard can redo. API keys and watch-only accounts have none.
+    public var canSignInAgain: Bool {
+        watch == nil && kind != "api-key" && Provider.signIn.contains(provider)
+    }
 
     /// Subscriptions that can report limits get meters; API keys have none.
     public var metered: Bool {
