@@ -92,6 +92,7 @@ struct AccountDetail: View {
     @State private var toastText: String?
     @State private var pending: PendingAction?
     @State private var errorText: String?
+    @State private var web: URL?
 
     private enum Block: String, Identifiable { case limits, source, resets, cooldowns, activity, priority, signin; var id: String { rawValue } }
 
@@ -121,6 +122,7 @@ struct AccountDetail: View {
         .task(id: account.id) { await store.loadActivity(account.id) }
         .refreshable { await store.loadActivity(account.id); store.refreshAccounts() }
         .toast($toastText)
+        .sheet(item: $web) { SafariView(url: $0).ignoresSafeArea() }
         .confirmationDialog(confirmTitle, isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
                             titleVisibility: .visible, presenting: pending) { action in
             confirmButtons(action)
@@ -399,6 +401,19 @@ struct AccountDetail: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.vertical, 10)
+            }
+            // The app has no sign-in flow: the button opens this account in the web dashboard,
+            // whose own "Sign in again" starts it.
+            if account.canSignInAgain, let server = store.api?.baseURL,
+               let url = DeepLink.dashboardURL(server: server, account: account.id) {
+                Button("Sign in again") { web = url }
+                    .buttonStyle(FuseButtonStyle(account.state().signin ? .primary : .normal, fill: true))
+                    .padding(.top, 8)
+                    .accessibilityIdentifier("sign-in-again")
+                Text("Opens this account in the web dashboard. Tap Sign in again there.")
+                    .font(Typeface.meta).foregroundStyle(Palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 8)
             }
         }
     }

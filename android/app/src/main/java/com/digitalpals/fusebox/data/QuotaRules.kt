@@ -25,6 +25,9 @@ object ProviderInfo {
 
     val deviceCode: Set<String> = setOf("kimi", "xai", "meta")
 
+    /** Providers the web dashboard signs in to (ui/app.js `LOGIN`, plus Vertex's service-account panel). */
+    val signIn: Set<String> = setOf("claude", "codex", "antigravity", "devin", "kimi", "xai", "meta", "vertex")
+
     private val knownLogos = setOf(
         "claude", "codex", "gemini", "vertex", "antigravity", "xai", "kimi", "meta", "devin",
     )
@@ -461,6 +464,13 @@ private fun Account.watchState(now: Instant): AccountState {
         else -> st(AccountState.Kind.WATCH, "Ready", AccountState.Dot.OK)
     }
 }
+
+/**
+ * Whether the account page offers "Sign in again" (ui/app.js `canSignIn`): any sign-in the web
+ * dashboard can redo. API keys and watch-only accounts have none.
+ */
+val Account.canSignInAgain: Boolean
+    get() = watch == null && kind != "api-key" && provider in ProviderInfo.signIn
 
 /** Whether the account page offers Refresh: subscriptions whose quota Fusebox reads itself. */
 val Account.canRefreshQuota: Boolean

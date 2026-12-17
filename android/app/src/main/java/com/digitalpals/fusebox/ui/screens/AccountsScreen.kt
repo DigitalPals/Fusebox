@@ -1,5 +1,7 @@
 package com.digitalpals.fusebox.ui.screens
 
+import android.net.Uri
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +39,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -46,6 +49,7 @@ import com.digitalpals.fusebox.data.AccountState
 import com.digitalpals.fusebox.data.AppStore
 import com.digitalpals.fusebox.data.AppUiState
 import com.digitalpals.fusebox.data.Counters
+import com.digitalpals.fusebox.data.DeepLink
 import com.digitalpals.fusebox.data.Fmt
 import com.digitalpals.fusebox.data.FuseboxDate
 import com.digitalpals.fusebox.data.QuotaDisplay
@@ -60,6 +64,7 @@ import com.digitalpals.fusebox.data.bankedLabel
 import com.digitalpals.fusebox.data.bankedNeedsReview
 import com.digitalpals.fusebox.data.bankedPolicyText
 import com.digitalpals.fusebox.data.canRefreshQuota
+import com.digitalpals.fusebox.data.canSignInAgain
 import com.digitalpals.fusebox.data.cooldownReason
 import com.digitalpals.fusebox.data.hasBankedResets
 import com.digitalpals.fusebox.data.isHealthyReady
@@ -500,7 +505,7 @@ private fun AccountDetailPane(
                     }
 
                     // Sign-in card
-                    SignInCard(account = account, now = now)
+                    SignInCard(account = account, serverUrl = state.serverUrl, now = now)
                 }
             }
         }
@@ -967,8 +972,9 @@ private fun WatchSourceCard(account: Account, now: Instant) {
 }
 
 @Composable
-private fun SignInCard(account: Account, now: Instant) {
+private fun SignInCard(account: Account, serverUrl: String?, now: Instant) {
     val colors = LocalFuseboxColors.current
+    val context = LocalContext.current
     val tokenInfo = if (account.kind == "oauth" && account.expiresAt != null) {
         val secs = Duration.between(now, account.expiresAt).seconds.toDouble()
         if (secs > 0) "valid ${Fmt.span(secs)} · refreshes on its own" else "expired"
@@ -997,6 +1003,28 @@ private fun SignInCard(account: Account, now: Instant) {
                 Text("Stored in", style = Typeface.row, color = colors.fg3)
                 Text(file, style = Typeface.data(12.5.sp), color = colors.fg)
             }
+        }
+        // The app has no sign-in flow: the button opens this account in the web dashboard,
+        // whose own "Sign in again" starts it.
+        if (account.canSignInAgain && serverUrl != null) {
+            Spacer(Modifier.height(8.dp))
+            FuseButton(
+                text = "Sign in again",
+                fill = true,
+                kind = if (account.state(now).signin) FuseButtonKind.PRIMARY else FuseButtonKind.NORMAL,
+                onClick = {
+                    runCatching {
+                        CustomTabsIntent.Builder().build()
+                            .launchUrl(context, Uri.parse(DeepLink.dashboardAccountUrl(serverUrl, account.id)))
+                    }
+                },
+            )
+            Text(
+                text = "Opens this account in the web dashboard. Tap Sign in again there.",
+                style = Typeface.meta,
+                color = colors.fg2,
+                modifier = Modifier.padding(top = 8.dp),
+            )
         }
     }
 }

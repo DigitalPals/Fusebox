@@ -43,6 +43,14 @@ public enum DeepLink: Equatable, Sendable {
         }
     }
 
+    /// The account's page in the web dashboard: `<server>/#/accounts/<url-encoded id>`.
+    public static func dashboardURL(server: URL, account id: String) -> URL? {
+        var base = server.absoluteString
+        if let hash = base.firstIndex(of: "#") { base = String(base[..<hash]) }
+        while base.hasSuffix("/") { base.removeLast() }
+        return URL(string: "\(base)/#/accounts/\(FuseboxAPI.encode(id))")
+    }
+
     public static func url(account id: String) -> URL {
         URL(string: "fusebox://accounts/\(FuseboxAPI.encode(id))")!
     }
