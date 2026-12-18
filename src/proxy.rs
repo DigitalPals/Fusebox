@@ -4026,15 +4026,19 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 // and try once more. Neither refusal cools the account: Codex clients
                 // still use it on the outer sign-in.
                 401 if siwc && !refreshed.contains(&acct.id) => {
+                    let sent = bearer(&prepared.headers);
                     refreshed.push(acct.id.clone());
                     // The failed attempt's slot isn't held through the renewal.
                     tracker.slot = None;
-                    if crate::siwc::ensure_fresh(&app, &acct, crate::siwc::refresh_lead(), true).await.is_ok() {
+                    if crate::siwc::ensure_fresh_for_token(&app, &acct, crate::siwc::refresh_lead(), true, sent)
+                        .await
+                        .is_ok()
+                    {
                         retry_same = Some(acct.id.clone());
                         last_error = Some((status, client_body));
                         continue;
                     }
-                    crate::siwc::refuse_access(&acct, bearer(&prepared.headers));
+                    crate::siwc::refuse_access(&acct, sent);
                     app.broadcast("accounts", Value::Null);
                 }
                 401 if siwc => {
@@ -4046,13 +4050,14 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     app.broadcast("accounts", Value::Null);
                 }
                 401 | 403 if acct.is_oauth() && !refreshed.contains(&acct.id) && !forbidden_for_good(&text) => {
+                    let sent = bearer(&prepared.headers);
                     if status == 401 && provider == Provider::Codex {
-                        log_codex_401(&acct, bearer(&prepared.headers), tracker.log.id);
+                        log_codex_401(&acct, sent, tracker.log.id);
                     }
                     refreshed.push(acct.id.clone());
                     // The failed attempt's slot isn't held through the refresh.
                     tracker.slot = None;
-                    match crate::oauth::ensure_fresh(&app, &acct, Duration::minutes(5), true).await {
+                    match crate::oauth::ensure_fresh_for_token(&app, &acct, Duration::minutes(5), true, sent).await {
                         Ok(()) => {
                             // Retry the same account with the new token.
                             retry_same = Some(acct.id.clone());
@@ -4066,18 +4071,24 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                             // A 401 refused the access token too, and its refresh token was refused
                             // for good: it is out until a sign-in, which a cooldown would only hide.
                             // A 403 can be a permission for this model alone, so the token may still
-                            // serve others; it cools as before.
-                            if status != 401 || !acct.refuse_access() {
+                            // serve others; it cools as before. Never cool or hold out if a newer
+                            // token was already installed while this stale 401 was in flight.
+                            if status == 401 && acct.access_token_rotated(sent) {
+                                // Newer token already present; leave it uncooled.
+                            } else if status != 401 || !acct.refuse_access_for(sent) {
                                 acct.cool(None, Utc::now() + Duration::minutes(10), &format!("{status}: {msg}"));
                             }
                         }
                     }
                 }
                 401 | 403 => {
+                    let sent = bearer(&prepared.headers);
                     if status == 401 && provider == Provider::Codex && acct.is_oauth() {
-                        log_codex_401(&acct, bearer(&prepared.headers), tracker.log.id);
+                        log_codex_401(&acct, sent, tracker.log.id);
                     }
-                    acct.cool(None, Utc::now() + Duration::minutes(10), &format!("{status}: {msg}"))
+                    if !(status == 401 && acct.is_oauth() && acct.access_token_rotated(sent)) {
+                        acct.cool(None, Utc::now() + Duration::minutes(10), &format!("{status}: {msg}"));
+                    }
                 }
                 // Google offers each Antigravity account its own models and answers 404 for
                 // the rest ("Requested entity was not found"): another account may have it.

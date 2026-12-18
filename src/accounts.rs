@@ -1457,17 +1457,38 @@ impl Account {
 
     /// The provider refused the access token of an account whose refresh token it refused
     /// too, so the account goes out of rotation now rather than when the token expires.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn refuse_access(&self) -> bool {
+        self.refuse_access_for(None)
+    }
+
+    /// Same as [`Self::refuse_access`], but ignores stale 401s for an access token that has
+    /// already been replaced by a newer token on this account.
+    pub fn refuse_access_for(&self, sent: Option<&str>) -> bool {
         let mut st = self.state.lock();
         let cred = self.cred.read();
         let (Some(hold), Credential::OAuth(o)) = (st.refresh_hold.as_mut(), &*cred) else { return false };
         if !hold.applies(o) {
             return false;
         }
+        if let Some(sent) = sent.filter(|s| !s.is_empty())
+            && !o.access_token.is_empty()
+            && token_digest(sent) != token_digest(&o.access_token)
+        {
+            return false;
+        }
         hold.access_refused = Some(token_digest(&o.access_token));
         drop(cred);
         st.report_held_out();
         true
+    }
+
+    /// True when `sent` is a non-empty token that no longer matches the account's current
+    /// OAuth access token (another request or reload already rotated it).
+    pub fn access_token_rotated(&self, sent: Option<&str>) -> bool {
+        let Some(sent) = sent.filter(|s| !s.is_empty()) else { return false };
+        matches!(&*self.cred.read(), Credential::OAuth(o)
+            if !o.access_token.is_empty() && token_digest(sent) != token_digest(&o.access_token))
     }
 
     pub fn snapshot(&self) -> Value {

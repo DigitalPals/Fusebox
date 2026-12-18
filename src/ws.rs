@@ -1254,10 +1254,15 @@ async fn native_turn(
                 let mut retry = false;
                 if status == 401 && recovery.refreshed.is_none() {
                     recovery.refreshed = Some(acct.id.clone());
-                    let newer = Some(crate::siwc::credentials(&acct).0).filter(|t| !t.is_empty()).as_deref()
-                        != sess.upstream_token.as_deref();
-                    retry =
-                        newer || crate::siwc::ensure_fresh(app, &acct, crate::siwc::refresh_lead(), true).await.is_ok();
+                    retry = crate::siwc::ensure_fresh_for_token(
+                        app,
+                        &acct,
+                        crate::siwc::refresh_lead(),
+                        true,
+                        sess.upstream_token.as_deref(),
+                    )
+                    .await
+                    .is_ok();
                 }
                 if retry && uncommitted {
                     sess.discard_upstream();
@@ -1290,13 +1295,10 @@ async fn native_turn(
                 }
                 if recovery.refreshed.is_none() {
                     recovery.refreshed = Some(acct.id.clone());
-                    let newer = matches!(&*acct.cred.read(), crate::accounts::Credential::OAuth(o)
-                        if Some(o.access_token.as_str()) != sess.upstream_token.as_deref());
-                    let refreshed = if newer {
-                        Ok(())
-                    } else {
-                        crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), true).await
-                    };
+                    let sent = sess.upstream_token.as_deref();
+                    let refreshed =
+                        crate::oauth::ensure_fresh_for_token(app, &acct, chrono::Duration::minutes(5), true, sent)
+                            .await;
                     if refreshed.is_ok() {
                         if uncommitted {
                             sess.discard_upstream();
@@ -1305,11 +1307,12 @@ async fn native_turn(
                             return Native::Retry;
                         }
                     } else if refreshed.as_ref().err().is_none_or(|e| !crate::oauth::lock_busy(e))
-                        && (status != 401 || !acct.refuse_access())
+                        && !(status == 401 && acct.access_token_rotated(sent))
+                        && (status != 401 || !acct.refuse_access_for(sent))
                     {
                         acct.cool(None, chrono::Utc::now() + chrono::Duration::seconds(60), "token refresh failed");
                     }
-                } else {
+                } else if !(status == 401 && acct.access_token_rotated(sess.upstream_token.as_deref())) {
                     acct.cool(None, chrono::Utc::now() + chrono::Duration::seconds(60), "refreshed token refused");
                 }
                 error = Some((status, msg.clone()));
