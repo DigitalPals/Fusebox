@@ -180,6 +180,10 @@ pub fn parse_items(items: &[Value], req: &mut Request) {
                 let content = match &it["output"] {
                     Value::String(s) => vec![Part::Text(s.clone())],
                     Value::Array(_) => content_parts(&it["output"]),
+                    Value::Object(_) => {
+                        let parsed = content_parts(&Value::Array(vec![it["output"].clone()]));
+                        if parsed.is_empty() { vec![Part::Text(it["output"].to_string())] } else { parsed }
+                    }
                     other => vec![Part::Text(other.to_string())],
                 };
                 req.messages.push(Message {
@@ -221,6 +225,24 @@ fn content_parts(v: &Value) -> Vec<Part> {
                     }
                     Some("refusal") => c["refusal"].as_str().map(|t| Part::Text(t.to_string())),
                     Some("input_image") => c["image_url"].as_str().map(|u| Part::Image(Image::from_url(u))),
+                    Some("input_file") => {
+                        let filename = c["filename"].as_str().filter(|s| !s.is_empty()).map(String::from);
+                        if let Some(data) = c["file_data"].as_str() {
+                            Document::from_file_data(data, filename).map(Part::Document)
+                        } else {
+                            c["file_url"]
+                                .as_str()
+                                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                                .map(|url| {
+                                    Part::Document(Document::Url {
+                                        url: url.to_string(),
+                                        mime: None,
+                                        title: filename,
+                                        context: None,
+                                    })
+                                })
+                        }
+                    }
                     _ => None,
                 };
                 let mut parts: Vec<Part> = part.into_iter().collect();
@@ -243,6 +265,23 @@ pub struct BuildOpts {
     pub custom_tools: bool,
     /// Ask for medium reasoning when the client didn't say (Codex models always reason).
     pub default_reasoning: bool,
+}
+
+fn input_file_part(doc: &Document) -> Option<Value> {
+    match doc {
+        Document::Base64 { .. } => {
+            let file_data = doc.data_url()?;
+            Some(super::object([
+                ("type", "input_file".into()),
+                ("filename", doc.default_filename().into()),
+                ("file_data", file_data.into()),
+            ]))
+        }
+        Document::Url { url, .. } if url.starts_with("http://") || url.starts_with("https://") => {
+            Some(super::object([("type", "input_file".into()), ("file_url", url.as_str().into())]))
+        }
+        Document::Url { .. } => None,
+    }
 }
 
 pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
@@ -284,6 +323,11 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                 Part::Image(i) if m.role == Role::User => {
                     content.push(super::object([("type", "input_image".into()), ("image_url", i.to_url().into())]));
                 }
+                Part::Document(d) if m.role == Role::User => {
+                    if let Some(part) = input_file_part(d) {
+                        content.push(part);
+                    }
+                }
                 Part::CacheBreakpoint(metadata) => super::mark_openai_breakpoint(&mut content, metadata),
                 Part::Reasoning { text, sig: Some(sig @ Sig::Codex { .. }) } => {
                     flush(&mut content, &mut input);
@@ -317,8 +361,16 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                 Part::ToolResult { id, content: c, .. } => {
                     flush(&mut content, &mut input);
                     let ty = if custom_calls.contains(id) { "custom_tool_call_output" } else { "function_call_output" };
-                    let images: Vec<&Image> =
-                        c.iter().filter_map(|p| if let Part::Image(i) = p { Some(i) } else { None }).collect();
+                    let media: Vec<Value> = c
+                        .iter()
+                        .filter_map(|p| match p {
+                            Part::Image(i) => {
+                                Some(super::object([("type", "input_image".into()), ("image_url", i.to_url().into())]))
+                            }
+                            Part::Document(d) => input_file_part(d),
+                            _ => None,
+                        })
+                        .collect();
                     let output = if super::has_openai_breakpoints(c) {
                         let mut content = Vec::new();
                         for part in c {
@@ -328,6 +380,11 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                                     ("type", "input_image".into()),
                                     ("image_url", image.to_url().into()),
                                 ])),
+                                Part::Document(doc) => {
+                                    if let Some(item) = input_file_part(doc) {
+                                        content.push(item);
+                                    }
+                                }
                                 Part::CacheBreakpoint(metadata) => {
                                     super::mark_openai_breakpoint(&mut content, metadata)
                                 }
@@ -335,14 +392,12 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                             }
                         }
                         Value::Array(content)
-                    } else if images.is_empty() {
+                    } else if media.is_empty() {
                         Value::String(parts_text(c))
                     } else {
                         let mut arr =
                             vec![super::object([("type", "input_text".into()), ("text", parts_text(c).into())])];
-                        arr.extend(images.iter().map(|i| {
-                            super::object([("type", "input_image".into()), ("image_url", i.to_url().into())])
-                        }));
+                        arr.extend(media);
                         Value::Array(arr)
                     };
                     input.push(super::object([
@@ -492,7 +547,7 @@ pub(super) struct PassthroughTextDelta<'a> {
     #[serde(rename = "sequence_number")]
     _sequence_number: Option<u64>,
     #[serde(rename = "item_id", borrow)]
-    _item_id: Option<StrOnly<'a>>,
+    pub(super) item_id: Option<StrOnly<'a>>,
     #[serde(rename = "obfuscation", borrow)]
     _obfuscation: Option<StrOnly<'a>>,
     #[serde(rename = "logprobs", borrow)]
@@ -560,6 +615,11 @@ pub struct Parser {
     custom: HashSet<usize>,
     reasoning_parts: HashMap<usize, u64>,
     text_seen: HashSet<usize>,
+    refusal_seen: HashSet<usize>,
+    seen_text_ids: HashSet<String>,
+    seen_refusal_ids: HashSet<String>,
+    done_messages: HashSet<usize>,
+    done_message_ids: HashSet<String>,
     produced_output: bool,
     reject_empty_incomplete: bool,
 }
@@ -568,6 +628,9 @@ impl Parser {
     pub(crate) fn append_passthrough_text_delta(&mut self, data: &str, aggregate: &mut Aggregate) -> bool {
         let Some(delta) = passthrough_text_delta(data) else { return false };
         self.text_seen.insert(delta.output_index.unwrap_or_default() as usize);
+        if let Some(id) = delta.item_id.as_ref().filter(|s| !s.is_empty()) {
+            self.seen_text_ids.insert(id.as_cow().into_owned());
+        }
         if !delta.delta.is_empty() {
             self.produced_output = true;
             if !matches!(aggregate.parts.last(), Some(Part::Text(_))) {
@@ -698,8 +761,11 @@ fn failure_of(response: &Value) -> Event {
 }
 
 impl StreamParser for Parser {
-    fn note_fast_text_delta(&mut self, output_index: usize, non_empty: bool) {
+    fn note_fast_text_delta(&mut self, output_index: usize, item_id: Option<&str>, non_empty: bool) {
         self.text_seen.insert(output_index);
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            self.seen_text_ids.insert(id.to_string());
+        }
         if non_empty {
             self.produced_output = true;
         }
@@ -753,12 +819,25 @@ impl StreamParser for Parser {
             }
             "response.output_text.delta" => {
                 self.text_seen.insert(idx);
+                if let Some(id) = v["item_id"].as_str().filter(|s| !s.is_empty()) {
+                    self.seen_text_ids.insert(id.to_string());
+                }
                 if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
                     self.produced_output = true;
                     out.push(Event::Text(d.to_string()));
                 }
             }
-            "response.refusal.delta" | "response.custom_tool_call_input.delta" => {
+            "response.refusal.delta" => {
+                self.refusal_seen.insert(idx);
+                if let Some(id) = v["item_id"].as_str().filter(|s| !s.is_empty()) {
+                    self.seen_refusal_ids.insert(id.to_string());
+                }
+                if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
+                    self.produced_output = true;
+                    out.push(Event::Text(d.to_string()));
+                }
+            }
+            "response.custom_tool_call_input.delta" => {
                 if v["delta"].as_str().is_some_and(|d| !d.is_empty()) {
                     self.produced_output = true;
                 }
@@ -802,9 +881,22 @@ impl StreamParser for Parser {
                         let input = item["input"].as_str().unwrap_or_default();
                         out.push(Event::ToolArgs { key: idx, delta: json!({ "input": input }).to_string() });
                     }
-                    Some("message") if !self.text_seen.contains(&idx) => {
+                    Some("message") => {
+                        let item_id = item["id"].as_str().filter(|s| !s.is_empty());
+                        let had_text =
+                            self.text_seen.contains(&idx) || item_id.is_some_and(|id| self.seen_text_ids.contains(id));
+                        let had_refusal = self.refusal_seen.contains(&idx)
+                            || item_id.is_some_and(|id| self.seen_refusal_ids.contains(id));
+                        self.done_messages.insert(idx);
+                        if let Some(id) = item_id {
+                            self.done_message_ids.insert(id.to_string());
+                        }
                         for c in item["content"].as_array().into_iter().flatten() {
-                            if let Some(t) = c["text"].as_str().filter(|t| !t.is_empty()) {
+                            if c["type"].as_str() == Some("refusal") {
+                                if !had_refusal && let Some(t) = c["refusal"].as_str().filter(|t| !t.is_empty()) {
+                                    out.push(Event::Text(t.to_string()));
+                                }
+                            } else if !had_text && let Some(t) = c["text"].as_str().filter(|t| !t.is_empty()) {
                                 out.push(Event::Text(t.to_string()));
                             }
                         }
@@ -814,6 +906,36 @@ impl StreamParser for Parser {
             }
             "response.completed" | "response.incomplete" | "response.done" => {
                 let r = &v["response"];
+                if r["status"] != "failed" {
+                    // Recover message text/refusal supplied only on the terminal snapshot when
+                    // an upstream omitted item-level SSE deltas and output_item.done frames.
+                    for (i, item) in r["output"].as_array().into_iter().flatten().enumerate() {
+                        if item["type"].as_str() != Some("message") {
+                            continue;
+                        }
+                        let item_id = item["id"].as_str().filter(|s| !s.is_empty());
+                        if self.done_messages.contains(&i)
+                            || item_id.is_some_and(|id| self.done_message_ids.contains(id))
+                        {
+                            continue;
+                        }
+                        let had_text =
+                            self.text_seen.contains(&i) || item_id.is_some_and(|id| self.seen_text_ids.contains(id));
+                        let had_refusal = self.refusal_seen.contains(&i)
+                            || item_id.is_some_and(|id| self.seen_refusal_ids.contains(id));
+                        for c in item["content"].as_array().into_iter().flatten() {
+                            if c["type"].as_str() == Some("refusal") {
+                                if !had_refusal && let Some(t) = c["refusal"].as_str().filter(|t| !t.is_empty()) {
+                                    self.produced_output = true;
+                                    out.push(Event::Text(t.to_string()));
+                                }
+                            } else if !had_text && let Some(t) = c["text"].as_str().filter(|t| !t.is_empty()) {
+                                self.produced_output = true;
+                                out.push(Event::Text(t.to_string()));
+                            }
+                        }
+                    }
+                }
                 if let Some(u) = usage_of(&r["usage"]) {
                     out.push(Event::Usage(u));
                 }
@@ -865,7 +987,11 @@ pub(crate) fn full_to_events_checked(v: &Value, reject_empty_incomplete: bool) -
             }
             Some("message") => {
                 for c in item["content"].as_array().into_iter().flatten() {
-                    if let Some(t) = c["text"].as_str() {
+                    if c["type"].as_str() == Some("refusal") {
+                        if let Some(t) = c["refusal"].as_str().filter(|t| !t.is_empty()) {
+                            out.push(Event::Text(t.to_string()));
+                        }
+                    } else if let Some(t) = c["text"].as_str() {
                         out.push(Event::Text(t.to_string()));
                     }
                 }
@@ -1490,7 +1616,7 @@ mod tests {
         let mut p_fast = Parser::default();
         p_fast.set_reject_empty_incomplete(true);
         let mut out = Vec::new();
-        p_fast.note_fast_text_delta(0, true);
+        p_fast.note_fast_text_delta(0, Some("msg_1"), true);
         p_fast.feed_event(None, "", Some(&empty), &mut out);
         assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));
 
@@ -1581,5 +1707,104 @@ mod tests {
         assert_eq!(error_code_for(403, "error code: 1010"), "unauthorized_client");
         assert_eq!(error_code_for(403, "permission_denied: blocked by our content policy"), "unauthorized_client");
         assert_eq!(error_code_for(403, "forbidden"), "invalid_api_key");
+    }
+
+    #[test]
+    fn refusal_deltas_and_completed_only_messages_emit_once_without_duplication() {
+        // 1. response.refusal.delta emits text and does not duplicate on output_item.done / response.completed.
+        let mut p = Parser::default();
+        let mut out = Vec::new();
+        p.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.refusal.delta", "output_index": 0, "item_id": "msg_r", "delta": "Cannot help"})),
+            &mut out,
+        );
+        p.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {"id": "msg_r", "type": "message", "content": [{"type": "refusal", "refusal": "Cannot help"}]}
+            })),
+            &mut out,
+        );
+        p.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"id": "msg_r", "type": "message", "content": [{"type": "refusal", "refusal": "Cannot help"}]}]
+                }
+            })),
+            &mut out,
+        );
+        let texts: Vec<&str> =
+            out.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts, vec!["Cannot help"]);
+
+        // 2. Terminal response.completed recovers unstreamed message text & refusal.
+        let mut p2 = Parser::default();
+        let mut out2 = Vec::new();
+        p2.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{
+                        "id": "msg_1",
+                        "type": "message",
+                        "content": [
+                            {"type": "output_text", "text": "Final answer"},
+                            {"type": "refusal", "refusal": "Policy note"}
+                        ]
+                    }]
+                }
+            })),
+            &mut out2,
+        );
+        let texts2: Vec<&str> =
+            out2.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts2, vec!["Final answer", "Policy note"]);
+
+        // 3. Shifted output_index with matching item_id never duplicates streamed text.
+        let mut p3 = Parser::default();
+        let mut out3 = Vec::new();
+        p3.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.output_text.delta", "output_index": 1, "item_id": "msg_shift", "delta": "Hello"})),
+            &mut out3,
+        );
+        p3.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"id": "msg_shift", "type": "message", "content": [{"type": "output_text", "text": "Hello"}]}]
+                }
+            })),
+            &mut out3,
+        );
+        let texts3: Vec<&str> =
+            out3.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts3, vec!["Hello"]);
+
+        // 4. Non-streaming full_to_events emits refusal content too.
+        let full = full_to_events(&json!({
+            "id": "resp_1",
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "Refused"}]}]
+        }));
+        let full_texts: Vec<&str> =
+            full.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(full_texts, vec!["Refused"]);
     }
 }

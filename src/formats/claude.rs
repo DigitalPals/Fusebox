@@ -179,8 +179,59 @@ fn blocks_to_parts(content: &Value) -> Vec<Part> {
                 is_error: b["is_error"].as_bool().unwrap_or(false),
             }),
             Some("document") => {
-                if let Some(t) = b["source"]["data"].as_str().filter(|_| b["source"]["type"] == "text") {
-                    parts.push(Part::Text(t.to_string()));
+                let src = &b["source"];
+                let title = b["title"].as_str().filter(|s| !s.is_empty()).map(String::from);
+                let context = b["context"].as_str().filter(|s| !s.is_empty()).map(String::from);
+                let doc_header = || -> Option<String> {
+                    match (title.as_deref(), context.as_deref()) {
+                        (Some(t), Some(c)) => Some(format!("[Document: {t}]\n{c}")),
+                        (Some(t), None) => Some(format!("[Document: {t}]")),
+                        (None, Some(c)) => Some(c.to_string()),
+                        (None, None) => None,
+                    }
+                };
+                match src["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = src["data"].as_str() {
+                            if let Some(hdr) = doc_header() {
+                                parts.push(Part::Text(format!("{hdr}\n{t}")));
+                            } else {
+                                parts.push(Part::Text(t.to_string()));
+                            }
+                        }
+                    }
+                    Some("content") => {
+                        if let Some(hdr) = doc_header() {
+                            parts.push(Part::Text(hdr));
+                        }
+                        parts.extend(blocks_to_parts(&src["content"]));
+                    }
+                    Some("base64") => {
+                        if let Some(data) = src["data"].as_str().filter(|s| !s.is_empty()) {
+                            let mime =
+                                src["media_type"].as_str().filter(|s| !s.is_empty()).unwrap_or("application/pdf");
+                            parts.push(Part::Document(Document::Base64 {
+                                mime: mime.to_string(),
+                                data: data.to_string(),
+                                filename: None,
+                                title,
+                                context,
+                            }));
+                        }
+                    }
+                    Some("url") => {
+                        if let Some(url) =
+                            src["url"].as_str().filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                        {
+                            parts.push(Part::Document(Document::Url {
+                                url: url.to_string(),
+                                mime: None,
+                                title,
+                                context,
+                            }));
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -358,6 +409,40 @@ fn image_block(img: &Image) -> Value {
     }
 }
 
+fn document_block(doc: &Document) -> Option<Value> {
+    let (mut block, title, context) = match doc {
+        Document::Base64 { mime, data, title, context, .. } => {
+            let source = if mime.eq_ignore_ascii_case("text/plain") {
+                use base64::Engine;
+                match base64::engine::general_purpose::STANDARD
+                    .decode(data.trim())
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                {
+                    Some(text) => json!({ "type": "text", "media_type": "text/plain", "data": text }),
+                    None => json!({ "type": "base64", "media_type": mime, "data": data }),
+                }
+            } else {
+                json!({ "type": "base64", "media_type": mime, "data": data })
+            };
+            (json!({ "type": "document", "source": source }), title, context)
+        }
+        Document::Url { url, title, context, .. } => {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return None;
+            }
+            (json!({ "type": "document", "source": { "type": "url", "url": url } }), title, context)
+        }
+    };
+    if let Some(t) = title.as_deref().filter(|s| !s.is_empty()) {
+        block["title"] = t.into();
+    }
+    if let Some(c) = context.as_deref().filter(|s| !s.is_empty()) {
+        block["context"] = c.into();
+    }
+    Some(block)
+}
+
 /// Map explicit disable requests to the lowest supported thinking configuration.
 /// Sonnet 5.5 can disable up-front thinking; Opus 5.5, Fable and Mythos cannot
 /// disable thinking, so use adaptive thinking at low effort instead. Newer models
@@ -443,6 +528,11 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             match p {
                 Part::Text(t) if !t.trim().is_empty() => blocks.push(json!({ "type": "text", "text": t })),
                 Part::Image(i) => blocks.push(image_block(i)),
+                Part::Document(d) => {
+                    if let Some(block) = document_block(d) {
+                        blocks.push(block);
+                    }
+                }
                 Part::Reasoning { text, sig: Some(Sig::Claude(s)) } if m.role == Role::Assistant => {
                     blocks.push(json!({ "type": "thinking", "thinking": text, "signature": s }))
                 }
@@ -458,6 +548,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                         .filter_map(|c| match c {
                             Part::Text(t) if !t.is_empty() => Some(json!({ "type": "text", "text": t })),
                             Part::Image(i) => Some(image_block(i)),
+                            Part::Document(d) => document_block(d),
                             _ => None,
                         })
                         .collect();
@@ -897,7 +988,8 @@ impl StreamRenderer for Renderer {
             Event::Finish(f) => self.finish = Some(*f),
             Event::Error { status, message } => {
                 self.errored = true;
-                out.push(Frame::named("error", super::error_body(Format::Claude, *status, message).to_string()));
+                let msg = super::claude_prompt_too_long_message(*status, message);
+                out.push(Frame::named("error", super::error_body(Format::Claude, *status, &msg).to_string()));
             }
             _ => {}
         }

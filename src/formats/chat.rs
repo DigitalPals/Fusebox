@@ -164,6 +164,11 @@ fn content_parts(v: &Value) -> Vec<Part> {
                         .as_str()
                         .or_else(|| it["image_url"].as_str())
                         .map(|url| Part::Image(Image::from_url(url))),
+                    Some("file") => {
+                        let f = &it["file"];
+                        let filename = f["filename"].as_str().filter(|s| !s.is_empty()).map(String::from);
+                        f["file_data"].as_str().and_then(|d| Document::from_file_data(d, filename)).map(Part::Document)
+                    }
                     _ => it.as_str().map(|t| Part::Text(t.to_string())),
                 };
                 let mut parts: Vec<Part> = part.into_iter().collect();
@@ -246,6 +251,22 @@ fn image_part(image: &Image) -> Value {
     super::object([("type", "image_url".into()), ("image_url", super::object([("url", image.to_url().into())]))])
 }
 
+fn document_part(doc: &Document) -> Value {
+    match doc {
+        Document::Base64 { .. } => super::object([
+            ("type", "file".into()),
+            (
+                "file",
+                super::object([
+                    ("filename", doc.default_filename().into()),
+                    ("file_data", doc.data_url().unwrap_or_default().into()),
+                ]),
+            ),
+        ]),
+        Document::Url { url, .. } => json!({ "type": "text", "text": format!("[document: {url}]") }),
+    }
+}
+
 pub fn build_request(req: &Request, model: &str) -> Value {
     let mut messages = Vec::new();
     for index in 0..req.system.len() {
@@ -316,12 +337,17 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                                 ("tool_call_id", id.as_str().into()),
                                 ("content", result),
                             ]));
-                            for img in c.iter().filter_map(|p| if let Part::Image(i) = p { Some(i) } else { None }) {
-                                content.push(image_part(img));
+                            for part in c {
+                                match part {
+                                    Part::Image(img) => content.push(image_part(img)),
+                                    Part::Document(doc) => content.push(document_part(doc)),
+                                    _ => {}
+                                }
                             }
                         }
                         Part::Text(t) => content.push(json!({ "type": "text", "text": t })),
                         Part::Image(i) => content.push(image_part(i)),
+                        Part::Document(d) => content.push(document_part(d)),
                         Part::CacheBreakpoint(metadata) => super::mark_openai_breakpoint(&mut content, metadata),
                         _ => {}
                     }

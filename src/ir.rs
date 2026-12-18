@@ -85,6 +85,7 @@ pub enum Sig {
 pub enum Part {
     Text(String),
     Image(Image),
+    Document(Document),
     /// OpenAI explicit cache boundary immediately after the preceding content part.
     /// Keep its complete metadata, including per-boundary lifetime overrides.
     CacheBreakpoint(Value),
@@ -134,6 +135,55 @@ impl Image {
         match self {
             Image::Base64 { mime, data } => format!("data:{mime};base64,{data}"),
             Image::Url(u) => u.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Document {
+    Base64 { mime: String, data: String, filename: Option<String>, title: Option<String>, context: Option<String> },
+    Url { url: String, mime: Option<String>, title: Option<String>, context: Option<String> },
+}
+
+impl Document {
+    pub fn from_file_data(file_data: &str, filename: Option<String>) -> Option<Self> {
+        let trimmed = file_data.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix("data:")
+            && let Some((meta, data)) = rest.split_once(',')
+            && !data.trim().is_empty()
+        {
+            let mime = meta.split(';').next().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("application/pdf");
+            return Some(Document::Base64 {
+                mime: mime.to_string(),
+                data: data.trim().to_string(),
+                filename,
+                title: None,
+                context: None,
+            });
+        }
+        // Raw base64 payload: infer application/pdf from filename or `%PDF-` magic prefix (`JVBERi0`).
+        let is_pdf = filename.as_deref().is_some_and(|n| n.to_ascii_lowercase().ends_with(".pdf"))
+            || trimmed.starts_with("JVBERi0");
+        let mime = if is_pdf { "application/pdf" } else { "application/octet-stream" };
+        Some(Document::Base64 { mime: mime.into(), data: trimmed.to_string(), filename, title: None, context: None })
+    }
+
+    pub fn data_url(&self) -> Option<String> {
+        match self {
+            Document::Base64 { mime, data, .. } => Some(format!("data:{mime};base64,{data}")),
+            Document::Url { .. } => None,
+        }
+    }
+
+    pub fn default_filename(&self) -> &str {
+        match self {
+            Document::Base64 { filename: Some(name), .. } if !name.is_empty() => name.as_str(),
+            Document::Base64 { mime, .. } if mime.eq_ignore_ascii_case("application/pdf") => "document.pdf",
+            Document::Base64 { mime, .. } if mime.eq_ignore_ascii_case("text/plain") => "document.txt",
+            _ => "document",
         }
     }
 }

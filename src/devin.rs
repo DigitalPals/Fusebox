@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::accounts::{Credential, OAuth};
 use crate::device::Signed;
-use crate::ir::{Event, Finish, Image, Part, Request, Role, Sig, Usage};
+use crate::ir::{Document, Event, Finish, Image, Part, Request, Role, Sig, Usage};
 use crate::state::App;
 use crate::upstream::{Prepared, Target};
 
@@ -343,8 +343,25 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                         Part::Text(t) => text.push(t.clone()),
                         Part::Image(Image::Base64 { mime, data }) => images.push(json!([data, mime])),
                         Part::Image(Image::Url(u)) => text.push(format!("[image: {u}]")),
+                        Part::Document(Document::Base64 { mime, filename, .. }) => {
+                            let label = filename.as_deref().unwrap_or(mime.as_str());
+                            text.push(format!("[document: {label}]"));
+                        }
+                        Part::Document(Document::Url { url, .. }) => text.push(format!("[document: {url}]")),
                         Part::ToolResult { id, content, .. } => {
-                            let body = crate::ir::parts_text(content);
+                            let mut body = crate::ir::parts_text(content);
+                            for doc in content.iter().filter_map(|c| match c {
+                                Part::Document(Document::Base64 { mime, filename, .. }) => {
+                                    Some(format!("[document: {}]", filename.as_deref().unwrap_or(mime.as_str())))
+                                }
+                                Part::Document(Document::Url { url, .. }) => Some(format!("[document: {url}]")),
+                                _ => None,
+                            }) {
+                                if !body.is_empty() {
+                                    body.push('\n');
+                                }
+                                body.push_str(&doc);
+                            }
                             let imgs: Vec<Value> = content
                                 .iter()
                                 .filter_map(|c| match c {
