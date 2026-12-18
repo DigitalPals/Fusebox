@@ -5,12 +5,16 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::pin::Pin;
+use std::sync::LazyLock;
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{Buf, BytesMut};
 use futures::{Stream, StreamExt};
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::accounts::{Credential, OAuth};
 use crate::device::Signed;
@@ -26,6 +30,7 @@ const CLIENT_NAME: &str = "chisel";
 pub(crate) const CLIENT_VERSION: &str = "3000.11.234";
 const FINGERPRINT_LEN: usize = 732;
 const DEFAULT_MAX_TOKENS: u64 = 64_000;
+const MAX_TOKENS: u64 = 128_000;
 const TOKEN_PREFIX: &str = "devin-session-token$";
 
 /// Thinking levels each Devin model accepts (model UID = `<model>-<level>`).
@@ -222,6 +227,7 @@ fn read_varint(b: &[u8], pos: &mut usize) -> Option<u64> {
 enum Field<'a> {
     Int(u64),
     Bytes(&'a [u8]),
+    Fixed32(f32),
     Fixed64,
 }
 
@@ -245,11 +251,15 @@ fn fields(b: &[u8]) -> Vec<(u32, Field<'_>)> {
             }
             2 => {
                 let Some(len) = read_varint(b, &mut pos) else { break };
-                let Some(chunk) = b.get(pos..pos + len as usize) else { break };
+                let Some(chunk) = b[pos..].get(..len as usize) else { break };
                 out.push((num, Field::Bytes(chunk)));
                 pos += len as usize;
             }
-            5 => pos += 4,
+            5 => {
+                let Some(chunk) = b.get(pos..pos + 4) else { break };
+                out.push((num, Field::Fixed32(f32::from_le_bytes(chunk.try_into().unwrap()))));
+                pos += 4;
+            }
             _ => break,
         }
     }
@@ -393,11 +403,44 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         "prompts": prompts,
         "tools": tools,
         "temperature": req.temperature,
-        "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).min(DEFAULT_MAX_TOKENS),
+        "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).min(MAX_TOKENS),
     })
 }
 
-fn encode(spec: &Value, token: &str, seed: &str) -> Vec<u8> {
+/// The full history still travels in field 3. Devin uses the cascade as a
+/// prompt cache key and numbers requests within it, starting at zero.
+fn session_turn(account: &str, provider_session: Option<&str>, cache_key: Option<&str>) -> (Uuid, u64) {
+    let Some(key) = provider_session.into_iter().chain(cache_key).map(str::trim).find(|s| !s.is_empty()) else {
+        return (Uuid::new_v4(), 0);
+    };
+    // UUIDv5 over the account and conversation, so the counter is account-scoped too.
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    hash.update(Uuid::NAMESPACE_OID.as_bytes());
+    hash.update(account.as_bytes());
+    hash.update(&[0]);
+    hash.update(key.as_bytes());
+    let id = uuid::Builder::from_sha1_bytes(hash.finish().as_ref()[..16].try_into().unwrap()).into_uuid();
+
+    const MAX_SESSIONS: usize = 5_000;
+    type TurnMap = HashMap<Uuid, (u64, Instant)>;
+    static TURNS: LazyLock<Mutex<TurnMap>> = LazyLock::new(Mutex::default);
+    let mut turns = TURNS.lock();
+    let now = Instant::now();
+    if let Some((turn, last)) = turns.get_mut(&id) {
+        *last = now;
+        *turn += 1;
+        return (id, *turn);
+    }
+    if turns.len() >= MAX_SESSIONS
+        && let Some(&oldest) = turns.iter().min_by_key(|(_, (_, last))| *last).map(|(key, _)| key)
+    {
+        turns.remove(&oldest);
+    }
+    turns.insert(id, (0, now));
+    (id, 0)
+}
+
+fn encode(spec: &Value, token: &str, seed: &str, (session, turn): (Uuid, u64)) -> Vec<u8> {
     let mut r = Vec::new();
     put_bytes(&mut r, 1, &metadata(token, seed));
     if let Some(sys) = spec["system"].as_str().filter(|s| !s.is_empty()) {
@@ -406,7 +449,7 @@ fn encode(spec: &Value, token: &str, seed: &str) -> Vec<u8> {
     let prompts = spec["prompts"].as_array().cloned().unwrap_or_default();
     for (index, p) in prompts.iter().enumerate() {
         let mut b = Vec::new();
-        put_str(&mut b, 1, &uuid::Uuid::new_v4().to_string());
+        put_str(&mut b, 1, &Uuid::new_v4().to_string());
         put_uint(&mut b, 2, p["source"].as_u64().unwrap_or(1));
         put_str(&mut b, 3, p["content"].as_str().unwrap_or_default());
         for c in p["tool_calls"].as_array().into_iter().flatten() {
@@ -444,7 +487,7 @@ fn encode(spec: &Value, token: &str, seed: &str) -> Vec<u8> {
     put_uint(&mut r, 7, 5);
     let mut cfg = Vec::new();
     put_uint(&mut cfg, 1, 1);
-    put_uint(&mut cfg, 2, spec["max_tokens"].as_u64().unwrap_or(DEFAULT_MAX_TOKENS));
+    put_uint(&mut cfg, 2, spec["max_tokens"].as_u64().unwrap_or(DEFAULT_MAX_TOKENS).min(MAX_TOKENS));
     put_uint(&mut cfg, 3, 400);
     put_f64(&mut cfg, 5, spec["temperature"].as_f64().unwrap_or(1.0));
     put_uint(&mut cfg, 7, 40);
@@ -459,19 +502,23 @@ fn encode(spec: &Value, token: &str, seed: &str) -> Vec<u8> {
         put_str(&mut tb, 3, t[2].as_str().unwrap_or("{}"));
         put_bytes(&mut r, 10, &tb);
     }
-    // Every request is a fresh session (turn 0); the full history is in the prompts.
-    let session = uuid::Uuid::new_v4().to_string();
+    let session = session.to_string();
     let mut s = Vec::new();
     put_str(&mut s, 1, &session);
+    if turn != 0 {
+        put_uint(&mut s, 2, turn);
+    }
     put_uint(&mut s, 3, 4);
-    if prompts.last().is_some_and(|p| p["source"] == 1) {
+    if prompts.last().is_some_and(|p| p["source"] == 1)
+        && (turn == 0 || prompts.len() < 2 || prompts[prompts.len() - 2]["source"] != 1)
+    {
         put_uint(&mut s, 4, 14);
     }
     put_bytes(&mut r, 15, &s);
     put_str(&mut r, 16, &session);
     put_uint(&mut r, 20, 1);
     put_str(&mut r, 21, spec["model_uid"].as_str().unwrap_or("swe-2-high"));
-    put_str(&mut r, 22, &uuid::Uuid::new_v4().to_string());
+    put_str(&mut r, 22, &Uuid::new_v4().to_string());
     r
 }
 
@@ -498,7 +545,8 @@ pub fn prepare(t: &Target, body: Value) -> Prepared {
         Credential::ApiKey { key, base_url } => (key.clone(), base_url.clone(), t.acct.device_id.clone()),
     };
     let base = base.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| SERVER.into());
-    let raw = frame(0, &encode(&body, &token, &seed));
+    let session = session_turn(&t.acct.id, t.provider_session, t.cache_key);
+    let raw = frame(0, &encode(&body, &token, &seed, session));
     Prepared {
         url: format!("{}{CHAT_PATH}", base.trim_end_matches('/')),
         headers: vec![
@@ -537,20 +585,159 @@ pub fn trailer_error(payload: &[u8]) -> Option<(u16, String)> {
     Some((status, msg))
 }
 
+/// Only an incomplete final code point (at most three bytes) crosses frames.
+#[derive(Default)]
+struct Utf8Tail(Vec<u8>);
+
+impl Utf8Tail {
+    fn feed(&mut self, bytes: &[u8], out: &mut String) {
+        let mut joined = std::mem::take(&mut self.0);
+        let mut rest = if joined.is_empty() {
+            bytes
+        } else {
+            joined.extend_from_slice(bytes);
+            &joined
+        };
+        loop {
+            let e = match str::from_utf8(rest) {
+                Ok(s) => {
+                    out.push_str(s);
+                    return;
+                }
+                Err(e) => e,
+            };
+            let (valid, invalid) = rest.split_at(e.valid_up_to());
+            out.push_str(str::from_utf8(valid).unwrap());
+            let Some(len) = e.error_len() else {
+                self.0.extend_from_slice(invalid);
+                return;
+            };
+            out.push(char::REPLACEMENT_CHARACTER);
+            rest = &invalid[len..];
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.0)).into_owned()
+    }
+}
+
+/// Field 28 is a repeated group. Each metric has a name (5) and a nested
+/// fixed32 float (4.2). Other groups can contain unrelated measurements.
+fn dimension_usage(group: &[u8], usage: &mut Usage) {
+    let group = fields(group);
+    if !group.iter().any(|(n, f)| matches!((n, f), (1, Field::Bytes(b)) if b.eq_ignore_ascii_case(b"Token Usage"))) {
+        return;
+    }
+    for field in group {
+        let (2, Field::Bytes(metric)) = field else { continue };
+        let (mut name, mut value) = (None, None);
+        for field in fields(metric) {
+            match field {
+                (5, Field::Bytes(b)) => name = Some(b),
+                (4, Field::Bytes(b)) => {
+                    value = fields(b).into_iter().find_map(|f| match f {
+                        (2, Field::Fixed32(v)) if v.is_finite() && v >= 0.0 => Some(v as u64),
+                        _ => None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let Some(value) = value else { continue };
+        match name {
+            Some(b"input_tokens") => usage.input = usage.input.max(value),
+            Some(b"output_tokens") => usage.output = usage.output.max(value),
+            Some(b"cached_input_tokens") => usage.cache_read = usage.cache_read.max(value),
+            _ => {}
+        }
+    }
+}
+
+/// Recover only complete patch operations. A partial add or update must
+/// never become an executable tool call just because both markers arrived.
+fn valid_patch(patch: &str) -> bool {
+    let mut lines = patch.lines().peekable();
+    if lines.next() != Some("*** Begin Patch") || lines.next_back() != Some("*** End Patch") {
+        return false;
+    }
+    let named = |line: &str, prefix: &str| line.strip_prefix(prefix).is_some_and(|s| !s.trim().is_empty());
+    lines.next_if(|line| named(line, "*** Environment ID: "));
+    if lines.peek().is_none() {
+        return false;
+    }
+    while let Some(header) = lines.next() {
+        if named(header, "*** Delete File: ") {
+            continue;
+        }
+        if named(header, "*** Add File: ") {
+            if lines.next_if(|line| line.starts_with('+')).is_none() {
+                return false;
+            }
+            while lines.next_if(|line| line.starts_with('+')).is_some() {}
+        } else if named(header, "*** Update File: ") {
+            lines.next_if(|line| named(line, "*** Move to: "));
+            let hunk = |line: &&str| *line == "@@" || line.starts_with("@@ ");
+            loop {
+                lines.next_if(hunk);
+                let body = |line: &&str| line.starts_with(['+', '-', ' ']);
+                if lines.next_if(body).is_none() {
+                    return false;
+                }
+                while lines.next_if(body).is_some() {}
+                if !lines.peek().is_some_and(hunk) {
+                    break;
+                }
+            }
+            lines.next_if_eq(&"*** End of File");
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+struct Tool {
+    id: String,
+    // Field 4 can split a bare patch anywhere, including inside a code point.
+    patch: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 struct Decoder {
     started: bool,
-    tools: Vec<String>,
+    saw_tokens: bool,
+    text_tail: Utf8Tail,
+    thought_tail: Utf8Tail,
+    tools: Vec<Tool>,
     current_tool: Option<usize>,
     sig: Vec<u8>,
     sig_kind: String,
     sig_sent: bool,
     thinking: bool,
     usage: Usage,
+    dimensions: Usage,
     stop: u64,
 }
 
 impl Decoder {
+    fn start(&mut self, out: &mut Vec<Event>) {
+        if !self.started {
+            self.started = true;
+            out.push(Event::Start { id: None, model: None });
+        }
+    }
+
+    fn flush_patch(&mut self, out: &mut Vec<Event>) {
+        let Some(key) = self.current_tool else { return };
+        let Some(bytes) = self.tools[key].patch.take().filter(|b| !b.is_empty()) else { return };
+        let delta = match str::from_utf8(&bytes) {
+            Ok(raw) if valid_patch(raw.trim()) => json!({ "input": raw.trim() }).to_string(),
+            _ => String::from_utf8_lossy(&bytes).into_owned(),
+        };
+        out.push(Event::ToolArgs { key, delta });
+    }
+
     fn flush_sig(&mut self, out: &mut Vec<Event>) {
         if self.thinking && !self.sig_sent && !self.sig.is_empty() {
             let kind = if self.sig_kind.is_empty() { "sealed" } else { &self.sig_kind };
@@ -561,35 +748,32 @@ impl Decoder {
     }
 
     fn message(&mut self, payload: &[u8], names: &HashMap<String, String>, out: &mut Vec<Event>) {
-        if !self.started {
-            self.started = true;
-            out.push(Event::Start { id: None, model: None });
-        }
         let mut text = String::new();
         let mut thought = String::new();
-        let mut calls: Vec<(String, String, String)> = Vec::new();
+        let mut calls = Vec::new();
         for (num, f) in fields(payload) {
             match (num, f) {
-                (3, Field::Bytes(b)) => text.push_str(&String::from_utf8_lossy(b)),
-                (9, Field::Bytes(b)) => thought.push_str(&String::from_utf8_lossy(b)),
+                (3, Field::Bytes(b)) => self.text_tail.feed(b, &mut text),
+                (9, Field::Bytes(b)) => self.thought_tail.feed(b, &mut thought),
+                (4, Field::Int(v)) if v > 0 => self.saw_tokens = true,
                 (10, Field::Bytes(b)) => self.sig.extend_from_slice(b),
                 (21, Field::Bytes(b)) => self.sig_kind = String::from_utf8_lossy(b).into_owned(),
                 (5, Field::Int(v)) if v != 0 => self.stop = v,
                 (6, Field::Bytes(b)) => {
-                    let (mut id, mut name, mut args) = (String::new(), String::new(), String::new());
-                    for (n, f) in fields(b) {
-                        if let Field::Bytes(v) = f {
-                            let s = String::from_utf8_lossy(v).into_owned();
-                            match n {
-                                1 => id = s,
-                                2 => name = s,
-                                3 => args = s,
-                                4 if args.is_empty() => args = s,
-                                _ => {}
-                            }
+                    let (mut id, mut name) = (String::new(), String::new());
+                    let (mut args, mut invalid) = (&[][..], &[][..]);
+                    for field in fields(b) {
+                        match field {
+                            (1, Field::Bytes(v)) => id = String::from_utf8_lossy(v).into_owned(),
+                            (2, Field::Bytes(v)) => name = String::from_utf8_lossy(v).into_owned(),
+                            (3, Field::Bytes(v)) => args = v,
+                            (4, Field::Bytes(v)) => invalid = v,
+                            _ => {}
                         }
                     }
-                    calls.push((id, name, args));
+                    if !(id.is_empty() && name.is_empty() && args.is_empty() && invalid.is_empty()) {
+                        calls.push((id, name, args, invalid));
+                    }
                 }
                 (7, Field::Bytes(b)) => {
                     let mut u = Usage::default();
@@ -606,40 +790,92 @@ impl Decoder {
                     }
                     self.usage.merge(&u);
                 }
+                (28, Field::Bytes(b)) => dimension_usage(b, &mut self.dimensions),
                 _ => {}
             }
         }
+        // Keep metadata-only frames private until there is content or a successful end.
+        if !thought.is_empty() || !calls.is_empty() || !text.is_empty() {
+            self.start(out);
+        }
         if !thought.is_empty() {
+            self.flush_patch(out);
             self.thinking = true;
             out.push(Event::Reasoning(thought));
         }
-        for (id, name, args) in calls {
+        for (id, name, args, invalid) in calls {
             self.flush_sig(out);
-            let known = if id.is_empty() { self.current_tool } else { self.tools.iter().position(|t| *t == id) };
+            let known = if id.is_empty() { self.current_tool } else { self.tools.iter().position(|t| t.id == id) };
+            if known != self.current_tool {
+                self.flush_patch(out);
+            }
             let key = match known {
                 Some(k) => k,
                 None => {
                     let key = self.tools.len();
                     let id = if id.is_empty() { crate::ir::new_id("call_") } else { id };
-                    self.tools.push(id.clone());
                     let name = names.get(&name).cloned().unwrap_or(name);
+                    self.tools.push(Tool { id: id.clone(), patch: (name == "apply_patch").then(Vec::new) });
                     out.push(Event::ToolStart { key, id, name });
                     key
                 }
             };
             self.current_tool = Some(key);
-            if !args.is_empty() {
-                out.push(Event::ToolArgs { key, delta: args });
+            let delta = if !args.is_empty() {
+                self.tools[key].patch = None;
+                args
+            } else if let Some(patch) = &mut self.tools[key].patch {
+                patch.extend_from_slice(invalid);
+                continue;
+            } else {
+                invalid
+            };
+            if !delta.is_empty() {
+                out.push(Event::ToolArgs { key, delta: String::from_utf8_lossy(delta).into_owned() });
             }
         }
         if !text.is_empty() {
+            self.flush_patch(out);
             self.flush_sig(out);
             out.push(Event::Text(text));
         }
     }
 
     fn end(&mut self, out: &mut Vec<Event>) {
+        if self.usage.input == 0 {
+            self.usage.input = self.dimensions.input;
+        }
+        if self.usage.output == 0 {
+            self.usage.output = self.dimensions.output;
+        }
+        if self.usage.cache_read == 0 {
+            self.usage.cache_read = self.dimensions.cache_read;
+        }
+        let thought = self.thought_tail.finish();
+        let text = self.text_tail.finish();
+        if !self.started
+            && thought.is_empty()
+            && text.is_empty()
+            && !self.saw_tokens
+            && self.usage.output == 0
+            && self.stop != 11
+        {
+            out.push(Event::Error {
+                status: 502,
+                message: "Devin returned an empty completion (0 output tokens)".into(),
+            });
+            return;
+        }
+        self.start(out);
+        self.flush_patch(out);
+        if !thought.is_empty() {
+            self.thinking = true;
+            out.push(Event::Reasoning(thought));
+        }
         self.flush_sig(out);
+        if !text.is_empty() {
+            out.push(Event::Text(text));
+        }
         if self.usage != Usage::default() {
             out.push(Event::Usage(self.usage.clone()));
         }
@@ -781,6 +1017,17 @@ pub async fn complete_login(app: &App, input: &str, verifier: &str) -> Result<Si
 mod tests {
     use super::*;
 
+    fn encode_test(spec: &Value) -> Vec<u8> {
+        encode(spec, "tok", "seed", session_turn("account", None, None))
+    }
+
+    fn int_field(b: &[u8], number: u32) -> Option<u64> {
+        fields(b).into_iter().find_map(|(n, f)| match f {
+            Field::Int(value) if n == number => Some(value),
+            _ => None,
+        })
+    }
+
     fn bytes_field(b: &[u8], number: u32) -> Option<&[u8]> {
         fields(b).into_iter().find_map(|(n, f)| match f {
             Field::Bytes(value) if n == number => Some(value),
@@ -789,8 +1036,68 @@ mod tests {
     }
 
     #[test]
+    fn session_and_turn_are_scoped_to_account_and_conversation() {
+        use crate::config::{Config, KeyEntry};
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: ["test-a", "test-b"].map(|s| KeyEntry { api_key: s.into(), ..Default::default() }).into(),
+            ..Default::default()
+        };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let accounts = pool.all();
+        let request = |account: usize, provider_session: Option<&str>, cache_key: Option<&str>| {
+            let target = Target {
+                acct: &accounts[account],
+                cfg: &cfg,
+                client_headers: &Default::default(),
+                model: "swe-2",
+                wire: crate::ir::Format::Chat,
+                passthrough: false,
+                stream: true,
+                count_tokens: false,
+                cache_key,
+                provider_session,
+                cache_defaults: true,
+            };
+            let raw = prepare(&target, json!({"prompts": [{"source": 1}, {"source": 2}, {"source": 1}]})).raw.unwrap();
+            let request = &raw[5..];
+            assert_eq!(fields(request).iter().filter(|(n, _)| *n == 3).count(), 3);
+            let session = bytes_field(request, 15).unwrap();
+            let cascade = bytes_field(request, 16).unwrap();
+            assert_eq!(bytes_field(session, 1), Some(cascade));
+            assert_eq!(int_field(session, 4), Some(14));
+            let id = Uuid::parse_str(str::from_utf8(cascade).unwrap()).unwrap();
+            (id, int_field(session, 2), bytes_field(request, 22).unwrap().to_vec())
+        };
+        let (id, first, generation) = request(0, Some("chat"), Some("cache-a"));
+        assert_eq!(first, None);
+        assert_eq!(id.get_version_num(), 5);
+        let (next, second, next_generation) = request(0, Some("chat"), Some("cache-b"));
+        assert_eq!((next, second), (id, Some(1)));
+        assert_ne!(generation, next_generation);
+        assert_ne!(request(1, Some("chat"), None).0, id);
+        assert_ne!(request(0, Some("other"), None).0, id);
+        assert_eq!(request(0, Some("chat"), None).1, Some(2));
+        let fallback = request(0, None, Some("cache"));
+        assert_eq!(request(0, Some(" "), Some("cache")).0, fallback.0);
+        assert_ne!(request(0, None, None).0, request(0, None, None).0);
+    }
+
+    #[test]
+    fn explicit_max_tokens_can_exceed_the_default() {
+        for (requested, expected) in
+            [(None, 64_000), (Some(512), 512), (Some(96_000), 96_000), (Some(200_000), 128_000)]
+        {
+            let req = Request { max_tokens: requested, ..Default::default() };
+            let body = encode_test(&build_request(&req, "swe-2"));
+            assert_eq!(int_field(bytes_field(&body, 8).unwrap(), 2), Some(expected));
+        }
+    }
+
+    #[test]
     fn request_metadata_matches_devin_cli_3000_11_234() {
-        let body = encode(&json!({}), "tok", "seed");
+        let body = encode_test(&json!({}));
         let metadata = bytes_field(&body, 1).unwrap();
         // Existing protobuf layout, with the checksum-verified release's identity.
         for (number, expected) in [
@@ -809,10 +1116,10 @@ mod tests {
 
     #[test]
     fn each_request_has_a_fresh_generation_id() {
-        let first = encode(&json!({}), "tok", "seed");
-        let second = encode(&json!({}), "tok", "seed");
+        let first = encode_test(&json!({}));
+        let second = encode_test(&json!({}));
         let id = |b: &[u8]| {
-            uuid::Uuid::parse_str(std::str::from_utf8(bytes_field(b, 22).expect("generation ID")).unwrap()).unwrap()
+            Uuid::parse_str(std::str::from_utf8(bytes_field(b, 22).expect("generation ID")).unwrap()).unwrap()
         };
         assert_eq!(id(&first).get_version_num(), 4);
         assert_ne!(id(&first), id(&second));
@@ -820,15 +1127,11 @@ mod tests {
 
     #[test]
     fn only_the_current_user_prompt_gets_the_new_turn_marker() {
-        let body = encode(
-            &json!({"prompts": [
-                {"source": 1, "content": "earlier"},
-                {"source": 2, "content": "answer"},
-                {"source": 1, "content": "now"}
-            ]}),
-            "tok",
-            "seed",
-        );
+        let body = encode_test(&json!({"prompts": [
+            {"source": 1, "content": "earlier"},
+            {"source": 2, "content": "answer"},
+            {"source": 1, "content": "now"}
+        ]}));
         let prompts: Vec<_> = fields(&body)
             .into_iter()
             .filter_map(|(n, f)| match f {
@@ -840,7 +1143,7 @@ mod tests {
         assert_eq!(bytes_field(prompts[1], 8), None);
         assert_eq!(bytes_field(prompts[2], 8), Some(&b"\x08\x01"[..]));
         for source in [2, 4] {
-            let body = encode(&json!({"prompts": [{"source": source, "content": "result"}]}), "tok", "seed");
+            let body = encode_test(&json!({"prompts": [{"source": source, "content": "result"}]}));
             assert_eq!(bytes_field(bytes_field(&body, 3).unwrap(), 8), None);
         }
     }
@@ -907,7 +1210,7 @@ mod tests {
         };
         let spec = build_request(&req, "swe-2");
         assert_eq!(spec["system"], "Be brief.");
-        let bytes = encode(&spec, "tok", "seed");
+        let bytes = encode_test(&spec);
         let top = fields(&bytes);
         let prompts: Vec<_> = top.iter().filter(|(n, _)| *n == 3).collect();
         assert_eq!(prompts.len(), 3);
@@ -953,6 +1256,127 @@ mod tests {
         assert_eq!(spec["prompts"][1]["sig"], "sealed:signature");
         assert_eq!(spec["prompts"][1]["tool_calls"][0][0], "c1");
         assert_eq!(spec["prompts"][2]["source"], 4);
+    }
+
+    async fn decode(messages: &[Vec<u8>]) -> Vec<Event> {
+        let mut wire = Vec::new();
+        for msg in messages {
+            wire.extend(frame(0, msg));
+        }
+        wire.extend(frame(2, b"{}"));
+        let response = axum::http::Response::new(wire);
+        event_stream(response.into(), HashMap::new()).collect().await
+    }
+
+    fn aggregate(events: &[Event]) -> crate::ir::Aggregate {
+        let mut agg = crate::ir::Aggregate::default();
+        events.iter().for_each(|e| agg.push(e));
+        assert_eq!(agg.error, None);
+        agg
+    }
+
+    #[tokio::test]
+    async fn text_and_thinking_keep_independent_utf8_tails_across_frames() {
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        let text = "a😀!".as_bytes();
+        let thought = "想?".as_bytes();
+        put_bytes(&mut first, 3, &text[..4]);
+        put_bytes(&mut first, 9, &thought[..1]);
+        put_bytes(&mut second, 3, &text[4..]);
+        put_bytes(&mut second, 9, &thought[1..]);
+        let agg = aggregate(&decode(&[first, second]).await);
+        assert_eq!(agg.text(), "a😀!");
+        assert_eq!(agg.reasoning_text(), "想?");
+
+        let mut partial = Vec::new();
+        put_bytes(&mut partial, 3, &[0xf0, 0x9f]);
+        put_bytes(&mut partial, 9, &[0xe6]);
+        let agg = aggregate(&decode(&[partial]).await);
+        assert_eq!(agg.text(), "�");
+        assert_eq!(agg.reasoning_text(), "�");
+    }
+
+    fn tool_message(id: &str, name: &str, args: &str, invalid: &[u8]) -> Vec<u8> {
+        let mut tool = Vec::new();
+        put_str(&mut tool, 1, id);
+        put_str(&mut tool, 2, name);
+        put_bytes(&mut tool, 4, invalid);
+        put_str(&mut tool, 3, args);
+        let mut msg = Vec::new();
+        put_bytes(&mut msg, 6, &tool);
+        msg
+    }
+
+    #[tokio::test]
+    async fn only_complete_bare_apply_patch_arguments_are_wrapped() {
+        let patch = "*** Begin Patch\n*** Add File: a\n+hello 世界\n*** End Patch";
+        let split = patch.find('世').unwrap() + 1;
+        let json_args = r#"{ "input" : "already json" }"#;
+        let events = decode(&[
+            tool_message("a", "apply_patch", "", &patch.as_bytes()[..split]),
+            tool_message("", "", "", &patch.as_bytes()[split..]),
+            tool_message("b", "apply_patch", json_args, patch.as_bytes()),
+            tool_message("c", "other", "", patch.as_bytes()),
+        ])
+        .await;
+        let agg = aggregate(&events);
+        assert_eq!(agg.finish, Some(Finish::ToolCalls));
+        let Event::ToolArgs { key: 0, delta } = &events[2] else { panic!("expected patch before the next tool") };
+        assert_eq!(serde_json::from_str::<Value>(delta).unwrap(), json!({"input": patch}));
+        assert!(matches!(&agg.parts[1], Part::ToolCall { args, .. } if args == json_args));
+        assert!(matches!(&agg.parts[2], Part::ToolCall { args, .. } if args == patch));
+        assert!(!valid_patch("*** Begin Patch\n*** Add File: a\n*** End Patch"));
+        assert!(!valid_patch("*** Begin Patch\n*** Delete File: a"));
+        assert!(valid_patch("*** Begin Patch\n*** Update File: a\n@@\n-old\n+new\n*** End Patch"));
+    }
+
+    #[tokio::test]
+    async fn empty_completion_fails_before_start_but_content_and_filters_succeed() {
+        let mut usage = Vec::new();
+        put_uint(&mut usage, 2, 10);
+        put_uint(&mut usage, 3, 0);
+        let mut empty = Vec::new();
+        put_bytes(&mut empty, 7, &usage);
+        put_bytes(&mut empty, 6, &[]);
+        put_uint(&mut empty, 5, 2);
+        let events = decode(std::slice::from_ref(&empty)).await;
+        assert!(matches!(&events[..], [Event::Error { status: 502, message }] if message.contains("0 output tokens")));
+        assert!(matches!(&decode(&[]).await[..], [Event::Error { status: 502, .. }]));
+        for field in [3, 9] {
+            let mut msg = Vec::new();
+            put_str(&mut msg, field, "ok");
+            let agg = aggregate(&decode(&[msg, empty.clone()]).await);
+            assert_eq!(agg.finish, Some(Finish::Stop));
+        }
+        let tool = tool_message("id", "run", "", &[]);
+        assert_eq!(aggregate(&decode(&[tool, empty.clone()]).await).finish, Some(Finish::ToolCalls));
+        put_uint(&mut empty, 5, 11);
+        assert_eq!(aggregate(&decode(&[empty]).await).finish, Some(Finish::Filter));
+    }
+
+    #[tokio::test]
+    async fn dimensions_fill_only_missing_usage_counts() {
+        let mut group = Vec::new();
+        for (key, count) in [("input_tokens", 90.0_f32), ("output_tokens", 7.0), ("cached_input_tokens", 31.0)] {
+            let mut value = Vec::new();
+            tag(&mut value, 2, 5);
+            value.extend_from_slice(&count.to_le_bytes());
+            let mut metric = Vec::new();
+            put_bytes(&mut metric, 4, &value);
+            put_str(&mut metric, 5, key);
+            put_bytes(&mut group, 2, &metric);
+        }
+        put_str(&mut group, 1, "Token Usage");
+        let mut msg = Vec::new();
+        put_bytes(&mut msg, 28, &group);
+        let usage = aggregate(&decode(std::slice::from_ref(&msg)).await).usage;
+        assert_eq!((usage.input, usage.output, usage.cache_read), (90, 7, 31));
+        let mut standard = Vec::new();
+        put_uint(&mut standard, 2, 4);
+        put_uint(&mut standard, 4, 17);
+        put_bytes(&mut msg, 7, &standard);
+        let usage = aggregate(&decode(&[msg]).await).usage;
+        assert_eq!((usage.input, usage.output, usage.cache_read, usage.cache_write), (4, 7, 31, 17));
     }
 
     #[test]
