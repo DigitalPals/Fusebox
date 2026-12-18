@@ -482,22 +482,43 @@ pub fn normalize_disabled_thinking(body: &mut Value, model: &str) {
 }
 
 /// Models verified to accept mid-conversation `{"role": "system"}` turns
-/// without a beta header. Uses an explicit allowlist so legacy models
-/// (Claude 3.x, 4.0–4.7), `claude-sonnet-5` (which rejects them with HTTP 400),
-/// and unknown/custom IDs keep hoisting into top-level `system`.
+/// without a beta header on Anthropic's official API. Uses a strict allowlist
+/// (rejecting slash-prefixed gateway aliases, legacy models, `claude-sonnet-5`,
+/// and arbitrary unknown suffixes) so unverified targets keep hoisting into
+/// top-level `system`.
 pub fn supports_mid_session_system(model: &str) -> bool {
-    let normalized = model.trim().to_ascii_lowercase();
-    let base = normalized.rsplit('/').next().unwrap_or(&normalized);
-    let base = base.split('[').next().unwrap_or(base).trim();
-    let matches_prefix =
-        |prefix: &str| base == prefix || base.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('-'));
-    matches_prefix("claude-opus-4-8")
-        || matches_prefix("claude-opus-5")
-        || matches_prefix("claude-fable-5")
-        || matches_prefix("claude-mythos-5")
-        || matches_prefix("claude-mythos-preview")
-        || matches_prefix("claude-sonnet-5-5")
-        || matches_prefix("claude-haiku-5-5")
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return false;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let base = normalized.strip_suffix("[1m]").unwrap_or(&normalized);
+    if base.contains('[') || base.contains(']') {
+        return false;
+    }
+    let base = base.replace('.', "-");
+    let is_date = |s: &str| s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit());
+    let exact_or_dated = |prefix: &str| {
+        base == prefix || base.strip_prefix(prefix).and_then(|r| r.strip_prefix('-')).is_some_and(is_date)
+    };
+    let minor_or_dated = |prefix: &str| {
+        if exact_or_dated(prefix) {
+            return true;
+        }
+        let Some(rest) = base.strip_prefix(prefix).and_then(|r| r.strip_prefix('-')) else {
+            return false;
+        };
+        let (minor, tail) = rest.split_once('-').map_or((rest, None), |(m, t)| (m, Some(t)));
+        (1..=2).contains(&minor.len()) && minor.bytes().all(|b| b.is_ascii_digit()) && tail.is_none_or(is_date)
+    };
+    exact_or_dated("claude-opus-4-8")
+        || exact_or_dated("claude-opus-5")
+        || exact_or_dated("claude-opus-5-5")
+        || minor_or_dated("claude-fable-5")
+        || minor_or_dated("claude-mythos-5")
+        || exact_or_dated("claude-mythos-preview")
+        || exact_or_dated("claude-sonnet-5-5")
+        || exact_or_dated("claude-haiku-5-5")
 }
 
 #[derive(Default)]
@@ -506,8 +527,8 @@ struct ClaudeMessageAccumulator {
     role: Option<&'static str>,
     results: Vec<Value>,
     blocks: Vec<Value>,
-    pending_system: Vec<Vec<Value>>,
-    leftover_system: Vec<Value>,
+    pending_system: Vec<(usize, Vec<Value>)>,
+    leftover_system: Vec<(usize, Value)>,
 }
 
 impl ClaudeMessageAccumulator {
@@ -527,15 +548,17 @@ impl ClaudeMessageAccumulator {
         self.blocks.extend(blocks);
     }
 
-    fn queue_system(&mut self, blocks: Vec<Value>) {
+    fn queue_system(&mut self, seq: usize, blocks: Vec<Value>) {
         if blocks.is_empty() {
             return;
         }
         if !self.started() {
-            self.leftover_system.extend(blocks);
+            for block in blocks {
+                self.leftover_system.push((seq, block));
+            }
             return;
         }
-        self.pending_system.push(blocks);
+        self.pending_system.push((seq, blocks));
     }
 
     fn flush(&mut self) {
@@ -549,7 +572,7 @@ impl ClaudeMessageAccumulator {
         }
         self.messages.push(super::object([("role", role.into()), ("content", Value::Array(content))]));
         if role == "user" && !self.pending_system.is_empty() {
-            for turn_blocks in std::mem::take(&mut self.pending_system) {
+            for (_, turn_blocks) in std::mem::take(&mut self.pending_system) {
                 if !turn_blocks.is_empty() {
                     self.messages
                         .push(super::object([("role", "system".into()), ("content", Value::Array(turn_blocks))]));
@@ -558,10 +581,12 @@ impl ClaudeMessageAccumulator {
         }
     }
 
-    fn finish(mut self) -> (Vec<Value>, Vec<Value>) {
+    fn finish(mut self) -> (Vec<Value>, Vec<(usize, Value)>) {
         self.flush();
-        for turn_blocks in std::mem::take(&mut self.pending_system) {
-            self.leftover_system.extend(turn_blocks);
+        for (seq, turn_blocks) in std::mem::take(&mut self.pending_system) {
+            for block in turn_blocks {
+                self.leftover_system.push((seq, block));
+            }
         }
         (self.messages, self.leftover_system)
     }
@@ -614,12 +639,23 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     }
     o.insert("max_tokens".into(), max_tokens.into());
 
-    let mut top_level_system: Vec<Value> = req.system.iter().map(|t| json!({ "type": "text", "text": t })).collect();
+    let mut next_system_seq = 0usize;
+    let mut top_level_system: Vec<(usize, Value)> = req
+        .system
+        .iter()
+        .map(|t| {
+            let seq = next_system_seq;
+            next_system_seq += 1;
+            (seq, json!({ "type": "text", "text": t }))
+        })
+        .collect();
     let in_place_system = supports_mid_session_system(model);
     let mut acc = ClaudeMessageAccumulator::default();
 
     for m in &req.messages {
         if matches!(m.role, Role::System | Role::Developer) {
+            let seq = next_system_seq;
+            next_system_seq += 1;
             let has_non_text = m.parts.iter().any(|p| !matches!(p, Part::Text(_) | Part::CacheBreakpoint(_)));
             if in_place_system && !has_non_text && acc.started() {
                 let text_blocks: Vec<Value> = m
@@ -630,7 +666,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                         _ => None,
                     })
                     .collect();
-                acc.queue_system(text_blocks);
+                acc.queue_system(seq, text_blocks);
             } else {
                 let joined = m
                     .parts
@@ -642,7 +678,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                     .collect::<Vec<_>>()
                     .join("\n");
                 if !joined.trim().is_empty() {
-                    top_level_system.push(json!({ "type": "text", "text": joined }));
+                    top_level_system.push((seq, json!({ "type": "text", "text": joined })));
                 }
             }
             continue;
@@ -691,8 +727,9 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     }
     let (messages, leftover_system) = acc.finish();
     top_level_system.extend(leftover_system);
+    top_level_system.sort_by_key(|(seq, _)| *seq);
     if !top_level_system.is_empty() {
-        o.insert("system".into(), Value::Array(top_level_system));
+        o.insert("system".into(), Value::Array(top_level_system.into_iter().map(|(_, v)| v).collect()));
     }
     o.insert("messages".into(), Value::Array(messages));
 

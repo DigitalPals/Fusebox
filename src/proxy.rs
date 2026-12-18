@@ -264,6 +264,15 @@ fn is_official_claude_messages_url(url: &str) -> bool {
     })
 }
 
+/// Whether `acct` targets Anthropic's official API (no custom gateway `base_url`).
+fn uses_official_claude_base(acct: &Account) -> bool {
+    let (_, base, _, _) = upstream::creds(acct);
+    match base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(url) => is_official_claude_messages_url(&format!("{}/v1/messages", url.trim_end_matches('/'))),
+    }
+}
+
 /// Where a refused gzip body was sent, by account and origin: only that pair stops
 /// compressing (`App::claude_compression_rejected`).
 fn claude_compression_key(acct: &Account, url: &str) -> String {
@@ -3152,6 +3161,7 @@ pub(crate) fn plan_attempt(
         let in_place_claude_system = provider == Provider::Claude
             && native == Format::Claude
             && !devin
+            && uses_official_claude_base(acct)
             && formats::claude::supports_mid_session_system(upstream_model);
         let hoisted = (devin || (!matches!(native, Format::Chat | Format::Responses) && !in_place_claude_system))
             .then(|| formats::hoist_instructions(req))
@@ -8093,16 +8103,50 @@ mod fast_relay_tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("devin.json"), json!({"type": "devin", "access_token": "devin-tok"}).to_string())
             .unwrap();
+        std::fs::write(
+            dir.join("claude-oauth.json"),
+            json!({
+                "type": "claude",
+                "email": "oauth@example.com",
+                "access_token": "claude-oat",
+                "refresh_token": "claude-rt",
+                "expired": (Utc::now() + chrono::Duration::hours(2)).to_rfc3339()
+            })
+            .to_string(),
+        )
+        .unwrap();
         let cfg = Config {
             auth_dir: dir.display().to_string(),
-            claude_api_key: vec![crate::config::KeyEntry { api_key: "sk-test".into(), ..Default::default() }],
+            claude_api_key: vec![
+                crate::config::KeyEntry { api_key: "sk-official".into(), ..Default::default() },
+                crate::config::KeyEntry {
+                    api_key: "sk-gateway".into(),
+                    base_url: Some("https://gateway.example.com".into()),
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
         let app = App::new(cfg.clone(), dir.join("config.yaml"));
         let all = app.pool.all();
-        let claude_acct = all.iter().find(|a| a.provider == Provider::Claude).unwrap();
+        let claude_acct = all
+            .iter()
+            .find(|a| a.provider == Provider::Claude && !a.is_oauth() && uses_official_claude_base(a))
+            .unwrap();
+        let claude_gw = all
+            .iter()
+            .find(|a| a.provider == Provider::Claude && !a.is_oauth() && !uses_official_claude_base(a))
+            .unwrap();
+        let claude_oauth = all.iter().find(|a| a.provider == Provider::Claude && a.is_oauth()).unwrap();
         let devin_acct = all.iter().find(|a| a.provider == Provider::Devin).unwrap();
         let headers = HeaderMap::new();
+        let turn1_body = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "system", "content": "leading"},
+                {"role": "user", "content": "q1"}
+            ]
+        });
         let body = json!({
             "model": "claude-opus-5-5",
             "messages": [
@@ -8113,13 +8157,13 @@ mod fast_relay_tests {
                 {"role": "user", "content": "q2"}
             ]
         });
-        let plan_for = |acct: &Account, model: &str| {
+        let plan_with = |acct: &Account, model: &str, req_body: &Value| {
             let mut memo = PlanMemo::default();
             let mut turns = crate::devin::RequestTurns::default();
-            let requested_cache = crate::cache::Requested::of(&body);
+            let requested_cache = crate::cache::Requested::of(req_body);
             let input = PlanInput {
                 format: Format::Chat,
-                body: Cow::Borrowed(&body),
+                body: Cow::Borrowed(req_body),
                 raw_body: None,
                 headers: &headers,
                 stream: false,
@@ -8136,14 +8180,35 @@ mod fast_relay_tests {
             plan_attempt(input, acct, model, "sess-1", &mut memo, &mut turns).unwrap_or_else(|_| panic!("planned"))
         };
 
-        let opus_plan = plan_for(claude_acct, "claude-opus-5-5");
+        let opus_plan = plan_with(claude_acct, "claude-opus-5-5", &body);
         let opus_json: Value = serde_json::from_slice(&opus_plan.wire.payload).unwrap();
         assert_eq!(opus_json["system"], json!([{"type": "text", "text": "leading"}]));
         assert_eq!(opus_json["messages"][1]["role"], "system");
         assert_eq!(opus_json["messages"][1]["content"][0]["text"], "mid-rule");
 
+        // Cloaked OAuth end-to-end through `plan_attempt` keeps Turn 1 prefix byte-identical.
+        let oauth_t1: Value =
+            serde_json::from_slice(&plan_with(claude_oauth, "claude-opus-5-5", &turn1_body).wire.payload).unwrap();
+        let oauth_t2: Value =
+            serde_json::from_slice(&plan_with(claude_oauth, "claude-opus-5-5", &body).wire.payload).unwrap();
+        assert_eq!(oauth_t1["system"], oauth_t2["system"]);
+        assert_eq!(oauth_t1["messages"][0], oauth_t2["messages"][0]);
+        assert_eq!(oauth_t2["messages"][1]["role"], "system");
+        assert_eq!(oauth_t2["messages"][1]["content"][0]["text"], "mid-rule");
+
+        // Custom `base_url` gateway on `Provider::Claude` and slash-prefixed gateway aliases must hoist.
+        for (acct, model) in [(claude_gw, "claude-opus-5-5"), (claude_acct, "anthropic/claude-opus-5-5")] {
+            let gw_json: Value = serde_json::from_slice(&plan_with(acct, model, &body).wire.payload).unwrap();
+            assert_eq!(
+                gw_json["system"],
+                json!([{"type": "text", "text": "leading"}, {"type": "text", "text": "mid-rule"}]),
+                "{model}"
+            );
+            assert!(gw_json["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
+        }
+
         // Sonnet 5 on Claude must still hoist mid-session system to top-level `system`.
-        let sonnet5_plan = plan_for(claude_acct, "claude-sonnet-5");
+        let sonnet5_plan = plan_with(claude_acct, "claude-sonnet-5", &body);
         let sonnet5_json: Value = serde_json::from_slice(&sonnet5_plan.wire.payload).unwrap();
         assert_eq!(
             sonnet5_json["system"],
@@ -8152,7 +8217,7 @@ mod fast_relay_tests {
         assert!(sonnet5_json["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
 
         // Devin serving `claude-opus-5-5` must hoist mid-session system (never emit in-place system turns).
-        let devin_plan = plan_for(devin_acct, "claude-opus-5-5");
+        let devin_plan = plan_with(devin_acct, "claude-opus-5-5", &body);
         let raw_devin = String::from_utf8_lossy(&devin_plan.wire.payload);
         assert!(raw_devin.contains("leading") && raw_devin.contains("mid-rule"));
         let _ = std::fs::remove_dir_all(&dir);

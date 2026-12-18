@@ -1946,21 +1946,27 @@ mod tests {
 
     #[test]
     fn claude_mid_session_system_turns_allowlist_and_placement() {
-        // Strict allowlist: verified models accept in-place role=system; legacy, Sonnet 5, and unknown hoist.
+        // Strict allowlist: verified models accept in-place role=system; legacy, Sonnet 5,
+        // slash-prefixed gateway aliases, arbitrary suffixes, and unknown models hoist.
         for allowed in [
             "claude-opus-4-8",
+            "claude-opus-4.8",
             "claude-opus-4-8-20260601",
             "claude-opus-4-8[1m]",
             "claude-opus-5",
             "claude-opus-5-5",
+            "claude-opus-5.5",
             "claude-opus-5-5-20261101",
             "claude-fable-5",
             "claude-fable-5-2",
+            "claude-fable-5.2-20261201",
             "claude-mythos-5",
+            "claude-mythos-5-1",
             "claude-mythos-preview",
             "claude-sonnet-5-5",
+            "claude-sonnet-5.5",
             "claude-haiku-5-5",
-            "anthropic/claude-opus-5-5",
+            "claude-haiku-5.5[1m]",
         ] {
             assert!(claude::supports_mid_session_system(allowed), "{allowed} should be allowlisted");
         }
@@ -1974,6 +1980,11 @@ mod tests {
             "claude-sonnet-4-6",
             "claude-3-7-sonnet-20250219",
             "claude-opus-50",
+            "claude-opus-5-custom",
+            "claude-sonnet-5-5-legacy",
+            "claude-opus-5-5-2026",
+            "claude-opus-5-5[1m]extra",
+            "anthropic/claude-opus-5-5",
             "custom-model",
             "",
         ] {
@@ -2106,5 +2117,49 @@ mod tests {
             built_tool["messages"].as_array().unwrap().iter().filter_map(|m| m["role"].as_str()).collect();
         assert_eq!(roles, vec!["user", "assistant", "user", "system"]);
         assert_eq!(built_tool["messages"][2]["content"][0]["type"], "tool_result");
+
+        // Golden placement 7: trailing assistant followed by text-only system A and mixed-content system B
+        // hoists both into top-level `system` in original order `[base, A, B]` (never reversed).
+        let trailing_mixed = chat::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "system", "content": "base"},
+                {"role": "user", "content": "q1"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "developer", "content": "trail-A"},
+                {"role": "system", "content": [
+                    {"type": "text", "text": "trail-B"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let built_tm = claude::build_request(&trailing_mixed, "claude-opus-5-5");
+        assert_eq!(
+            built_tm["system"],
+            json!([
+                {"type": "text", "text": "base"},
+                {"type": "text", "text": "trail-A"},
+                {"type": "text", "text": "trail-B"}
+            ])
+        );
+        assert!(built_tm["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
+
+        // Golden placement 8: removing a rejected prefill after a mid-session system turn leaves
+        // `[user, system]` valid (system still follows user and is now last).
+        let with_prefill = chat::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "q1"},
+                {"role": "developer", "content": "mid-rule"},
+                {"role": "assistant", "content": "prefill"}
+            ]
+        }))
+        .unwrap();
+        let mut prefill_body = claude::build_request(&with_prefill, "claude-opus-5-5");
+        assert_eq!(generation_controls(&mut prefill_body, Format::Claude, false, false), ["prefill_unsupported"]);
+        let prefill_roles: Vec<&str> =
+            prefill_body["messages"].as_array().unwrap().iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(prefill_roles, vec!["user", "system"]);
     }
 }

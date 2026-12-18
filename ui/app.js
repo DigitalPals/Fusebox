@@ -998,6 +998,8 @@ function acctState(a) {
   if (a.disabled) return { cls: 'disabled', dot: 'idle', word: 'Disabled' };
   // Google holds an Antigravity account out until its owner appeals or verifies.
   if (a.google_hold) return { cls: 'error', dot: 'err', word: a.google_hold.kind === 'suspended' ? 'Suspended' : 'Verify', hold: a.google_hold };
+  // Anthropic holds a Claude account out until the restriction is cleared on claude.ai.
+  if (a.account_on_hold) return { cls: 'error', dot: 'err', word: 'On hold', accountOnHold: true };
   const cds = Object.entries(a.cooldowns || {}).sort((x, y) => Date.parse(y[1]) - Date.parse(x[1]));
   if (cds.length) {
     const [model, until] = cds[0];
@@ -1401,6 +1403,9 @@ function alertsList() {
     }
     if (st.hold) {
       out.push({ lvl: 'err', id: a.id, title: holdTitle(st.hold), detail: holdDetail(st.hold), act: 'View' });
+    } else if (st.accountOnHold) {
+      out.push({ lvl: 'err', id: a.id, title: 'Account on hold',
+        detail: String(hideEmails(a.last_error || 'Anthropic put this account on hold. Check claude.ai and reconnect once cleared.')).slice(0, 160), act: 'View' });
     } else if (st.cls === 'error') {
       out.push(st.signin
         ? { lvl: 'err', id: a.id, title: 'Sign-in expired', detail: 'Token refresh failed. Sign in again to put it back in rotation.', act: 'Sign in', signin: true }
@@ -1999,7 +2004,7 @@ function renderDrawer() {
 
 function accountErrorHTML(a) {
   const local = S.errorClears[a.id];
-  if (!a.last_error && !a.google_hold && !local?.error) return '';
+  if (!a.last_error && !a.google_hold && !a.account_on_hold && !local?.error) return '';
   const billing = a.provider === 'claude' && /third-party apps now draw from your extra usage/i.test(a.last_error || '');
   return `<section class="account-error block" aria-label="Last error" aria-busy="${!!local?.busy}">
     ${a.last_error ? `<div class="account-error-head"><span class="label">Last error</span><button class="btn sm" type="button" data-act="clear-error" data-id="${esc(a.id)}" aria-label="Clear error for ${esc(acctLabel(a))}" ${local?.busy || !a.last_error_id ? 'disabled' : ''}>${local?.busy ? 'Clearing…' : 'Clear error'}</button></div>
@@ -2007,6 +2012,7 @@ function accountErrorHTML(a) {
     ${a.google_hold ? holdHTML(a.google_hold) : '<p class="meta">Clears the saved message. A new failure will appear again.</p>'}
     ${billing ? '<a class="link" href="https://claude.ai/settings/usage" target="_blank" rel="noopener noreferrer">Manage extra usage</a>' : ''}` : ''}
     ${!a.last_error && a.google_hold ? holdHTML(a.google_hold) : ''}
+    ${!a.last_error && a.account_on_hold ? '<p class="meta">Anthropic put this account on hold. Check claude.ai and reconnect once cleared.</p>' : ''}
     ${local?.error ? `<p class="msg err" role="alert">${esc(local.error)}</p>` : ''}
   </section>`;
 }
@@ -3452,6 +3458,7 @@ function routeStepText(step, a) {
   if (a.watch) return { txt: 'Watch only · skipped', short: 'Watch only', cls: 'off' };
   if (step.state === 'disabled' || a.disabled) return { txt: 'Disabled · skipped', short: 'Disabled', cls: 'off' };
   // Held out until a sign-in, even after its error was cleared or the account reset.
+  if (step.state === 'account_on_hold' || st.accountOnHold) return { txt: 'Account on hold · skipped', short: 'On hold', cls: 'err' };
   if (step.state === 'signin') return { txt: 'Sign-in expired · skipped', short: 'Sign-in expired', cls: 'err' };
   if (step.state === 'held' || st.hold) {
     const short = st.hold?.kind === 'verify' ? 'Verify with Google' : 'Suspended by Google';
@@ -3648,8 +3655,8 @@ function modelsBodyHTML() {
 // One family with its route, the ids that match the filter and what is wrong with it.
 function famView(f, fails, q) {
   const route = famRoute(f);
-  // A failed request doesn't take an account out of rotation; an expired sign-in does.
-  const usable = route.rows.some((r) => r.state === 'ready' && !acctState(accountById(r.account)).signin);
+  // A failed request doesn't take an account out of rotation; an expired sign-in or hold does.
+  const usable = route.rows.some((r) => r.state === 'ready' && !acctState(accountById(r.account)).signin && !acctState(accountById(r.account)).accountOnHold);
   const chips = f.ids.map((id) => {
     const { prefix, added, provider } = modelInfo(id);
     const base = unprefixed(id);
@@ -3666,8 +3673,10 @@ function famView(f, fails, q) {
     note = { cls: 'err', text: `${m} failed ${l.length} times in the last hour: ${l[0].status}${e}.`, act: 'View requests', data: `data-act="view-model" data-id="${esc(m)}"` };
   } else if (!usable && route.rows.length) {
     const signin = route.rows.map((r) => accountById(r.account)).find((a) => acctState(a).signin);
+    const onHold = route.rows.some((r) => r.state === 'account_on_hold' || acctState(accountById(r.account)).accountOnHold);
     const cooling = route.rows.filter((r) => r.state === 'cooling' && r.until).sort((x, y) => Date.parse(x.until) - Date.parse(y.until))[0];
     if (signin) note = { cls: 'err', text: 'Unavailable until the account signs in again.', act: 'Sign in', data: `data-act="signin-again" data-id="${esc(signin.id)}"` };
+    else if (onHold) note = { cls: 'err', text: 'Unavailable while the account is on hold. Check claude.ai and reconnect once cleared.' };
     else if (cooling) note = { cls: 'warn', text: `Every account for these models is cooling down. Back at ${when(cooling.until)}.` };
     else note = { cls: '', text: 'Every account that serves these models is turned off.' };
   }
@@ -4005,7 +4014,7 @@ async function clearAccountError(id) {
     const updated = await api(`/accounts/${encodeURIComponent(id)}/error/clear`, { method: 'POST', body: JSON.stringify({ error_id: errorId }) });
     const current = accountById(id);
     if (current?.last_error_id === errorId) {
-      for (const field of ['last_error', 'last_error_id', 'last_error_until', 'google_hold']) current[field] = updated[field];
+      for (const field of ['last_error', 'last_error_id', 'last_error_until', 'google_hold', 'account_on_hold']) current[field] = updated[field];
     }
     delete S.errorClears[id];
     toast('Error cleared');

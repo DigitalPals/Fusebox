@@ -172,6 +172,8 @@ pub struct AccountView {
     pub usage_refused: Option<(u16, DateTime<Utc>)>,
     /// Google holds this Antigravity account out (suspended, or to be verified).
     pub google_hold: Option<crate::antigravity::HoldKind>,
+    /// Anthropic holds this Claude account out on refresh (`account_on_hold`).
+    pub account_on_hold: bool,
 }
 
 impl AccountView {
@@ -183,10 +185,10 @@ impl AccountView {
             subscription: self.subscription,
             disabled: self.disabled,
             windows: &self.windows,
-            signed_in: !self.signin_error() && !self.account_on_hold() && self.google_hold.is_none(),
+            signed_in: !self.signin_error() && !self.account_on_hold && self.google_hold.is_none(),
             no_five_hour: self.no_five_hour,
             paused: matches!(self.pauses.get("*"), Some((_, "quota" | "rate_limit" | "credit")))
-                || self.account_on_hold()
+                || self.account_on_hold
                 || self.google_hold.is_some(),
         }
     }
@@ -197,11 +199,7 @@ impl AccountView {
     }
 
     fn signin_error(&self) -> bool {
-        !self.api_key && self.last_error.as_deref().is_some_and(signin_error)
-    }
-
-    fn account_on_hold(&self) -> bool {
-        !self.api_key && self.last_error.as_deref().is_some_and(account_on_hold)
+        !self.api_key && !self.account_on_hold && self.last_error.as_deref().is_some_and(signin_error)
     }
 
     /// Can't take any request now: paused whole for a limit, its sign-in expired,
@@ -209,7 +207,7 @@ impl AccountView {
     fn unavailable(&self) -> bool {
         matches!(self.pauses.get("*"), Some((_, "quota" | "rate_limit" | "credit")))
             || self.signin_error()
-            || self.account_on_hold()
+            || self.account_on_hold
             || self.google_hold.is_some()
     }
 
@@ -232,10 +230,6 @@ pub fn early_run_out(w: &Window, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let per_second = w.used / elapsed;
     let out = now + chrono::Duration::seconds(((100.0 - w.used) / per_second) as i64);
     (out < resets).then_some(out)
-}
-
-pub fn account_on_hold(text: &str) -> bool {
-    text.to_ascii_lowercase().contains("account_on_hold")
 }
 
 pub fn signin_error(text: &str) -> bool {
@@ -304,6 +298,25 @@ pub fn faults(accounts: &[AccountView], now: DateTime<Utc>) -> Vec<Fault> {
                 summary: summary.into(),
                 detail: Some(detail.into()),
                 ..fault("hold", Event::AccountErrors, format!("{}: {}", a.label, summary.to_lowercase()), detail.into())
+            });
+            continue;
+        }
+        if a.account_on_hold {
+            let detail = a
+                .last_error
+                .as_deref()
+                .unwrap_or("Anthropic put this Claude account on hold. Check claude.ai and reconnect once cleared.");
+            out.push(Fault {
+                kind: "hold",
+                level: "err",
+                summary: "Account on hold".into(),
+                detail: Some(detail.chars().take(160).collect()),
+                ..fault(
+                    "hold",
+                    Event::AccountErrors,
+                    format!("{}: account on hold", a.label),
+                    format!("{}: {}", a.label, detail.chars().take(120).collect::<String>()),
+                )
             });
             continue;
         }
@@ -493,8 +506,12 @@ pub fn faults(accounts: &[AccountView], now: DateTime<Utc>) -> Vec<Fault> {
         } else {
             format!("No {name} account can take requests")
         };
+        let all_on_hold = members.iter().all(|a| a.account_on_hold || a.google_hold.is_some());
         let body = match back {
             Some(t) => format!("Requests for {name} models will fail. The first is back in {}.", span(t - now)),
+            None if all_on_hold => {
+                format!("Requests for {name} models will fail until an account hold is cleared.")
+            }
             None => format!("Requests for {name} models will fail until an account is signed in again."),
         };
         out.push(Fault {
@@ -855,7 +872,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_account_on_hold_is_account_error_not_signin_expired_and_counts_unavailable() {
+    fn claude_account_on_hold_is_hold_fault_not_signin_expired_and_survives_cleared_error() {
         let now = Utc::now();
         let hold = crate::accounts::RefreshHold::new_account_on_hold(
             "ref-1",
@@ -864,23 +881,36 @@ mod tests {
         );
         let text = hold.error_text();
         assert!(!signin_error(&text), "must not mislabel account_on_hold as expired sign-in: {text}");
-        assert!(account_on_hold(&text), "must be recognized as account_on_hold: {text}");
         assert!(crate::oauth::refresh_failure(&text), "must clear on fresh sign-in: {text}");
 
         let mut claude = AccountView {
             provider_name: "Claude".into(),
             group_name: "Claude".into(),
             last_error: Some(text),
+            account_on_hold: true,
+            usage_refused: Some((403, now - Duration::minutes(10))),
             ..acct("a", "claude")
         };
         let f = faults(&[claude.clone()], now);
-        let err = f.iter().find(|f| f.key == "error:a").expect("expected Account error fault");
-        assert_eq!(err.summary, "Account error");
+        let hold_fault = f.iter().find(|f| f.key == "hold:a").expect("expected Account on hold fault");
+        assert_eq!(hold_fault.summary, "Account on hold");
         assert!(!keys(&f).contains(&"signin:a"));
-        assert!(keys(&f).contains(&"provider:claude"), "sole held Claude account makes pool unavailable");
+        assert!(!keys(&f).contains(&"usage-refused:a"), "account_on_hold suppresses redundant usage_refused");
+        let prov = f.iter().find(|f| f.key == "provider:claude").expect("sole held account exhausts pool");
+        assert!(prov.body.contains("account hold is cleared"), "{}", prov.body);
+        assert!(!prov.body.contains("signed in again"), "{}", prov.body);
         let m = claude.member();
         assert!(m.paused && !m.signed_in);
+
+        // Dismissing `last_error` must not make an active `account_on_hold` appear available.
         claude.last_error = None;
+        assert!(claude.unavailable());
+        let f_cleared = faults(&[claude.clone()], now);
+        assert!(f_cleared.iter().any(|f| f.key == "hold:a"));
+        assert!(f_cleared.iter().any(|f| f.key == "provider:claude"));
+
+        // Lifting the hold restores availability.
+        claude.account_on_hold = false;
         assert!(!claude.unavailable());
     }
 

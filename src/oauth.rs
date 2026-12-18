@@ -189,6 +189,8 @@ fn is_claude_restricted_error_uri(raw: &str) -> bool {
         return false;
     };
     if !parsed.scheme().eq_ignore_ascii_case("https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
         || !parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("claude.ai"))
     {
         return false;
@@ -921,15 +923,17 @@ pub async fn ensure_fresh_for_token(
         }
         _ => false,
     };
-    if !needs(acct) {
-        return Ok(());
-    }
     let force_here = match &*acct.cred.read() {
         Credential::OAuth(o) => force && !rotated(o),
         _ => force,
     };
+    // Check an active hold/gate before `!needs(acct)` so an `account_on_hold` or
+    // `access_refused` hold blocks smaller-margin callers even while `expires_at > now + margin`.
     if let Some(answer) = refresh_gate(acct, force_here) {
         return answer;
+    }
+    if !needs(acct) {
+        return Ok(());
     }
     let token_before = match &*acct.cred.read() {
         Credential::OAuth(o) => o.access_token.clone(),
@@ -944,12 +948,12 @@ pub async fn ensure_fresh_for_token(
         Credential::OAuth(o) => o.clone(),
         _ => return Ok(()),
     };
-    // Another task refreshed, or found the token refused, while we waited for the lock.
-    if old.access_token != token_before || !needs(acct) {
-        return Ok(());
-    }
+    // Another task refreshed, or found the token refused / on hold, while we waited for the lock.
     if let Some(answer) = refresh_gate(acct, force && !rotated(&old)) {
         return answer;
+    }
+    if old.access_token != token_before || !needs(acct) {
+        return Ok(());
     }
     let self_minted = matches!(acct.provider, Provider::Vertex | Provider::Meta);
     if old.refresh_token.is_empty() && !self_minted {
@@ -1113,9 +1117,7 @@ async fn refresh_and_report(
                 old = disk;
                 continue;
             }
-            let claude_on_hold = acct.provider == Provider::Claude
-                && failure.status == reqwest::StatusCode::BAD_REQUEST
-                && failure.classification == Some("account_on_hold");
+            let claude_on_hold = acct.provider == Provider::Claude && failure.classification == Some("account_on_hold");
             let mut hold = if claude_on_hold {
                 tracing::warn!(
                     account = %acct.label,
@@ -3081,6 +3083,7 @@ mod tests {
             json!({"error":"invalid_grant","error_uri":"https://evil.claude.ai/restricted"}),
             json!({"error":"invalid_grant","error_uri":"https://claude.ai.evil.com/restricted"}),
             json!({"error":"invalid_grant","error_uri":"https://claude.ai:8443/restricted"}),
+            json!({"error":"invalid_grant","error_uri":"https://user:pass@claude.ai/restricted"}),
             json!({"error":"invalid_grant","error_uri":"https://claude.ai/restricted-other"}),
             json!({"error":"invalid_grant","error_uri":"https://claude.ai/login"}),
         ] {
@@ -3155,8 +3158,18 @@ mod tests {
         assert!(!crate::push::signin_error(&last_err), "must not mislabel as expired sign-in: {last_err}");
         assert!(refresh_failure(&last_err), "must clear on fresh sign-in: {last_err}");
 
-        // Repeated ensure_fresh does not hit token endpoint again.
-        assert!(ensure_fresh(&app, &acct, chrono::Duration::minutes(5), false).await.is_err());
+        // Repeated ensure_fresh (including smaller-margin callers when 8 minutes remain on
+        // the access token, e.g. background 10m refresh followed by 5m window_starter/quota)
+        // must still fail immediately without hitting the token endpoint again.
+        if let Credential::OAuth(o) = &mut *acct.cred.write() {
+            o.expires_at = Some(Utc::now() + chrono::Duration::minutes(8));
+        }
+        acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        assert!(
+            ensure_fresh(&app, &acct, chrono::Duration::minutes(5), false).await.is_err(),
+            "smaller-margin ensure_fresh must not bypass active account_on_hold when 8m remain"
+        );
+        assert!(ensure_ready(&app, &acct).await.is_err());
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         // Cooldowns state round-trip keeps the account immediately held out across restarts.

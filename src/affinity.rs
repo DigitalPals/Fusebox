@@ -220,8 +220,8 @@ pub fn parent_session(headers: &HeaderMap, body: &Value) -> Option<ParentSession
             let child = header(headers, "x-opencode-session-id").filter(|s| s.len() <= 1024)?;
             let parent = ["x-session-id", "x-session-affinity"]
                 .into_iter()
-                .find_map(|name| header(headers, name).filter(|s| s.len() <= 1024))?;
-            (child != parent).then(|| parent.to_string())
+                .find_map(|name| header(headers, name).filter(|s| s.len() <= 1024 && *s != child))?;
+            Some(parent.to_string())
         });
     let key = id.map(|id| digest(&[&client_scope(headers), "session", &id]));
     (key.is_some() || guardian).then_some(ParentSession { key, guardian })
@@ -2493,6 +2493,16 @@ mod tests {
         let oc_root = client("first", &[("x-opencode-session-id", "root"), ("x-session-id", "root")]);
         assert_eq!(parent_session(&oc_root, &json!({})), None);
         assert_eq!(session_identity(&oc_root, &json!({})).unwrap().key, root(&oc_root).unwrap());
+        // If a proxy mirrors the child id into `x-session-id` while carrying the parent in
+        // `x-session-affinity`, fall through to `x-session-affinity`.
+        let oc_mirrored = client(
+            "first",
+            &[("x-opencode-session-id", "child"), ("x-session-id", "child"), ("x-session-affinity", "root")],
+        );
+        assert_eq!(
+            parent_session(&oc_mirrored, &json!({})),
+            Some(ParentSession { key: root(&oc_mirrored), guardian: false })
+        );
         // Higher-priority session headers suppress OpenCode fallback parent linking.
         let overridden = client(
             "first",

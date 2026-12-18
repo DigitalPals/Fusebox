@@ -504,7 +504,10 @@ impl RefreshHold {
     /// app read as an expired sign-in; `account_on_hold` keeps a distinct restriction message.
     pub fn error_text(&self) -> String {
         if self.account_on_hold {
-            format!("refresh failed: Claude account is on hold ({}); check claude.ai", self.reason)
+            format!(
+                "refresh failed: Claude account is on hold ({}); check claude.ai and reconnect once cleared",
+                self.reason
+            )
         } else {
             format!("refresh failed: {}; sign in again", self.reason)
         }
@@ -513,7 +516,7 @@ impl RefreshHold {
     /// The error returned by `refresh_gate` when the account is out of rotation.
     pub fn gate_message(&self) -> String {
         if self.account_on_hold {
-            format!("Claude account is on hold ({}); check claude.ai", self.reason)
+            format!("Claude account is on hold ({}); check claude.ai and reconnect once cleared", self.reason)
         } else {
             format!("{}; sign in again", self.reason)
         }
@@ -1480,6 +1483,13 @@ impl Account {
         self.held_out()
     }
 
+    /// Anthropic put this Claude OAuth account on hold / restricted it on refresh.
+    pub fn is_account_on_hold(&self) -> bool {
+        let st = self.state.lock();
+        let Some(hold) = st.refresh_hold.as_ref().filter(|h| h.account_on_hold) else { return false };
+        matches!(&*self.cred.read(), Credential::OAuth(o) if hold.applies(o))
+    }
+
     /// Out of rotation until its owner acts: its refresh token was refused for good and its
     /// access token can't serve any more (see [`RefreshHold`]), or Google holds it out.
     pub fn held_out(&self) -> bool {
@@ -1545,23 +1555,31 @@ impl Account {
     ) -> bool {
         let mut st = self.state.lock();
         let cred = self.cred.read();
-        if status == 401
-            && let Credential::OAuth(o) = &*cred
-        {
-            if let Some(sent) = sent.filter(|s| !s.is_empty())
-                && !o.access_token.is_empty()
-                && token_digest(sent) != token_digest(&o.access_token)
-            {
-                return false;
-            }
-            if allow_refuse
-                && let Some(hold) = st.refresh_hold.as_mut()
+        if let Credential::OAuth(o) = &*cred {
+            // An active `account_on_hold` already keeps the account out of rotation;
+            // neither 401 nor 403 may overwrite its restriction error with a cooldown.
+            if let Some(hold) = st.refresh_hold.as_ref()
+                && hold.account_on_hold
                 && hold.applies(o)
             {
-                hold.access_refused = Some(token_digest(&o.access_token));
-                drop(cred);
-                st.report_held_out();
                 return true;
+            }
+            if status == 401 {
+                if let Some(sent) = sent.filter(|s| !s.is_empty())
+                    && !o.access_token.is_empty()
+                    && token_digest(sent) != token_digest(&o.access_token)
+                {
+                    return false;
+                }
+                if allow_refuse
+                    && let Some(hold) = st.refresh_hold.as_mut()
+                    && hold.applies(o)
+                {
+                    hold.access_refused = Some(token_digest(&o.access_token));
+                    drop(cred);
+                    st.report_held_out();
+                    return true;
+                }
             }
         }
         drop(cred);
@@ -1577,10 +1595,17 @@ impl Account {
         let pauses = st.pauses(now);
         let cooldowns: BTreeMap<&str, String> = pauses.iter().map(|(k, (t, _))| (k.as_str(), t.to_rfc3339())).collect();
         let kinds: BTreeMap<&str, &str> = pauses.iter().map(|(k, (_, kind))| (k.as_str(), *kind)).collect();
-        let (kind, expires, email) = match &*self.cred.read() {
-            Credential::OAuth(o) if o.raw.contains_key("service_account") => ("service-account", None, o.email.clone()),
-            Credential::OAuth(o) => ("oauth", o.expires_at.map(|t| t.to_rfc3339()), o.email.clone()),
-            Credential::ApiKey { .. } => ("api-key", None, None),
+        let (kind, expires, email, account_on_hold) = match &*self.cred.read() {
+            Credential::OAuth(o) if o.raw.contains_key("service_account") => {
+                ("service-account", None, o.email.clone(), false)
+            }
+            Credential::OAuth(o) => (
+                "oauth",
+                o.expires_at.map(|t| t.to_rfc3339()),
+                o.email.clone(),
+                st.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold && h.applies(o)),
+            ),
+            Credential::ApiKey { .. } => ("api-key", None, None, false),
         };
         let mut out = serde_json::json!({
             "id": self.id,
@@ -1607,6 +1632,7 @@ impl Account {
             "quota": st.quota,
             "banked_resets": st.banked_resets,
             "google_hold": st.google_hold,
+            "account_on_hold": account_on_hold,
             "window_starter": st.window_starter,
             "models": self.public_models(),
             "takes_billing": self.takes_billing(),
@@ -2873,6 +2899,8 @@ impl Pool {
                 rest.push(RouteStep::new(a, upstream, "disabled", None));
             } else if a.google_hold().is_some() {
                 rest.push(RouteStep::new(a, upstream, "held", None));
+            } else if a.is_account_on_hold() {
+                rest.push(RouteStep::new(a, upstream, "account_on_hold", None));
             } else if a.held_out_for(codex_client) {
                 rest.push(RouteStep::new(a, upstream, "signin", None));
             } else if let Some(until) = a.cooling_until(model) {
@@ -4284,5 +4312,24 @@ claude-api-key:
         *api.cred.write() = Credential::ApiKey { key: "k".into(), base_url: None };
         api.handle_auth_failure(401, None, until, "401: bad key", true);
         assert!(api.cooling_until("gpt-6-astra").is_some());
+
+        // 6. Active `account_on_hold`: neither 403 nor 401 cools or overwrites the restriction error.
+        let held = make_oauth("tok-cur", "ref-1");
+        let hold = RefreshHold::new_account_on_hold(
+            "ref-1",
+            "tok-cur",
+            "OAuth endpoint returned HTTP 400 (account_on_hold)".into(),
+        );
+        let original_err = hold.error_text();
+        {
+            let mut st = held.state.lock();
+            st.set_error(original_err.clone());
+            st.refresh_hold = Some(hold);
+        }
+        held.handle_auth_failure(403, Some("tok-cur"), until, "403: permission_error", true);
+        assert!(held.is_account_on_hold());
+        assert!(held.held_out());
+        assert!(held.cooling_until("claude-opus-5-5").is_none(), "403 must not add cooldown over account_on_hold");
+        assert_eq!(held.state.lock().last_error(Utc::now()), Some(original_err.as_str()));
     }
 }
