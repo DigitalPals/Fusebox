@@ -58,7 +58,9 @@ fn content_tokens(value: &Value) -> u64 {
             let kind = value["type"].as_str().unwrap_or_default();
             match kind {
                 "image" | "image_url" | "input_image" => return IMAGE_ALLOWANCE,
-                "input_audio" | "audio" | "video" | "input_video" | "input_file" => return OTHER_MEDIA_ALLOWANCE,
+                "input_audio" | "audio" | "video" | "input_video" | "input_file" | "file" => {
+                    return OTHER_MEDIA_ALLOWANCE;
+                }
                 "document" => {
                     let source = &value["source"];
                     return match source["type"].as_str() {
@@ -82,7 +84,11 @@ fn content_tokens(value: &Value) -> u64 {
                 }
                 "function_call_output" | "custom_tool_call_output" => {
                     let output = &value["output"];
-                    return if output.is_object() { json_tokens(output) } else { content_tokens(output) };
+                    return if output.is_object() && output.get("type").is_none() {
+                        json_tokens(output)
+                    } else {
+                        content_tokens(output)
+                    };
                 }
                 _ => {}
             }

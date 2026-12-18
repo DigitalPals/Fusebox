@@ -3559,6 +3559,7 @@ mod tests {
             chatgpt_backend: false,
             custom_tools: false,
             default_reasoning: false,
+            ..Default::default()
         };
         for (model, effort, expected) in [
             ("muse-wonder-1.0", "max", "max"),
@@ -4011,6 +4012,7 @@ mod tests {
                 chatgpt_backend: true,
                 custom_tools: true,
                 default_reasoning: true,
+                ..Default::default()
             },
         );
         assert_eq!(translated["input"][0]["role"], "system", "public Responses keeps original roles");

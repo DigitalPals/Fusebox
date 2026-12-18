@@ -86,10 +86,16 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
             }
             let inline = g(p, "inlineData", "inline_data");
             if inline.is_object() {
-                let mime = g(inline, "mimeType", "mime_type").as_str().unwrap_or("image/png").to_string();
+                let mime = g(inline, "mimeType", "mime_type")
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("image/png")
+                    .to_string();
                 let data = inline["data"].as_str().unwrap_or_default().to_string();
                 if mime.to_ascii_lowercase().starts_with("image/") {
-                    parts.push(Part::Image(Image::Base64 { mime, data }));
+                    if !data.is_empty() {
+                        parts.push(Part::Image(Image::Base64 { mime, data }));
+                    }
                 } else if !data.is_empty() {
                     parts.push(Part::Document(Document::Base64 {
                         mime,
@@ -150,10 +156,16 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                 for mp in fr["parts"].as_array().into_iter().flatten() {
                     let inline = g(mp, "inlineData", "inline_data");
                     if inline.is_object() {
-                        let mime = g(inline, "mimeType", "mime_type").as_str().unwrap_or("image/png").to_string();
+                        let mime = g(inline, "mimeType", "mime_type")
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("image/png")
+                            .to_string();
                         let data = inline["data"].as_str().unwrap_or_default().to_string();
                         if mime.to_ascii_lowercase().starts_with("image/") {
-                            content.push(Part::Image(Image::Base64 { mime, data }));
+                            if !data.is_empty() {
+                                content.push(Part::Image(Image::Base64 { mime, data }));
+                            }
                         } else if !data.is_empty() {
                             content.push(Part::Document(Document::Base64 {
                                 mime,
@@ -162,6 +174,19 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                                 title: None,
                                 context: None,
                             }));
+                        }
+                    } else if let Some(uri) = g(g(mp, "fileData", "file_data"), "fileUri", "file_uri").as_str() {
+                        let fd = g(mp, "fileData", "file_data");
+                        let mime = g(fd, "mimeType", "mime_type").as_str().filter(|s| !s.is_empty()).map(String::from);
+                        if mime.as_deref().is_some_and(|m| !m.to_ascii_lowercase().starts_with("image/")) {
+                            content.push(Part::Document(Document::Url {
+                                url: uri.to_string(),
+                                mime,
+                                title: None,
+                                context: None,
+                            }));
+                        } else {
+                            content.push(Part::Image(Image::Url(uri.to_string())));
                         }
                     } else if let Some(t) = mp["text"].as_str().filter(|t| !t.is_empty()) {
                         content.push(Part::Text(t.to_string()));
@@ -336,29 +361,46 @@ pub fn apply_native_reasoning(body: &mut Value, reasoning: &Reasoning, model: &s
     }
 }
 
+/// Multimodal `functionResponse.parts` is supported on Gemini 3+ and Gemini 4+ models;
+/// older Gemini 2.x and Antigravity third-party models (Claude/Fable) fall back to text placeholders.
+fn supports_multimodal_function_response(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("gemini-3") || m.contains("gemini-4")
+}
+
 pub fn build_request(req: &Request, model: &str) -> Value {
     let mut names: HashMap<String, String> = HashMap::new();
+    let multimodal_fr = supports_multimodal_function_response(model);
     let mut contents = Vec::new();
     for m in super::alternating_messages(&req.messages).iter() {
         let mut parts = Vec::new();
         for p in &m.parts {
             match p {
                 Part::Text(t) if !t.is_empty() => parts.push(json!({ "text": t })),
-                Part::Image(Image::Base64 { mime, data }) => {
+                Part::Image(Image::Base64 { mime, data }) if !data.is_empty() => {
                     parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
                 }
                 Part::Image(Image::Url(u)) => {
                     parts.push(json!({ "fileData": { "mimeType": "image/*", "fileUri": u } }))
                 }
-                Part::Document(Document::Base64 { mime, data, .. }) => {
-                    parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
-                }
-                Part::Document(Document::Url { url, mime, .. }) => parts.push(json!({
-                    "fileData": {
-                        "mimeType": mime.as_deref().unwrap_or("application/pdf"),
-                        "fileUri": url
+                Part::Document(doc) => match doc {
+                    Document::Base64 { mime, data, .. }
+                        if !data.is_empty()
+                            && (mime.eq_ignore_ascii_case("application/pdf")
+                                || mime.eq_ignore_ascii_case("text/plain")) =>
+                    {
+                        parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
                     }
-                })),
+                    Document::Base64 { .. } => {
+                        parts.push(json!({ "text": format!("[document: {}]", doc.safe_label()) }))
+                    }
+                    Document::Url { url, mime, .. } => parts.push(json!({
+                        "fileData": {
+                            "mimeType": mime.as_deref().unwrap_or("application/pdf"),
+                            "fileUri": url
+                        }
+                    })),
+                },
                 Part::Reasoning { text, sig: Some(Sig::Gemini(s)) } if m.role == Role::Assistant => {
                     parts.push(json!({ "text": text, "thought": true, "thoughtSignature": s }))
                 }
@@ -374,19 +416,42 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 }
                 Part::ToolResult { id, name, content, is_error } => {
                     let name = name.clone().or_else(|| names.get(id).cloned()).unwrap_or_else(|| id.clone());
-                    let text = parts_text(content);
+                    let mut text = parts_text(content);
+                    let mut media_parts: Vec<Value> = Vec::new();
+                    for c in content {
+                        match c {
+                            Part::Image(Image::Base64 { mime, data }) if multimodal_fr && !data.is_empty() => {
+                                media_parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }));
+                            }
+                            Part::Document(doc @ Document::Base64 { mime, data, .. })
+                                if multimodal_fr
+                                    && !data.is_empty()
+                                    && (mime.eq_ignore_ascii_case("application/pdf")
+                                        || mime.eq_ignore_ascii_case("text/plain")) =>
+                            {
+                                media_parts.push(json!({
+                                    "inlineData": {
+                                        "mimeType": mime,
+                                        "data": data,
+                                        "displayName": doc.default_filename()
+                                    }
+                                }));
+                            }
+                            Part::Document(doc) => {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                if let Some(plain) = doc.decode_plain_text() {
+                                    text.push_str(&plain);
+                                } else {
+                                    text.push_str(&format!("[document: {}]", doc.safe_label()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     let key = if *is_error { "error" } else { "result" };
                     let response = super::object([(key, text.into())]);
-                    let media_parts: Vec<Value> = content
-                        .iter()
-                        .filter_map(|c| match c {
-                            Part::Image(Image::Base64 { mime, data })
-                            | Part::Document(Document::Base64 { mime, data, .. }) => {
-                                Some(json!({ "inlineData": { "mimeType": mime, "data": data } }))
-                            }
-                            _ => None,
-                        })
-                        .collect();
                     let mut fr = Map::with_capacity(3);
                     fr.insert("name".into(), name.into());
                     fr.insert("response".into(), response);

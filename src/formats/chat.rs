@@ -251,19 +251,14 @@ fn image_part(image: &Image) -> Value {
     super::object([("type", "image_url".into()), ("image_url", super::object([("url", image.to_url().into())]))])
 }
 
+/// Chat Completions upstreams in Fusebox are Kimi and Compat endpoints, which do not
+/// reliably accept OpenAI's `type: "file"` block; emit decoded plain text or a redacted
+/// placeholder so attached PDFs never poison a session with 400s.
 fn document_part(doc: &Document) -> Value {
-    match doc {
-        Document::Base64 { .. } => super::object([
-            ("type", "file".into()),
-            (
-                "file",
-                super::object([
-                    ("filename", doc.default_filename().into()),
-                    ("file_data", doc.data_url().unwrap_or_default().into()),
-                ]),
-            ),
-        ]),
-        Document::Url { url, .. } => json!({ "type": "text", "text": format!("[document: {url}]") }),
+    if let Some(text) = doc.decode_plain_text() {
+        json!({ "type": "text", "text": text })
+    } else {
+        json!({ "type": "text", "text": format!("[document: {}]", doc.safe_label()) })
     }
 }
 

@@ -136,8 +136,16 @@ pub trait StreamParser: Send {
     }
 
     /// Keeps parser state synchronized when native passthrough skips DOM parsing of
-    /// a verified plain text delta (e.g. marking its Responses `output_index` / `item_id` as seen).
-    fn note_fast_text_delta(&mut self, _output_index: usize, _item_id: Option<&str>, _non_empty: bool) {}
+    /// a verified plain text delta (marking its Responses `output_index`, `content_index`,
+    /// and `item_id` as seen without per-delta allocations).
+    fn note_fast_text_delta(
+        &mut self,
+        _output_index: Option<usize>,
+        _content_index: usize,
+        _item_id: Option<&str>,
+        _non_empty: bool,
+    ) {
+    }
 
     /// Controls whether explicitly empty `response.incomplete` endings (0 output
     /// tokens, empty output, no streamed content) are converted into a 502 error.
@@ -562,7 +570,8 @@ pub fn observe_fast_passthrough_text_delta(
             let Some(delta) = responses::passthrough_text_delta(data) else { return false };
             let item_id = delta.item_id.as_ref().map(|s| s.as_cow());
             parser.note_fast_text_delta(
-                delta.output_index.unwrap_or_default() as usize,
+                delta.output_index.map(|n| n as usize),
+                delta.content_index.unwrap_or_default() as usize,
                 item_id.as_deref(),
                 !delta.delta.is_empty(),
             );
@@ -1039,7 +1048,12 @@ mod tests {
             Format::Responses => responses::build_request(
                 &req,
                 "gpt-6-astra",
-                &responses::BuildOpts { chatgpt_backend: false, custom_tools: true, default_reasoning: false },
+                &responses::BuildOpts {
+                    chatgpt_backend: false,
+                    custom_tools: true,
+                    default_reasoning: false,
+                    ..Default::default()
+                },
             ),
             _ => unreachable!(),
         };
@@ -1340,7 +1354,12 @@ mod tests {
         let out = responses::build_request(
             &parsed,
             "gpt-6-astra",
-            &responses::BuildOpts { chatgpt_backend: true, custom_tools: true, default_reasoning: true },
+            &responses::BuildOpts {
+                chatgpt_backend: true,
+                custom_tools: true,
+                default_reasoning: true,
+                ..Default::default()
+            },
         );
         let reasoning = out["input"].as_array().unwrap().iter().find(|i| i["type"] == "reasoning").unwrap();
         assert_eq!(reasoning["encrypted_content"], "ENC");
@@ -1712,7 +1731,12 @@ mod tests {
         let resp_out = responses::build_request(
             &c_req,
             "gpt-6-astra",
-            &responses::BuildOpts { chatgpt_backend: false, custom_tools: false, default_reasoning: false },
+            &responses::BuildOpts {
+                chatgpt_backend: false,
+                custom_tools: false,
+                default_reasoning: false,
+                supports_input_file: true,
+            },
         );
         let r_parts = resp_out["input"][0]["content"].as_array().unwrap();
         assert!(
@@ -1722,15 +1746,93 @@ mod tests {
         );
         assert!(r_parts.iter().any(|p| p["type"] == "input_file" && p["file_url"] == "https://example.com/a.pdf"));
 
-        let chat_out = chat::build_request(&c_req, "gpt-6-astra");
-        let ch_parts = chat_out["messages"][0]["content"].as_array().unwrap();
+        // Non-Codex Responses targets (xAI, Meta) get safe redacted text placeholders instead of `input_file`.
+        let xai_out = responses::build_request(&c_req, "grok-4.7", &responses::BuildOpts::default());
+        assert!(!xai_out.to_string().contains("input_file"));
+        assert!(xai_out.to_string().contains("[document:"));
+
+        // Chat Completions upstreams (Kimi, Compat) get safe text placeholders instead of unverified `type: "file"`,
+        // while signed URL credentials are stripped from placeholders.
+        let signed_req = claude::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "document", "source": {"type": "url", "url": "https://user:pass@example.com/a.pdf?token=secret#frag"}}
+                ]
+            }]
+        }))
+        .unwrap();
+        let chat_out = chat::build_request(&signed_req, "kimi-k3");
+        let chat_s = chat_out.to_string();
+        assert!(!chat_s.contains("secret") && !chat_s.contains("pass") && !chat_s.contains("frag"));
+        assert!(chat_s.contains("https://example.com/a.pdf"));
+        let devin_out = crate::devin::build_request(&signed_req, "swe-2");
+        let devin_s = devin_out.to_string();
+        assert!(!devin_s.contains("secret") && !devin_s.contains("pass"));
+
+        // Chat incoming `type: "file"` translates to Claude `document` (PDF) and decodes `text/plain` to text source.
+        let chat_file_in = chat::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "file", "file": {"filename": "a.pdf", "file_data": "data:application/pdf;base64,JVBERi0x"}},
+                    {"type": "file", "file": {"filename": "note.txt", "file_data": "data:text/plain;base64,aGVsbG8="}},
+                    {"type": "file", "file": {"filename": "raw.bin", "file_data": "data:application/octet-stream;base64,AAAA"}}
+                ]
+            }]
+        }))
+        .unwrap();
+        let c_from_chat = claude::build_request(&chat_file_in, "claude-opus-5-5");
+        let cb = c_from_chat["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(cb[0]["type"], "document");
+        assert_eq!(cb[0]["source"]["type"], "base64");
+        assert_eq!(cb[1]["type"], "document");
+        assert_eq!(cb[1]["source"]["type"], "text");
+        assert_eq!(cb[1]["source"]["data"], "hello");
+        // Unsupported binary MIME downgrades to safe text placeholder on Claude (never 400).
+        assert_eq!(cb[2]["type"], "text");
+        assert!(cb[2]["text"].as_str().unwrap().contains("[document: raw.bin]"));
+
+        // Malformed/empty/non-base64 data: URIs are rejected rather than double-wrapped as raw base64.
+        assert!(crate::ir::Document::from_file_data("data:application/pdf;base64,", None).is_none());
+        assert!(crate::ir::Document::from_file_data("data:application/pdf;base64", None).is_none());
+        assert!(crate::ir::Document::from_file_data("data:text/plain,hello", None).is_none());
+
+        // Older Gemini 2.5 and Antigravity Claude models do not emit multimodal `functionResponse.parts`.
+        let claude_tr = claude::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [
+                        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0x"}}
+                    ]
+                }]}
+            ]
+        }))
+        .unwrap();
+        let g_old = gemini::build_request(&claude_tr, "gemini-2.5-pro");
+        assert!(g_old["contents"][1]["parts"][0]["functionResponse"].get("parts").is_none());
         assert!(
-            ch_parts
-                .iter()
-                .any(|p| p["type"] == "file" && p["file"]["file_data"] == "data:application/pdf;base64,JVBERi0x")
+            g_old["contents"][1]["parts"][0]["functionResponse"]["response"]["result"]
+                .as_str()
+                .unwrap()
+                .contains("[document:")
         );
 
-        // 3. Responses input_file (including single-object function_call_output) parses cleanly back to Claude document.
+        // Gemini `functionResponse.parts` parses back both inlineData and fileData cleanly.
+        let g_new = gemini::build_request(&claude_tr, "gemini-4-neon");
+        let parsed_back = gemini::parse_request(&g_new).unwrap();
+        assert!(parsed_back.messages[1].parts.iter().any(|p| matches!(
+            p,
+            Part::ToolResult { content, .. } if content.iter().any(|c| matches!(c, Part::Document(crate::ir::Document::Base64 { mime, .. }) if mime == "application/pdf"))
+        )));
+
+        // Responses input_file (including single-object function_call_output and empty file_data -> file_url fallback) parses cleanly.
         let r_in = responses::parse_request(&json!({
             "model": "gpt-6-astra",
             "input": [
@@ -1739,6 +1841,11 @@ mod tests {
                     "type": "function_call_output",
                     "call_id": "call_1",
                     "output": {"type": "input_file", "filename": "report.pdf", "file_data": "JVBERi0x"}
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_file", "file_data": "   ", "file_url": "https://example.com/b.pdf"}]
                 }
             ]
         }))
@@ -1747,5 +1854,6 @@ mod tests {
         let tr_content = c_from_r["messages"][1]["content"][0]["content"].as_array().unwrap();
         assert_eq!(tr_content[0]["type"], "document");
         assert_eq!(tr_content[0]["source"]["media_type"], "application/pdf");
+        assert_eq!(c_from_r["messages"][1]["content"][1]["source"]["url"], "https://example.com/b.pdf");
     }
 }

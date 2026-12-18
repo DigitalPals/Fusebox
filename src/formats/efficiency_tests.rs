@@ -135,7 +135,12 @@ fn responses_preserves_max_on_documented_gpt_families() {
         reasoning: Some(Reasoning { effort: Some("max".into()), ..Default::default() }),
         ..Default::default()
     };
-    let opts = responses::BuildOpts { chatgpt_backend: false, custom_tools: true, default_reasoning: false };
+    let opts = responses::BuildOpts {
+        chatgpt_backend: false,
+        custom_tools: true,
+        default_reasoning: false,
+        ..Default::default()
+    };
     for model in [
         "gpt-6.3-astra",
         "gpt-6.2-astra",
@@ -157,7 +162,12 @@ fn responses_preserves_max_on_documented_gpt_families() {
 /// rejects `none`, so turned-off thinking asks for the shortest pass instead.
 #[test]
 fn responses_sends_low_for_gpt_models_without_a_none_effort() {
-    let opts = responses::BuildOpts { chatgpt_backend: true, custom_tools: true, default_reasoning: false };
+    let opts = responses::BuildOpts {
+        chatgpt_backend: true,
+        custom_tools: true,
+        default_reasoning: false,
+        ..Default::default()
+    };
     let effort = |effort: &str, model: &str| {
         let req = Request {
             reasoning: Some(Reasoning {

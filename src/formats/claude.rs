@@ -409,27 +409,37 @@ fn image_block(img: &Image) -> Value {
     }
 }
 
-fn document_block(doc: &Document) -> Option<Value> {
+fn document_block(doc: &Document) -> Value {
+    let placeholder = || json!({ "type": "text", "text": format!("[document: {}]", doc.safe_label()) });
     let (mut block, title, context) = match doc {
         Document::Base64 { mime, data, title, context, .. } => {
-            let source = if mime.eq_ignore_ascii_case("text/plain") {
-                use base64::Engine;
-                match base64::engine::general_purpose::STANDARD
-                    .decode(data.trim())
-                    .ok()
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
-                {
-                    Some(text) => json!({ "type": "text", "media_type": "text/plain", "data": text }),
-                    None => json!({ "type": "base64", "media_type": mime, "data": data }),
-                }
+            if mime.eq_ignore_ascii_case("application/pdf") {
+                (
+                    json!({
+                        "type": "document",
+                        "source": { "type": "base64", "media_type": "application/pdf", "data": data }
+                    }),
+                    title,
+                    context,
+                )
+            } else if let Some(text) = doc.decode_plain_text() {
+                (
+                    json!({
+                        "type": "document",
+                        "source": { "type": "text", "media_type": "text/plain", "data": text }
+                    }),
+                    title,
+                    context,
+                )
             } else {
-                json!({ "type": "base64", "media_type": mime, "data": data })
-            };
-            (json!({ "type": "document", "source": source }), title, context)
+                // Anthropic only accepts PDF base64 or plain-text documents; downgrade other
+                // binary types (docx, octet-stream, audio) to a safe text placeholder.
+                return placeholder();
+            }
         }
         Document::Url { url, title, context, .. } => {
             if !(url.starts_with("http://") || url.starts_with("https://")) {
-                return None;
+                return placeholder();
             }
             (json!({ "type": "document", "source": { "type": "url", "url": url } }), title, context)
         }
@@ -440,7 +450,7 @@ fn document_block(doc: &Document) -> Option<Value> {
     if let Some(c) = context.as_deref().filter(|s| !s.is_empty()) {
         block["context"] = c.into();
     }
-    Some(block)
+    block
 }
 
 /// Map explicit disable requests to the lowest supported thinking configuration.
@@ -528,11 +538,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             match p {
                 Part::Text(t) if !t.trim().is_empty() => blocks.push(json!({ "type": "text", "text": t })),
                 Part::Image(i) => blocks.push(image_block(i)),
-                Part::Document(d) => {
-                    if let Some(block) = document_block(d) {
-                        blocks.push(block);
-                    }
-                }
+                Part::Document(d) if m.role == Role::User => blocks.push(document_block(d)),
                 Part::Reasoning { text, sig: Some(Sig::Claude(s)) } if m.role == Role::Assistant => {
                     blocks.push(json!({ "type": "thinking", "thinking": text, "signature": s }))
                 }
@@ -548,7 +554,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                         .filter_map(|c| match c {
                             Part::Text(t) if !t.is_empty() => Some(json!({ "type": "text", "text": t })),
                             Part::Image(i) => Some(image_block(i)),
-                            Part::Document(d) => document_block(d),
+                            Part::Document(d) => Some(document_block(d)),
                             _ => None,
                         })
                         .collect();
