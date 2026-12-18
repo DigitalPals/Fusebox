@@ -43,6 +43,9 @@ pub struct App {
     pub codex_compression_test_origin: Mutex<Option<String>>,
     #[cfg(test)]
     pub codex_compression_calls: std::sync::atomic::AtomicUsize,
+    /// Where tests send Sign in with ChatGPT's token requests.
+    #[cfg(test)]
+    pub siwc_token_test_url: Mutex<Option<String>>,
     pub started: DateTime<Utc>,
     pub live: broadcast::Sender<String>,
     /// Hash of the last model list dashboards were told about.
@@ -134,6 +137,8 @@ impl App {
             codex_compression_test_origin: Mutex::new(None),
             #[cfg(test)]
             codex_compression_calls: Default::default(),
+            #[cfg(test)]
+            siwc_token_test_url: Mutex::new(None),
             started: Utc::now(),
             live,
             models_fingerprint: Default::default(),

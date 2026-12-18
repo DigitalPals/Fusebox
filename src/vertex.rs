@@ -151,6 +151,7 @@ mod tests {
                     cache_key: None,
                     provider_session: None,
                     cache_defaults: false,
+                    siwc: None,
                 };
                 crate::upstream::prepare(&target, json!({ "contents": [] })).url
             })

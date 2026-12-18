@@ -79,6 +79,10 @@ pub struct Config {
     pub codex_websockets: bool,
     /// Compress ChatGPT Codex OAuth HTTP `/responses` request bodies with zstd.
     pub codex_request_compression: bool,
+    /// How Fusebox names itself to OpenAI for Sign in with ChatGPT: the agent name a first
+    /// bind asks for, and the start of its requests' User-Agent (CLIProxyAPI's
+    /// `oauth.providers.codex.signin-with-chatgpt-identifier`).
+    pub signin_with_chatgpt_identifier: String,
     /// Rewrite non-Claude-Code requests on Claude OAuth accounts so they look like Claude Code.
     pub claude_cloak: bool,
     /// Send Claude fast mode (`speed: "fast"`) to subscription accounts as asked. Off by
@@ -276,6 +280,15 @@ fn rebind_model_key(model: &str) -> String {
 }
 
 impl Config {
+    /// The name Sign in with ChatGPT gives OpenAI: the configured identifier, or
+    /// "Fusebox" when it is blank.
+    pub fn siwc_identifier(&self) -> &str {
+        match self.signin_with_chatgpt_identifier.trim() {
+            "" => crate::siwc::DEFAULT_IDENTIFIER,
+            name => name,
+        }
+    }
+
     /// The rebind policy for a session's request for `model`, served on its account as
     /// `upstream` when that is known.
     pub fn rebind_on(&self, model: &str, upstream: Option<&str>) -> RebindOn {
@@ -564,6 +577,7 @@ impl Default for Config {
             stream_limits: Default::default(),
             codex_websockets: true,
             codex_request_compression: true,
+            signin_with_chatgpt_identifier: crate::siwc::DEFAULT_IDENTIFIER.into(),
             claude_cloak: true,
             claude_subscription_fast_mode: false,
             banked_resets: false,
@@ -658,6 +672,7 @@ stream-limits:
   pre-output-timeout-seconds: 0 # optional combined headers/first-event deadline; expiry is terminal
 codex-websockets: true      # native upstream websocket for Codex websocket clients
 codex-request-compression: true # zstd-compress ChatGPT Codex OAuth HTTP request bodies
+# signin-with-chatgpt-identifier: Fusebox # how Sign in with ChatGPT names Fusebox to OpenAI
 claude-cloak: true          # make non-Claude-Code clients look like Claude Code on OAuth accounts
 claude-subscription-fast-mode: false # pass fast mode to Claude subscriptions (needs usage credits)
 banked-resets: false        # show and spend banked Claude/ChatGPT limit resets (unofficial endpoints)
@@ -776,6 +791,19 @@ openai-compatibility: []
 
 /// An upstream proxy URL with a scheme Fusebox can use. A proxy that can't be used must
 /// never quietly turn into a direct connection, so anything else is refused.
+/// Sign in with ChatGPT's identifier goes into a User-Agent header: printable ASCII
+/// only (no CR, LF or other control characters), at most 128 characters. Empty means the
+/// default.
+pub fn check_siwc_identifier(value: &str) -> Result<(), String> {
+    if value.len() > 128 {
+        return Err("use at most 128 characters".into());
+    }
+    if !value.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return Err("use printable ASCII only, without line breaks or control characters".into());
+    }
+    Ok(())
+}
+
 pub fn check_proxy_url(value: &str) -> Result<(), String> {
     let value = value.trim();
     if value.is_empty() || value == "direct" || value == "none" {
@@ -923,6 +951,8 @@ impl Config {
             cfg.account_concurrency_wait_seconds <= 600,
             "account-concurrency-wait-seconds must be between 0 and 600"
         );
+        check_siwc_identifier(&cfg.signin_with_chatgpt_identifier)
+            .map_err(|e| anyhow::anyhow!("signin-with-chatgpt-identifier: {e}"))?;
         for (provider, names) in &cfg.upstream_header_allowlist {
             anyhow::ensure!(
                 matches!(provider.as_str(), "claude" | "codex"),

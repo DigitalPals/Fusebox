@@ -108,6 +108,12 @@ pub fn normalize(doc: &mut Yaml) -> Vec<String> {
     lift(doc, &["oauth", "model-alias"], "oauth-model-alias", true);
     lift(doc, &["oauth", "excluded-models"], "oauth-excluded-models", true);
     lift(doc, &["observability", "logs", "debug"], "debug", true);
+    lift(
+        doc,
+        &["oauth", "providers", "codex", "signin-with-chatgpt-identifier"],
+        "signin-with-chatgpt-identifier",
+        true,
+    );
 
     let disable_cloak = path(doc, &["oauth", "providers", "claude", "disable-claude-cloak-mode"])
         .or_else(|| path(doc, &["disable-claude-cloak-mode"]))
@@ -536,6 +542,20 @@ api-keys:
         assert_eq!((cfg.max_concurrent_per_account, cfg.account_concurrency_wait_seconds), (4, 10));
         let limits: Vec<_> = cfg.codex_api_key.iter().map(|k| k.max_concurrent).collect();
         assert_eq!(limits, vec![Some(2), Some(5)], "a key's own limit wins over its group's");
+    }
+
+    #[test]
+    fn reads_the_sign_in_with_chatgpt_identifier() {
+        let v8 =
+            "config-version: 8\noauth:\n  providers:\n    codex:\n      signin-with-chatgpt-identifier: \"My Proxy\"\n";
+        let cfg = Config::parse(v8).unwrap();
+        assert_eq!(cfg.siwc_identifier(), "My Proxy");
+        assert_eq!(Config::parse("port: 8317\n").unwrap().siwc_identifier(), "Fusebox", "the default");
+        let flat = "signin-with-chatgpt-identifier: \"  \"\n";
+        assert_eq!(Config::parse(flat).unwrap().siwc_identifier(), "Fusebox", "blank means the default");
+        let bad = "signin-with-chatgpt-identifier: \"Fusebox\\r\\nX-Evil: 1\"\n";
+        let error = Config::parse(bad).unwrap_err().to_string();
+        assert!(error.contains("signin-with-chatgpt-identifier"), "{error}");
     }
 
     #[test]

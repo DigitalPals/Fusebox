@@ -574,6 +574,9 @@ pub struct AccountState {
     pub strikes: u32,
     /// A refresh token the token endpoint refused for good.
     pub refresh_hold: Option<RefreshHold>,
+    /// Sign in with ChatGPT's own renewal state, kept apart from `refresh_hold` so either
+    /// grant's trouble leaves the other serving (see [`crate::siwc`]).
+    pub siwc: crate::siwc::State,
     /// Google holds this Antigravity account out (suspended, or to be verified).
     pub google_hold: Option<crate::antigravity::Hold>,
     /// A watch-only account's latest reading from its collector (see [`crate::watch`]).
@@ -617,6 +620,7 @@ impl AccountState {
         self.attribution.dirty = true;
         self.strikes = 0;
         self.refresh_hold = None;
+        self.siwc = Default::default();
         self.google_hold = None;
         self.watch = None;
         self.refresh_backoff = None;
@@ -1429,6 +1433,11 @@ impl Account {
         {
             out["quota"]["plan_name"] = name.into();
         }
+        drop(st);
+        // Only Codex sign-ins with Sign in with ChatGPT get the entry; never a token.
+        if let Some(siwc) = crate::siwc::snapshot(self) {
+            out["siwc"] = siwc;
+        }
         out
     }
 
@@ -1465,7 +1474,7 @@ impl Account {
 
 // --------------------------------------------------------------------- loading
 
-fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
     match v {
         Value::String(s) => DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&Utc)),
         Value::Number(n) => {
@@ -1701,7 +1710,7 @@ pub fn write_oauth_file(path: &Path, provider: Provider, o: &OAuth, extra: &[(&s
 
 /// Credential files are replaced atomically and are never readable by others, not
 /// even while they are being written.
-fn write_credential(path: &Path, map: &Map<String, Value>) -> std::io::Result<()> {
+pub(crate) fn write_credential(path: &Path, map: &Map<String, Value>) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(map)?;
     crate::files::write_private_via(path, &path.with_extension("json.tmp"), &bytes).map_err(std::io::Error::other)
 }
@@ -2174,7 +2183,13 @@ impl Pool {
                 let identity = s.cred.identity(s.provider);
                 identity_changed = current_identity != identity || prev.state.lock().credential_identity != identity;
                 if !identity_changed && ((guard.is_ok() && pending.is_none()) || s.watch.is_some()) {
-                    *prev.cred.write() = s.cred.clone();
+                    // A renewed Sign in with ChatGPT grant not saved yet is newer than the file's.
+                    let siwc_pending = prev.state.lock().siwc.pending_save.is_some();
+                    let mut cred = prev.cred.write();
+                    if let Credential::OAuth(o) = &mut s.cred {
+                        crate::siwc::carry(&cred, o, false, siwc_pending);
+                    }
+                    *cred = s.cred.clone();
                 }
                 if identity_changed {
                     prev.state.lock().update_identity(identity);

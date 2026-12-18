@@ -127,6 +127,8 @@ struct Session {
     /// The access token the upstream handshake used, so a later 401 on that socket is
     /// told about that token rather than a newer one on file. Never logged.
     upstream_token: Option<String>,
+    /// The upstream socket is on the account's Sign in with ChatGPT grant.
+    upstream_siwc: bool,
     key: Option<String>,
     source: Option<&'static str>,
     pending_selection: Option<crate::affinity::Selected>,
@@ -144,6 +146,7 @@ impl Default for Session {
             upstream_identity_epoch: 0,
             upstream_session: None,
             upstream_token: None,
+            upstream_siwc: false,
             key: None,
             source: None,
             pending_selection: None,
@@ -160,6 +163,7 @@ impl Session {
         self.upstream_identity_epoch = 0;
         self.upstream_session = None;
         self.upstream_token = None;
+        self.upstream_siwc = false;
         self.upstream.take()
     }
 
@@ -640,9 +644,19 @@ async fn connect(
     session: &str,
     model: &str,
     service_tier: Option<&str>,
+    siwc: bool,
 ) -> Result<Upstream, UpstreamFailure> {
-    let (url, mut headers) = crate::upstream::codex_ws_url(acct, &app.cfg(), client_headers, model, service_tier);
-    crate::upstream::bind_codex_session(&mut headers, session);
+    let (url, mut headers) = crate::upstream::codex_ws_url_for(
+        acct,
+        &app.cfg(),
+        client_headers,
+        model,
+        service_tier,
+        siwc.then_some(session),
+    );
+    if !siwc {
+        crate::upstream::bind_codex_session(&mut headers, session);
+    }
     let mut req = tungstenite::client::IntoClientRequest::into_client_request(url.as_str())
         .map_err(|e| UpstreamFailure::socket("handshake", &e))?;
     for (k, v) in headers {
@@ -827,20 +841,37 @@ async fn native_turn(
         crate::cache::key(headers, body, sess.key.as_deref(), sess.source, &cfg.prompt_cache);
     let identity_epoch = acct.state.lock().identity_epoch;
     let provider_session = app.sessions.provider_session(sess.key.as_deref(), &acct, cfg.provider_session_idle_seconds);
+    // A non-Codex caller goes on the account's Sign in with ChatGPT grant, never on the
+    // outer token. A grant that can't serve leaves the turn to HTTP, which moves on.
+    let siwc = crate::siwc::applies(&acct, headers);
     let reuse = sess.upstream.as_ref().is_some_and(|(a, _)| a.id == acct.id)
         && sess.upstream_identity_epoch == identity_epoch
+        && sess.upstream_siwc == siwc
         && sess.upstream_session.as_deref() == Some(provider_session.as_str());
     if !reuse {
         sess.close_upstream("account_changed").await;
-        if crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), false).await.is_err() {
+        if siwc {
+            if crate::siwc::ready(app, &acct).await.is_err() {
+                return Native::Fallback("siwc_unavailable");
+            }
+        } else if crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), false).await.is_err() {
             return Native::Fallback("oauth_refresh");
         }
-        let token = match &*acct.cred.read() {
-            crate::accounts::Credential::OAuth(o) => Some(o.access_token.clone()),
-            crate::accounts::Credential::ApiKey { .. } => None,
+        let token = if siwc {
+            Some(crate::siwc::credentials(&acct).0).filter(|t| !t.is_empty())
+        } else {
+            match &*acct.cred.read() {
+                crate::accounts::Credential::OAuth(o) => Some(o.access_token.clone()),
+                crate::accounts::Credential::ApiKey { .. } => None,
+            }
         };
-        match connect(app, &acct, headers, &provider_session, &upstream_model, body["service_tier"].as_str()).await {
+        if siwc && token.is_none() {
+            return Native::Fallback("siwc_unavailable");
+        }
+        let service_tier = body["service_tier"].as_str();
+        match connect(app, &acct, headers, &provider_session, &upstream_model, service_tier, siwc).await {
             Ok(ws) => {
+                sess.upstream_siwc = siwc;
                 sess.upstream_token = token;
                 sess.upstream_quota_epoch = acct.quota_epoch();
                 sess.upstream_identity_epoch = identity_epoch;
@@ -878,7 +909,11 @@ async fn native_turn(
         payload["input"] = Value::Array(input);
         payload.as_object_mut().unwrap().remove("previous_response_id");
     }
-    crate::upstream::sanitize_codex_body(&mut payload, &upstream_model, true);
+    if siwc {
+        crate::siwc::sanitize_body(&mut payload, &upstream_model, true, suffix.is_some());
+    } else {
+        crate::upstream::sanitize_codex_body(&mut payload, &upstream_model, true);
+    }
     if let Some(r) = &suffix
         && let Some(e) = r.effort_level()
     {
@@ -889,7 +924,9 @@ async fn native_turn(
     if recovery.search_retried {
         crate::upstream::repair_search_replay(&mut payload);
     }
-    crate::upstream::order_codex_body(&mut payload);
+    if !siwc {
+        crate::upstream::order_codex_body(&mut payload);
+    }
 
     let quota_epoch = acct.quota_epoch();
     sess.upstream_quota_epoch = quota_epoch;
@@ -1114,6 +1151,42 @@ async fn native_turn(
                 }
                 tracker.finish(status, &usage, Some(msg));
                 return Native::Done;
+            } else if siwc && crate::siwc::unsupported_capability(&text) {
+                // The shared subscription lacks what this turn needs: the account is fine.
+                // HTTP moves the turn to a route off the grant, or answers 400.
+                tracker.not_the_accounts_failure();
+                if uncommitted && elsewhere() {
+                    recovery.skip = Some(acct.id.clone());
+                    fallback = Some("siwc_unsupported");
+                }
+            } else if siwc && matches!(status, 401 | 403) {
+                // The grant was refused: renew it (never the outer sign-in) and try again
+                // once. The account isn't cooled: Codex clients still use the outer one.
+                let mut retry = false;
+                if status == 401 && recovery.refreshed.is_none() {
+                    recovery.refreshed = Some(acct.id.clone());
+                    let newer = Some(crate::siwc::credentials(&acct).0).filter(|t| !t.is_empty()).as_deref()
+                        != sess.upstream_token.as_deref();
+                    retry =
+                        newer || crate::siwc::ensure_fresh(app, &acct, crate::siwc::refresh_lead(), true).await.is_ok();
+                }
+                if retry && uncommitted {
+                    sess.discard_upstream();
+                    close_upstream(&mut up, &sess.connection_id, "auth_rejected").await;
+                    tracker.cancel();
+                    return Native::Retry;
+                }
+                if !retry && status == 401 {
+                    crate::siwc::refuse_access(&acct, sess.upstream_token.as_deref());
+                } else if status == 403 {
+                    crate::siwc::pause(&acct, &msg);
+                }
+                app.broadcast("accounts", Value::Null);
+                error = Some((status, msg.clone()));
+                if uncommitted && elsewhere() {
+                    recovery.skip = Some(acct.id.clone());
+                    fallback = Some("upstream_closed");
+                }
             } else if matches!(status, 402 | 429) && proxy::quota_exhausted(&acct, &model, status, &text) {
                 proxy::mark_quota_exhausted(&acct, &model, &err_headers, &text);
                 app.broadcast("accounts", Value::Null);

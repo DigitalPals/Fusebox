@@ -1710,6 +1710,7 @@ fn fusebox_headers_never_reach_a_provider() {
         cache_key: None,
         provider_session: None,
         cache_defaults: true,
+        siwc: None,
     };
     let p = crate::upstream::prepare(&t, json!({"model":"claude-sonnet-5-5","messages":[]}));
     let names: Vec<&str> = p.headers.iter().map(|(k, _)| k.as_str()).collect();

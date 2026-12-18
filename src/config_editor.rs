@@ -170,6 +170,7 @@ fn setting_path(doc: &Yaml, field: &str) -> (Vec<Value>, bool) {
         "oauth-model-alias" => &["oauth", "model-alias"],
         "oauth-excluded-models" => &["oauth", "excluded-models"],
         "debug" => &["observability", "logs", "debug"],
+        "signin-with-chatgpt-identifier" => &["oauth", "providers", "codex", "signin-with-chatgpt-identifier"],
         _ => &[],
     };
     if field == "routing" {
@@ -479,6 +480,11 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
             ),
             "auth-dir" => {
                 ensure!(value.as_str().is_some_and(|s| !s.trim().is_empty()), "Credentials directory cannot be empty")
+            }
+            "signin-with-chatgpt-identifier" => {
+                let name = value.as_str().context("Sign in with ChatGPT name: use text")?;
+                crate::config::check_siwc_identifier(name)
+                    .map_err(|e| anyhow::anyhow!("Sign in with ChatGPT name: {e}"))?;
             }
             "management-allow-remote" => {
                 ensure!(value.is_null() || value.is_boolean(), "Remote access must be enabled or disabled")

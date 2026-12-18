@@ -1060,6 +1060,7 @@ mod tests {
                 cache_key,
                 provider_session,
                 cache_defaults: true,
+                siwc: None,
             };
             let raw = prepare(&target, json!({"prompts": [{"source": 1}, {"source": 2}, {"source": 1}]})).raw.unwrap();
             let request = &raw[5..];

@@ -48,6 +48,7 @@ account-concurrency-wait-seconds: 30 # how long a request waits for a free slot 
 provider-session-idle-seconds: 1800 # fresh provider identity after 30 minutes idle; 1–86400
 codex-websockets: true        # native WebSocket relay to ChatGPT
 codex-request-compression: true # zstd-compress ChatGPT Codex OAuth HTTP `/responses` bodies
+signin-with-chatgpt-identifier: Fusebox # how Sign in with ChatGPT names Fusebox to OpenAI (User-Agent)
 claude-cloak: true            # present non-Claude-Code clients as Claude Code on OAuth accounts
 claude-subscription-fast-mode: false # send Claude fast mode to subscriptions only with usage credits
 banked-resets: false          # show and spend banked Claude/ChatGPT limit resets (unofficial endpoints)

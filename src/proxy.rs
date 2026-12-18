@@ -307,6 +307,12 @@ impl Tracker {
         self.log.id
     }
 
+    /// The request failed for a reason of its own, not the account's: its failure is not
+    /// counted against the account.
+    pub fn not_the_accounts_failure(&mut self) {
+        self.log.account_id.clear();
+    }
+
     pub fn new(app: &Arc<App>, client: Format, stream: bool, transport: &'static str, model: &str) -> Self {
         app.stats.active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
@@ -1211,6 +1217,32 @@ fn awaited_limit(
 }
 
 /// Whether an account outside `exclude` could take `model` right now.
+/// OpenAI refused a capability the shared subscription lacks
+/// (`subscription_sharing_unsupported_capability`): a per-request refusal, so the account
+/// is neither cooled nor marked, and the failure isn't counted against it. Every account
+/// on its grant would refuse the same, so they are skipped for this request; whether an
+/// account off the grant may serve it instead is the answer.
+#[allow(clippy::too_many_arguments)]
+fn siwc_unsupported(
+    app: &App,
+    call: &Call,
+    model: &str,
+    only: Option<&crate::accounts::Only>,
+    excluded: &[String],
+    acct: &Account,
+    budget: &mut RetryBudget,
+    tracker: &mut Tracker,
+) -> bool {
+    tracing::info!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+        "Sign in with ChatGPT doesn't include what this request needs; the account is fine");
+    let on_grant: Vec<String> =
+        app.pool.all().into_iter().filter(|a| crate::siwc::applies(a, &call.headers)).map(|a| a.id.clone()).collect();
+    budget.skipped.extend(on_grant.iter().cloned());
+    tracker.not_the_accounts_failure();
+    let others: Vec<String> = excluded.iter().chain(&on_grant).chain(std::iter::once(&acct.id)).cloned().collect();
+    call.pinned_account.is_none() && another_account_free(app, model, only, &others)
+}
+
 fn another_account_free(app: &App, model: &str, only: Option<&crate::accounts::Only>, exclude: &[String]) -> bool {
     app.pool.all().into_iter().any(|a| {
         let disabled = a.state.lock().disabled;
@@ -2362,7 +2394,10 @@ pub(crate) fn plan_attempt(
     let raw_native = input.raw_body.filter(|_| passthrough);
     let credentials =
         (raw_native.is_some() && matches!(provider, Provider::Claude | Provider::Codex)).then(|| upstream::creds(acct));
-    let deferred = raw_native.map_or_else(Vec::new, |raw| {
+    // Non-Codex callers on a Codex sign-in with Sign in with ChatGPT on use its grant.
+    let siwc = (provider == Provider::Codex && crate::siwc::applies(acct, input.headers))
+        .then(|| crate::siwc::Route { keep_effort: input.suffix.is_some() });
+    let mut deferred = raw_native.map_or_else(Vec::new, |raw| {
         upstream::deferred_fields(
             provider,
             credentials.as_ref().is_some_and(|creds| creds.2),
@@ -2372,6 +2407,12 @@ pub(crate) fn plan_attempt(
             raw,
         )
     });
+    // Its `configuration_update` items fold into the top-level effort, so `input` is edited.
+    if siwc.is_some()
+        && raw_native.and_then(|raw| raw.raw("input")).is_some_and(|input| input.contains("configuration_update"))
+    {
+        deferred.retain(|field| *field != "input");
+    }
     let mut names = HashMap::new();
     let (mut body, original) = if passthrough {
         let mut b = match input.raw_body {
@@ -2513,6 +2554,7 @@ pub(crate) fn plan_attempt(
             cache_key: input.cache_key,
             cache_defaults,
             provider_session: Some(provider_session),
+            siwc,
         },
         body,
         credentials,
@@ -2785,8 +2827,20 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         let (acct, upstream_model) = (selected.account, selected.model);
         // Consumed on this attempt only so refresh/connect/timeout failovers never leak it.
         let compression_latch = pending_compression_latch.take().filter(|(id, _)| id == &acct.id);
-
-        if let Err(e) = crate::oauth::ensure_ready(&app, &acct).await {
+        // A non-Codex caller on a sign-in with Sign in with ChatGPT on goes on its grant,
+        // never on the outer token: a grant that can't serve moves the request on.
+        let siwc = crate::siwc::applies(&acct, &call.headers);
+        if siwc {
+            if let Err(e) = crate::siwc::ready(&app, &acct).await {
+                tracker.diagnostic_failure(crate::diagnostics::Failure::classified("siwc_unavailable"));
+                tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                    "Sign in with ChatGPT can't serve this request: {e:#}");
+                app.broadcast("accounts", Value::Null);
+                tried.push(acct.id.clone());
+                last_error = Some((401, formats::error_body(call.format, 401, &format!("{e:#}"))));
+                continue;
+            }
+        } else if let Err(e) = crate::oauth::ensure_ready(&app, &acct).await {
             let failure = crate::diagnostics::Failure {
                 kind: "credential_refresh",
                 causes: crate::diagnostics::cause_chain(e.as_ref()),
@@ -2833,6 +2887,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         let provider_session =
             app.sessions.provider_session(call.session.as_deref(), &acct, cfg.provider_session_idle_seconds);
         let compress_codex = cfg.codex_request_compression
+            && !siwc
             && !uncompressed_fallback
             && !app.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed)
             && provider == Provider::Codex
@@ -2865,15 +2920,17 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             };
             // A new plan's reasons replace the last account's, even when it dropped nothing.
             note_downgrades(&mut tracker, plan.control_downgrades.unwrap_or_default());
-            if should_compress_codex_request(
-                &app,
-                &cfg,
-                &acct,
-                &plan.wire.url,
-                &plan.wire.headers,
-                upstream_stream,
-                uncompressed_fallback,
-            ) {
+            if !siwc
+                && should_compress_codex_request(
+                    &app,
+                    &cfg,
+                    &acct,
+                    &plan.wire.url,
+                    &plan.wire.headers,
+                    upstream_stream,
+                    uncompressed_fallback,
+                )
+            {
                 let raw_len = plan.wire.payload.len();
                 let started = Instant::now();
                 #[cfg(test)]
@@ -3065,6 +3122,20 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 retry_same = Some(acct.id.clone());
                 continue;
             }
+            // The shared subscription lacks what this request needs: the request fails,
+            // the account is fine. Only a route off the grant may serve it.
+            if siwc && crate::siwc::unsupported_capability(&text) {
+                match siwc_unsupported(&app, &call, &model, only.as_ref(), &excluded, &acct, budget, &mut tracker) {
+                    true => {
+                        last_error = Some((400, client_body));
+                        continue;
+                    }
+                    false => {
+                        tracker.finish(400, &Usage::default(), Some(msg));
+                        return Reply::Error(400, client_body);
+                    }
+                }
+            }
             // The request itself is refused: answered at once, and the account is fine.
             if protection_refused(provider, status, &msg) {
                 if let Some(retry) = search_replay(&prepared, status, budget).await {
@@ -3188,6 +3259,27 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     budget.skipped.extend(meta.map(|a| a.id.clone()));
                     // Not the account's failure, so not in its failed-requests count.
                     tracker.log.account_id.clear();
+                }
+                // The grant's token was refused: renew the grant (never the outer sign-in)
+                // and try once more. Neither refusal cools the account: Codex clients
+                // still use it on the outer sign-in.
+                401 if siwc && !refreshed.contains(&acct.id) => {
+                    refreshed.push(acct.id.clone());
+                    if crate::siwc::ensure_fresh(&app, &acct, crate::siwc::refresh_lead(), true).await.is_ok() {
+                        retry_same = Some(acct.id.clone());
+                        last_error = Some((status, client_body));
+                        continue;
+                    }
+                    crate::siwc::refuse_access(&acct, bearer(&prepared.headers));
+                    app.broadcast("accounts", Value::Null);
+                }
+                401 if siwc => {
+                    crate::siwc::refuse_access(&acct, bearer(&prepared.headers));
+                    app.broadcast("accounts", Value::Null);
+                }
+                403 if siwc => {
+                    crate::siwc::pause(&acct, &msg);
+                    app.broadcast("accounts", Value::Null);
                 }
                 401 | 403 if acct.is_oauth() && !refreshed.contains(&acct.id) && !forbidden_for_good(&text) => {
                     if status == 401 && provider == Provider::Codex {
@@ -3321,6 +3413,19 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         tracker.finish(status, &Usage::default(), Some(message.clone()));
                         return error_reply(call.format, status, &message);
                     }
+                    if siwc
+                        && (crate::siwc::unsupported_capability(&message)
+                            || first_error.as_ref().is_some_and(|e| crate::siwc::unsupported_capability(&e.raw)))
+                    {
+                        let body = formats::error_body(call.format, 400, &message);
+                        if siwc_unsupported(&app, &call, &model, only.as_ref(), &excluded, &acct, budget, &mut tracker)
+                        {
+                            last_error = Some((400, body));
+                            continue;
+                        }
+                        tracker.finish(400, &Usage::default(), Some(message.clone()));
+                        return Reply::Error(400, body);
+                    }
                     // The error's code tells a capacity shortage too, whatever its message says.
                     let capacity = at_capacity(status, &message)
                         || first_error.as_ref().is_some_and(|e| at_capacity(status, &e.raw));
@@ -3342,7 +3447,10 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                             continue;
                         }
                     }
-                    if status == 429 && quota_exhausted(&acct, &model, status, &message) {
+                    if status == 429
+                        && (quota_exhausted(&acct, &model, status, &message)
+                            || first_error.as_ref().is_some_and(|e| quota_exhausted(&acct, &model, status, &e.raw)))
+                    {
                         mark_quota_exhausted(&acct, &model, &reqwest::header::HeaderMap::new(), &message);
                     } else if status == 429 && !capacity {
                         acct.rate_limit(&model, Utc::now() + Duration::seconds(30), &format!("429: {message}"));
@@ -4434,6 +4542,7 @@ pub async fn count_tokens(app: Arc<App>, headers: HeaderMap, mut body: Value) ->
                 cache_key: None,
                 provider_session: None,
                 cache_defaults: true,
+                siwc: None,
             },
             body.clone(),
         );

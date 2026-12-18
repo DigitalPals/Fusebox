@@ -37,10 +37,10 @@ struct RefreshLifecycle {
     active: usize,
 }
 
-struct RefreshRegistration(Arc<RefreshTaskState>);
+pub(crate) struct RefreshRegistration(Arc<RefreshTaskState>);
 
 impl RefreshTasks {
-    fn register(&self) -> Result<RefreshRegistration> {
+    pub(crate) fn register(&self) -> Result<RefreshRegistration> {
         let mut lifecycle = self.inner.lifecycle.lock();
         if lifecycle.closing {
             bail!("token refresh is unavailable while the server is shutting down");
@@ -575,6 +575,8 @@ fn adopt_newer_on_disk(acct: &Account, current: &OAuth, margin: chrono::Duration
     if identity != state.credential_identity || cred.identity(provider) != state.credential_identity {
         return None;
     }
+    let mut disk = disk;
+    crate::siwc::carry(&cred, &mut disk, false, state.siwc.pending_save.is_some());
     *cred = Credential::OAuth(disk.clone());
     Some((disk, fresh))
 }
@@ -745,6 +747,13 @@ fn lift_stale_hold(acct: &Account) {
     }
 }
 
+/// The token endpoint's final answer to a Codex-style refresh, as safe text: one no retry
+/// with the same refresh token can change. Sign in with ChatGPT holds its grant on it.
+pub(crate) fn final_codex_answer(error: &anyhow::Error) -> Option<String> {
+    let failure = error.downcast_ref::<OAuthResponseFailure>()?;
+    final_refresh_answer(Provider::Codex, failure).then(|| failure.to_string())
+}
+
 /// Token-endpoint answers that no retry with the same refresh token can change. Vertex
 /// mints from a service account (`invalid_grant` there can be clock skew) and Meta mints
 /// its own keys, so neither is held. Only OpenAI's endpoint means a bare 401 for good.
@@ -844,6 +853,8 @@ fn adopt_rotated(acct: &Account, refused: &OAuth) -> Option<OAuth> {
     if identity != state.credential_identity || cred.identity(provider) != state.credential_identity {
         return None;
     }
+    let mut disk = disk;
+    crate::siwc::carry(&cred, &mut disk, false, state.siwc.pending_save.is_some());
     *cred = Credential::OAuth(disk.clone());
     Some(disk)
 }
@@ -1067,14 +1078,18 @@ pub(crate) fn publish_refreshed(acct: &Account, mut credential: OAuth, extra: Ve
             fields.retain(|(existing, _)| existing != key);
             fields.push((key.into(), value));
         }
-        let refreshed = Credential::OAuth(credential.clone());
-        let identity = refreshed.identity(acct.provider);
+        let identity = Credential::OAuth(credential.clone()).identity(acct.provider);
         let mut state = acct.state.lock();
         let mut cred = acct.cred.write();
         if cred.identity(acct.provider) != state.credential_identity {
             *pending = None;
             return false;
         }
+        // The outer sign-in's refresh never changes Sign in with ChatGPT: keep the grant
+        // (and its switch) as memory holds them now, which a SIWC renewal may have changed
+        // since this refresh started.
+        crate::siwc::carry(&cred, &mut credential, true, false);
+        let refreshed = Credential::OAuth(credential.clone());
         let expected_identity = pending
             .as_ref()
             .map(|save| save.expected_identity.clone())
@@ -1168,6 +1183,17 @@ pub async fn refresher(app: Arc<App>) {
                     // `ensure_fresh` logs and shows its failures, once each.
                     if let Err(e) = ensure_fresh(app, &acct, chrono::Duration::minutes(10), false).await {
                         tracing::debug!(account = %acct.label, "token refresh: {e:#}");
+                    }
+                    // Sign in with ChatGPT renews on its own, only where it is on, and only
+                    // within its lead and past `earliest_refresh_at` (its gate says when).
+                    if crate::siwc::account_enabled(&acct) {
+                        crate::siwc::retry_pending_save(&acct);
+                        if crate::siwc::unready(&acct).is_none()
+                            && let Err(e) =
+                                crate::siwc::ensure_fresh(app, &acct, crate::siwc::refresh_lead(), false).await
+                        {
+                            tracing::debug!(account = %acct.label, "Sign in with ChatGPT renewal: {e:#}");
+                        }
                     }
                 }
             })

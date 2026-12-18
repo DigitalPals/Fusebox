@@ -491,6 +491,7 @@ async fn run(app: &Arc<App>, acct: &Arc<Account>, id: &str, action: Action, auto
             cache_key: None,
             provider_session: None,
             cache_defaults: false,
+            siwc: None,
         },
         json!({"model":model,"messages":[{"role":"user","content":"Reply OK."}],"max_tokens":8,"stream":false,"thinking":{"type":"disabled"}}),
     );

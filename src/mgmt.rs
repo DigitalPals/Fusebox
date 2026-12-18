@@ -36,6 +36,19 @@ pub struct Login {
     pub verifier: String,
     #[serde(skip)]
     pub created: Instant,
+    /// A Sign in with ChatGPT bind for an existing Codex sign-in, not a new sign-in.
+    #[serde(skip)]
+    pub siwc: Option<SiwcLogin>,
+}
+
+/// What a Sign in with ChatGPT bind remembers until OpenAI's redirect comes back.
+#[derive(Clone)]
+pub struct SiwcLogin {
+    /// The Codex sign-in the grant binds to.
+    pub account: String,
+    /// The client OpenAI issued at the last bind, which binding again reuses.
+    pub client_id: Option<String>,
+    pub device_id: String,
 }
 
 static CLAUDE_CB: AtomicBool = AtomicBool::new(false);
@@ -81,6 +94,7 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: None,
                 verifier: pkce.verifier,
                 created: Instant::now(),
+                siwc: None,
             };
             remember(app, &state, &login);
             Ok((state, login))
@@ -97,6 +111,7 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: Some(dev.user_code.clone()),
                 verifier: String::new(),
                 created: Instant::now(),
+                siwc: None,
             };
             remember(app, &state, &login);
             let (app2, state2) = (app.clone(), state.clone());
@@ -131,6 +146,7 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: None,
                 verifier: pkce.verifier,
                 created: Instant::now(),
+                siwc: None,
             };
             remember(app, &state, &login);
             Ok((state, login))
@@ -138,6 +154,43 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
         Provider::Vertex => Err(anyhow!("Vertex uses a service account key: import the JSON instead")),
         Provider::Gemini | Provider::Compat => Err(anyhow!("{} uses API keys", provider.as_str())),
     }
+}
+
+/// Starts binding Sign in with ChatGPT to a Codex sign-in: OpenAI's authorization page
+/// for its grant, with the redirect on the Codex callback port (or pasted back). A first
+/// bind names Fusebox to OpenAI; binding again reuses the client OpenAI issued.
+pub async fn start_siwc_login(app: &Arc<App>, acct: &Arc<crate::accounts::Account>) -> Result<(String, Login)> {
+    if acct.provider != Provider::Codex || !acct.is_oauth() || acct.path.is_none() || acct.watch.is_some() {
+        return Err(anyhow!("Sign in with ChatGPT binds only to a Codex sign-in saved in a file"));
+    }
+    let state = oauth::random_state(Provider::Codex);
+    let nonce = oauth::random_state(Provider::Codex);
+    let pkce = oauth::pkce();
+    let device_id = crate::siwc::device_id(acct);
+    let client_id = crate::siwc::reauth_client_id(acct);
+    let url = crate::siwc::authorize_url(
+        app.cfg().siwc_identifier(),
+        &state,
+        &nonce,
+        &device_id,
+        &pkce.challenge,
+        client_id.as_deref(),
+    );
+    let callback = ensure_callback_server(app, Provider::Codex).await;
+    let login = Login {
+        provider: Provider::Codex,
+        status: "pending",
+        message: None,
+        url,
+        callback,
+        kind: "redirect",
+        user_code: None,
+        verifier: pkce.verifier,
+        created: Instant::now(),
+        siwc: Some(SiwcLogin { account: acct.id.clone(), client_id, device_id }),
+    };
+    remember(app, &state, &login);
+    Ok((state, login))
 }
 
 /// OpenAI's device-code sign-in for a Codex account: shows a code to enter at OpenAI's
@@ -157,6 +210,7 @@ pub async fn start_codex_device_login(app: &Arc<App>) -> Result<(String, Login)>
         user_code: Some(dev.user_code.clone()),
         verifier: String::new(),
         created: Instant::now(),
+        siwc: None,
     };
     remember(app, &state, &login);
     let (app2, state2) = (app.clone(), state.clone());
@@ -367,6 +421,8 @@ fn serve_callback(
 struct CallbackQuery {
     code: Option<String>,
     state: Option<String>,
+    /// The client OpenAI issued, on a Sign in with ChatGPT redirect.
+    client_id: Option<String>,
     error: Option<String>,
     error_description: Option<String>,
 }
@@ -374,7 +430,9 @@ struct CallbackQuery {
 async fn callback(State(app): State<Arc<App>>, Query(q): Query<CallbackQuery>) -> Html<String> {
     let result = match (q.code, q.state, q.error) {
         (_, _, Some(e)) => Err(q.error_description.unwrap_or(e)),
-        (Some(code), Some(state), _) => complete_login(&app, &state, &code).await.map_err(|e| format!("{e:#}")),
+        (Some(code), Some(state), _) => {
+            complete_login_with(&app, &state, &code, q.client_id.as_deref()).await.map_err(|e| format!("{e:#}"))
+        }
         _ => Err("missing code or state".to_string()),
     };
     let (title, body, dot) = match result {
@@ -403,8 +461,10 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<String> {
-    let (provider, verifier) = {
+/// Finishes a redirect sign-in with its code. A Sign in with ChatGPT bind also needs the
+/// `client_id` OpenAI's redirect named (binding again falls back to the client it reused).
+pub async fn complete_login_with(app: &Arc<App>, state: &str, code: &str, client_id: Option<&str>) -> Result<String> {
+    let (provider, verifier, siwc) = {
         let logins = app.logins.lock();
         let l = logins.get(state).ok_or_else(|| anyhow!("unknown or expired login, start again"))?;
         if l.status != "pending" {
@@ -413,9 +473,20 @@ pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<S
         if l.kind == "device" {
             return Err(anyhow!("approve the code in your browser; there is nothing to paste"));
         }
-        (l.provider, l.verifier.clone())
+        (l.provider, l.verifier.clone(), l.siwc.clone())
     };
     let result = async {
+        if let Some(siwc) = siwc {
+            let acct = app.pool.get(&siwc.account).ok_or_else(|| anyhow!("that Codex sign-in is gone"))?;
+            let client_id =
+                client_id.map(str::trim).filter(|c| !c.is_empty()).map(String::from).or(siwc.client_id).ok_or_else(
+                    || anyhow!("OpenAI's redirect named no issued client_id; paste the whole redirect URL"),
+                )?;
+            let grant = crate::siwc::exchange(app, &acct, code.trim(), &client_id, &verifier, &siwc.device_id).await?;
+            crate::siwc::bind(app, &acct, grant).await?;
+            app.broadcast("accounts", Value::Null);
+            return Ok(format!("Sign in with ChatGPT for {}", acct.label));
+        }
         if provider == Provider::Devin {
             let signed = crate::devin::complete_login(app, code.trim(), &verifier).await?;
             return save_signed(app, provider, signed).await;
@@ -428,6 +499,15 @@ pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<S
     .await;
     settle(app, state, &result);
     result
+}
+
+/// The `client_id` in a pasted redirect URL (Sign in with ChatGPT names the issued one).
+pub fn pasted_client_id(input: &str) -> Option<String> {
+    let (_, query) = input.trim().split_once('?')?;
+    url::form_urlencoded::parse(query.split('#').next().unwrap_or(query).as_bytes())
+        .find(|(k, _)| k == "client_id")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Accepts a pasted redirect URL, a `code#state` string or a bare code.
@@ -458,6 +538,8 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/accounts", get(accounts))
         .route("/accounts/{id}", delete(delete_account))
         .route("/accounts/{id}/toggle", post(toggle_account))
+        .route("/accounts/{id}/siwc", post(set_siwc).delete(unbind_siwc))
+        .route("/accounts/{id}/siwc/login", post(siwc_login_start))
         .route("/accounts/{id}/refresh", post(refresh_account))
         .route("/accounts/{id}/reset", post(reset_account))
         .route("/accounts/{id}/error/clear", post(clear_account_error))
@@ -1261,6 +1343,68 @@ async fn toggle_account(State(app): State<Arc<App>>, Path(id): Path<String>, Jso
     ok()
 }
 
+#[derive(Deserialize)]
+struct SiwcBody {
+    use_siwc: bool,
+}
+
+/// A Codex sign-in for the Sign in with ChatGPT endpoints, or the answer that it isn't one.
+fn siwc_account(app: &App, id: &str) -> Result<Arc<crate::accounts::Account>, (StatusCode, &'static str)> {
+    let Some(acct) = app.pool.get(id) else { return Err((StatusCode::NOT_FOUND, "unknown account")) };
+    if acct.watch.is_some() {
+        return Err((StatusCode::CONFLICT, crate::watch::NO_SIGN_IN));
+    }
+    if acct.provider != Provider::Codex || !acct.is_oauth() || acct.path.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "Sign in with ChatGPT is only for Codex sign-ins saved in a file"));
+    }
+    Ok(acct)
+}
+
+/// Starts binding Sign in with ChatGPT: the authorization URL, through the same login
+/// session the dashboard's sign-ins use (status, pasted redirect URL).
+async fn siwc_login_start(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    let acct = match siwc_account(&app, &id) {
+        Ok(acct) => acct,
+        Err((status, message)) => return err(status, message),
+    };
+    match start_siwc_login(&app, &acct).await {
+        Ok((state, l)) => Json(json!({
+            "state": state, "auth_url": l.url, "url": l.url, "callback": l.callback, "kind": l.kind,
+        }))
+        .into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+/// Switches `use_siwc` on or off; the grant stays.
+async fn set_siwc(State(app): State<Arc<App>>, Path(id): Path<String>, Json(b): Json<SiwcBody>) -> Response {
+    let acct = match siwc_account(&app, &id) {
+        Ok(acct) => acct,
+        Err((status, message)) => return err(status, message),
+    };
+    if b.use_siwc && crate::siwc::token_of(&acct).is_none() {
+        return err(StatusCode::CONFLICT, "bind Sign in with ChatGPT first");
+    }
+    if let Err(e) = crate::siwc::set_enabled(&acct, b.use_siwc, false).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save Sign in with ChatGPT: {e:#}"));
+    }
+    app.broadcast("accounts", Value::Null);
+    ok()
+}
+
+/// Removes the grant and switches `use_siwc` off.
+async fn unbind_siwc(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    let acct = match siwc_account(&app, &id) {
+        Ok(acct) => acct,
+        Err((status, message)) => return err(status, message),
+    };
+    if let Err(e) = crate::siwc::set_enabled(&acct, false, true).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save Sign in with ChatGPT: {e:#}"));
+    }
+    app.broadcast("accounts", Value::Null);
+    ok()
+}
+
 async fn refresh_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
     if acct.watch.is_some() {
@@ -1878,7 +2022,7 @@ async fn login_code(State(app): State<Arc<App>>, Path(target): Path<String>, Jso
     if state.as_deref().is_some_and(|s| s != target) {
         return err(StatusCode::BAD_REQUEST, "that URL belongs to a different login attempt");
     }
-    match complete_login(&app, &target, &code).await {
+    match complete_login_with(&app, &target, &code, pasted_client_id(&b.input).as_deref()).await {
         Ok(label) => Json(json!({ "ok": true, "label": label })).into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, format!("{e:#}")),
     }

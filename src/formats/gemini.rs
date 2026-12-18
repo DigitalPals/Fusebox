@@ -729,6 +729,7 @@ mod tests {
                     cache_key: None,
                     provider_session: None,
                     cache_defaults: false,
+                    siwc: None,
                 };
                 let out = crate::upstream::prepare(&target, body.clone()).body;
                 if acct.provider == Provider::Antigravity { out["request"].clone() } else { out }

@@ -49,6 +49,9 @@ pub struct Target<'a> {
     pub provider_session: Option<&'a str>,
     /// Whether final Claude preparation may add default cache boundaries.
     pub cache_defaults: bool,
+    /// Send this Codex OAuth request through the account's Sign in with ChatGPT grant to
+    /// the OpenAI API, not to the ChatGPT backend. Only the main proxy pipeline sets it.
+    pub siwc: Option<crate::siwc::Route>,
 }
 
 /// Headers never copied from the client to an upstream.
@@ -335,7 +338,7 @@ pub fn is_claude_code(h: &HeaderMap) -> bool {
 /// in a cache key or diagnostics, and token rotation invalidates prepared headers.
 pub fn credential_stamp(acct: &Account) -> String {
     let (token, _, _, _) = creds(acct);
-    stamp([token, backend_stamp(acct), acct.state.lock().identity_epoch.to_string()])
+    stamp([token, crate::siwc::stamp(acct), backend_stamp(acct), acct.state.lock().identity_epoch.to_string()])
 }
 
 /// The account's base URL, provider account id and configured custom headers.
@@ -454,6 +457,9 @@ pub(crate) fn prepare_with_credentials(t: &Target, body: Value, credentials: Opt
         Compat => compat(t, body),
     };
     push_custom(t.acct, t.client_headers, &mut p.headers);
+    if t.siwc.is_some() && t.acct.provider == Codex {
+        strip_siwc_headers(&mut p.headers);
+    }
     p
 }
 
@@ -1134,6 +1140,9 @@ fn codex(t: &Target, mut body: Value, (token, base, oauth, account_id): Credenti
     if !t.passthrough {
         sanitize_translated_codex(&mut body);
     }
+    if let Some(route) = t.siwc.filter(|_| oauth) {
+        return codex_siwc(t, body, route);
+    }
     codex_effort(&mut body, t.model);
     let base = base.unwrap_or_else(|| if oauth { CODEX_BACKEND.into() } else { OPENAI_API.into() });
     if oauth {
@@ -1176,6 +1185,37 @@ fn codex(t: &Target, mut body: Value, (token, base, oauth, account_id): Credenti
     Prepared { url: format!("{base}/responses"), headers, body, raw: None }
 }
 
+/// A Codex OAuth request on the account's Sign in with ChatGPT grant: the public
+/// Responses API with the grant's token, never the outer ChatGPT token, and none of the
+/// ChatGPT backend's account, originator or routing headers. Never compressed.
+fn codex_siwc(t: &Target, mut body: Value, route: crate::siwc::Route) -> Prepared {
+    let (token, base) = crate::siwc::credentials(t.acct);
+    crate::siwc::sanitize_body(&mut body, t.model, false, route.keep_effort);
+    codex_effort(&mut body, t.model);
+    if base == OPENAI_API
+        && body["prompt_cache_key"].is_null()
+        && let Some(key) = t.cache_key
+    {
+        body["prompt_cache_key"] = key.into();
+    }
+    let session = t.provider_session.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
+    let mut headers = crate::siwc::headers(t.cfg, &token, &session);
+    headers.push(("content-type".into(), "application/json".into()));
+    headers.push(("accept".into(), "text/event-stream".into()));
+    Prepared { url: format!("{base}/responses"), headers, body, raw: None }
+}
+
+/// Headers a request on the Sign in with ChatGPT grant must never carry, even from an
+/// account's configured headers.
+pub(crate) fn strip_siwc_headers(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(name, _)| {
+        !["chatgpt-account-id", "originator", "x-codex-routing-hint", "content-encoding", "version"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+    });
+}
+
+#[cfg(test)]
 pub fn codex_ws_url(
     acct: &Account,
     cfg: &Config,
@@ -1183,6 +1223,28 @@ pub fn codex_ws_url(
     model: &str,
     service_tier: Option<&str>,
 ) -> (String, Vec<(String, String)>) {
+    codex_ws_url_for(acct, cfg, client_headers, model, service_tier, None)
+}
+
+/// [`codex_ws_url`], or with `siwc_session` the public API's websocket on the account's
+/// Sign in with ChatGPT grant, with that session id.
+pub fn codex_ws_url_for(
+    acct: &Account,
+    cfg: &Config,
+    client_headers: &HeaderMap,
+    model: &str,
+    service_tier: Option<&str>,
+    siwc_session: Option<&str>,
+) -> (String, Vec<(String, String)>) {
+    if let Some(session) = siwc_session {
+        let (token, base) = crate::siwc::credentials(acct);
+        let ws = base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
+        let mut h = crate::siwc::headers(cfg, &token, session);
+        h.push(("openai-beta".into(), CODEX_WS_BETA.into()));
+        push_custom(acct, client_headers, &mut h);
+        strip_siwc_headers(&mut h);
+        return (format!("{ws}/responses"), h);
+    }
     let (token, base, oauth, account_id) = creds(acct);
     let base = base.unwrap_or_else(|| if oauth { CODEX_BACKEND.into() } else { OPENAI_API.into() });
     let ws = base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
@@ -1599,6 +1661,7 @@ mod tests {
             cache_key: None,
             provider_session: Some("11111111-2222-4333-8444-555555555555"),
             cache_defaults: true,
+            siwc: None,
         }
     }
 
@@ -2487,6 +2550,7 @@ mod tests {
                 cache_key: None,
                 provider_session: None,
                 cache_defaults: true,
+                siwc: None,
             },
             json!({"input":"Reply OK"}),
         );
@@ -2534,6 +2598,7 @@ mod tests {
                 cache_key: Some("conversation"),
                 provider_session: None,
                 cache_defaults: true,
+                siwc: None,
             },
             json!({"input":"Reply OK"}),
         );
@@ -2591,6 +2656,7 @@ mod tests {
                 cache_key: None,
                 provider_session: None,
                 cache_defaults: true,
+                siwc: None,
             },
             json!({"messages":[{"role":"user","content":"Reply OK"}]}),
         );
@@ -2742,6 +2808,7 @@ mod tests {
                 cache_key: None,
                 provider_session: None,
                 cache_defaults: true,
+                siwc: None,
             },
             body.clone(),
         );
@@ -2811,6 +2878,7 @@ mod tests {
                         cache_key: None,
                         provider_session: None,
                         cache_defaults: true,
+                        siwc: None,
                     },
                     translated.clone(),
                 );

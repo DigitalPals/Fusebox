@@ -125,6 +125,7 @@ pub(crate) fn openai_base(
         cache_key: None,
         provider_session: Some(&session),
         cache_defaults: true,
+        siwc: None,
     };
     let mut seed = json!({});
     if let Some(tier) = body["service_tier"].as_str() {
@@ -231,6 +232,7 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
         cache_key: None,
         provider_session: Some(&session),
         cache_defaults: true,
+        siwc: None,
     };
     let prepared = upstream::prepare(&target, req);
     let resp = send(app, acct, &prepared.url, &prepared.headers, &prepared.body).await?;
@@ -320,6 +322,7 @@ async fn imagen(app: &App, acct: &Account, headers: &HeaderMap, model: &str, bod
         cache_key: None,
         provider_session: None,
         cache_defaults: true,
+        siwc: None,
     };
     let p = upstream::prepare(&t, json!({}));
     let url = p.url.replace(":generateContent", ":predict");
@@ -375,6 +378,7 @@ async fn gemini_image(app: &App, acct: &Account, headers: &HeaderMap, model: &st
         cache_key: None,
         provider_session: None,
         cache_defaults: true,
+        siwc: None,
     };
     let n = body["n"].as_u64().unwrap_or(1).clamp(1, 4);
     let mut images = Vec::new();
