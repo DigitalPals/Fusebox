@@ -91,6 +91,14 @@ pub fn inline_only(schema: &Value) -> Value {
 }
 
 pub(crate) fn try_inline_only(schema: &Value) -> Option<Value> {
+    if !contains_ref_outside_defs(schema) {
+        let mut out = schema.clone();
+        if let Some(fields) = out.as_object_mut() {
+            fields.remove("$defs");
+            fields.remove("definitions");
+        }
+        return Some(out);
+    }
     let mut out = Inliner::new(schema, false).expand(schema, 0, true)?;
     // A root reference can itself resolve to a schema with definitions.
     if let Some(fields) = out.as_object_mut() {
@@ -205,7 +213,9 @@ impl<'a> Inliner<'a> {
     }
 
     fn expand(&mut self, v: &'a Value, depth: usize, resolve: bool) -> Option<Value> {
-        if depth > 32 {
+        // Guard against stack overflow on deep expanded nesting (matching serde_json's
+        // 128-level parser limit); active `$ref` chain depth is bounded separately at 32.
+        if depth > 128 {
             return None;
         }
         self.nodes_left = self.nodes_left.checked_sub(1)?;
@@ -229,6 +239,9 @@ impl<'a> Inliner<'a> {
                     } else if let Some(target) =
                         if self.preserve_cycles { resolve_pointer(self.schema, r) } else { definition(self.schema, r) }
                     {
+                        if self.stack.len() >= 32 {
+                            return None;
+                        }
                         self.stack.push(r);
                         let resolved = self.expand(target, depth + 1, true)?;
                         self.stack.pop();
@@ -543,13 +556,18 @@ mod tests {
 
     #[test]
     fn expansion_limits_cover_depth_nodes_and_bytes_even_without_cycles() {
-        let mut deep = json!({"$ref":"#/$defs/leaf"});
-        for _ in 0..33 {
-            deep = json!([deep]);
+        let mut chain_defs = json!({"0":{"type":"string"}});
+        for i in 1..=32 {
+            chain_defs[i.to_string()] = json!({"$ref": format!("#/$defs/{}", i - 1)});
+        }
+        let mut deep_nesting = json!({"$ref":"#/$defs/leaf"});
+        for _ in 0..129 {
+            deep_nesting = json!([deep_nesting]);
         }
         for schema in [
             diamond_schema(25),
-            json!({"$defs":{"leaf":deep},"$ref":"#/$defs/leaf"}),
+            json!({"$defs":chain_defs,"$ref":"#/$defs/32"}),
+            json!({"$defs":{"leaf":deep_nesting},"$ref":"#/$defs/leaf"}),
             json!({"$defs":{"leaf":vec![0; 16_384]},"$ref":"#/$defs/leaf"}),
             json!({"$defs":{"leaf":"x".repeat(1 << 20)},"$ref":"#/$defs/leaf"}),
         ] {
@@ -559,6 +577,37 @@ mod tests {
         }
         assert!(inline_local_refs_safe(&diamond_schema(3)).is_some());
         assert!(try_inline_only(&diamond_schema(3)).is_some());
+    }
+
+    #[test]
+    fn deep_pydantic_schemas_survive_with_or_without_refs() {
+        // 8 nested optional models = 40 JSON levels: must not lose parameters.
+        let nest = |mut leaf: Value| {
+            for level in 0..8 {
+                leaf = json!({
+                    "type": "object",
+                    "properties": {
+                        format!("lvl_{level}"): {
+                            "anyOf": [leaf, {"type": "null"}]
+                        }
+                    }
+                });
+            }
+            leaf
+        };
+        let plain = nest(json!({"type": "string"}));
+        let inlined_plain = try_inline_only(&plain).expect("no-ref deep schema passes through");
+        assert_eq!(inlined_plain, plain);
+        let cleaned_plain = clean_tool(&plain, false);
+        assert!(cleaned_plain["properties"].get("lvl_7").is_some(), "{cleaned_plain}");
+
+        let mut with_ref = nest(json!({"$ref": "#/$defs/Leaf"}));
+        with_ref["$defs"] = json!({"Leaf": {"type": "string", "enum": ["ok"]}});
+        let inlined_ref = try_inline_only(&with_ref).expect("deep schema with 1 ref hop succeeds");
+        assert!(inlined_ref.get("$defs").is_none());
+        let cleaned_ref = clean_tool(&with_ref, false);
+        assert!(cleaned_ref["properties"].get("lvl_7").is_some(), "{cleaned_ref}");
+        assert!(inline_local_refs_safe(&with_ref).is_some());
     }
 
     #[test]

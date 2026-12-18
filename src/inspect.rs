@@ -306,7 +306,7 @@ fn inspect_model(app: &App, cfg: &crate::config::Config, call: &Call, mut out: V
         Err(message) => return refuse(out, 400, message),
     };
     let load = app.sessions.account_load(cfg);
-    let route = app.pool.route_order(&model, cfg, only.as_ref(), &load);
+    let route = app.pool.route_order_for(&model, cfg, only.as_ref(), &load, codex_client);
     out["route"] = serde_json::to_value(&route).unwrap_or_default();
     if !excluded.is_empty() {
         let skipped: Vec<&str> =

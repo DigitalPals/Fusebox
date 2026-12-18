@@ -1174,6 +1174,16 @@ fn claude_five_hour_or_weekly_rejected(headers: &reqwest::header::HeaderMap) -> 
     ["5h", "7d"].iter().any(|limit| claude_limit_status(headers, limit).as_deref() == Some("rejected"))
 }
 
+/// The Fable weekly limit (`7d_oi` / `seven_day_overage_included`) itself refused, or
+/// the overall status is rejected and names it.
+fn claude_fable_weekly_rejected(headers: &reqwest::header::HeaderMap) -> bool {
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_ascii_lowercase());
+    claude_limit_status(headers, "7d_oi").as_deref() == Some("rejected")
+        || (h("anthropic-ratelimit-unified-status").as_deref() == Some("rejected")
+            && h("anthropic-ratelimit-unified-representative-claim")
+                .is_some_and(|claim| matches!(claim.as_str(), "seven_day_overage_included" | "7d_oi")))
+}
+
 /// A Claude subscription's 429 from its Fable weekly limit (`7d_oi`, which Anthropic
 /// names `seven_day_overage_included`) alone, while the five-hour and weekly windows still
 /// allow: only the requested model sits out, until that limit resets.
@@ -1182,12 +1192,8 @@ fn claude_fable_weekly_until(acct: &Account, headers: &reqwest::header::HeaderMa
         return None;
     }
     let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_ascii_lowercase());
-    let claim = h("anthropic-ratelimit-unified-representative-claim").unwrap_or_default();
-    let oi_rejected = claude_limit_status(headers, "7d_oi").as_deref() == Some("rejected")
-        || (h("anthropic-ratelimit-unified-status").as_deref() == Some("rejected")
-            && matches!(claim.as_str(), "seven_day_overage_included" | "7d_oi"));
     let allowed = |limit| claude_limit_status(headers, limit).is_some_and(|s| s == "allowed" || s == "allowed_warning");
-    if !oi_rejected || !(allowed("5h") || allowed("7d")) {
+    if !claude_fable_weekly_rejected(headers) || !(allowed("5h") || allowed("7d")) {
         return None;
     }
     let at = |n: &str| {
@@ -1218,10 +1224,7 @@ fn claude_fast_refusal(
         && acct.provider == Provider::Claude
         && acct.is_oauth()
         && !claude_window_rejected(headers)
-        && claude_limit_status(headers, "7d_oi").as_deref() != Some("rejected")
-        && !headers.get("anthropic-ratelimit-unified-representative-claim").and_then(|v| v.to_str().ok()).is_some_and(
-            |claim| matches!(claim.trim().to_ascii_lowercase().as_str(), "seven_day_overage_included" | "7d_oi"),
-        )
+        && !claude_fable_weekly_rejected(headers)
         && acct.exhausted_until(model).is_none()
 }
 
@@ -3991,18 +3994,25 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     refreshed.push(acct.id.clone());
                     // The failed attempt's slot isn't held through the refresh.
                     tracker.slot = None;
-                    if crate::oauth::ensure_fresh(&app, &acct, Duration::minutes(5), true).await.is_ok() {
-                        // Retry the same account with the new token.
-                        retry_same = Some(acct.id.clone());
-                        last_error = Some((status, client_body));
-                        continue;
-                    }
-                    // A 401 refused the access token too, and its refresh token was refused
-                    // for good: it is out until a sign-in, which a cooldown would only hide.
-                    // A 403 can be a permission for this model alone, so the token may still
-                    // serve others; it cools as before.
-                    if status != 401 || !acct.refuse_access() {
-                        acct.cool(None, Utc::now() + Duration::minutes(10), &format!("{status}: {msg}"));
+                    match crate::oauth::ensure_fresh(&app, &acct, Duration::minutes(5), true).await {
+                        Ok(()) => {
+                            // Retry the same account with the new token.
+                            retry_same = Some(acct.id.clone());
+                            last_error = Some((status, client_body));
+                            continue;
+                        }
+                        Err(e) if crate::oauth::lock_busy(&e) => {
+                            // Another process is refreshing this file; leave the account uncooled.
+                        }
+                        Err(_) => {
+                            // A 401 refused the access token too, and its refresh token was refused
+                            // for good: it is out until a sign-in, which a cooldown would only hide.
+                            // A 403 can be a permission for this model alone, so the token may still
+                            // serve others; it cools as before.
+                            if status != 401 || !acct.refuse_access() {
+                                acct.cool(None, Utc::now() + Duration::minutes(10), &format!("{status}: {msg}"));
+                            }
+                        }
                     }
                 }
                 401 | 403 => {
@@ -4236,7 +4246,15 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 Some(Some(event)) => {
                     devin_events = Some(Box::pin(futures::stream::once(async move { event }).chain(events)));
                 }
-                Some(None) | None => stalled = true,
+                Some(None) => {
+                    tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                        "Devin closed the stream before any event; trying another account");
+                    tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_empty_completion"));
+                    tried.push(acct.id.clone());
+                    last_error = Some((502, formats::error_body(call.format, 502, crate::devin::EMPTY_COMPLETION)));
+                    continue;
+                }
+                None => stalled = true,
             }
         }
         if stalled {
@@ -6899,6 +6917,15 @@ mod fast_relay_tests {
                 ("anthropic-ratelimit-unified-representative-claim", claim),
             ]);
             assert!(!claude_fast_refusal(&acct, "opus", &fast, true, 429, &h), "{claim}");
+            let allowed = headers(&[
+                ("anthropic-ratelimit-unified-status", "allowed"),
+                ("anthropic-ratelimit-unified-7d_oi-status", "allowed"),
+                ("anthropic-ratelimit-unified-representative-claim", claim),
+            ]);
+            assert!(
+                claude_fast_refusal(&acct, "opus", &fast, true, 429, &allowed),
+                "allowed {claim} must not turn a fast-mode 429 into quota exhaustion"
+            );
         }
         acct.exhaust("opus", Utc::now() + Duration::minutes(10), "spent");
         assert!(!claude_fast_refusal(&acct, "opus", &fast, true, 429, &headers(&[])));

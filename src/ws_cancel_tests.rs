@@ -922,6 +922,23 @@ async fn a_refused_warmup_never_becomes_an_http_inference_call() {
     }
 }
 
+/// Even when `codex-websockets` is disabled, a `generate: false` warmup must never fall
+/// through to HTTP, which drops `generate` and runs paid inference.
+#[tokio::test]
+async fn a_warmup_is_refused_when_codex_websockets_is_disabled() {
+    let (upstream, turns) = codex_upstream(vec![]).await;
+    let app = codex_app_with(&upstream.url, |cfg| cfg.codex_websockets = false);
+    let proxy = serve(crate::server::router(app)).await;
+    let mut socket = client(&proxy).await;
+    socket.send(warmup_request()).await.unwrap();
+    let events = turn_events(&mut socket).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["status"], 503, "{events:?}");
+    assert_eq!(events[0]["error"]["code"], "websocket_warmup_unavailable", "{events:?}");
+    assert!(turns.websocket.lock().is_empty(), "native websocket is disabled");
+    assert!(turns.http.lock().is_empty(), "warmup must never run over HTTP");
+}
+
 /// A 401, or a 403 a new token may fix, before anything reached the client is renewed
 /// and moved on as over HTTP. A 403 no token fixes (region, plan, terms) cools the account
 /// for longer and moves the turn too.

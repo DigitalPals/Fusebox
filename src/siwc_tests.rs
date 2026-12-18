@@ -757,6 +757,18 @@ async fn the_outer_hold_and_the_grant_never_keep_each_other_out() {
     assert!(!a.held_out_for(false) && a.held_out_for(true));
     let (status, body) = f.ask(&[], hello()).await;
     assert_eq!((status, answer(&body)), (200, "siwc-access"), "{body}");
+    // `/api/inspect` follows the same caller-aware hold rules as live routing.
+    let (inspect_status, inspect_grant) =
+        f.api(reqwest::Method::POST, "/inspect", Some(json!({"body": hello()}))).await;
+    assert_eq!(inspect_status, 200, "{inspect_grant}");
+    assert_eq!(inspect_grant["account"]["id"], a.id, "{inspect_grant}");
+    assert_eq!(inspect_grant["request"]["url"], format!("{}/v1/responses", f.provider.url), "{inspect_grant}");
+    let (inspect_codex_status, inspect_codex) =
+        f.api(reqwest::Method::POST, "/inspect", Some(json!({"body": hello(), "headers": HashMap::from(CODEX)}))).await;
+    assert_eq!(inspect_codex_status, 200, "{inspect_codex}");
+    assert_ne!(inspect_codex["account"]["id"], a.id, "{inspect_codex}");
+    let a_step = inspect_codex["route"].as_array().unwrap().iter().find(|s| s["account"] == a.id).unwrap();
+    assert_eq!(a_step["state"], "signin", "{inspect_codex}");
     let mut socket = f.socket(&[]).await;
     assert_eq!(answer(&turn(&mut socket, ws_hello()).await), "siwc-access");
     // A Codex client can't use the held outer sign-in: it goes to the other account.

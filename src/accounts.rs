@@ -2751,6 +2751,18 @@ impl Pool {
         only: Option<&Only>,
         session_load: &HashMap<String, usize>,
     ) -> Vec<RouteStep> {
+        self.route_order_for(model, cfg, only, session_load, true)
+    }
+
+    /// [`Self::route_order`] for one caller (see [`Account::held_out_for`]).
+    pub fn route_order_for(
+        &self,
+        model: &str,
+        cfg: &Config,
+        only: Option<&Only>,
+        session_load: &HashMap<String, usize>,
+        codex_client: bool,
+    ) -> Vec<RouteStep> {
         let accounts = self.accounts.read();
         let mut ready: Vec<(&Arc<Account>, String)> = Vec::new();
         let mut rest: Vec<RouteStep> = Vec::new();
@@ -2760,7 +2772,7 @@ impl Pool {
                 rest.push(RouteStep::new(a, upstream, "disabled", None));
             } else if a.google_hold().is_some() {
                 rest.push(RouteStep::new(a, upstream, "held", None));
-            } else if a.held_out() {
+            } else if a.held_out_for(codex_client) {
                 rest.push(RouteStep::new(a, upstream, "signin", None));
             } else if let Some(until) = a.cooling_until(model) {
                 rest.push(RouteStep::new(a, upstream, "cooling", Some(until)));

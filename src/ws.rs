@@ -570,18 +570,18 @@ async fn turn(
                 }
                 Native::Fallback(reason) => {
                     app.stats.performance.lock().websocket(reason);
-                    // HTTP drops `generate: false`, so a warmup sent there would run as a real,
-                    // paid turn. Only a native socket warms up; without one, nothing runs.
-                    if warmup(&body) {
-                        sess.pending_selection = None;
-                        let message = "this warmup (generate: false) needs a native Codex websocket, which this turn can't use; nothing was generated";
-                        let err = json!({"error":{"message":message,"type":"server_error","code":"websocket_warmup_unavailable"}});
-                        return send(tx, error_event(503, &err)).await;
-                    }
                     break;
                 }
             }
         }
+    }
+    // HTTP drops `generate: false`, so a warmup sent there would run as a real,
+    // paid turn. Only a native socket warms up; without one, nothing runs.
+    if warmup(&body) {
+        sess.pending_selection = None;
+        let message = "this warmup (generate: false) needs a native Codex websocket, which this turn can't use; nothing was generated";
+        let err = json!({"error":{"message":message,"type":"server_error","code":"websocket_warmup_unavailable"}});
+        return send(tx, error_event(503, &err)).await;
     }
     if prev.is_some() {
         if full.is_none() {
@@ -1277,15 +1277,21 @@ async fn native_turn(
                     recovery.refreshed = Some(acct.id.clone());
                     let newer = matches!(&*acct.cred.read(), crate::accounts::Credential::OAuth(o)
                         if Some(o.access_token.as_str()) != sess.upstream_token.as_deref());
-                    if newer || crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), true).await.is_ok()
-                    {
+                    let refreshed = if newer {
+                        Ok(())
+                    } else {
+                        crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), true).await
+                    };
+                    if refreshed.is_ok() {
                         if uncommitted {
                             sess.discard_upstream();
                             close_upstream(&mut up, &sess.connection_id, "auth_rejected").await;
                             tracker.cancel();
                             return Native::Retry;
                         }
-                    } else if status != 401 || !acct.refuse_access() {
+                    } else if refreshed.as_ref().err().is_none_or(|e| !crate::oauth::lock_busy(e))
+                        && (status != 401 || !acct.refuse_access())
+                    {
                         acct.cool(None, chrono::Utc::now() + chrono::Duration::seconds(60), "token refresh failed");
                     }
                 } else {
