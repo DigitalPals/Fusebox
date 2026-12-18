@@ -645,9 +645,28 @@ async fn turn(
         Reply::Stream { mut frames, .. } => {
             while let Some(f) = frames.next().await {
                 let raw = Utf8Bytes::try_from(f.data).expect("frame contains UTF-8");
-                let frame = match serde_json::from_str::<Value>(&raw) {
-                    Ok(mut v) => normalize_ws_error_frame(raw, &mut v, false),
-                    Err(_) => raw,
+                let frame = if raw.contains("\"error\"") || raw.contains("response.failed") {
+                    match serde_json::from_str::<Value>(&raw) {
+                        Ok(mut v) => {
+                            let status = v["status"]
+                                .as_u64()
+                                .or_else(|| v["error"]["status"].as_u64())
+                                .or_else(|| v["response"]["error"]["status"].as_u64())
+                                .or_else(|| v["error"]["code"].as_u64())
+                                .and_then(|n| u16::try_from(n).ok())
+                                .unwrap_or(0);
+                            let msg = v["error"]["message"]
+                                .as_str()
+                                .or_else(|| v["response"]["error"]["message"].as_str())
+                                .or_else(|| v["message"].as_str())
+                                .unwrap_or_default();
+                            let cf_1010 = proxy::cloudflare_signature_block(status, msg);
+                            normalize_ws_error_frame(raw, &mut v, cf_1010)
+                        }
+                        Err(_) => raw,
+                    }
+                } else {
+                    raw
                 };
                 send(tx, frame).await?;
             }

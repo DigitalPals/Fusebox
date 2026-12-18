@@ -302,9 +302,10 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
     let mut images: Vec<(String, String)> = Vec::new();
     let mut meta = json!({});
     let mut usage = Value::Null;
-    let mut handle = |data: &str, images: &mut Vec<(String, String)>| -> Option<MediaError> {
+    let mut handle = |event: Option<&str>, data: &str, images: &mut Vec<(String, String)>| -> Option<MediaError> {
         let v: Value = serde_json::from_str(data).ok()?;
-        match v["type"].as_str()? {
+        let kind = v["type"].as_str().or(event)?;
+        match kind {
             "response.output_item.done" if v["item"]["type"] == "image_generation_call" => {
                 let it = &v["item"];
                 if let Some(r) = it["result"].as_str().filter(|r| !r.is_empty()) {
@@ -321,17 +322,20 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
                 }
             }
             "response.completed" => usage = v["response"]["tool_usage"]["image_gen"].clone(),
-            "response.failed" | "error" => {
+            "response.failed" | "error" | "response.done"
+                if kind != "response.done" || v["response"]["status"].as_str() == Some("failed") =>
+            {
                 let env = if v["response"].is_object() { &v["response"] } else { &v };
                 let (status, msg) = match crate::formats::responses::parse_error_event(env, "image generation failed") {
                     crate::ir::Event::Error { status, message } => (if status == 500 { 502 } else { status }, message),
                     _ => (502, "image generation failed".into()),
                 };
-                return Some(MediaError {
-                    status,
-                    body: formats::error_body(Format::Chat, status, &msg),
-                    request_fault: status == 400,
-                });
+                let cf_1010 = crate::proxy::cloudflare_signature_block(status, &msg);
+                let mut body = formats::error_body(Format::Chat, status, &msg);
+                if cf_1010 && let Some(err) = body.get_mut("error").and_then(Value::as_object_mut) {
+                    err.insert("code".into(), "unauthorized_client".into());
+                }
+                return Some(MediaError { status, body, request_fault: status == 400 || cf_1010 });
             }
             _ => {}
         }
@@ -340,7 +344,7 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| MediaError::from(fail(502, format!("upstream stream error: {e}"))))?;
         for ev in dec.push(&chunk) {
-            if let Some(err) = handle(&ev.data, &mut images) {
+            if let Some(err) = handle(ev.event.as_deref(), &ev.data, &mut images) {
                 return Err(err);
             }
         }
@@ -349,7 +353,7 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
         }
     }
     for ev in dec.finish() {
-        if let Some(err) = handle(&ev.data, &mut images) {
+        if let Some(err) = handle(ev.event.as_deref(), &ev.data, &mut images) {
             return Err(err);
         }
     }
@@ -887,6 +891,11 @@ mod tests {
                             "r".repeat(600 * 1024),
                         )
                             .into_response(),
+                        "policy_done_sse" => (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            "event: response.done\ndata: {\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"image_content_policy_violation\",\"message\":\"safety block\"}}}\n\n",
+                        )
+                            .into_response(),
                         _ => (
                             [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
                             "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"image_content_policy_violation\",\"message\":\"safety block\"}}}\n\n",
@@ -940,16 +949,23 @@ mod tests {
             });
             a.state.lock().credential_identity = a.cred.read().identity(a.provider);
         }
-        calls.store(0, Ordering::SeqCst);
-        *mode.lock() = "policy";
-        let err = images(app.clone(), HeaderMap::new(), json!({ "model": "gpt-image-2", "prompt": "blocked" }), false)
-            .await
-            .unwrap_err();
-        assert_eq!(err.0, 400);
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "image policy block must not fail over across accounts");
-        for a in app.pool.all() {
-            assert!(a.cooling_until("gpt-image-2").is_none());
-            assert!(a.state.lock().last_error(Utc::now()).is_none());
+        for case in ["policy", "policy_done_sse"] {
+            calls.store(0, Ordering::SeqCst);
+            *mode.lock() = case;
+            let err =
+                images(app.clone(), HeaderMap::new(), json!({ "model": "gpt-image-2", "prompt": "blocked" }), false)
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.0, 400, "{case}");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{case}: image policy block must not fail over across accounts"
+            );
+            for a in app.pool.all() {
+                assert!(a.cooling_until("gpt-image-2").is_none());
+                assert!(a.state.lock().last_error(Utc::now()).is_none());
+            }
         }
 
         server.abort();

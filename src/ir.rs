@@ -173,11 +173,12 @@ impl Request {
         }
     }
 
-    /// Tools permitted when the target cannot enforce a forced tool name (Devin, or Claude
-    /// when downgrading `tool` to `auto`). Preserves `ToolChoice::Tool(name)` and
-    /// `ToolChoice::Allowed` restrictions without altering `ToolChoice::None`.
+    /// Tools permitted when the target has no native `tool_choice` field (Devin).
+    /// Returns empty for `ToolChoice::None`, and filters to the named or allowed subset
+    /// for `ToolChoice::Tool` and `ToolChoice::Allowed`.
     pub fn restricted_tools(&self) -> Vec<&Tool> {
         match &self.tool_choice {
+            ToolChoice::None => Vec::new(),
             ToolChoice::Tool(name) => self.tools.iter().filter(|t| t.name == *name).collect(),
             ToolChoice::Allowed { tools, .. } => {
                 let allowed: std::collections::HashSet<&str> = tools.iter().map(String::as_str).collect();

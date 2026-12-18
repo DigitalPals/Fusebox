@@ -1154,7 +1154,7 @@ fn cloak_body(body: &mut Value, count_tokens: bool, cache_defaults: bool) {
 /// blocks after it, so any later `scope: "global"` would fail with HTTP 400. Drop `scope`
 /// from later global blocks while leaving valid global-first prefixes intact.
 fn normalize_claude_cache_scope(body: &mut Value) {
-    fn visit(block: &mut Value, seen_narrower: &mut bool) {
+    fn visit_cc(block: &mut Value, seen_narrower: &mut bool) {
         if let Some(cc) = block.get_mut("cache_control").and_then(Value::as_object_mut)
             && cc.get("type").is_some_and(Value::is_string)
         {
@@ -1164,35 +1164,38 @@ fn normalize_claude_cache_scope(body: &mut Value) {
                 cc.remove("scope");
             }
         }
-        // Recurse into nested `tool_result.content` arrays so inner breakpoints
-        // participate in evaluation order (`tools` -> `system` -> `messages`).
+    }
+    fn visit_block(block: &mut Value, seen_narrower: &mut bool) {
+        // In Anthropic's prompt order, nested `tool_result.content[*]` precedes the outer
+        // `tool_result.cache_control` breakpoint, so recurse before checking the parent.
         if let Some(nested) = block.get_mut("content").and_then(Value::as_array_mut) {
             for child in nested {
-                visit(child, seen_narrower);
+                visit_block(child, seen_narrower);
             }
         }
+        visit_cc(block, seen_narrower);
     }
     let mut seen_narrower = false;
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools {
-            visit(tool, &mut seen_narrower);
+            visit_block(tool, &mut seen_narrower);
         }
     }
     if let Some(system) = body.get_mut("system").and_then(Value::as_array_mut) {
         for block in system {
-            visit(block, &mut seen_narrower);
+            visit_block(block, &mut seen_narrower);
         }
     }
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
         for message in messages {
             if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
                 for block in content {
-                    visit(block, &mut seen_narrower);
+                    visit_block(block, &mut seen_narrower);
                 }
             }
         }
     }
-    visit(body, &mut seen_narrower);
+    visit_cc(body, &mut seen_narrower);
 }
 
 /// The caller's own system blocks as `<system-reminder>` text blocks: without Claude
@@ -5092,5 +5095,38 @@ mod tests {
         let relocated = &nested["messages"][0]["content"][1]["cache_control"];
         assert_eq!(relocated["type"], "ephemeral");
         assert!(relocated.get("scope").is_none(), "nested tool_result breakpoint must trigger scope drop: {nested}");
+
+        // Post-order evaluation inside a single tool_result: inner unscoped precedes outer global,
+        // so outer global loses `scope`; inner global precedes outer unscoped, so inner keeps `scope`.
+        let mut inner_narrow_outer_global = json!({
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [{"type": "text", "text": "out", "cache_control": {"type": "ephemeral"}}],
+                    "cache_control": {"type": "ephemeral", "scope": "global"}
+                }]
+            }]
+        });
+        normalize_claude_cache_scope(&mut inner_narrow_outer_global);
+        assert!(inner_narrow_outer_global["messages"][0]["content"][0]["cache_control"].get("scope").is_none());
+
+        let mut inner_global_outer_narrow = json!({
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [{"type": "text", "text": "out", "cache_control": {"type": "ephemeral", "scope": "global"}}],
+                    "cache_control": {"type": "ephemeral"}
+                }]
+            }]
+        });
+        normalize_claude_cache_scope(&mut inner_global_outer_narrow);
+        assert_eq!(
+            inner_global_outer_narrow["messages"][0]["content"][0]["content"][0]["cache_control"]["scope"],
+            "global"
+        );
     }
 }

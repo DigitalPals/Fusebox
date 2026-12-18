@@ -1468,6 +1468,15 @@ mod tests {
         .unwrap();
         assert_eq!(g_unrestricted.tool_choice, ToolChoice::Required);
 
+        // Non-empty malformed `allowedFunctionNames: [""]` fails closed instead of widening.
+        let g_malformed = gemini::parse_request(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "read", "parameters": {"type": "object"}}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [""]}}
+        }))
+        .unwrap();
+        assert_eq!(g_malformed.tool_choice, ToolChoice::None);
+
         // Chat Completions nested `allowed_tools` parses cleanly and preserves restrictions.
         let chat_allowed = chat::parse_request(&json!({
             "model": "gpt-6-astra",
@@ -1487,7 +1496,7 @@ mod tests {
         .unwrap();
         assert_eq!(chat_allowed.tool_choice, ToolChoice::Allowed { required: false, tools: vec!["read".into()] });
 
-        // Devin restricts declared tools for both Allowed and single Tool choices, while leaving None intact.
+        // Devin restricts declared tools for Allowed, single Tool, and None choices.
         let devin_allowed = crate::devin::build_request(&chat_allowed, "swe-2");
         assert_eq!(devin_allowed["tools"].as_array().unwrap().len(), 1);
         assert_eq!(devin_allowed["tools"][0][0], "read");
@@ -1506,7 +1515,8 @@ mod tests {
             claude_downgraded["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(c_names, vec!["read"]);
 
-        // Responses namespaced allowed_tools entry does not match an unrelated top-level tool.
+        // Responses namespaced allowed_tools entry does not match an unrelated top-level tool,
+        // and Devin emits zero tools for the resulting ToolChoice::None.
         let ns_req = responses::parse_request(&json!({
             "model": "gpt-6-astra",
             "input": [{"role": "user", "content": "hi"}],
@@ -1519,5 +1529,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(ns_req.tool_choice, ToolChoice::None);
+        let devin_none = crate::devin::build_request(&ns_req, "swe-2");
+        assert!(devin_none["tools"].as_array().unwrap().is_empty());
     }
 }

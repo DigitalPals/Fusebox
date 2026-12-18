@@ -1948,20 +1948,22 @@ pub(crate) fn log_codex_401(acct: &Account, sent: Option<&str>, request_id: u64)
         token_age_hours = %hours(age), expires_in_hours = %hours(left), "Codex refused its access token");
 }
 
-/// The access token a prepared request carries (Bearer token, or Basic username for Devin).
+/// The access token a prepared request carries (Bearer token, or Devin's `Basic {token}-{token}`).
 fn sent_access_token(provider: Provider, headers: &[(String, String)]) -> Option<String> {
     if let Some(tok) = bearer(headers) {
         return Some(tok.to_string());
     }
     if provider == Provider::Devin {
-        use base64::Engine;
         let (_, value) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization"))?;
-        let encoded = value.strip_prefix("Basic ")?;
-        let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
-        let text = String::from_utf8(decoded).ok()?;
-        let token = text.split_once(':').map(|(u, _)| u).unwrap_or(&text);
-        if !token.is_empty() {
-            return Some(token.to_string());
+        let raw = value.strip_prefix("Basic ")?.trim();
+        let mid = raw.len() / 2;
+        if raw.len() % 2 == 1
+            && mid > 0
+            && raw.is_char_boundary(mid)
+            && raw.as_bytes()[mid] == b'-'
+            && raw[..mid] == raw[mid + 1..]
+        {
+            return Some(raw[..mid].to_string());
         }
     }
     None
@@ -7746,6 +7748,14 @@ mod fast_relay_tests {
         assert!(!request_scoped_status(Provider::Antigravity, 409));
         assert!(request_scoped_status(Provider::Codex, 409));
         assert!(request_scoped_status(Provider::Gemini, 405));
+
+        // Devin Basic `{token}-{token}` (including tokens with hyphens) extracts the exact token.
+        let devin_headers = vec![("authorization".into(), "Basic sk-dev-123-sk-dev-123".into())];
+        assert_eq!(sent_access_token(Provider::Devin, &devin_headers).as_deref(), Some("sk-dev-123"));
+        assert_eq!(
+            sent_access_token(Provider::Devin, &[("authorization".into(), "Basic mismatched-other".into())]),
+            None
+        );
 
         server.abort();
     }
