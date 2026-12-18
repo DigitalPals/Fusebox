@@ -445,6 +445,7 @@ fn cached_text_parts(parts: &[Part]) -> Vec<Value> {
     for part in parts {
         match part {
             Part::Text(text) => content.push(json!({"type": "text", "text": text})),
+            Part::Document(doc) => content.push(document_part(doc)),
             Part::CacheBreakpoint(metadata) => super::mark_openai_breakpoint(&mut content, metadata),
             _ => {}
         }

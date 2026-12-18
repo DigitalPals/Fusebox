@@ -1899,6 +1899,29 @@ mod tests {
         .unwrap();
         assert!(!format!("{:?}", malformed_obj.messages).contains("secret"));
 
+        // Chat tool-result documents stay inside `role: "tool"` even when cache breakpoints are present.
+        let mut cached_tr = claude_tr.clone();
+        if let Some(Part::ToolResult { content, .. }) = cached_tr.messages[1].parts.first_mut() {
+            content.push(Part::CacheBreakpoint(json!({"type": "ephemeral"})));
+        }
+        let chat_cached_tr = chat::build_request(&cached_tr, "kimi-k3");
+        let ch_cached_msgs = chat_cached_tr["messages"].as_array().unwrap();
+        assert_eq!(ch_cached_msgs.len(), 2);
+        assert_eq!(ch_cached_msgs[1]["role"], "tool");
+        let ch_cached_parts = ch_cached_msgs[1]["content"].as_array().unwrap();
+        assert_eq!(ch_cached_parts.len(), 1);
+        assert!(ch_cached_parts[0]["text"].as_str().unwrap().contains("[document:"));
+
+        // Plain titles with colons (not URLs) preserve original casing in `safe_label`.
+        let plain_title = crate::ir::Document::Base64 {
+            mime: "application/pdf".into(),
+            data: "JVBERi0x".into(),
+            filename: None,
+            title: Some("Report: Q3".into()),
+            context: None,
+        };
+        assert_eq!(plain_title.safe_label(), "Report: Q3");
+
         // Empty Gemini inlineData image in stream does not emit Event::Image.
         let mut gp = gemini::Parser::default();
         let mut gout = Vec::new();

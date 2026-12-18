@@ -671,6 +671,9 @@ pub struct Parser {
     seen_parts_by_idx_any: HashSet<(usize, usize)>,
     /// Emitted `content_index` values from deltas lacking both `output_index` and `item_id`.
     unkeyed_parts: HashSet<usize>,
+    /// Output index of the first `message` item seen via `output_item.done`, so unkeyed deltas
+    /// cover the first message even when reasoning precedes it at index 0.
+    first_message_done: Option<usize>,
     produced_output: bool,
     reject_empty_incomplete: bool,
 }
@@ -692,30 +695,28 @@ impl Parser {
             self.seen_parts_by_idx.insert((idx, content_index));
         } else {
             self.unkeyed_parts.insert(content_index);
-            self.seen_parts_by_idx.insert((0, content_index));
-            self.seen_parts_by_idx_any.insert((0, content_index));
         }
     }
 
-    fn part_seen(&self, output_index: usize, item_id: Option<&str>, content_index: usize) -> bool {
+    fn part_seen(&self, output_index: usize, item_id: Option<&str>, content_index: usize, first_message: bool) -> bool {
+        if first_message && self.unkeyed_parts.contains(&content_index) {
+            return true;
+        }
         if let Some(id) = item_id.filter(|s| !s.is_empty()) {
             if self.seen_parts_by_id.get(id).is_some_and(|parts| parts.contains(&content_index)) {
                 return true;
             }
-            // Match id-less deltas at this exact index, or unkeyed deltas on the first message only.
-            return self.seen_parts_by_idx.contains(&(output_index, content_index))
-                || (output_index == 0 && self.unkeyed_parts.contains(&content_index));
+            return self.seen_parts_by_idx.contains(&(output_index, content_index));
         }
         self.seen_parts_by_idx_any.contains(&(output_index, content_index))
-            || (output_index == 0 && self.unkeyed_parts.contains(&content_index))
     }
 
-    fn emit_message_parts(&mut self, output_index: usize, item: &Value, out: &mut Vec<Event>) {
+    fn emit_message_parts(&mut self, output_index: usize, item: &Value, first_message: bool, out: &mut Vec<Event>) {
         let item_id = item["id"].as_str().filter(|s| !s.is_empty());
         for (cidx, c) in item["content"].as_array().into_iter().flatten().enumerate() {
             let text = if c["type"].as_str() == Some("refusal") { c["refusal"].as_str() } else { c["text"].as_str() };
             if let Some(t) = text.filter(|t| !t.is_empty())
-                && !self.part_seen(output_index, item_id, cidx)
+                && !self.part_seen(output_index, item_id, cidx, first_message)
             {
                 self.record_part(Some(output_index), item_id, cidx);
                 self.produced_output = true;
@@ -976,7 +977,8 @@ impl StreamParser for Parser {
                         out.push(Event::ToolArgs { key: idx, delta: json!({ "input": input }).to_string() });
                     }
                     Some("message") => {
-                        self.emit_message_parts(idx, item, out);
+                        let first_message = *self.first_message_done.get_or_insert(idx) == idx;
+                        self.emit_message_parts(idx, item, first_message, out);
                     }
                     _ => {}
                 }
@@ -987,9 +989,12 @@ impl StreamParser for Parser {
                     // Recover unstreamed message text/refusal parts supplied on the terminal
                     // snapshot while tracking every emitted `(item, content_index)` so repeated
                     // terminal events or shifted indices never double-emit or falsely suppress.
+                    let mut saw_message = false;
                     for (i, item) in r["output"].as_array().into_iter().flatten().enumerate() {
                         if item["type"].as_str() == Some("message") {
-                            self.emit_message_parts(i, item, out);
+                            let first_message = !saw_message;
+                            saw_message = true;
+                            self.emit_message_parts(i, item, first_message, out);
                         }
                     }
                 }
@@ -1980,5 +1985,35 @@ mod tests {
         let texts9: Vec<&str> =
             out9.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
         assert_eq!(texts9, vec!["first", "second"]);
+
+        // 10. Unkeyed delta followed by `[reasoning, m0, m1]` covers `m0` (first message) without dropping `m1`.
+        let mut p10 = Parser::default();
+        let mut out10 = Vec::new();
+        p10.feed_event(None, "", Some(&json!({"type": "response.output_text.delta", "delta": "m0-text"})), &mut out10);
+        p10.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.output_item.done", "output_index": 1, "item": {"id": "m0", "type": "message", "content": [{"type": "output_text", "text": "m0-text"}]}})),
+            &mut out10,
+        );
+        p10.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"id": "rs_0", "type": "reasoning", "summary": []},
+                        {"id": "m0", "type": "message", "content": [{"type": "output_text", "text": "m0-text"}]},
+                        {"id": "m1", "type": "message", "content": [{"type": "output_text", "text": "m1-text"}]}
+                    ]
+                }
+            })),
+            &mut out10,
+        );
+        let texts10: Vec<&str> =
+            out10.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts10, vec!["m0-text", "m1-text"]);
     }
 }
