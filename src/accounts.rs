@@ -2435,17 +2435,25 @@ impl Pool {
                 let identity = s.cred.identity(s.provider);
                 identity_changed = current_identity != identity || prev.state.lock().credential_identity != identity;
                 if !identity_changed && ((guard.is_ok() && pending.is_none()) || s.watch.is_some()) {
+                    let mut st = prev.state.lock();
                     // A renewed Sign in with ChatGPT grant not saved yet is newer than the file's.
-                    let siwc_pending = prev.state.lock().siwc.pending_save.is_some();
+                    let siwc_pending = st.siwc.pending_save.is_some();
                     let mut cred = prev.cred.write();
                     if let Credential::OAuth(o) = &mut s.cred {
                         crate::siwc::carry(&cred, o, false, siwc_pending);
                     }
                     let siwc_changed = crate::siwc::differs(&cred, &s.cred);
                     *cred = s.cred.clone();
+                    if st.refresh_hold.as_ref().is_some_and(|h| match &*cred {
+                        Credential::OAuth(o) => !h.applies(o),
+                        Credential::ApiKey { .. } => true,
+                    }) && let Some(id) = st.refresh_hold.take().and_then(|h| h.error_id)
+                    {
+                        st.clear_error_if(&id);
+                    }
                     drop(cred);
                     if siwc_changed {
-                        prev.state.lock().siwc_generation += 1;
+                        st.siwc_generation += 1;
                     }
                 }
                 if identity_changed {
@@ -4368,5 +4376,53 @@ claude-api-key:
         assert!(held.cooling_until("claude-fable-5-2").is_none());
         assert!(held.refusal().is_none());
         assert_eq!(held.state.lock().last_error(Utc::now()), Some(original_err.as_str()));
+
+        // 7. Same-account file reload with a rotated refresh token clears the stale hold
+        //    and its error atomically, allowing subsequent errors (like an invalid proxy URL) to show.
+        let dir = std::env::temp_dir().join(format!("fusebox-reload-hold-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("claude-reload.json");
+        let write = |refresh: &str, proxy: Option<&str>| {
+            let mut body = serde_json::json!({
+                "type": "claude",
+                "email": "reload@example.com",
+                "access_token": "tok-1",
+                "refresh_token": refresh,
+                "expired": (Utc::now() + chrono::Duration::hours(2)).to_rfc3339()
+            });
+            if let Some(p) = proxy {
+                body["proxy_url"] = p.into();
+            }
+            std::fs::write(&file, body.to_string()).unwrap();
+        };
+        write("ref-1", None);
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().pop().unwrap();
+        let mut hold = RefreshHold::new_account_on_hold(
+            "ref-1",
+            "tok-1",
+            "OAuth endpoint returned HTTP 400 (account_on_hold)".into(),
+        );
+        {
+            let mut st = acct.state.lock();
+            st.set_error(hold.error_text());
+            hold.error_id = st.last_error_id(Utc::now()).map(String::from);
+            st.refresh_hold = Some(hold);
+        }
+        assert!(acct.is_account_on_hold());
+        // Rotate refresh token on disk (same email/identity) with an invalid proxy_url.
+        write("ref-2", Some("not a valid proxy url"));
+        pool.reload(&cfg);
+        let reloaded = pool.all().pop().unwrap();
+        assert!(!reloaded.is_account_on_hold(), "reload must clear stale hold");
+        assert!(reloaded.state.lock().refresh_hold.is_none());
+        assert!(
+            reloaded.state.lock().last_error(Utc::now()).is_some_and(|e| !e.contains("account_on_hold")),
+            "reload must allow new config/proxy errors to be displayed: {:?}",
+            reloaded.state.lock().last_error(Utc::now())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
