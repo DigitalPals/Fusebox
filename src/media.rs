@@ -79,9 +79,14 @@ fn image_inputs(body: &Value) -> Vec<String> {
     out
 }
 
-fn aspect_ratio(size: &str) -> Option<&'static str> {
-    let (w, h) = size.split_once('x')?;
+fn parse_dimensions(size: &str) -> Option<(f64, f64)> {
+    let (w, h) = size.trim().split_once(['x', 'X'])?;
     let (w, h): (f64, f64) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+fn aspect_ratio(size: &str) -> Option<&'static str> {
+    let (w, h) = parse_dimensions(size)?;
     let r = w / h;
     [
         (1.0, "1:1"),
@@ -95,6 +100,89 @@ fn aspect_ratio(size: &str) -> Option<&'static str> {
     .iter()
     .min_by(|a, b| (a.0 - r).abs().total_cmp(&(b.0 - r).abs()))
     .map(|(_, s)| *s)
+}
+
+fn is_official_xai_base(base: &str) -> bool {
+    let Ok(url) = url::Url::parse(base.trim()) else { return false };
+    if url.scheme() != "https" || !matches!(url.port(), None | Some(443)) {
+        return false;
+    }
+    matches!(
+        url.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("api.x.ai" | "api.grok.com" | "cli-chat-proxy.grok.com")
+    )
+}
+
+fn xai_image_size_fields(size: &str) -> (Option<&'static str>, Option<&'static str>) {
+    let lower = size.trim().to_ascii_lowercase();
+    let ratio = match lower.as_str() {
+        "1024x1024" | "2048x2048" | "1:1" | "square" => Some("1:1"),
+        "1792x1024" | "1920x1080" | "16:9" | "landscape" => Some("16:9"),
+        "1024x1792" | "1080x1920" | "9:16" | "portrait" => Some("9:16"),
+        "1536x1024" | "3:2" => Some("3:2"),
+        "1024x1536" | "2:3" => Some("2:3"),
+        "4:3" => Some("4:3"),
+        "3:4" => Some("3:4"),
+        "9:20" => Some("9:20"),
+        "20:9" => Some("20:9"),
+        "21:9" => Some("21:9"),
+        "5:2" => Some("5:2"),
+        "2:1" => Some("2:1"),
+        "1:2" => Some("1:2"),
+        "19.5:9" => Some("19.5:9"),
+        "9:19.5" => Some("9:19.5"),
+        "auto" => Some("auto"),
+        _ => aspect_ratio(&lower),
+    };
+    let resolution = match lower.as_str() {
+        "1k" => Some("1k"),
+        "2k" | "1920x1080" | "1080x1920" => Some("2k"),
+        _ => parse_dimensions(&lower).and_then(|(w, h)| (w.max(h) >= 1920.0).then_some("2k")),
+    };
+    (ratio, resolution)
+}
+
+fn normalize_xai_image_request(req: &mut Value) {
+    let Some(o) = req.as_object_mut() else { return };
+    let has_field =
+        |key: &str| o.get(key).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
+    let has_aspect = has_field("aspect_ratio");
+    let has_res = has_field("resolution");
+    match o.get("size") {
+        Some(Value::Null) => {
+            o.remove("size");
+        }
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                o.remove("size");
+                return;
+            }
+            let (ratio, res) = xai_image_size_fields(trimmed);
+            if ratio.is_some() || res.is_some() {
+                if !has_aspect && let Some(r) = ratio {
+                    o.insert("aspect_ratio".into(), r.into());
+                }
+                if !has_res && let Some(r) = res {
+                    o.insert("resolution".into(), r.into());
+                }
+                o.remove("size");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prepare_openai_image_request(provider: Provider, base: &str, model: &str, body: &Value) -> Value {
+    let mut req = body.clone();
+    req["model"] = model.into();
+    if let Some(o) = req.as_object_mut() {
+        o.remove("stream");
+    }
+    if provider == Provider::Xai && is_official_xai_base(base) {
+        normalize_xai_image_request(&mut req);
+    }
+    req
 }
 
 fn images_response(results: Vec<(String, String)>, body: &Value, extra: Value) -> Value {
@@ -488,11 +576,7 @@ async fn image_once(
         Provider::Codex if oauth => codex_image(app, acct, headers, body, edit).await,
         Provider::Codex | Provider::Xai | Provider::Compat => {
             let (base, h) = openai_base(app, acct, headers, model, body);
-            let mut req = body.clone();
-            req["model"] = model.into();
-            if let Some(o) = req.as_object_mut() {
-                o.remove("stream");
-            }
+            let req = prepare_openai_image_request(acct.provider, &base, model, body);
             let path = if edit { "images/edits" } else { "images/generations" };
             read_json_checked(send_checked(app, acct, &format!("{base}/{path}"), &h, &req).await?).await
         }
@@ -828,7 +912,95 @@ mod tests {
         assert_eq!(aspect_ratio("1024x1024"), Some("1:1"));
         assert_eq!(aspect_ratio("1536x1024"), Some("3:2"));
         assert_eq!(aspect_ratio("1024x1792"), Some("9:16"));
+        assert_eq!(aspect_ratio("1024X1024"), Some("1:1"));
         assert_eq!(aspect_ratio("auto"), None);
+        assert_eq!(aspect_ratio("0x1024"), None);
+        assert_eq!(aspect_ratio("-1024x1024"), None);
+    }
+
+    #[test]
+    fn xai_image_size_maps_to_aspect_ratio_and_resolution_only_on_official_endpoints() {
+        let model = "grok-imagine-image-2.0";
+        for (size, want_ratio, want_res) in [
+            ("1024x1024", Some("1:1"), None),
+            ("1792x1024", Some("16:9"), None),
+            ("1024x1792", Some("9:16"), None),
+            ("1536x1024", Some("3:2"), None),
+            ("1024x1536", Some("2:3"), None),
+            ("1920x1080", Some("16:9"), Some("2k")),
+            ("1080x1920", Some("9:16"), Some("2k")),
+            ("2048x2048", Some("1:1"), Some("2k")),
+            ("2048x1152", Some("16:9"), Some("2k")),
+            ("21:9", Some("21:9"), None),
+            ("auto", Some("auto"), None),
+            ("2k", None, Some("2k")),
+            ("1k", None, Some("1k")),
+        ] {
+            let out = prepare_openai_image_request(
+                Provider::Xai,
+                "https://api.x.ai/v1",
+                model,
+                &json!({ "prompt": "a cat", "size": size, "stream": true }),
+            );
+            assert_eq!(out.get("aspect_ratio").and_then(Value::as_str), want_ratio, "{size}");
+            assert_eq!(out.get("resolution").and_then(Value::as_str), want_res, "{size}");
+            assert!(out.get("size").is_none(), "{size}: mapped size should be removed");
+            assert!(out.get("stream").is_none());
+        }
+
+        // Caller-supplied aspect_ratio and resolution are never overwritten.
+        let keep_aspect = prepare_openai_image_request(
+            Provider::Xai,
+            "https://cli-chat-proxy.grok.com/v1",
+            model,
+            &json!({ "prompt": "a cat", "size": "2048x2048", "aspect_ratio": "16:9" }),
+        );
+        assert_eq!(keep_aspect["aspect_ratio"], "16:9");
+        assert_eq!(keep_aspect["resolution"], "2k");
+        assert!(keep_aspect.get("size").is_none());
+
+        let keep_res = prepare_openai_image_request(
+            Provider::Xai,
+            "https://api.x.ai/v1",
+            model,
+            &json!({ "prompt": "a cat", "size": "2048x2048", "resolution": "1k" }),
+        );
+        assert_eq!(keep_res["aspect_ratio"], "1:1");
+        assert_eq!(keep_res["resolution"], "1k");
+        assert!(keep_res.get("size").is_none());
+
+        // Blank/null size is cleaned; unrecognized size stays for upstream validation.
+        let blank = prepare_openai_image_request(
+            Provider::Xai,
+            "https://api.x.ai/v1",
+            model,
+            &json!({ "prompt": "a cat", "size": "   " }),
+        );
+        assert!(blank.get("size").is_none());
+        assert!(blank.get("aspect_ratio").is_none());
+
+        let invalid = prepare_openai_image_request(
+            Provider::Xai,
+            "https://api.x.ai/v1",
+            model,
+            &json!({ "prompt": "a cat", "size": "banana" }),
+        );
+        assert_eq!(invalid["size"], "banana");
+        assert!(invalid.get("aspect_ratio").is_none());
+
+        // Custom xAI relay, Codex, and Compat keep OpenAI `size` untouched.
+        for (provider, base) in [
+            (Provider::Xai, "https://relay.example.invalid/v1"),
+            (Provider::Xai, "http://api.x.ai/v1"),
+            (Provider::Codex, "https://api.openai.com/v1"),
+            (Provider::Compat, "https://api.x.ai/v1"),
+        ] {
+            let out =
+                prepare_openai_image_request(provider, base, model, &json!({ "prompt": "a cat", "size": "1920x1080" }));
+            assert_eq!(out["size"], "1920x1080", "{} {base}", provider.as_str());
+            assert!(out.get("aspect_ratio").is_none());
+            assert!(out.get("resolution").is_none());
+        }
     }
 
     #[test]
