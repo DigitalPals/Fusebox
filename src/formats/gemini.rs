@@ -285,9 +285,29 @@ fn strip_schema(v: &Value) -> Value {
     }
 }
 
+fn is_nano_banana_3(model: &str) -> bool {
+    let m = model.trim();
+    let m = m.strip_prefix("models/").unwrap_or(m);
+    m.eq_ignore_ascii_case("gemini-nano-banana-3")
+}
+
 /// Share effort and budget normalization between translated requests and native
 /// model suffixes, so `none` and `medium` cannot turn into high effort in one path.
 pub fn thinking_config(reasoning: Option<&Reasoning>, model: &str) -> Value {
+    if is_nano_banana_3(model) {
+        return match reasoning {
+            Some(r) if r.disabled => json!({ "thinkingLevel": "minimal" }),
+            Some(r) => {
+                let level = match r.effort_level().map(|e| e.to_ascii_lowercase()).as_deref() {
+                    Some("none") | Some("minimal") | Some("low") => "minimal",
+                    Some("medium") => "medium",
+                    _ => "high",
+                };
+                json!({ "includeThoughts": true, "thinkingLevel": level })
+            }
+            None => json!({ "includeThoughts": true }),
+        };
+    }
     let uses_levels = model.starts_with("gemini-3") || model.starts_with("gemini-4");
     // Only Neon and Hydrogen go above `high` (Antigravity calls it "Extra").
     let has_xhigh = model.starts_with("gemini-4-neon") || model.starts_with("gemini-4-hydrogen");
@@ -354,7 +374,7 @@ pub fn apply_native_reasoning(body: &mut Value, reasoning: &Reasoning, model: &s
     }
     let config = config.as_object_mut().unwrap();
     config.remove("thinking_config");
-    if image_model(model) {
+    if image_model(model) && !is_nano_banana_3(model) {
         config.remove("thinkingConfig");
     } else {
         config.insert("thinkingConfig".into(), thinking);
@@ -523,8 +543,11 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         gc.insert("stopSequences".into(), req.stop.clone().into());
     }
     if image_model(model) {
-        // Image models answer with pictures and don't take thinking settings.
+        // Image models answer with pictures; Nano Banana 3 also accepts thinking levels when requested.
         gc.insert("responseModalities".into(), json!(["TEXT", "IMAGE"]));
+        if is_nano_banana_3(model) && req.reasoning.is_some() {
+            gc.insert("thinkingConfig".into(), thinking_config(req.reasoning.as_ref(), model));
+        }
     } else {
         gc.insert("thinkingConfig".into(), thinking_config(req.reasoning.as_ref(), model));
     }
@@ -612,7 +635,11 @@ impl Parser {
                     out.push(Event::ToolSig { key, sig: s });
                 }
             } else if let Some(img) = p.get("inlineData").or_else(|| p.get("inline_data")) {
-                if let Some(data) = img["data"].as_str().filter(|d| !d.is_empty()) {
+                if p["thought"].as_bool() == Some(true) {
+                    if let Some(s) = sig {
+                        out.push(Event::ReasoningSig(s));
+                    }
+                } else if let Some(data) = img["data"].as_str().filter(|d| !d.is_empty()) {
                     let mime = g(img, "mimeType", "mime_type")
                         .as_str()
                         .filter(|s| !s.is_empty())
@@ -977,5 +1004,55 @@ mod tests {
             panic!("no schema")
         };
         assert_eq!(schema["properties"]["n"]["maxLength"], "4");
+    }
+
+    #[test]
+    fn nano_banana_3_supports_thinking_levels_and_skips_thought_draft_images() {
+        let bare = build_request(&Request::default(), "gemini-nano-banana-3");
+        assert_eq!(bare["generationConfig"]["responseModalities"], json!(["TEXT", "IMAGE"]));
+        assert!(bare["generationConfig"].get("thinkingConfig").is_none());
+
+        for (reasoning, expected) in [
+            (Reasoning { disabled: true, ..Default::default() }, "minimal"),
+            (Reasoning { effort: Some("low".into()), ..Default::default() }, "minimal"),
+            (Reasoning { effort: Some("medium".into()), ..Default::default() }, "medium"),
+            (Reasoning { effort: Some("high".into()), ..Default::default() }, "high"),
+            (Reasoning { effort: Some("xhigh".into()), ..Default::default() }, "high"),
+        ] {
+            let body = build_request(
+                &Request { reasoning: Some(reasoning.clone()), ..Default::default() },
+                "gemini-nano-banana-3",
+            );
+            assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected);
+            let mut native = json!({ "generationConfig": {} });
+            apply_native_reasoning(&mut native, &reasoning, "gemini-nano-banana-3");
+            assert_eq!(native["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected);
+        }
+
+        // Draft thought images must be skipped while final images are emitted.
+        let mut parser = Parser::default();
+        let mut out = Vec::new();
+        let chunk = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "thoughtSignature": "sig-draft", "inlineData": { "mimeType": "image/png", "data": "RFJBRlQ=" } },
+                        { "inlineData": { "mimeType": "image/png", "data": "RklOQUw=" } }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+        parser.feed_event(None, "", Some(&chunk), &mut out);
+        assert!(out.iter().any(|e| matches!(e, Event::ReasoningSig(Sig::Gemini(s)) if s == "sig-draft")));
+        let images: Vec<&str> = out
+            .iter()
+            .filter_map(|e| match e {
+                Event::Image { data, .. } => Some(data.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images, ["RklOQUw="]);
     }
 }

@@ -912,6 +912,12 @@ mod meta_t3_tests {
         let long = muse("muse-ember-1.0", [Some(50_000), Some(150_001), Some(0), Some(431)]);
         assert_eq!(long.cost_nanos, Some(50_000 * 300 + 150_001 * 12 + 431 * 1500));
         assert!(long.assumptions.contains(&"t3_long_prompt_rates".into()));
+
+        // Muse Ember 1.1 is flat across the full 1M context window: $0.07 / $0.002 / $0.35.
+        let ember11 = muse("muse-ember-1.1", [Some(50_000), Some(200_000), Some(0), Some(431)]);
+        assert_eq!(ember11.cost_nanos, Some(50_000 * 70 + 200_000 * 2 + 431 * 350));
+        assert!(!ember11.partial, "{:?}", ember11.assumptions);
+        assert!(!ember11.assumptions.contains(&"t3_long_prompt_rates".into()));
     }
 }
 
@@ -982,6 +988,10 @@ mod tier_tests {
         assert!(c.price(&o).assumptions.is_empty());
         o.tokens.cache_read = Some(150_001);
         assert_eq!(c.price(&o).cost_nanos, Some(50_000 * 300 + 150_001 * 12 + 431 * 1500));
+
+        o.actual_model = Some("muse-ember-1.1".into());
+        assert_eq!(c.price(&o).cost_nanos, Some(50_000 * 70 + 150_001 * 2 + 431 * 350));
+        assert!(c.price(&o).assumptions.is_empty());
     }
 
     #[test]

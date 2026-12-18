@@ -456,9 +456,15 @@ async fn gemini_image(app: &App, acct: &Account, headers: &HeaderMap, model: &st
             read_json_checked(send_checked(app, acct, &p.url, &p.headers, &p.body).await?).await?,
         );
         for part in v["candidates"][0]["content"]["parts"].as_array().into_iter().flatten() {
+            if part["thought"].as_bool() == Some(true) {
+                continue;
+            }
             let inline = part.get("inlineData").or_else(|| part.get("inline_data"));
-            if let Some(d) = inline.and_then(|i| i["data"].as_str()) {
-                let mime = inline.and_then(|i| i["mimeType"].as_str()).unwrap_or("image/png");
+            if let Some(d) = inline.and_then(|i| i["data"].as_str()).filter(|d| !d.is_empty()) {
+                let mime = inline
+                    .and_then(|i| i["mimeType"].as_str().or_else(|| i["mime_type"].as_str()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("image/png");
                 images.push((mime.to_string(), d.to_string()));
             }
         }

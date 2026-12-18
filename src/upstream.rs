@@ -1798,6 +1798,7 @@ fn vertex(t: &Target, mut body: Value) -> Prepared {
         ("content-type".into(), "application/json".into()),
         ("user-agent".into(), format!("Fusebox/{}", env!("CARGO_PKG_VERSION"))),
     ];
+    let global_only = crate::vertex::requires_global_location(t.model);
     let url = if oauth {
         let (project, location) = match &*t.acct.cred.read() {
             Credential::OAuth(o) => {
@@ -1805,12 +1806,21 @@ fn vertex(t: &Target, mut body: Value) -> Prepared {
             }
             _ => Default::default(),
         };
-        let base = base.unwrap_or_else(|| crate::vertex::base_url(&location));
+        let location = if global_only { "global".to_string() } else { location };
+        let base = match base {
+            Some(b) if global_only => crate::vertex::rewrite_location_url(&b, "global"),
+            Some(b) => b,
+            None => crate::vertex::base_url(&location),
+        };
         headers.push(("authorization".into(), format!("Bearer {token}")));
         format!("{base}/v1/projects/{project}/locations/{location}/publishers/google/models/{}:{action}", t.model)
     } else {
         // Express mode: API key, no project.
-        let base = base.unwrap_or_else(|| "https://aiplatform.googleapis.com".into());
+        let base = match base {
+            Some(b) if global_only => crate::vertex::rewrite_location_url(&b, "global"),
+            Some(b) => b,
+            None => "https://aiplatform.googleapis.com".into(),
+        };
         headers.push(("x-goog-api-key".into(), token));
         format!("{base}/v1/publishers/google/models/{}:{action}", t.model)
     };

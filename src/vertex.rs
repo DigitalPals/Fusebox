@@ -16,13 +16,64 @@ const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 pub fn base_url(location: &str) -> String {
     match location.trim() {
         "" => "https://us-central1-aiplatform.googleapis.com".into(),
-        "global" => "https://aiplatform.googleapis.com".into(),
+        loc if loc.eq_ignore_ascii_case("global") => "https://aiplatform.googleapis.com".into(),
         // The `us` and `eu` multi-regions are served from regional endpoints (REP).
         loc if loc.eq_ignore_ascii_case("us") || loc.eq_ignore_ascii_case("eu") => {
             format!("https://aiplatform.{}.rep.googleapis.com", loc.to_ascii_lowercase())
         }
         loc => format!("https://{loc}-aiplatform.googleapis.com"),
     }
+}
+
+/// Models served only on Vertex AI's `global` endpoint (`locations/global`);
+/// regional endpoints return 404.
+pub fn requires_global_location(model: &str) -> bool {
+    let norm = model.trim();
+    let norm = norm.strip_prefix("models/").unwrap_or(norm);
+    norm.eq_ignore_ascii_case("gemini-nano-banana-3")
+}
+
+fn is_google_vertex_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "aiplatform.googleapis.com"
+        || (h.ends_with("-aiplatform.googleapis.com") && h.len() > "-aiplatform.googleapis.com".len())
+        || (h.starts_with("aiplatform.")
+            && h.ends_with(".rep.googleapis.com")
+            && h.len() > "aiplatform..rep.googleapis.com".len())
+}
+
+/// Rewrites a Google Vertex regional/REP host and any Vertex
+/// `/projects/<project>/locations/<loc>` path segment in `base` to `location`,
+/// while keeping custom relay hosts and unrelated path prefixes intact.
+pub fn rewrite_location_url(base: &str, location: &str) -> String {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return base.to_string();
+    }
+    let Ok(mut url) = url::Url::parse(base.trim()) else {
+        return base.to_string();
+    };
+    let mut segs: Vec<String> = url.path().split('/').map(str::to_string).collect();
+    let mut changed = false;
+    for i in 0..segs.len().saturating_sub(3) {
+        if segs[i] == "projects" && !segs[i + 1].is_empty() && segs[i + 2] == "locations" && !segs[i + 3].is_empty() {
+            if segs[i + 3] != loc {
+                segs[i + 3] = loc.to_string();
+                changed = true;
+            }
+            break;
+        }
+    }
+    if changed {
+        url.set_path(&segs.join("/"));
+    }
+    if url.host_str().is_some_and(is_google_vertex_host)
+        && let Ok(target) = url::Url::parse(&base_url(loc))
+        && let Some(host) = target.host_str()
+    {
+        let _ = url.set_host(Some(host));
+    }
+    url.as_str().trim_end_matches('/').to_string()
 }
 
 fn pem_der(pem: &str) -> Result<(Vec<u8>, bool)> {
@@ -170,5 +221,105 @@ mod tests {
     #[test]
     fn rejects_missing_key() {
         assert!(sign_jwt(&json!({ "client_email": "a@b" }), Utc::now()).is_err());
+    }
+
+    #[test]
+    fn nano_banana_3_routes_to_vertex_global_without_clobbering_custom_relays() {
+        assert!(requires_global_location("gemini-nano-banana-3"));
+        assert!(requires_global_location("models/GEMINI-NANO-BANANA-3"));
+        assert!(!requires_global_location("gemini-nano-banana-2.1"));
+        assert!(!requires_global_location("gemini-3.8-flash"));
+
+        assert_eq!(
+            rewrite_location_url("https://us-central1-aiplatform.googleapis.com", "global"),
+            "https://aiplatform.googleapis.com"
+        );
+        assert_eq!(
+            rewrite_location_url("https://aiplatform.us.rep.googleapis.com", "global"),
+            "https://aiplatform.googleapis.com"
+        );
+        assert_eq!(
+            rewrite_location_url(
+                "https://europe-west4-aiplatform.googleapis.com/v1/projects/p/locations/europe-west4",
+                "global"
+            ),
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global"
+        );
+        assert_eq!(
+            rewrite_location_url("https://gateway.example.invalid/proxy/v1/projects/p/locations/us-central1", "global"),
+            "https://gateway.example.invalid/proxy/v1/projects/p/locations/global"
+        );
+        assert_eq!(
+            rewrite_location_url("https://gateway.example.invalid", "global"),
+            "https://gateway.example.invalid"
+        );
+        assert_eq!(
+            rewrite_location_url("https://us-central1-aiplatform.googleapis.com.attacker.invalid", "global"),
+            "https://us-central1-aiplatform.googleapis.com.attacker.invalid"
+        );
+
+        let dir = std::env::temp_dir().join(format!("fusebox-vertex-global-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, extra) in [
+            ("regional", json!({ "location": "europe-west4" })),
+            ("regional-base", json!({ "location": "us", "base_url": "https://aiplatform.us.rep.googleapis.com" })),
+            ("relay", json!({ "location": "us-central1", "base_url": "https://relay.example.invalid" })),
+        ] {
+            let mut cred = json!({
+                "type": "vertex",
+                "access_token": "t",
+                "email": format!("{name}@example.invalid"),
+                "project_id": "proj-1",
+            });
+            cred.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            std::fs::write(dir.join(format!("vertex-{name}.json")), cred.to_string()).unwrap();
+        }
+        let mut cfg = crate::config::Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        cfg.vertex_api_key.push(crate::config::KeyEntry {
+            api_key: "k-regional".into(),
+            base_url: Some("https://us-central1-aiplatform.googleapis.com".into()),
+            ..Default::default()
+        });
+        cfg.vertex_api_key.push(crate::config::KeyEntry {
+            api_key: "k-relay".into(),
+            base_url: Some("https://relay.example.invalid".into()),
+            ..Default::default()
+        });
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        let headers = axum::http::HeaderMap::new();
+        let mut urls: Vec<_> = pool
+            .all()
+            .iter()
+            .map(|acct| {
+                let target = crate::upstream::Target {
+                    acct,
+                    cfg: &cfg,
+                    client_headers: &headers,
+                    model: "gemini-nano-banana-3",
+                    wire: crate::ir::Format::Gemini,
+                    passthrough: true,
+                    stream: false,
+                    count_tokens: false,
+                    cache_key: None,
+                    provider_session: None,
+                    cache_defaults: false,
+                    siwc: None,
+                };
+                crate::upstream::prepare(&target, json!({ "contents": [] })).url
+            })
+            .collect();
+        urls.sort();
+        assert_eq!(
+            urls,
+            [
+                "https://aiplatform.googleapis.com/v1/projects/proj-1/locations/global/publishers/google/models/gemini-nano-banana-3:generateContent",
+                "https://aiplatform.googleapis.com/v1/projects/proj-1/locations/global/publishers/google/models/gemini-nano-banana-3:generateContent",
+                "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-nano-banana-3:generateContent",
+                "https://relay.example.invalid/v1/projects/proj-1/locations/global/publishers/google/models/gemini-nano-banana-3:generateContent",
+                "https://relay.example.invalid/v1/publishers/google/models/gemini-nano-banana-3:generateContent",
+            ]
+        );
     }
 }

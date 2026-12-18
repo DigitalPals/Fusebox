@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-11.1",
+  "version": "2026-12-18.1",
   "verified_at": "2026-10-18",
   "rates": [
     {
@@ -1144,6 +1144,20 @@
       "above_threshold_write_5m_nanos_per_token": 625,
       "above_threshold_write_1h_nanos_per_token": 1000,
       "above_threshold_output_nanos_per_token": 2500
+    },
+    {
+      "provider": "meta",
+      "models": [
+        "muse-ember-1.1"
+      ],
+      "effective_from": null,
+      "effective_until": null,
+      "source_url": "https://dev.meta.ai/docs/pricing-rate-limits",
+      "input_nanos_per_token": 70,
+      "cache_read_nanos_per_token": 2,
+      "cache_write_5m_nanos_per_token": null,
+      "cache_write_1h_nanos_per_token": null,
+      "output_nanos_per_token": 350
     },
     {
       "provider": "meta",
