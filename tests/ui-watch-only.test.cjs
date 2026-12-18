@@ -194,6 +194,7 @@ test('quota picker encodes non-default single instance and masks labels in priva
     planName: () => '',
     provName: () => 'Antigravity',
     billingRowHTML: () => '',
+    manageRowHTML: () => '',
     storedIn: () => '~/.fusebox/ag.json',
     canSignIn: () => false,
   };

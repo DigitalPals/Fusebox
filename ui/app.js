@@ -2035,7 +2035,7 @@ function drawerHTML(a) {
       ${banked && (count || ['pending', 'unknown'].includes(banked.operation?.status)) ? `<div class="notice"><div class="cell2"><span style="font-size:13px">${esc(bankedLabel(a))}</span><span class="small dim">${esc(bankedPolicyText(a))}</span></div><button class="btn sm" type="button" data-act="banked-details" data-id="${esc(a.id)}" aria-haspopup="dialog">Reset details</button></div>` : ''}
       ${accountErrorHTML(a)}
       <div class="block"><span class="label">Since start</span><div class="figs" id="drawer-since">${drawerSinceHTML()}</div></div>
-      <div class="block" style="gap:6px"><span class="label">Sign-in</span><span class="fg2" style="font-size:13px">${esc(signinLine(a))}</span>${renewalOf(a) ? `<span class="fg2" style="font-size:13px">${esc(renewalRow(a).join(' '))}</span>` : ''}</div>
+      <div class="block" style="gap:6px"><span class="label">Sign-in</span><span class="fg2" style="font-size:13px">${esc(signinLine(a))}</span>${renewalOf(a) ? `<span class="fg2" style="font-size:13px">${esc(renewalRow(a).join(' '))}</span>` : ''}${manageLinkHTML(a)}</div>
       <div class="block" style="gap:0" id="drawer-reqs">${drawerRequestsHTML()}</div>
     </div>
     <div class="drawer-foot">${drawerActionsHTML(a)}</div>
@@ -2622,6 +2622,35 @@ function renewalRow(a) {
   return ['Renews', parts.join(' · ')];
 }
 
+// Where the provider lets you change or cancel the plan (subscriptions) or see billing (API
+// keys): [address, link text]. OpenAI-compatible groups have no known page.
+const MANAGE = {
+  claude: ['https://claude.ai/settings/billing', 'Manage on claude.ai'],
+  'claude:api-key': ['https://platform.claude.com/settings/billing', 'platform.claude.com'],
+  codex: ['https://chatgpt.com/#settings/Account', 'Manage on chatgpt.com'],
+  'codex:api-key': ['https://platform.openai.com/settings/organization/billing/overview', 'platform.openai.com'],
+  antigravity: ['https://one.google.com/settings', 'Manage on Google One'],
+  gemini: ['https://one.google.com/settings', 'Manage on Google One'],
+  'gemini:api-key': ['https://aistudio.google.com/apikey', 'Google AI Studio'],
+  vertex: ['https://console.cloud.google.com/billing', 'Google Cloud'],
+  xai: ['https://grok.com/plans', 'Manage on grok.com'],
+  'xai:api-key': ['https://console.x.ai/', 'console.x.ai'],
+  kimi: ['https://www.kimi.com/code/console', 'Manage on kimi.com'],
+  meta: ['https://www.meta.ai/', 'Manage on meta.ai'],
+  'meta:api-key': ['https://dev.meta.ai/', 'dev.meta.ai'],
+  devin: ['https://windsurf.com/subscription/manage-plan', 'Manage on windsurf.com'],
+};
+const manageOf = (a) => MANAGE[`${a.provider}:${a.kind}`] || (a.kind === 'api-key' ? null : MANAGE[a.provider]) || null;
+function manageLinkHTML(a) {
+  const m = manageOf(a);
+  if (!m) return '';
+  return `<a class="link manage-link" href="${esc(m[0])}" target="_blank" rel="noopener noreferrer">${esc(m[1])}${ICON.external.replace('<svg', '<svg class="ext"')}</a>`;
+}
+function manageRowHTML(a) {
+  const link = manageLinkHTML(a);
+  return link ? `<div class="kv"><span>${a.kind === 'api-key' || a.kind === 'service-account' ? 'Billing' : 'Subscription'}</span><span>${link}</span></div>` : '';
+}
+
 // The renewal row, with a way to set the billing day where the provider gives none.
 function billingRowHTML(a) {
   if (S.billing?.id === a.id) return billingFormHTML(a);
@@ -2784,7 +2813,7 @@ function detSigninHTML(a) {
   const more = (a.models || []).length - models.length;
   const kv = (list) => list.map(([k, v]) => `<div class="kv"><span>${k}</span><span>${esc(v)}</span></div>`).join('');
   return `<section class="card" style="padding:${pad}" aria-label="Sign-in"><span class="label">Sign-in</span>
-    <div style="margin-top:10px">${kv(rows)}${billingRowHTML(a)}${kv(after)}
+    <div style="margin-top:10px">${kv(rows)}${manageRowHTML(a)}${billingRowHTML(a)}${kv(after)}
       <div class="kv col"><span>Stored in</span><span class="mono fg2" style="font-size:12px;word-break:break-all">${esc(storedIn(a))}</span></div>
       <div class="kv col" style="gap:6px"><span>Serves</span><span class="chipset">${models.map((m) => `<span class="idchip static">${esc(m)}</span>`).join('')}${more > 0 ? `<span class="idchip static">+${more} more</span>` : ''}${models.length ? '' : '<span class="dim">No models</span>'}</span></div></div>
     ${canSignIn(a) ? `<button class="btn" type="button" data-act="signin-again" data-id="${esc(a.id)}" style="margin:8px 0;${mob() ? 'width:100%;height:44px' : ''}">Sign in again</button>` : ''}</section>`;
