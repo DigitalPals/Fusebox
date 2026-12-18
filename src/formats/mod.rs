@@ -1912,7 +1912,8 @@ mod tests {
         assert_eq!(ch_cached_parts.len(), 1);
         assert!(ch_cached_parts[0]["text"].as_str().unwrap().contains("[document:"));
 
-        // Plain titles with colons (not URLs) preserve original casing in `safe_label`.
+        // Plain titles with colons (not URLs) preserve original casing in `safe_label`,
+        // while single-slash authority URLs (`https:/user:pass@host/...`) still strip credentials.
         let plain_title = crate::ir::Document::Base64 {
             mime: "application/pdf".into(),
             data: "JVBERi0x".into(),
@@ -1921,6 +1922,15 @@ mod tests {
             context: None,
         };
         assert_eq!(plain_title.safe_label(), "Report: Q3");
+        let single_slash_url = crate::ir::Document::Base64 {
+            mime: "application/pdf".into(),
+            data: "JVBERi0x".into(),
+            filename: Some("https:/user:pass@example.com/file.pdf?token=secret".into()),
+            title: None,
+            context: None,
+        };
+        let redacted = single_slash_url.safe_label();
+        assert!(!redacted.contains("user") && !redacted.contains("pass") && !redacted.contains("secret"));
 
         // Empty Gemini inlineData image in stream does not emit Event::Image.
         let mut gp = gemini::Parser::default();

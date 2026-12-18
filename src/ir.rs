@@ -204,8 +204,8 @@ impl Document {
     pub fn safe_label(&self) -> String {
         fn redact_if_url(s: &str) -> String {
             let trimmed = s.trim();
-            if trimmed.contains("://")
-                && let Ok(mut parsed) = url::Url::parse(trimmed)
+            if let Ok(mut parsed) = url::Url::parse(trimmed)
+                && parsed.has_authority()
             {
                 let _ = parsed.set_username("");
                 let _ = parsed.set_password(None);
