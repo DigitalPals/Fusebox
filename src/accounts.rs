@@ -1289,6 +1289,15 @@ impl Account {
         out
     }
 
+    fn matches_cooldown_key(&self, key: &str, model: &str) -> bool {
+        key == "*"
+            || key == model
+            || (self.provider == Provider::Devin
+                && key != "*"
+                && model != "*"
+                && hyphen_versions(&key.to_ascii_lowercase()) == hyphen_versions(&model.to_ascii_lowercase()))
+    }
+
     pub fn cooling_until(&self, model: &str) -> Option<DateTime<Utc>> {
         let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
         let st = self.state.lock();
@@ -1310,19 +1319,14 @@ impl Account {
                     .max()
             })
             .flatten();
-        [
-            st.cooldowns.get("*"),
-            st.cooldowns.get(model),
-            st.quota_cooldowns.get("*"),
-            st.quota_cooldowns.get(model),
-            spent.as_ref(),
-            family_cooldown.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|t| **t > now)
-        .max()
-        .copied()
+        let matching = |map: &HashMap<String, DateTime<Utc>>| {
+            map.iter().filter(|(k, t)| **t > now && self.matches_cooldown_key(k, model)).map(|(_, t)| *t).max()
+        };
+        [matching(&st.cooldowns), matching(&st.quota_cooldowns), spent, family_cooldown]
+            .into_iter()
+            .flatten()
+            .filter(|t| *t > now)
+            .max()
     }
 
     pub fn exhausted_until(&self, model: &str) -> Option<DateTime<Utc>> {
@@ -1342,12 +1346,13 @@ impl Account {
                     .max()
             })
             .flatten();
-        [st.quota_cooldowns.get("*"), st.quota_cooldowns.get(model), spent.as_ref(), family_cooldown.as_ref()]
-            .into_iter()
-            .flatten()
-            .filter(|t| **t > now)
-            .max()
-            .copied()
+        let quota_match = st
+            .quota_cooldowns
+            .iter()
+            .filter(|(k, t)| **t > now && self.matches_cooldown_key(k, model))
+            .map(|(_, t)| *t)
+            .max();
+        [quota_match, spent, family_cooldown].into_iter().flatten().filter(|t| *t > now).max()
     }
 
     /// Remembers the limit Anthropic named, and its reset, when it refused `model` and that
@@ -1515,9 +1520,10 @@ impl Account {
     pub fn paused_by_limit(&self, model: &str) -> bool {
         let st = self.state.lock();
         let now = Utc::now();
-        ["*", model]
-            .into_iter()
-            .all(|key| st.cooldowns.get(key).is_none_or(|t| *t <= now || st.limit_pauses.get(key) == Some(t)))
+        st.cooldowns
+            .iter()
+            .filter(|(key, _)| self.matches_cooldown_key(key, model))
+            .all(|(key, t)| *t <= now || st.limit_pauses.get(key) == Some(t))
     }
 
     /// Whether a stalled upstream (`stall`) keeps `model` off this account, with nothing
@@ -1525,11 +1531,15 @@ impl Account {
     pub fn paused_by_stall(&self, model: &str) -> bool {
         let st = self.state.lock();
         let now = Utc::now();
-        let live = |key: &str| st.cooldowns.get(key).filter(|t| **t > now);
-        let stalled = |key: &str| live(key).is_some_and(|t| st.stall_pauses.get(key) == Some(t));
-        let limited = |key: &str| live(key).is_some_and(|t| st.limit_pauses.get(key) == Some(t));
-        ["*", model].iter().any(|key| stalled(key))
-            && ["*", model].iter().all(|key| live(key).is_none() || stalled(key) || limited(key))
+        let live: Vec<(&str, DateTime<Utc>)> = st
+            .cooldowns
+            .iter()
+            .filter(|(key, t)| **t > now && self.matches_cooldown_key(key, model))
+            .map(|(k, t)| (k.as_str(), *t))
+            .collect();
+        let stalled = |key: &str, t: DateTime<Utc>| st.stall_pauses.get(key) == Some(&t);
+        let limited = |key: &str, t: DateTime<Utc>| st.limit_pauses.get(key) == Some(&t);
+        live.iter().any(|&(k, t)| stalled(k, t)) && live.iter().all(|&(k, t)| stalled(k, t) || limited(k, t))
     }
 
     pub fn quota_epoch(&self) -> u64 {
@@ -2749,12 +2759,12 @@ impl Pool {
         };
         for b in &bases {
             let h = hyphen_versions(b);
-            if h != *b
-                && usable.iter().any(|a| {
-                    (forced || !is_aggregator(a)) && a.lists(&h) && allows_spelling(a, model) && allows_spelling(a, b)
-                })
-            {
-                return h;
+            if h != *b {
+                let matching: Vec<&&Arc<Account>> =
+                    usable.iter().filter(|a| (forced || !is_aggregator(a)) && a.lists(&h)).collect();
+                if !matching.is_empty() && matching.iter().all(|a| allows_spelling(a, model) && allows_spelling(a, b)) {
+                    return h;
+                }
             }
         }
         if vendor_served(model) {
@@ -2769,12 +2779,15 @@ impl Pool {
             return c.clone();
         }
         // Reverse canonicalization (`gpt-5.5` -> `gpt-5-5`, `claude-opus-4.6-1m` -> `claude-opus-4-6-1m`)
-        // against listed models (including Devin) while respecting exclusions and non-fork aliases
-        // on the original spelling.
+        // against listed models (including Devin), only when every account listing `h` also allows
+        // the original spelling (so a second account's exclusion or non-fork alias cannot be bypassed).
         for b in &bases {
             let h = hyphen_versions(b);
-            if h != *b && usable.iter().any(|a| a.lists(&h) && allows_spelling(a, model) && allows_spelling(a, b)) {
-                return h;
+            if h != *b {
+                let matching: Vec<&&Arc<Account>> = usable.iter().filter(|a| a.lists(&h)).collect();
+                if !matching.is_empty() && matching.iter().all(|a| allows_spelling(a, model) && allows_spelling(a, b)) {
+                    return h;
+                }
             }
         }
         if served(model) {
@@ -4399,6 +4412,26 @@ oauth-model-alias:
         assert_eq!(excluded_pool.canonical("kimi-k3.1-pro", None), "kimi-k3.1-pro");
         assert!(excluded_pool.all()[0].resolve("kimi-k3.1-pro").is_none());
 
+        // With two Devin accounts where only one excludes a dotted spelling, canonical() must
+        // not rewrite to the hyphenated spelling and let the excluded account be selected.
+        let dir2 = std::env::temp_dir().join(format!("fusebox-devin-two-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(
+            dir2.join("devin-a.json"),
+            r#"{"type":"devin","session_token":"tok-a","email":"a@example.invalid"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.join("devin-b.json"),
+            r#"{"type":"devin","session_token":"tok-b","email":"b@example.invalid","excluded_models":["gpt-5.5"]}"#,
+        )
+        .unwrap();
+        let two_cfg = Config { auth_dir: dir2.to_string_lossy().into(), ..Default::default() };
+        let two_pool = Pool::default();
+        two_pool.reload(&two_cfg);
+        let _ = std::fs::remove_dir_all(&dir2);
+        assert_eq!(two_pool.canonical("gpt-5.5", None), "gpt-5.5");
+
         // 5. Codex + Claude + Gemini + Devin pool:
         //    - dotted `gpt-5.4` routes to Codex; `models/gemini-3.5-flash` routes to Gemini.
         //    - dotted `claude-opus-4.6-1m` stays off Anthropic and resolves to Devin's `claude-opus-4-6-1m`.
@@ -4442,6 +4475,18 @@ oauth-model-alias:
             panic!("expected Devin overflow when Codex is cooling down");
         };
         assert_eq!((fallback.provider, fallback_model.as_str()), (Provider::Devin, "gpt-5.5"));
+
+        // Equivalent Devin spellings (`gpt-5-5` and `gpt-5.5`) share cooldowns and rate-limit state.
+        let until = Utc::now() + chrono::Duration::minutes(5);
+        fallback.rate_limit("gpt-5-5", until, "429");
+        assert_eq!(fallback.cooling_until("gpt-5.5"), Some(until));
+        assert!(fallback.paused_by_limit("gpt-5.5"));
+        assert!(matches!(
+            overflow_pool.pick("gpt-5.5", &[], &overflow_cfg, None, None, &HashMap::new()),
+            Pick::Cooling(_)
+        ));
+        fallback.exhaust("gpt-5-5", until, "quota");
+        assert_eq!(fallback.exhausted_until("gpt-5.5"), Some(until));
     }
 
     #[test]
