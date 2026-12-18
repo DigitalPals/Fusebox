@@ -2748,47 +2748,16 @@ impl Pool {
         if let Some(c) = candidates.iter().find(|c| known(c)) {
             return c.clone();
         }
-        // Check first-party vendor hyphenated listings (`claude-opus-4.6` -> `claude-opus-4-6`),
-        // and any forced provider's own listings (`devin/gpt-5.5` -> `gpt-5-5`), before family/forced
-        // wildcard matching — without letting aggregators steal dotted names on automatic routing
-        // or bypassing exclusions/non-fork aliases on the original spelling.
-        let allows_spelling = |a: &Arc<Account>, orig: &str| {
-            !a.excludes(orig)
-                && !a.is_unoffered(orig)
-                && !a.aliases.iter().any(|al| al.name.eq_ignore_ascii_case(orig) && !al.fork)
-        };
-        for b in &bases {
-            let h = hyphen_versions(b);
-            if h != *b {
-                let matching: Vec<&&Arc<Account>> =
-                    usable.iter().filter(|a| (forced || !is_aggregator(a)) && a.lists(&h)).collect();
-                if !matching.is_empty() && matching.iter().all(|a| allows_spelling(a, model) && allows_spelling(a, b)) {
-                    return h;
-                }
-            }
-        }
         if vendor_served(model) {
             return model.to_string();
         }
-        // First-party vendor family fallback runs before aggregator reverse-canonicalization so
-        // prefixed vendor names (`models/gemini-3.5-flash`) stay on the vendor rather than Devin.
-        // Never synthesize effort suffixes or dot-rewrite Claude names.
+        // First-party vendor family fallback runs before aggregator fallback so prefixed vendor
+        // names (`models/gemini-3.5-flash`) stay on the vendor rather than Devin. Never synthesize
+        // effort suffixes or dot-rewrite Claude names.
         let orig_lower = model.to_ascii_lowercase();
         let valid_family_candidate = |c: &String| !(c != &orig_lower && c.starts_with("claude-") && c.contains('.'));
         if let Some(c) = bases.iter().find(|c| valid_family_candidate(c) && vendor_served(c)) {
             return c.clone();
-        }
-        // Reverse canonicalization (`gpt-5.5` -> `gpt-5-5`, `claude-opus-4.6-1m` -> `claude-opus-4-6-1m`)
-        // against listed models (including Devin), only when every account listing `h` also allows
-        // the original spelling (so a second account's exclusion or non-fork alias cannot be bypassed).
-        for b in &bases {
-            let h = hyphen_versions(b);
-            if h != *b {
-                let matching: Vec<&&Arc<Account>> = usable.iter().filter(|a| a.lists(&h)).collect();
-                if !matching.is_empty() && matching.iter().all(|a| allows_spelling(a, model) && allows_spelling(a, b)) {
-                    return h;
-                }
-            }
         }
         if served(model) {
             return model.to_string();
@@ -4361,8 +4330,8 @@ oauth-model-alias:
         assert_eq!(kimi_pool.canonical("kimi-k2-6", None), "kimi-k2.6");
         assert!(kimi_pool.knows(Provider::Kimi, "kimi-k3-1-pro"));
 
-        // 3. Claude-only pool: Devin-only `claude-opus-4-6-1m` stays unroutable (no `-high` or `.6`),
-        // while dotted `claude-opus-4.6` canonicalizes to listed `claude-opus-4-6`.
+        // 3. Claude-only pool: Devin-only `claude-opus-4-6-1m` and its dotted spelling
+        //    `claude-opus-4.6-1m` both stay unroutable (no synthetic `-high` or `.6`).
         let claude_cfg = Config {
             auth_dir: "/nonexistent".into(),
             claude_api_key: vec![KeyEntry { api_key: "k".into(), ..Default::default() }],
@@ -4374,11 +4343,10 @@ oauth-model-alias:
         assert!(claude_pool.all()[0].resolve("claude-opus-4-6-1m").is_none());
         assert_eq!(claude_pool.canonical("claude-opus-4.6-1m", None), "claude-opus-4.6-1m");
         assert!(claude_pool.all()[0].resolve("claude-opus-4.6-1m").is_none());
-        assert_eq!(claude_pool.canonical("claude-opus-4.6", None), "claude-opus-4-6");
 
-        // 4. Devin-only pool: dotted spellings reverse-canonicalize unless excluded or hidden by
-        //    a non-fork alias, and `knows(Devin, ...)` matches exact catalog names so explicit
-        //    dotted `extra-models` entries are never pruned away.
+        // 4. Devin-only pool: `knows(Devin, ...)` matches exact catalog names so explicit
+        //    dotted `extra-models` entries are never pruned away, and per-account exclusions
+        //    and non-fork aliases are enforced per candidate during selection.
         let dir = std::env::temp_dir().join(format!("fusebox-devin-canon-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -4386,34 +4354,19 @@ oauth-model-alias:
             r#"{"type":"devin","session_token":"tok","email":"a@example.invalid"}"#,
         )
         .unwrap();
-        let devin_cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let mut devin_cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        devin_cfg.extra_models.insert("devin".into(), vec!["gpt-5.5".into()]);
         let devin_pool = Pool::default();
         devin_pool.reload(&devin_cfg);
         assert!(devin_pool.knows(Provider::Devin, "gpt-5-5"));
         assert!(devin_pool.knows(Provider::Devin, "kimi-k3-1-pro"));
         assert!(!devin_pool.knows(Provider::Devin, "gpt-5.5"));
         assert!(!devin_pool.knows(Provider::Devin, "kimi-k3.1-pro"));
-        assert_eq!(devin_pool.canonical("gpt-5.5", None), "gpt-5-5");
-        assert_eq!(devin_pool.canonical("gpt-6.3-astra", None), "gpt-6-3-astra");
-        assert_eq!(devin_pool.canonical("kimi-k3.1-pro", None), "kimi-k3-1-pro");
-        assert_eq!(devin_pool.canonical("muse-wonder-1.0", None), "muse-wonder-1-0");
+        assert_eq!(devin_pool.canonical("gpt-5.5", None), "gpt-5.5");
+        assert!(matches!(devin_pool.pick("gpt-5.5", &[], &devin_cfg, None, None, &HashMap::new()), Pick::Ok(..)));
 
-        // Excluding or non-fork-aliasing a dotted spelling on Devin is respected by canonical().
-        let mut excluded_cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
-        excluded_cfg.oauth_excluded_models.insert("devin".into(), vec!["gpt-5.5".into()]);
-        excluded_cfg.oauth_model_alias.insert(
-            "devin".into(),
-            vec![crate::config::OAuthAlias { name: "kimi-k3.1-pro".into(), alias: "private-kimi".into(), fork: false }],
-        );
-        let excluded_pool = Pool::default();
-        excluded_pool.reload(&excluded_cfg);
-        assert_eq!(excluded_pool.canonical("gpt-5.5", None), "gpt-5.5");
-        assert!(excluded_pool.all()[0].resolve("gpt-5.5").is_none());
-        assert_eq!(excluded_pool.canonical("kimi-k3.1-pro", None), "kimi-k3.1-pro");
-        assert!(excluded_pool.all()[0].resolve("kimi-k3.1-pro").is_none());
-
-        // With two Devin accounts where only one excludes a dotted spelling, canonical() must
-        // not rewrite to the hyphenated spelling and let the excluded account be selected.
+        // Two Devin accounts with `extra-models: {devin: [gpt-5.5]}` where `devin-b` excludes
+        // `gpt-5.5`: `pick()` selects `devin-a` and never selects `devin-b`.
         let dir2 = std::env::temp_dir().join(format!("fusebox-devin-two-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir2).unwrap();
         std::fs::write(
@@ -4426,19 +4379,29 @@ oauth-model-alias:
             r#"{"type":"devin","session_token":"tok-b","email":"b@example.invalid","excluded_models":["gpt-5.5"]}"#,
         )
         .unwrap();
-        let two_cfg = Config { auth_dir: dir2.to_string_lossy().into(), ..Default::default() };
+        let mut two_cfg = Config { auth_dir: dir2.to_string_lossy().into(), ..Default::default() };
+        two_cfg.extra_models.insert("devin".into(), vec!["gpt-5.5".into()]);
         let two_pool = Pool::default();
         two_pool.reload(&two_cfg);
         let _ = std::fs::remove_dir_all(&dir2);
         assert_eq!(two_pool.canonical("gpt-5.5", None), "gpt-5.5");
+        let Pick::Ok(picked_a, picked_model) = two_pool.pick("gpt-5.5", &[], &two_cfg, None, None, &HashMap::new())
+        else {
+            panic!("expected permitted Devin account devin-a to serve gpt-5.5");
+        };
+        assert_eq!((picked_a.id.as_str(), picked_model.as_str()), ("file:devin-a.json", "gpt-5.5"));
+        assert!(matches!(
+            two_pool.pick("gpt-5.5", std::slice::from_ref(&picked_a.id), &two_cfg, None, None, &HashMap::new()),
+            Pick::None
+        ));
 
         // 5. Codex + Claude + Gemini + Devin pool:
         //    - dotted `gpt-5.4` routes to Codex; `models/gemini-3.5-flash` routes to Gemini.
-        //    - dotted `claude-opus-4.6-1m` stays off Anthropic and resolves to Devin's `claude-opus-4-6-1m`.
-        //    - explicit `devin/gpt-5.5` resolves to Devin's `gpt-5-5`.
+        //    - dotted `claude-opus-4.6-1m` stays off Anthropic.
+        //    - explicit `devin/gpt-5.5` stays on Devin (and `devin::model_uid` maps dots to hyphens).
         //    - without `extra-models`, Devin never shadows Codex's dotted models.
         //    - with `extra-models: {devin: [gpt-5.5]}`, pruning keeps it and Devin takes overflow
-        //      when Codex cools down.
+        //      when Codex cools down, while sharing cooldowns across `gpt-5-5` and `gpt-5.5`.
         let both_cfg = Config {
             auth_dir: dir.to_string_lossy().into(),
             codex_api_key: vec![KeyEntry { api_key: "k-codex".into(), ..Default::default() }],
@@ -4450,8 +4413,12 @@ oauth-model-alias:
         both_pool.reload(&both_cfg);
         assert_eq!(both_pool.canonical("gpt-5.4", None), "gpt-5.4");
         assert_eq!(both_pool.canonical("models/gemini-3.5-flash", None), "gemini-3.5-flash");
-        assert_eq!(both_pool.canonical("claude-opus-4.6-1m", None), "claude-opus-4-6-1m");
-        assert_eq!(both_pool.canonical("gpt-5.5", Some(&Only::Provider(Provider::Devin))), "gpt-5-5");
+        assert_eq!(both_pool.canonical("claude-opus-4.6-1m", None), "claude-opus-4.6-1m");
+        assert!(matches!(
+            both_pool.pick("claude-opus-4.6-1m", &[], &both_cfg, None, None, &HashMap::new()),
+            Pick::None
+        ));
+        assert_eq!(both_pool.canonical("gpt-5.5", Some(&Only::Provider(Provider::Devin))), "gpt-5.5");
         let devin_acct = both_pool.all().into_iter().find(|a| a.provider == Provider::Devin).unwrap();
         assert!(devin_acct.resolve("gpt-5.5").is_none());
         assert!(devin_acct.resolve("gpt-6.3-astra").is_none());
