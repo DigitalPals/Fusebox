@@ -67,7 +67,7 @@ Or use the convenience build script:
 android/scripts/build-release                    # unit tests + sideload APK + AAB
 android/scripts/build-release --apk-only         # sideload APK only (with in-app updater)
 android/scripts/build-release --play             # Play Store AAB (strips REQUEST_INSTALL_PACKAGES)
-android/scripts/build-release --version 1.0.9 --code 10
+android/scripts/build-release --version 1.0.10 --code 11
 ```
 
 ### In-app updates (sideload builds)
@@ -94,7 +94,7 @@ another manifest URL with `-PfuseboxReleasesUrl=<url>`.
 Publish a sideload release to `download.cybex.net` with:
 
 ```sh
-android/scripts/publish-r2 --apk path/to/fusebox-1.0.9-sideload.apk --version 1.0.9 --code 10
+android/scripts/publish-r2 --apk path/to/fusebox-1.0.9-sideload.apk --version 1.0.10 --code 11
 ```
 
 Play Store builds (`-PfuseboxPlayStore=true` / `--play`) and any app installed from Google Play
