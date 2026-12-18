@@ -1979,7 +1979,11 @@ fn apply_native_reasoning(format: Format, body: &mut Value, r: &Reasoning, model
 fn has_long_tool_names(req: &Request) -> bool {
     req.tools.iter().any(|tool| tool.name.len() > 64)
         || req.custom_tools.iter().any(|name| name.len() > 64)
-        || matches!(&req.tool_choice, ir::ToolChoice::Tool(name) if name.len() > 64)
+        || match &req.tool_choice {
+            ir::ToolChoice::Tool(name) => name.len() > 64,
+            ir::ToolChoice::Allowed { tools, .. } => tools.iter().any(|name| name.len() > 64),
+            _ => false,
+        }
         || req
             .messages
             .iter()
@@ -2009,8 +2013,14 @@ fn shorten_tool_names(req: &mut Request) -> HashMap<String, String> {
     for n in &mut req.custom_tools {
         short(n);
     }
-    if let ir::ToolChoice::Tool(n) = &mut req.tool_choice {
-        short(n);
+    match &mut req.tool_choice {
+        ir::ToolChoice::Tool(n) => short(n),
+        ir::ToolChoice::Allowed { tools, .. } => {
+            for n in tools {
+                short(n);
+            }
+        }
+        _ => {}
     }
     for m in &mut req.messages {
         for p in &mut m.parts {

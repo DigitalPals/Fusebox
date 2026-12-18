@@ -484,16 +484,17 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     }
     o.insert("messages".into(), Value::Array(messages));
 
-    if !req.tools.is_empty() && req.tool_choice != ToolChoice::None {
+    let permitted = req.permitted_tools();
+    if !permitted.is_empty() {
         o.insert(
             "tools".into(),
-            req.tools
+            permitted
                 .iter()
                 .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.parameters }))
                 .collect(),
         );
         let mut tc = match &req.tool_choice {
-            ToolChoice::Required => json!({ "type": "any" }),
+            ToolChoice::Required | ToolChoice::Allowed { required: true, .. } => json!({ "type": "any" }),
             ToolChoice::Tool(n) => json!({ "type": "tool", "name": n }),
             _ => json!({ "type": "auto" }),
         };

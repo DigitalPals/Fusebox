@@ -152,6 +152,24 @@ pub enum ToolChoice {
     None,
     Required,
     Tool(String),
+    /// Restrict callable tools to the named subset (`allowed_tools` / `allowedFunctionNames`).
+    Allowed {
+        required: bool,
+        tools: Vec<String>,
+    },
+}
+
+impl Request {
+    /// Tools permitted by `tool_choice`. Never widens `ToolChoice::Allowed` or `ToolChoice::None`.
+    pub fn permitted_tools(&self) -> Vec<&Tool> {
+        match &self.tool_choice {
+            ToolChoice::None => Vec::new(),
+            ToolChoice::Allowed { tools, .. } => {
+                self.tools.iter().filter(|t| tools.iter().any(|allowed| allowed == &t.name)).collect()
+            }
+            _ => self.tools.iter().collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

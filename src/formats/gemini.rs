@@ -144,14 +144,22 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     }
     let fcc = &g(v, "toolConfig", "tool_config");
     let fcc = g(fcc, "functionCallingConfig", "function_calling_config");
+    let allowed_names = g(fcc, "allowedFunctionNames", "allowed_function_names")
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from)).collect::<Vec<_>>());
     req.tool_choice = match fcc["mode"].as_str() {
         Some("NONE") => ToolChoice::None,
-        Some("ANY") => {
-            match g(fcc, "allowedFunctionNames", "allowed_function_names").as_array().map(|a| a.as_slice()) {
-                Some([one]) => ToolChoice::Tool(one.as_str().unwrap_or_default().to_string()),
-                _ => ToolChoice::Required,
-            }
-        }
+        Some("ANY") => match allowed_names {
+            Some(names) if names.is_empty() => ToolChoice::None,
+            Some(mut names) if names.len() == 1 => ToolChoice::Tool(names.pop().unwrap()),
+            Some(names) => ToolChoice::Allowed { required: true, tools: names },
+            None => ToolChoice::Required,
+        },
+        Some("AUTO" | "VALIDATED") => match allowed_names {
+            Some(names) if names.is_empty() => ToolChoice::None,
+            Some(names) => ToolChoice::Allowed { required: false, tools: names },
+            None => ToolChoice::Auto,
+        },
         _ => ToolChoice::Auto,
     };
     Ok(req)
@@ -337,18 +345,35 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         o.insert("systemInstruction".into(), json!({ "parts": [{ "text": req.system.join("\n\n") }] }));
     }
     if !req.tools.is_empty() {
-        let decls: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| json!({ "name": t.name, "description": t.description, "parametersJsonSchema": strip_schema(&t.parameters) }))
-            .collect();
-        let declarations = super::object([("functionDeclarations", Value::Array(decls))]);
-        o.insert("tools".into(), Value::Array(vec![declarations]));
+        let permitted = match &req.tool_choice {
+            ToolChoice::Allowed { .. } => req.permitted_tools(),
+            _ => req.tools.iter().collect(),
+        };
+        if !permitted.is_empty() {
+            let decls: Vec<Value> = permitted
+                .iter()
+                .map(|t| json!({ "name": t.name, "description": t.description, "parametersJsonSchema": strip_schema(&t.parameters) }))
+                .collect();
+            let declarations = super::object([("functionDeclarations", Value::Array(decls))]);
+            o.insert("tools".into(), Value::Array(vec![declarations]));
+        }
         let cfg = match &req.tool_choice {
             ToolChoice::Auto => json!({ "mode": "AUTO" }),
             ToolChoice::None => json!({ "mode": "NONE" }),
             ToolChoice::Required => json!({ "mode": "ANY" }),
             ToolChoice::Tool(n) => json!({ "mode": "ANY", "allowedFunctionNames": [n] }),
+            ToolChoice::Allowed { required, .. } => {
+                if permitted.is_empty() {
+                    json!({ "mode": "NONE" })
+                } else if *required {
+                    let names: Vec<&str> = permitted.iter().map(|t| t.name.as_str()).collect();
+                    json!({ "mode": "ANY", "allowedFunctionNames": names })
+                } else {
+                    // Gemini rejects allowedFunctionNames on AUTO; filtering functionDeclarations
+                    // enforces the exact allowlist.
+                    json!({ "mode": "AUTO" })
+                }
+            }
         };
         o.insert("toolConfig".into(), json!({ "functionCallingConfig": cfg }));
     }

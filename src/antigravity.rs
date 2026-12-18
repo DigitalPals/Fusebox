@@ -913,7 +913,14 @@ pub fn envelope_for(
     }
     if claude && req["tools"].as_array().is_some_and(|t| !t.is_empty()) {
         let calling = &mut req["toolConfig"]["functionCallingConfig"];
-        if schema_in_instruction {
+        if calling["mode"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("NONE")) {
+            // Respect explicit NONE; never widen it to VALIDATED or AUTO.
+            calling["mode"] = "NONE".into();
+            if let Some(c) = calling.as_object_mut() {
+                c.remove("allowedFunctionNames");
+                c.remove("allowed_function_names");
+            }
+        } else if schema_in_instruction {
             // Forced modes are rejected too; AUTO takes no allowed-function list.
             calling["mode"] = "AUTO".into();
             if let Some(c) = calling.as_object_mut() {
@@ -1299,6 +1306,21 @@ pub(crate) mod tests {
             assert_eq!(mparts[2]["text"], "answer");
             assert!(mparts[2].get("thoughtSignature").is_none());
             assert!(!claude_req.to_string().contains(SKIP_THOUGHT_SIGNATURE), "{model}");
+        }
+    }
+
+    #[test]
+    fn wrap_preserves_explicit_none_function_calling_mode_for_claude() {
+        let body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "shell", "parameters": {"type": "object"}}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "NONE", "allowedFunctionNames": ["shell"]}}
+        });
+        for model in ["claude-sonnet-4-6", "claude-opus-5-5"] {
+            let wrapped = wrap(body.clone(), model, Some("proj"), None);
+            let fcc = &wrapped["request"]["toolConfig"]["functionCallingConfig"];
+            assert_eq!(fcc["mode"], "NONE", "{model}");
+            assert!(fcc.get("allowedFunctionNames").is_none(), "{model}");
         }
     }
 }

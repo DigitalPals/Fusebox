@@ -99,6 +99,25 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     req.tool_choice = match &v["tool_choice"] {
         Value::String(s) if s == "none" => ToolChoice::None,
         Value::String(s) if s == "required" => ToolChoice::Required,
+        Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("allowed_tools") => {
+            let mode = o.get("mode").and_then(Value::as_str).unwrap_or("auto");
+            if mode == "none" {
+                ToolChoice::None
+            } else {
+                let tools: Vec<String> = o
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["name"].as_str().filter(|n| !n.is_empty()).map(String::from))
+                    .collect();
+                if tools.is_empty() {
+                    ToolChoice::None
+                } else {
+                    ToolChoice::Allowed { required: mode == "required", tools }
+                }
+            }
+        }
         Value::Object(o) => {
             o.get("name").and_then(Value::as_str).map(|n| ToolChoice::Tool(n.to_string())).unwrap_or_default()
         }
@@ -370,7 +389,35 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                 ToolChoice::Auto => json!("auto"),
                 ToolChoice::None => json!("none"),
                 ToolChoice::Required => json!("required"),
-                ToolChoice::Tool(n) => json!({ "type": "function", "name": n }),
+                ToolChoice::Tool(n) => {
+                    if custom.contains(n.as_str()) {
+                        json!({ "type": "custom", "name": n })
+                    } else {
+                        json!({ "type": "function", "name": n })
+                    }
+                }
+                ToolChoice::Allowed { required, tools } => {
+                    let allowed: Vec<Value> = tools
+                        .iter()
+                        .filter(|n| req.tools.iter().any(|t| t.name == **n))
+                        .map(|n| {
+                            if custom.contains(n.as_str()) {
+                                json!({ "type": "custom", "name": n })
+                            } else {
+                                json!({ "type": "function", "name": n })
+                            }
+                        })
+                        .collect();
+                    if allowed.is_empty() {
+                        json!("none")
+                    } else {
+                        json!({
+                            "type": "allowed_tools",
+                            "mode": if *required { "required" } else { "auto" },
+                            "tools": allowed,
+                        })
+                    }
+                }
             },
         );
     }
@@ -1144,6 +1191,11 @@ fn request_echo(req: &Request) -> Value {
             ToolChoice::None => json!("none"),
             ToolChoice::Required => json!("required"),
             ToolChoice::Tool(n) => json!({ "type": "function", "name": n }),
+            ToolChoice::Allowed { required, tools } => json!({
+                "type": "allowed_tools",
+                "mode": if *required { "required" } else { "auto" },
+                "tools": tools.iter().map(|n| json!({ "type": "function", "name": n })).collect::<Vec<_>>(),
+            }),
         },
         "tools": [],
         "store": false,

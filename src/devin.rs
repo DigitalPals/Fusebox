@@ -396,7 +396,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         }
     }
     let tools: Vec<Value> =
-        req.tools.iter().map(|t| json!([t.name, t.description, t.parameters.to_string()])).collect();
+        req.permitted_tools().iter().map(|t| json!([t.name, t.description, t.parameters.to_string()])).collect();
     json!({
         "model_uid": model_uid(model, effort.as_deref()),
         "system": sanitize_system(&req.system.join("\n\n")),
