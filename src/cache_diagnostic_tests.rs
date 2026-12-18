@@ -94,7 +94,7 @@ async fn provider_cache_diagnostics_survive_translated_streams_and_collection() 
             while frames.next().await.is_some() {}
         } else {
             assert!(matches!(
-                collect(events, Format::Chat, "gpt-5.6", &Request::default(), tracker).await,
+                collect(events, Format::Chat, Format::Chat, "gpt-5.6", &Request::default(), tracker).await,
                 Reply::Json(_)
             ));
         }
@@ -121,7 +121,10 @@ async fn provider_cache_diagnostics_survive_translated_full_http_responses() {
         tracker.wire_tap(),
         16 << 20,
     );
-    assert!(matches!(collect(events, Format::Chat, "gpt-5.6", &Request::default(), tracker).await, Reply::Json(_)));
+    assert!(matches!(
+        collect(events, Format::Chat, Format::Chat, "gpt-5.6", &Request::default(), tracker).await,
+        Reply::Json(_)
+    ));
     server.abort();
     assert_eq!(app.stats.recent.lock()[0].cache_diagnostics.as_ref().unwrap().kind, "cache_miss");
 }

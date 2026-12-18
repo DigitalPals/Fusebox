@@ -85,6 +85,7 @@ pub enum Sig {
 pub enum Part {
     Text(String),
     Image(Image),
+    Document(Document),
     /// OpenAI explicit cache boundary immediately after the preceding content part.
     /// Keep its complete metadata, including per-boundary lifetime overrides.
     CacheBreakpoint(Value),
@@ -135,6 +136,116 @@ impl Image {
             Image::Base64 { mime, data } => format!("data:{mime};base64,{data}"),
             Image::Url(u) => u.clone(),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Document {
+    Base64 { mime: String, data: String, filename: Option<String>, title: Option<String>, context: Option<String> },
+    Url { url: String, mime: Option<String>, title: Option<String>, context: Option<String> },
+}
+
+impl Document {
+    pub fn from_file_data(file_data: &str, filename: Option<String>) -> Option<Self> {
+        let trimmed = file_data.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix("data:") {
+            let (meta, data) = rest.split_once(',')?;
+            let data = data.trim();
+            if data.is_empty() {
+                return None;
+            }
+            let is_base64 = meta.split(';').skip(1).any(|p| p.trim().eq_ignore_ascii_case("base64"));
+            if !is_base64 {
+                return None;
+            }
+            let mime = meta.split(';').next().map(str::trim).filter(|m| !m.is_empty()).unwrap_or_else(|| {
+                let is_pdf = filename.as_deref().is_some_and(|n| n.to_ascii_lowercase().ends_with(".pdf"))
+                    || data.starts_with("JVBERi0");
+                if is_pdf { "application/pdf" } else { "application/octet-stream" }
+            });
+            return Some(Document::Base64 {
+                mime: mime.to_string(),
+                data: data.to_string(),
+                filename,
+                title: None,
+                context: None,
+            });
+        }
+        // Raw base64 payload: infer application/pdf from filename or `%PDF-` magic prefix (`JVBERi0`).
+        let is_pdf = filename.as_deref().is_some_and(|n| n.to_ascii_lowercase().ends_with(".pdf"))
+            || trimmed.starts_with("JVBERi0");
+        let mime = if is_pdf { "application/pdf" } else { "application/octet-stream" };
+        Some(Document::Base64 { mime: mime.into(), data: trimmed.to_string(), filename, title: None, context: None })
+    }
+
+    pub fn data_url(&self) -> Option<String> {
+        match self {
+            Document::Base64 { mime, data, .. } => Some(format!("data:{mime};base64,{data}")),
+            Document::Url { .. } => None,
+        }
+    }
+
+    pub fn default_filename(&self) -> &str {
+        match self {
+            Document::Base64 { filename: Some(name), .. } if !name.is_empty() => name.as_str(),
+            Document::Base64 { title: Some(title), .. } if !title.is_empty() => title.as_str(),
+            Document::Base64 { mime, .. } if mime.eq_ignore_ascii_case("application/pdf") => "document.pdf",
+            Document::Base64 { mime, .. } if mime.eq_ignore_ascii_case("text/plain") => "document.txt",
+            _ => "document",
+        }
+    }
+
+    /// Safe human-readable label for text placeholders. Strips URL userinfo, query
+    /// parameters, and fragments (including when supplied in `title` or `filename`)
+    /// so signed URL credentials are never echoed to a model.
+    pub fn safe_label(&self) -> String {
+        fn redact_if_url(s: &str) -> String {
+            let trimmed = s.trim();
+            if let Ok(mut parsed) = url::Url::parse(trimmed)
+                && parsed.has_authority()
+            {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+                return parsed.to_string();
+            }
+            trimmed.split(['?', '#']).next().unwrap_or("document").to_string()
+        }
+        match self {
+            Document::Base64 { filename, title, mime, .. } => {
+                let raw =
+                    filename.as_deref().or(title.as_deref()).filter(|s| !s.trim().is_empty()).unwrap_or(mime.as_str());
+                redact_if_url(raw)
+            }
+            Document::Url { url, title, .. } => {
+                if let Some(t) = title.as_deref().filter(|s| !s.trim().is_empty()) {
+                    return redact_if_url(t);
+                }
+                if let Ok(mut parsed) = url::Url::parse(url) {
+                    let _ = parsed.set_username("");
+                    let _ = parsed.set_password(None);
+                    parsed.set_query(None);
+                    parsed.set_fragment(None);
+                    return parsed.to_string();
+                }
+                "document".into()
+            }
+        }
+    }
+
+    /// Decodes a `text/plain` base64 document to UTF-8 if valid.
+    pub fn decode_plain_text(&self) -> Option<String> {
+        let Document::Base64 { mime, data, .. } = self else { return None };
+        if !mime.eq_ignore_ascii_case("text/plain") {
+            return None;
+        }
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).ok()?;
+        String::from_utf8(bytes).ok()
     }
 }
 

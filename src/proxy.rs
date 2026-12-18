@@ -444,6 +444,12 @@ struct WireTap {
 
 impl WireTap {
     fn wire(&self, value: &Value) {
+        if let Value::Array(items) = value {
+            for item in items {
+                self.wire(item);
+            }
+            return;
+        }
         self.diagnostics.observe(value);
         if let Some(capture) = &self.usage {
             capture.wire(value);
@@ -1076,8 +1082,12 @@ pub(crate) fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> O
         // No subscription window is longer than a week.
         return chrono::DateTime::from_timestamp(ts, 0).map(|t| t.min(Utc::now() + Duration::days(7)));
     }
-    let v: Value = serde_json::from_str(body).ok()?;
-    let e = if v["error"].is_object() { &v["error"] } else { &v };
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let v = match parsed.as_array().and_then(|a| a.first()) {
+        Some(first) => first,
+        None => &parsed,
+    };
+    let e = if v["error"].is_object() { &v["error"] } else { v };
     if let Some(s) = e["resets_in_seconds"].as_i64().or_else(|| v["resets_in_seconds"].as_i64()) {
         return Some(Utc::now() + Duration::seconds(s.max(1)));
     }
@@ -1098,15 +1108,126 @@ pub(crate) fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> O
     {
         return Some(t.with_timezone(&Utc));
     }
-    // Google: {"details": [{"@type": "...RetryInfo", "retryDelay": "3.5s"}]}
-    for d in e["details"].as_array().into_iter().flatten() {
-        if let Some(delay) = d["retryDelay"].as_str().and_then(|s| s.trim_end_matches('s').parse::<f64>().ok()) {
-            return Some(Utc::now() + Duration::milliseconds((delay * 1000.0).max(1000.0) as i64));
+    // Google: check structured RetryInfo (`retryDelay` / `retry_delay`) and ErrorInfo
+    // (`metadata.quotaResetDelay` / `quotaResetTimeStamp`) first so prose never overrides them.
+    let max_delay_ms: i64 = Duration::days(7).num_milliseconds();
+    let clamp_delay = |ms: i64| Utc::now() + Duration::milliseconds(ms.clamp(1000, max_delay_ms));
+    let details = e["details"].as_array();
+    for d in details.into_iter().flatten() {
+        if let Some(ms) = parse_google_retry_delay(&d["retryDelay"])
+            .or_else(|| parse_google_retry_delay(&d["retry_delay"]))
+            .or_else(|| d["metadata"]["quotaResetDelay"].as_str().and_then(parse_google_duration_ms))
+        {
+            return Some(clamp_delay(ms));
         }
         if let Some(ts) = d["metadata"]["quotaResetTimeStamp"].as_str()
             && let Ok(t) = chrono::DateTime::parse_from_rfc3339(ts)
         {
             return Some(t.with_timezone(&Utc));
+        }
+    }
+    // Fall back to LocalizedMessage / error message prose `"resets in ..."` / `"reset after ..."`.
+    for d in details.into_iter().flatten() {
+        if d["@type"].as_str().is_some_and(|t| t.ends_with("LocalizedMessage"))
+            && let Some(ms) = d["message"].as_str().and_then(parse_reset_phrase_ms)
+        {
+            return Some(clamp_delay(ms));
+        }
+    }
+    if let Some(ms) = e["message"].as_str().and_then(parse_reset_phrase_ms) {
+        return Some(clamp_delay(ms));
+    }
+    None
+}
+
+/// Parses a Google RetryInfo duration as either a string (`"0s"`, `"3.5s"`, `"1h2m3s"`) or a
+/// protobuf Duration object (`{"seconds": 3, "nanos": 500000000}`). Clamps overflow to 7 days.
+fn parse_google_retry_delay(v: &Value) -> Option<i64> {
+    if let Some(s) = v.as_str() {
+        return parse_google_duration_ms(s);
+    }
+    let obj = v.as_object()?;
+    let has_secs = obj.contains_key("seconds");
+    let has_nanos = obj.contains_key("nanos");
+    if !has_secs && !has_nanos {
+        return None;
+    }
+    let secs = obj
+        .get("seconds")
+        .map(|s| s.as_i64().or_else(|| s.as_str().and_then(|t| t.parse::<i64>().ok())))
+        .unwrap_or(Some(0))?;
+    let nanos = obj.get("nanos").map(Value::as_i64).unwrap_or(Some(0))?;
+    if secs < 0 || nanos < 0 {
+        return None;
+    }
+    let max_ms = Duration::days(7).num_milliseconds();
+    let total = secs.saturating_mul(1000).saturating_add(nanos / 1_000_000);
+    Some(total.min(max_ms))
+}
+
+/// Parses a compact Go/Google duration string like `"0s"`, `"3.5s"`, `"500ms"`, `"1h2m3s"`, `"2d4h"`.
+/// Zero (`"0s"`) parses as `Some(0)` so callers clamp it to the 1 s floor instead of falling back.
+fn parse_google_duration_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total_ms: f64 = 0.0;
+    let mut matched = false;
+    while i < bytes.len() {
+        let num_start = i;
+        let mut saw_dot = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || (!saw_dot && bytes[i] == b'.')) {
+            if bytes[i] == b'.' {
+                saw_dot = true;
+            }
+            i += 1;
+        }
+        if i == num_start {
+            return None;
+        }
+        let val: f64 = s[num_start..i].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let mult = match &s[unit_start..i] {
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            "d" => 86_400_000.0,
+            _ => return None,
+        };
+        total_ms += val * mult;
+        matched = true;
+    }
+    if !matched || !total_ms.is_finite() || total_ms < 0.0 {
+        return None;
+    }
+    Some(total_ms.min((Duration::days(7).num_milliseconds()) as f64) as i64)
+}
+
+/// Extracts a reset duration from Google quota error text like
+/// `"Your quota will reset after 2h15m30s."` or `"resets in 45s"`.
+fn parse_reset_phrase_ms(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["reset after ", "resets after ", "resets in ", "reset in "] {
+        let mut offset = 0;
+        while let Some(rel) = lower[offset..].find(marker) {
+            let start = offset + rel + marker.len();
+            let tail = lower[start..].trim_start();
+            let end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.')).unwrap_or(tail.len());
+            let token = tail[..end].trim_end_matches('.');
+            if let Some(ms) = parse_google_duration_ms(token) {
+                return Some(ms);
+            }
+            offset = start;
         }
     }
     None
@@ -1795,6 +1916,9 @@ struct FirstError {
 impl FirstError {
     /// The failure a stream event reports, if it reports one.
     fn of(event: &Value) -> Option<Self> {
+        if let Value::Array(items) = event {
+            return items.iter().find_map(Self::of);
+        }
         let (error, typed) = if event["type"] == "response.failed" {
             (&event["response"]["error"], true)
         } else if event["error"].is_object() {
@@ -1859,6 +1983,12 @@ pub fn mark_quota_exhausted(acct: &Account, model: &str, headers: &reqwest::head
 }
 
 fn observe_quota_value(acct: &Account, model: &str, v: &Value) {
+    if let Value::Array(items) = v {
+        for item in items {
+            observe_quota_value(acct, model, item);
+        }
+        return;
+    }
     if acct.provider == Provider::Meta {
         crate::quota::observe_meta_frame(acct, v);
     }
@@ -3039,6 +3169,9 @@ pub(crate) fn plan_attempt(
                     chatgpt_backend: provider == Provider::Codex && acct.is_oauth(),
                     custom_tools: native_custom_tools(provider),
                     default_reasoning: provider == Provider::Codex,
+                    // Only API-key Codex (`!acct.is_oauth()`) sends native `input_file`; ChatGPT OAuth
+                    // backend and non-Codex Responses providers get safe decoded text / placeholders.
+                    supports_input_file: provider == Provider::Codex && !acct.is_oauth(),
                 },
             ),
             Format::Gemini => formats::gemini::build_request(req, upstream_model),
@@ -4319,7 +4452,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     }
                     app.broadcast("accounts", Value::Null);
                     tried.push(acct.id.clone());
-                    let body = formats::error_body(call.format, status, &message);
+                    let body = formats::translated_error_body(call.format, native, status, &message);
                     // A capacity shortage passes its wait on, as over plain HTTP, should no
                     // other account answer.
                     let error =
@@ -4531,7 +4664,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             let frames = render_stream(events, call.format, client_model, req, tracker);
             return Reply::Stream { frames, account };
         }
-        let reply = collect(events, call.format, &client_model, &req, tracker).await;
+        let reply = collect(events, call.format, native, &client_model, &req, tracker).await;
         if matches!(
             &reply,
             Reply::Error(403, body) if provider == Provider::Devin && crate::devin::is_request_permission_denied(&body.to_string())
@@ -5019,7 +5152,7 @@ fn observe_sse(acct: &Account, model: &str, usage_tap: &WireTap, sse: &crate::ss
 }
 
 fn is_content(ev: &Event) -> bool {
-    matches!(ev, Event::Text(_) | Event::Reasoning(_) | Event::ToolStart { .. })
+    matches!(ev, Event::Text(_) | Event::Reasoning(_) | Event::ToolStart { .. } | Event::Image { .. })
 }
 
 fn render_stream(
@@ -5045,7 +5178,14 @@ fn render_stream(
     })
 }
 
-async fn collect(events: EventStream, format: Format, model: &str, req: &Request, mut tracker: Tracker) -> Reply {
+async fn collect(
+    events: EventStream,
+    format: Format,
+    native: Format,
+    model: &str,
+    req: &Request,
+    mut tracker: Tracker,
+) -> Reply {
     let mut events = require_completion(events);
     let mut agg = Aggregate::default();
     while let Some(ev) = events.next().await {
@@ -5053,7 +5193,7 @@ async fn collect(events: EventStream, format: Format, model: &str, req: &Request
         agg.push(&ev);
     }
     if let Some((status, msg)) = agg.error.clone() {
-        let mut body = formats::error_body(format, status, &msg);
+        let mut body = formats::translated_error_body(format, native, status, &msg);
         if status == 403 && crate::devin::is_request_permission_denied(&msg) {
             tracker.not_the_accounts_failure();
             if format == Format::Responses
@@ -7756,6 +7896,94 @@ mod fast_relay_tests {
             sent_access_token(Provider::Devin, &[("authorization".into(), "Basic mismatched-other".into())]),
             None
         );
+
+        // Event::Image counts as committed content (never treated as empty).
+        assert!(is_content(&crate::ir::Event::Image { mime: "image/png".into(), data: "AA==".into() }));
+
+        // Google 429 reset durations: retryDelay, protobuf retry_delay, quotaResetDelay,
+        // LocalizedMessage, and plain message "resets in ...".
+        let empty_h = reqwest::header::HeaderMap::new();
+        for (label, body, min_secs, max_secs) in [
+            (
+                "retryDelay",
+                r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"45s"}]}}"#,
+                40,
+                50,
+            ),
+            (
+                "proto_retry_delay",
+                r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":{"seconds":120,"nanos":500000000}}]}}"#,
+                115,
+                126,
+            ),
+            (
+                "quotaResetDelay",
+                r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quotaResetDelay":"1h2m3s"}}]}}"#,
+                3715,
+                3730,
+            ),
+            (
+                "localized_message",
+                r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"Your quota will reset after 2h15m30s."}]}}"#,
+                8120,
+                8140,
+            ),
+            ("message_resets_in", r#"{"error":{"message":"Quota exhausted; resets in 90s"}}"#, 85, 95),
+            ("zero_seconds_clamps_to_1s", r#"{"error":{"details":[{"retryDelay":"0s"}]}}"#, 0, 2),
+            ("subsecond_clamps_to_1s", r#"{"error":{"details":[{"retryDelay":"500ms"}]}}"#, 0, 2),
+            (
+                "overflow_caps_at_7d",
+                r#"{"error":{"details":[{"retry_delay":{"seconds":999999999999999}}]}}"#,
+                604_790,
+                604_805,
+            ),
+            ("array_wrapped_and_uppercase", r#"[{"error":{"message":"Quota reset after 2H15M."}}]"#, 8090, 8110),
+            (
+                "structured_beats_localized_prose",
+                r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"resets in 5h"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"30s"}]}}"#,
+                25,
+                35,
+            ),
+        ] {
+            let until = reset_after(&empty_h, body).unwrap_or_else(|| panic!("{label}: expected reset_after"));
+            let secs = (until - Utc::now()).num_seconds();
+            assert!((min_secs..=max_secs).contains(&secs), "{label}: got {secs}s");
+        }
+        assert!(reset_after(&empty_h, r#"{"error":{"details":[{"retryDelay":"-5s"}]}}"#).is_none());
+        assert!(reset_after(&empty_h, r#"{"error":{"details":[{"retryDelay":"garbage"}]}}"#).is_none());
+
+        // WireTap::wire recurses into array-wrapped Gemini RPC chunks so Antigravity
+        // signatures are remembered for account isolation.
+        let owners = Arc::new(crate::state::SignatureOwners::default());
+        let tap = WireTap {
+            usage: None,
+            diagnostics: crate::cache::DiagnosticObserver::default(),
+            advisor: None,
+            ag_sig: Some((owners.clone(), "ag-acct-1".into())),
+        };
+        tap.wire(&json!([
+            {"candidates": [{"content": {"parts": [{"text": "hi"}]}}]},
+            {"candidates": [{"content": {"parts": [{"thought": true, "text": "t", "thoughtSignature": "sig-array-1"}]}}]}
+        ]));
+        assert_eq!(owners.lookup("sig-array-1").as_deref(), Some("ag-acct-1"));
+
+        // Non-streaming collect() applies Gemini->Claude "prompt is too long: " prefix on 400 errors.
+        let (_app_c, tracker_c) = tracker(Format::Claude);
+        let evs: EventStream = Box::pin(futures::stream::iter(vec![crate::ir::Event::Error {
+            status: 400,
+            message: "The input token count (1050000) exceeds the maximum allowed.".into(),
+        }]));
+        let reply =
+            collect(evs, Format::Claude, Format::Gemini, "gemini-4-neon", &crate::ir::Request::default(), tracker_c)
+                .await;
+        let Reply::Error(status, body) = reply else { panic!("expected Reply::Error") };
+        assert_eq!(status, 400);
+        assert!(body["error"]["message"].as_str().unwrap().starts_with("prompt is too long: "));
+
+        // FirstError::of unwraps array-wrapped Gemini stream error frames.
+        let fe = FirstError::of(&json!([{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota"}}]))
+            .expect("expected FirstError from array-wrapped error");
+        assert!(fe.raw.contains("RESOURCE_EXHAUSTED"));
 
         server.abort();
     }

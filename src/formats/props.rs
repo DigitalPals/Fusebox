@@ -80,7 +80,12 @@ fn build(format: Format, req: &crate::ir::Request) -> Value {
         Format::Responses => super::responses::build_request(
             req,
             "prop-model",
-            &super::responses::BuildOpts { chatgpt_backend: false, custom_tools: false, default_reasoning: false },
+            &super::responses::BuildOpts {
+                chatgpt_backend: false,
+                custom_tools: false,
+                default_reasoning: false,
+                ..Default::default()
+            },
         ),
     }
 }

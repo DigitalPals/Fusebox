@@ -8,7 +8,12 @@ fn build(target: Format, req: &Request) -> Value {
         Format::Responses => responses::build_request(
             req,
             "model",
-            &responses::BuildOpts { chatgpt_backend: false, custom_tools: true, default_reasoning: false },
+            &responses::BuildOpts {
+                chatgpt_backend: false,
+                custom_tools: true,
+                default_reasoning: false,
+                ..Default::default()
+            },
         ),
         Format::Claude => claude::build_request(req, "claude-sonnet-4-6"),
         Format::Gemini => gemini::build_request(req, "gemini-3-pro"),

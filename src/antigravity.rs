@@ -554,6 +554,7 @@ pub fn quota_family(model: &str) -> Option<QuotaFamily> {
         || m.starts_with("sonnet-")
         || m.starts_with("haiku-")
         || m.starts_with("fable-")
+        || m.starts_with("mythos-")
     {
         Some(QuotaFamily::ThirdParty)
     } else {
@@ -574,6 +575,7 @@ pub fn is_claude_model(model: &str) -> bool {
         || m.starts_with("opus-")
         || m.starts_with("sonnet-")
         || m.starts_with("fable-")
+        || m.starts_with("mythos-")
         || m.starts_with("haiku-")
 }
 
@@ -808,10 +810,13 @@ fn session_id(req: &Value, account_id: Option<&str>, session_salt: Option<&str>)
     format!("-{n}")
 }
 
-/// Cloud Code turns a response schema into a forced tool, which Opus and Sonnet 5.5
-/// reject. They get the schema as an instruction instead, so the JSON is not guaranteed.
+/// Cloud Code turns a response schema into a forced tool, which Opus 5.5, Sonnet 5.5,
+/// Fable and Mythos reject. They get the schema as an instruction instead, so the JSON is not guaranteed.
 fn schema_as_instruction(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
+    if m.contains("fable") || m.contains("mythos") {
+        return true;
+    }
     ["opus-5-5", "sonnet-5-5"].iter().any(|name| {
         m.match_indices(name).any(|(at, _)| !m[at + name.len()..].starts_with(|c: char| c.is_ascii_digit()))
     })
@@ -874,7 +879,7 @@ pub fn envelope_for(
     account_id: Option<&str>,
     session_salt: Option<&str>,
 ) -> Value {
-    let claude = model.contains("claude");
+    let claude = is_claude_model(model);
     let image = model.contains("image");
     if let Some(o) = req.as_object_mut() {
         o.remove("model");
@@ -1394,5 +1399,24 @@ pub(crate) mod tests {
         let decls = wrapped["request"]["tools"][0]["functionDeclarations"].as_array().unwrap();
         assert_eq!(decls.len(), 1);
         assert_eq!(decls[0]["name"], "read");
+
+        // Claude Fable and Mythos (including bare names) move response schema into systemInstruction
+        // and switch toolConfig to AUTO.
+        for model in ["claude-fable-5-2", "claude-mythos-5-2", "mythos-5-2"] {
+            assert!(is_claude_model(model), "{model}");
+            assert_eq!(quota_family(model), Some(QuotaFamily::ThirdParty), "{model}");
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": {"type": "object"}},
+                "tools": [{"functionDeclarations": [{"name": "read", "parameters": {"type": "object"}}]}]
+            });
+            let wrapped = envelope(req, model, Some("proj"));
+            assert!(wrapped["request"]["generationConfig"].get("responseJsonSchema").is_none(), "{model}");
+            assert_eq!(wrapped["request"]["toolConfig"]["functionCallingConfig"]["mode"], "AUTO", "{model}");
+            assert!(
+                wrapped["request"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap().contains("JSON schema"),
+                "{model}"
+            );
+        }
     }
 }

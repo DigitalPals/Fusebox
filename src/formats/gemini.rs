@@ -86,47 +86,113 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
             }
             let inline = g(p, "inlineData", "inline_data");
             if inline.is_object() {
-                parts.push(Part::Image(Image::Base64 {
-                    mime: g(inline, "mimeType", "mime_type").as_str().unwrap_or("image/png").to_string(),
-                    data: inline["data"].as_str().unwrap_or_default().to_string(),
-                }));
+                let mime = g(inline, "mimeType", "mime_type")
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("image/png")
+                    .to_string();
+                let data = inline["data"].as_str().unwrap_or_default().to_string();
+                if mime.to_ascii_lowercase().starts_with("image/") {
+                    if !data.is_empty() {
+                        parts.push(Part::Image(Image::Base64 { mime, data }));
+                    }
+                } else if !data.is_empty() {
+                    parts.push(Part::Document(Document::Base64 {
+                        mime,
+                        data,
+                        filename: None,
+                        title: None,
+                        context: None,
+                    }));
+                }
                 continue;
             }
             let file = g(p, "fileData", "file_data");
             if let Some(uri) = g(file, "fileUri", "file_uri").as_str() {
-                parts.push(Part::Image(Image::Url(uri.to_string())));
+                let mime = g(file, "mimeType", "mime_type").as_str().filter(|s| !s.is_empty()).map(String::from);
+                if mime.as_deref().is_some_and(|m| !m.to_ascii_lowercase().starts_with("image/")) {
+                    parts.push(Part::Document(Document::Url {
+                        url: uri.to_string(),
+                        mime,
+                        title: None,
+                        context: None,
+                    }));
+                } else {
+                    parts.push(Part::Image(Image::Url(uri.to_string())));
+                }
                 continue;
             }
             let fc = g(p, "functionCall", "function_call");
             if fc.is_object() {
                 let name = fc["name"].as_str().unwrap_or_default().to_string();
-                let id = fc["id"].as_str().map(String::from).unwrap_or_else(|| {
+                let id = fc["id"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| {
                     counter += 1;
                     format!("call_{name}_{counter}")
                 });
                 pending.entry(name.clone()).or_default().push_back(id.clone());
-                parts.push(Part::ToolCall { id, name, args: fc["args"].to_string(), sig });
+                let args = if fc["args"].is_object() { fc["args"].to_string() } else { "{}".into() };
+                parts.push(Part::ToolCall { id, name, args, sig });
                 continue;
             }
             let fr = g(p, "functionResponse", "function_response");
             if fr.is_object() {
                 let name = fr["name"].as_str().unwrap_or_default().to_string();
-                let id = fr["id"]
-                    .as_str()
-                    .map(String::from)
-                    .or_else(|| pending.get_mut(&name).and_then(|q| q.pop_front()))
-                    .unwrap_or_else(|| format!("call_{name}"));
+                let id = if let Some(explicit) = fr["id"].as_str().filter(|s| !s.is_empty()) {
+                    if let Some(q) = pending.get_mut(&name)
+                        && let Some(pos) = q.iter().position(|x| x == explicit)
+                    {
+                        q.remove(pos);
+                    }
+                    explicit.to_string()
+                } else {
+                    pending.get_mut(&name).and_then(|q| q.pop_front()).unwrap_or_else(|| format!("call_{name}"))
+                };
                 let resp = &fr["response"];
                 let text = match resp.get("result").or_else(|| resp.get("output")).or_else(|| resp.get("content")) {
                     Some(Value::String(s)) => s.clone(),
                     _ => resp.to_string(),
                 };
-                parts.push(Part::ToolResult {
-                    id,
-                    name: Some(name),
-                    content: vec![Part::Text(text)],
-                    is_error: resp.get("error").is_some(),
-                });
+                let mut content = vec![Part::Text(text)];
+                for mp in fr["parts"].as_array().into_iter().flatten() {
+                    let inline = g(mp, "inlineData", "inline_data");
+                    if inline.is_object() {
+                        let mime = g(inline, "mimeType", "mime_type")
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("image/png")
+                            .to_string();
+                        let data = inline["data"].as_str().unwrap_or_default().to_string();
+                        if mime.to_ascii_lowercase().starts_with("image/") {
+                            if !data.is_empty() {
+                                content.push(Part::Image(Image::Base64 { mime, data }));
+                            }
+                        } else if !data.is_empty() {
+                            content.push(Part::Document(Document::Base64 {
+                                mime,
+                                data,
+                                filename: None,
+                                title: None,
+                                context: None,
+                            }));
+                        }
+                    } else if let Some(uri) = g(g(mp, "fileData", "file_data"), "fileUri", "file_uri").as_str() {
+                        let fd = g(mp, "fileData", "file_data");
+                        let mime = g(fd, "mimeType", "mime_type").as_str().filter(|s| !s.is_empty()).map(String::from);
+                        if mime.as_deref().is_some_and(|m| !m.to_ascii_lowercase().starts_with("image/")) {
+                            content.push(Part::Document(Document::Url {
+                                url: uri.to_string(),
+                                mime,
+                                title: None,
+                                context: None,
+                            }));
+                        } else {
+                            content.push(Part::Image(Image::Url(uri.to_string())));
+                        }
+                    } else if let Some(t) = mp["text"].as_str().filter(|t| !t.is_empty()) {
+                        content.push(Part::Text(t.to_string()));
+                    }
+                }
+                parts.push(Part::ToolResult { id, name: Some(name), content, is_error: resp.get("error").is_some() });
             }
         }
         req.messages.push(Message { role, parts });
@@ -295,20 +361,46 @@ pub fn apply_native_reasoning(body: &mut Value, reasoning: &Reasoning, model: &s
     }
 }
 
+/// Multimodal `functionResponse.parts` is supported on Gemini 3+ and Gemini 4+ models;
+/// older Gemini 2.x and Antigravity third-party models (Claude/Fable) fall back to text placeholders.
+fn supports_multimodal_function_response(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("gemini-3") || m.contains("gemini-4")
+}
+
 pub fn build_request(req: &Request, model: &str) -> Value {
     let mut names: HashMap<String, String> = HashMap::new();
+    let multimodal_fr = supports_multimodal_function_response(model);
     let mut contents = Vec::new();
     for m in super::alternating_messages(&req.messages).iter() {
         let mut parts = Vec::new();
         for p in &m.parts {
             match p {
                 Part::Text(t) if !t.is_empty() => parts.push(json!({ "text": t })),
-                Part::Image(Image::Base64 { mime, data }) => {
+                Part::Image(Image::Base64 { mime, data }) if !data.is_empty() => {
                     parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
                 }
                 Part::Image(Image::Url(u)) => {
                     parts.push(json!({ "fileData": { "mimeType": "image/*", "fileUri": u } }))
                 }
+                Part::Document(doc) => match doc {
+                    Document::Base64 { mime, data, .. }
+                        if !data.is_empty()
+                            && (mime.eq_ignore_ascii_case("application/pdf")
+                                || mime.eq_ignore_ascii_case("text/plain")) =>
+                    {
+                        parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
+                    }
+                    Document::Base64 { .. } => {
+                        parts.push(json!({ "text": format!("[document: {}]", doc.safe_label()) }))
+                    }
+                    Document::Url { url, mime, .. } => parts.push(json!({
+                        "fileData": {
+                            "mimeType": mime.as_deref().unwrap_or("application/pdf"),
+                            "fileUri": url
+                        }
+                    })),
+                },
                 Part::Reasoning { text, sig: Some(Sig::Gemini(s)) } if m.role == Role::Assistant => {
                     parts.push(json!({ "text": text, "thought": true, "thoughtSignature": s }))
                 }
@@ -324,13 +416,49 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 }
                 Part::ToolResult { id, name, content, is_error } => {
                     let name = name.clone().or_else(|| names.get(id).cloned()).unwrap_or_else(|| id.clone());
-                    let text = parts_text(content);
+                    let mut text = parts_text(content);
+                    let mut media_parts: Vec<Value> = Vec::new();
+                    for c in content {
+                        match c {
+                            Part::Image(Image::Base64 { mime, data }) if multimodal_fr && !data.is_empty() => {
+                                media_parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }));
+                            }
+                            Part::Document(doc @ Document::Base64 { mime, data, .. })
+                                if multimodal_fr
+                                    && !data.is_empty()
+                                    && (mime.eq_ignore_ascii_case("application/pdf")
+                                        || mime.eq_ignore_ascii_case("text/plain")) =>
+                            {
+                                media_parts.push(json!({
+                                    "inlineData": {
+                                        "mimeType": mime,
+                                        "data": data,
+                                        "displayName": doc.default_filename()
+                                    }
+                                }));
+                            }
+                            Part::Document(doc) => {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                if let Some(plain) = doc.decode_plain_text() {
+                                    text.push_str(&plain);
+                                } else {
+                                    text.push_str(&format!("[document: {}]", doc.safe_label()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     let key = if *is_error { "error" } else { "result" };
                     let response = super::object([(key, text.into())]);
-                    parts.push(super::object([(
-                        "functionResponse",
-                        super::object([("name", name.into()), ("response", response)]),
-                    )]));
+                    let mut fr = Map::with_capacity(3);
+                    fr.insert("name".into(), name.into());
+                    fr.insert("response".into(), response);
+                    if !media_parts.is_empty() {
+                        fr.insert("parts".into(), Value::Array(media_parts));
+                    }
+                    parts.push(super::object([("functionResponse", Value::Object(fr))]));
                 }
                 _ => {}
             }
@@ -471,16 +599,25 @@ impl Parser {
                 self.tools += 1;
                 out.push(Event::ToolStart {
                     key,
-                    id: fc["id"].as_str().map(String::from).unwrap_or_else(|| new_id("call_")),
+                    id: fc["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| new_id("call_")),
                     name: fc["name"].as_str().unwrap_or_default().to_string(),
                 });
-                out.push(Event::ToolArgs { key, delta: fc["args"].to_string() });
+                let args = if fc["args"].is_object() { fc["args"].to_string() } else { "{}".into() };
+                out.push(Event::ToolArgs { key, delta: args });
                 if let Some(s) = sig {
                     out.push(Event::ToolSig { key, sig: s });
                 }
             } else if let Some(img) = p.get("inlineData").or_else(|| p.get("inline_data")) {
-                if let Some(data) = img["data"].as_str() {
-                    let mime = g(img, "mimeType", "mime_type").as_str().unwrap_or("image/png").to_string();
+                if let Some(data) = img["data"].as_str().filter(|d| !d.is_empty()) {
+                    let mime = g(img, "mimeType", "mime_type")
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("image/png")
+                        .to_string();
                     out.push(Event::Image { mime, data: data.to_string() });
                 }
             } else if let Some(t) = p["text"].as_str() {
@@ -499,7 +636,11 @@ impl Parser {
         if let Some(u) = usage_of(&v["usageMetadata"]) {
             out.push(Event::Usage(u));
         }
-        if let Some(f) = cand["finishReason"].as_str() {
+        if let Some(f) = g(cand, "finishReason", "finish_reason")
+            .as_str()
+            .map(str::trim)
+            .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED"))
+        {
             out.push(Event::Finish(finish_of(f)));
         } else if g(g(v, "promptFeedback", "prompt_feedback"), "blockReason", "block_reason")
             .as_str()
@@ -514,7 +655,10 @@ impl Parser {
 impl StreamParser for Parser {
     fn feed_event(&mut self, _name: Option<&str>, _data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
         if let Some(v) = v {
-            self.chunk(unwrapped_chunk(v), out);
+            match v {
+                Value::Array(chunks) => chunks.iter().for_each(|c| self.chunk(unwrapped_chunk(c), out)),
+                _ => self.chunk(unwrapped_chunk(v), out),
+            }
         }
     }
 }

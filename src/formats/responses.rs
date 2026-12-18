@@ -180,6 +180,18 @@ pub fn parse_items(items: &[Value], req: &mut Request) {
                 let content = match &it["output"] {
                     Value::String(s) => vec![Part::Text(s.clone())],
                     Value::Array(_) => content_parts(&it["output"]),
+                    Value::Object(_) => {
+                        let parsed = content_parts(&Value::Array(vec![it["output"].clone()]));
+                        if !parsed.is_empty() {
+                            parsed
+                        } else if matches!(it["output"]["type"].as_str(), Some("input_file" | "input_image")) {
+                            // Never dump raw unredacted JSON (which may carry signed URLs or base64)
+                            // for malformed single-object media outputs.
+                            vec![Part::Text(format!("[{}]", it["output"]["type"].as_str().unwrap_or("media")))]
+                        } else {
+                            vec![Part::Text(it["output"].to_string())]
+                        }
+                    }
                     other => vec![Part::Text(other.to_string())],
                 };
                 req.messages.push(Message {
@@ -221,6 +233,24 @@ fn content_parts(v: &Value) -> Vec<Part> {
                     }
                     Some("refusal") => c["refusal"].as_str().map(|t| Part::Text(t.to_string())),
                     Some("input_image") => c["image_url"].as_str().map(|u| Part::Image(Image::from_url(u))),
+                    Some("input_file") => {
+                        let filename = c["filename"].as_str().filter(|s| !s.is_empty()).map(String::from);
+                        if let Some(data) = c["file_data"].as_str().filter(|s| !s.trim().is_empty()) {
+                            Document::from_file_data(data, filename).map(Part::Document)
+                        } else {
+                            c["file_url"]
+                                .as_str()
+                                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                                .map(|url| {
+                                    Part::Document(Document::Url {
+                                        url: url.to_string(),
+                                        mime: None,
+                                        title: filename,
+                                        context: None,
+                                    })
+                                })
+                        }
+                    }
                     _ => None,
                 };
                 let mut parts: Vec<Part> = part.into_iter().collect();
@@ -236,6 +266,7 @@ fn content_parts(v: &Value) -> Vec<Part> {
 
 // ----------------------------------------------------------------- request out
 
+#[derive(Default)]
 pub struct BuildOpts {
     /// ChatGPT Codex backend rejects sampling / length parameters.
     pub chatgpt_backend: bool,
@@ -243,6 +274,42 @@ pub struct BuildOpts {
     pub custom_tools: bool,
     /// Ask for medium reasoning when the client didn't say (Codex models always reason).
     pub default_reasoning: bool,
+    /// Backend accepts Responses `input_file` parts (OpenAI/Codex); others (xAI, Meta) get safe text placeholders.
+    pub supports_input_file: bool,
+}
+
+fn native_input_file_part(doc: &Document, allow_input_file: bool) -> Option<Value> {
+    if !allow_input_file {
+        return None;
+    }
+    match doc {
+        Document::Base64 { mime, .. } if mime.eq_ignore_ascii_case("application/pdf") => {
+            let file_data = doc.data_url()?;
+            Some(super::object([
+                ("type", "input_file".into()),
+                ("filename", doc.default_filename().into()),
+                ("file_data", file_data.into()),
+            ]))
+        }
+        Document::Url { url, mime, .. }
+            if (url.starts_with("http://") || url.starts_with("https://"))
+                && mime.as_deref().is_none_or(|m| m.eq_ignore_ascii_case("application/pdf")) =>
+        {
+            Some(super::object([("type", "input_file".into()), ("file_url", url.as_str().into())]))
+        }
+        _ => None,
+    }
+}
+
+fn input_file_part(doc: &Document, allow_input_file: bool) -> Value {
+    if let Some(native) = native_input_file_part(doc, allow_input_file) {
+        return native;
+    }
+    if let Some(text) = doc.decode_plain_text() {
+        json!({ "type": "input_text", "text": text })
+    } else {
+        json!({ "type": "input_text", "text": format!("[document: {}]", doc.safe_label()) })
+    }
 }
 
 pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
@@ -284,6 +351,9 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                 Part::Image(i) if m.role == Role::User => {
                     content.push(super::object([("type", "input_image".into()), ("image_url", i.to_url().into())]));
                 }
+                Part::Document(d) if m.role == Role::User => {
+                    content.push(input_file_part(d, opts.supports_input_file));
+                }
                 Part::CacheBreakpoint(metadata) => super::mark_openai_breakpoint(&mut content, metadata),
                 Part::Reasoning { text, sig: Some(sig @ Sig::Codex { .. }) } => {
                     flush(&mut content, &mut input);
@@ -317,8 +387,29 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                 Part::ToolResult { id, content: c, .. } => {
                     flush(&mut content, &mut input);
                     let ty = if custom_calls.contains(id) { "custom_tool_call_output" } else { "function_call_output" };
-                    let images: Vec<&Image> =
-                        c.iter().filter_map(|p| if let Part::Image(i) = p { Some(i) } else { None }).collect();
+                    let mut media: Vec<Value> = Vec::new();
+                    let mut extra_text: Vec<String> = Vec::new();
+                    for p in c {
+                        match p {
+                            Part::Image(i) => {
+                                media.push(super::object([
+                                    ("type", "input_image".into()),
+                                    ("image_url", i.to_url().into()),
+                                ]));
+                            }
+                            Part::Document(d) => {
+                                if let Some(native) = native_input_file_part(d, opts.supports_input_file) {
+                                    media.push(native);
+                                } else {
+                                    extra_text.push(
+                                        d.decode_plain_text()
+                                            .unwrap_or_else(|| format!("[document: {}]", d.safe_label())),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     let output = if super::has_openai_breakpoints(c) {
                         let mut content = Vec::new();
                         for part in c {
@@ -328,6 +419,7 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                                     ("type", "input_image".into()),
                                     ("image_url", image.to_url().into()),
                                 ])),
+                                Part::Document(doc) => content.push(input_file_part(doc, opts.supports_input_file)),
                                 Part::CacheBreakpoint(metadata) => {
                                     super::mark_openai_breakpoint(&mut content, metadata)
                                 }
@@ -335,14 +427,25 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                             }
                         }
                         Value::Array(content)
-                    } else if images.is_empty() {
-                        Value::String(parts_text(c))
+                    } else if media.is_empty() {
+                        let mut text = parts_text(c);
+                        for piece in extra_text {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&piece);
+                        }
+                        Value::String(text)
                     } else {
-                        let mut arr =
-                            vec![super::object([("type", "input_text".into()), ("text", parts_text(c).into())])];
-                        arr.extend(images.iter().map(|i| {
-                            super::object([("type", "input_image".into()), ("image_url", i.to_url().into())])
-                        }));
+                        let mut text = parts_text(c);
+                        for piece in extra_text {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&piece);
+                        }
+                        let mut arr = vec![super::object([("type", "input_text".into()), ("text", text.into())])];
+                        arr.extend(media);
                         Value::Array(arr)
                     };
                     input.push(super::object([
@@ -488,11 +591,11 @@ pub(super) struct PassthroughTextDelta<'a> {
     pub(super) delta: StrOnly<'a>,
     pub(super) output_index: Option<u64>,
     #[serde(rename = "content_index")]
-    _content_index: Option<u64>,
+    pub(super) content_index: Option<u64>,
     #[serde(rename = "sequence_number")]
     _sequence_number: Option<u64>,
     #[serde(rename = "item_id", borrow)]
-    _item_id: Option<StrOnly<'a>>,
+    pub(super) item_id: Option<StrOnly<'a>>,
     #[serde(rename = "obfuscation", borrow)]
     _obfuscation: Option<StrOnly<'a>>,
     #[serde(rename = "logprobs", borrow)]
@@ -559,15 +662,77 @@ pub struct Parser {
     had_args: HashSet<usize>,
     custom: HashSet<usize>,
     reasoning_parts: HashMap<usize, u64>,
-    text_seen: HashSet<usize>,
+    /// Emitted content part indices for messages carrying an `item_id` (zero-alloc lookup on deltas).
+    seen_parts_by_id: HashMap<String, HashSet<usize>>,
+    /// Emitted `(output_index, content_index)` for deltas/items that had NO `item_id`.
+    seen_parts_by_idx: HashSet<(usize, usize)>,
+    /// Emitted `(output_index, content_index)` for ANY delta/item with `output_index`
+    /// (including id-bearing deltas, so an id-less terminal snapshot at the same index never duplicates).
+    seen_parts_by_idx_any: HashSet<(usize, usize)>,
+    /// Emitted `content_index` values from deltas lacking both `output_index` and `item_id`.
+    unkeyed_parts: HashSet<usize>,
+    /// Output index of the first `message` item seen via `output_item.done`, so unkeyed deltas
+    /// cover the first message even when reasoning precedes it at index 0.
+    first_message_done: Option<usize>,
     produced_output: bool,
     reject_empty_incomplete: bool,
 }
 
 impl Parser {
+    fn record_part(&mut self, output_index: Option<usize>, item_id: Option<&str>, content_index: usize) {
+        if let Some(idx) = output_index {
+            self.seen_parts_by_idx_any.insert((idx, content_index));
+        }
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            if let Some(parts) = self.seen_parts_by_id.get_mut(id) {
+                parts.insert(content_index);
+            } else {
+                let mut set = HashSet::new();
+                set.insert(content_index);
+                self.seen_parts_by_id.insert(id.to_string(), set);
+            }
+        } else if let Some(idx) = output_index {
+            self.seen_parts_by_idx.insert((idx, content_index));
+        } else {
+            self.unkeyed_parts.insert(content_index);
+        }
+    }
+
+    fn part_seen(&self, output_index: usize, item_id: Option<&str>, content_index: usize, first_message: bool) -> bool {
+        if first_message && self.unkeyed_parts.contains(&content_index) {
+            return true;
+        }
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            if self.seen_parts_by_id.get(id).is_some_and(|parts| parts.contains(&content_index)) {
+                return true;
+            }
+            return self.seen_parts_by_idx.contains(&(output_index, content_index));
+        }
+        self.seen_parts_by_idx_any.contains(&(output_index, content_index))
+    }
+
+    fn emit_message_parts(&mut self, output_index: usize, item: &Value, first_message: bool, out: &mut Vec<Event>) {
+        let item_id = item["id"].as_str().filter(|s| !s.is_empty());
+        for (cidx, c) in item["content"].as_array().into_iter().flatten().enumerate() {
+            let text = if c["type"].as_str() == Some("refusal") { c["refusal"].as_str() } else { c["text"].as_str() };
+            if let Some(t) = text.filter(|t| !t.is_empty())
+                && !self.part_seen(output_index, item_id, cidx, first_message)
+            {
+                self.record_part(Some(output_index), item_id, cidx);
+                self.produced_output = true;
+                out.push(Event::Text(t.to_string()));
+            }
+        }
+    }
+
     pub(crate) fn append_passthrough_text_delta(&mut self, data: &str, aggregate: &mut Aggregate) -> bool {
         let Some(delta) = passthrough_text_delta(data) else { return false };
-        self.text_seen.insert(delta.output_index.unwrap_or_default() as usize);
+        let item_id = delta.item_id.as_ref().map(|s| s.as_cow());
+        self.record_part(
+            delta.output_index.map(|n| n as usize),
+            item_id.as_deref(),
+            delta.content_index.unwrap_or_default() as usize,
+        );
         if !delta.delta.is_empty() {
             self.produced_output = true;
             if !matches!(aggregate.parts.last(), Some(Part::Text(_))) {
@@ -698,8 +863,14 @@ fn failure_of(response: &Value) -> Event {
 }
 
 impl StreamParser for Parser {
-    fn note_fast_text_delta(&mut self, output_index: usize, non_empty: bool) {
-        self.text_seen.insert(output_index);
+    fn note_fast_text_delta(
+        &mut self,
+        output_index: Option<usize>,
+        content_index: usize,
+        item_id: Option<&str>,
+        non_empty: bool,
+    ) {
+        self.record_part(output_index, item_id, content_index);
         if non_empty {
             self.produced_output = true;
         }
@@ -751,14 +922,17 @@ impl StreamParser for Parser {
                     _ => {}
                 }
             }
-            "response.output_text.delta" => {
-                self.text_seen.insert(idx);
+            "response.output_text.delta" | "response.refusal.delta" => {
+                let raw_idx = v["output_index"].as_u64().map(|n| n as usize);
+                let cidx = v["content_index"].as_u64().unwrap_or(0) as usize;
+                let item_id = v["item_id"].as_str();
+                self.record_part(raw_idx, item_id, cidx);
                 if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
                     self.produced_output = true;
                     out.push(Event::Text(d.to_string()));
                 }
             }
-            "response.refusal.delta" | "response.custom_tool_call_input.delta" => {
+            "response.custom_tool_call_input.delta" => {
                 if v["delta"].as_str().is_some_and(|d| !d.is_empty()) {
                     self.produced_output = true;
                 }
@@ -802,18 +976,28 @@ impl StreamParser for Parser {
                         let input = item["input"].as_str().unwrap_or_default();
                         out.push(Event::ToolArgs { key: idx, delta: json!({ "input": input }).to_string() });
                     }
-                    Some("message") if !self.text_seen.contains(&idx) => {
-                        for c in item["content"].as_array().into_iter().flatten() {
-                            if let Some(t) = c["text"].as_str().filter(|t| !t.is_empty()) {
-                                out.push(Event::Text(t.to_string()));
-                            }
-                        }
+                    Some("message") => {
+                        let first_message = *self.first_message_done.get_or_insert(idx) == idx;
+                        self.emit_message_parts(idx, item, first_message, out);
                     }
                     _ => {}
                 }
             }
             "response.completed" | "response.incomplete" | "response.done" => {
                 let r = &v["response"];
+                if r["status"] != "failed" {
+                    // Recover unstreamed message text/refusal parts supplied on the terminal
+                    // snapshot while tracking every emitted `(item, content_index)` so repeated
+                    // terminal events or shifted indices never double-emit or falsely suppress.
+                    let mut saw_message = false;
+                    for (i, item) in r["output"].as_array().into_iter().flatten().enumerate() {
+                        if item["type"].as_str() == Some("message") {
+                            let first_message = !saw_message;
+                            saw_message = true;
+                            self.emit_message_parts(i, item, first_message, out);
+                        }
+                    }
+                }
                 if let Some(u) = usage_of(&r["usage"]) {
                     out.push(Event::Usage(u));
                 }
@@ -865,7 +1049,11 @@ pub(crate) fn full_to_events_checked(v: &Value, reject_empty_incomplete: bool) -
             }
             Some("message") => {
                 for c in item["content"].as_array().into_iter().flatten() {
-                    if let Some(t) = c["text"].as_str() {
+                    if c["type"].as_str() == Some("refusal") {
+                        if let Some(t) = c["refusal"].as_str().filter(|t| !t.is_empty()) {
+                            out.push(Event::Text(t.to_string()));
+                        }
+                    } else if let Some(t) = c["text"].as_str() {
                         out.push(Event::Text(t.to_string()));
                     }
                 }
@@ -1490,7 +1678,7 @@ mod tests {
         let mut p_fast = Parser::default();
         p_fast.set_reject_empty_incomplete(true);
         let mut out = Vec::new();
-        p_fast.note_fast_text_delta(0, true);
+        p_fast.note_fast_text_delta(Some(0), 0, Some("msg_1"), true);
         p_fast.feed_event(None, "", Some(&empty), &mut out);
         assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));
 
@@ -1581,5 +1769,251 @@ mod tests {
         assert_eq!(error_code_for(403, "error code: 1010"), "unauthorized_client");
         assert_eq!(error_code_for(403, "permission_denied: blocked by our content policy"), "unauthorized_client");
         assert_eq!(error_code_for(403, "forbidden"), "invalid_api_key");
+    }
+
+    #[test]
+    fn refusal_deltas_and_completed_only_messages_emit_once_without_duplication() {
+        // 1. response.refusal.delta emits text and does not duplicate on output_item.done / response.completed.
+        let mut p = Parser::default();
+        let mut out = Vec::new();
+        p.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.refusal.delta", "output_index": 0, "item_id": "msg_r", "delta": "Cannot help"})),
+            &mut out,
+        );
+        p.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {"id": "msg_r", "type": "message", "content": [{"type": "refusal", "refusal": "Cannot help"}]}
+            })),
+            &mut out,
+        );
+        p.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"id": "msg_r", "type": "message", "content": [{"type": "refusal", "refusal": "Cannot help"}]}]
+                }
+            })),
+            &mut out,
+        );
+        let texts: Vec<&str> =
+            out.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts, vec!["Cannot help"]);
+
+        // 2. Terminal response.completed recovers unstreamed message text & refusal.
+        let mut p2 = Parser::default();
+        let mut out2 = Vec::new();
+        p2.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{
+                        "id": "msg_1",
+                        "type": "message",
+                        "content": [
+                            {"type": "output_text", "text": "Final answer"},
+                            {"type": "refusal", "refusal": "Policy note"}
+                        ]
+                    }]
+                }
+            })),
+            &mut out2,
+        );
+        let texts2: Vec<&str> =
+            out2.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts2, vec!["Final answer", "Policy note"]);
+
+        // 3. Shifted output_index with matching item_id never duplicates streamed text.
+        let mut p3 = Parser::default();
+        let mut out3 = Vec::new();
+        p3.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.output_text.delta", "output_index": 1, "item_id": "msg_shift", "delta": "Hello"})),
+            &mut out3,
+        );
+        p3.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"id": "msg_shift", "type": "message", "content": [{"type": "output_text", "text": "Hello"}]}]
+                }
+            })),
+            &mut out3,
+        );
+        let texts3: Vec<&str> =
+            out3.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts3, vec!["Hello"]);
+
+        // 4. Non-streaming full_to_events emits refusal content too.
+        let full = full_to_events(&json!({
+            "id": "resp_1",
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "Refused"}]}]
+        }));
+        let full_texts: Vec<&str> =
+            full.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(full_texts, vec!["Refused"]);
+
+        // 5. Empty output_item.done does not suppress later terminal text; repeated completed + done emits once.
+        let mut p5 = Parser::default();
+        let mut out5 = Vec::new();
+        p5.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.output_item.done", "output_index": 0, "item": {"id": "m5", "type": "message", "content": []}})),
+            &mut out5,
+        );
+        let term5 = json!({
+            "type": "response.completed",
+            "response": {"status": "completed", "output": [{"id": "m5", "type": "message", "content": [{"type": "output_text", "text": "Recovered"}]}]}
+        });
+        p5.feed_event(None, "", Some(&term5), &mut out5);
+        let done5 = json!({"type": "response.done", "response": term5["response"]});
+        p5.feed_event(None, "", Some(&done5), &mut out5);
+        let texts5: Vec<&str> =
+            out5.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts5, vec!["Recovered"]);
+
+        // 6. Partial content_index streaming + shifted index with second unstreamed message.
+        let mut p6 = Parser::default();
+        let mut out6 = Vec::new();
+        p6.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.output_text.delta", "output_index": 1, "content_index": 0, "item_id": "msg_a", "delta": "A0"})),
+            &mut out6,
+        );
+        p6.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"id": "msg_a", "type": "message", "content": [{"type": "output_text", "text": "A0"}, {"type": "output_text", "text": "A1"}]},
+                        {"id": "msg_b", "type": "message", "content": [{"type": "output_text", "text": "B0"}]}
+                    ]
+                }
+            })),
+            &mut out6,
+        );
+        let texts6: Vec<&str> =
+            out6.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts6, vec!["A0", "A1", "B0"]);
+
+        // 7. Fast-path passthrough text delta deduplicates by item_id even on shifted output_index.
+        let mut p7 = Parser::default();
+        assert!(crate::formats::observe_fast_passthrough_text_delta(
+            crate::ir::Format::Responses,
+            Some("response.output_text.delta"),
+            r#"{"type":"response.output_text.delta","item_id":"msg_fast","output_index":1,"content_index":0,"delta":"Fast"}"#,
+            &mut p7,
+        ));
+        let mut out7 = Vec::new();
+        p7.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {"status": "completed", "output": [{"id": "msg_fast", "type": "message", "content": [{"type": "output_text", "text": "Fast"}]}]}
+            })),
+            &mut out7,
+        );
+        assert!(
+            out7.iter().all(|e| !matches!(e, Event::Text(_))),
+            "fast-path item_id must suppress duplicate: {out7:?}"
+        );
+
+        // 8. Keyed delta (`item_id: "m1"`, `output_index: 0`) followed by id-less response.completed (codex_sse_ok shape)
+        // must emit text once, not twice.
+        let mut p8 = Parser::default();
+        let mut out8 = Vec::new();
+        p8.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.output_text.delta", "item_id": "m1", "output_index": 0, "content_index": 0, "delta": "ok"})),
+            &mut out8,
+        );
+        p8.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {"status": "completed", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}]}
+            })),
+            &mut out8,
+        );
+        let texts8: Vec<&str> =
+            out8.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts8, vec!["ok"]);
+
+        // 9. One unkeyed delta (no output_index, no item_id) covers message 0 without dropping message 1.
+        let mut p9 = Parser::default();
+        let mut out9 = Vec::new();
+        p9.feed_event(None, "", Some(&json!({"type": "response.output_text.delta", "delta": "first"})), &mut out9);
+        p9.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"id": "m0", "type": "message", "content": [{"type": "output_text", "text": "first"}]},
+                        {"id": "m1", "type": "message", "content": [{"type": "output_text", "text": "second"}]}
+                    ]
+                }
+            })),
+            &mut out9,
+        );
+        let texts9: Vec<&str> =
+            out9.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts9, vec!["first", "second"]);
+
+        // 10. Unkeyed delta followed by `[reasoning, m0, m1]` covers `m0` (first message) without dropping `m1`.
+        let mut p10 = Parser::default();
+        let mut out10 = Vec::new();
+        p10.feed_event(None, "", Some(&json!({"type": "response.output_text.delta", "delta": "m0-text"})), &mut out10);
+        p10.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.output_item.done", "output_index": 1, "item": {"id": "m0", "type": "message", "content": [{"type": "output_text", "text": "m0-text"}]}})),
+            &mut out10,
+        );
+        p10.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"id": "rs_0", "type": "reasoning", "summary": []},
+                        {"id": "m0", "type": "message", "content": [{"type": "output_text", "text": "m0-text"}]},
+                        {"id": "m1", "type": "message", "content": [{"type": "output_text", "text": "m1-text"}]}
+                    ]
+                }
+            })),
+            &mut out10,
+        );
+        let texts10: Vec<&str> =
+            out10.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts10, vec!["m0-text", "m1-text"]);
     }
 }

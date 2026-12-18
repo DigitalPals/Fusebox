@@ -343,8 +343,27 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                         Part::Text(t) => text.push(t.clone()),
                         Part::Image(Image::Base64 { mime, data }) => images.push(json!([data, mime])),
                         Part::Image(Image::Url(u)) => text.push(format!("[image: {u}]")),
+                        Part::Document(doc) => {
+                            if let Some(plain) = doc.decode_plain_text() {
+                                text.push(plain);
+                            } else {
+                                text.push(format!("[document: {}]", doc.safe_label()));
+                            }
+                        }
                         Part::ToolResult { id, content, .. } => {
-                            let body = crate::ir::parts_text(content);
+                            let mut body = crate::ir::parts_text(content);
+                            for doc in content.iter().filter_map(|c| match c {
+                                Part::Document(doc) => Some(
+                                    doc.decode_plain_text()
+                                        .unwrap_or_else(|| format!("[document: {}]", doc.safe_label())),
+                                ),
+                                _ => None,
+                            }) {
+                                if !body.is_empty() {
+                                    body.push('\n');
+                                }
+                                body.push_str(&doc);
+                            }
                             let imgs: Vec<Value> = content
                                 .iter()
                                 .filter_map(|c| match c {
