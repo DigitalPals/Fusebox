@@ -305,7 +305,33 @@ fn scalar(v: Value) -> String {
 }
 
 fn type_of(v: &Value) -> Option<&str> {
-    v.get("type").and_then(Value::as_str)
+    match v.get("type") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Array(ts)) => {
+            let mut best: Option<(&str, i32)> = None;
+            for t in ts.iter().filter_map(Value::as_str) {
+                let score = match t {
+                    "object" => 3,
+                    "array" => 2,
+                    "null" => 0,
+                    _ => 1,
+                };
+                if best.is_none_or(|(_, s)| score > s) {
+                    best = Some((t, score));
+                }
+            }
+            best.map(|(t, _)| t)
+        }
+        _ => None,
+    }
+}
+
+fn branch_has_null(v: &Value) -> bool {
+    match v.get("type") {
+        Some(Value::String(s)) => s == "null",
+        Some(Value::Array(ts)) => ts.iter().any(|t| t.as_str() == Some("null")),
+        _ => false,
+    }
 }
 
 /// Strongest branch of a union: object > array > other > null.
@@ -390,7 +416,7 @@ fn clean_branch(v: Value, opts: Opts) -> Value {
         if items.is_empty() {
             continue;
         }
-        let has_null = items.iter().any(|i| type_of(i) == Some("null"));
+        let has_null = items.iter().any(branch_has_null);
         if let Some(Value::Object(props)) = m.get_mut("properties") {
             for mut it in items {
                 if let Some(Value::Object(bp)) = it.get_mut("properties").map(Value::take) {
@@ -419,30 +445,59 @@ fn clean_branch(v: Value, opts: Opts) -> Value {
         }
     }
 
-    // ["string", "null"] -> "string" + nullable.
+    // ["string", "null"] -> "string" + nullable; pure ["null"] stays "null".
     if let Some(Value::Array(ts)) = m.get_mut("type").filter(|ty| ty.is_array()).map(Value::take) {
+        let has_null = ts.iter().any(|t| t == "null");
         let non_null: Vec<&str> = ts.iter().filter_map(Value::as_str).filter(|t| *t != "null").collect();
-        if ts.iter().any(|t| t == "null") {
+        if has_null && !non_null.is_empty() {
             m.insert("nullable".into(), true.into());
         }
         if non_null.len() > 1 {
             hint(&mut m, format!("Accepts: {}", non_null.join(" | ")));
         }
-        m.insert("type".into(), non_null.first().copied().unwrap_or("string").into());
+        let chosen = if let Some(&first) = non_null.first() {
+            first
+        } else if has_null {
+            "null"
+        } else {
+            "string"
+        };
+        m.insert("type".into(), chosen.into());
     }
 
     if let Some(c) = m.remove("const") {
         m.entry("enum").or_insert_with(|| Value::Array(vec![c]));
     }
     if let Some(Value::Array(vals)) = m.remove("enum") {
-        let vals: Vec<String> = vals.into_iter().map(scalar).collect();
-        let boolean = m.get("type").and_then(Value::as_str) == Some("boolean");
-        if opts.drop_enums || boolean {
-            hint(&mut m, format!("Allowed: {}", vals.join(", ")));
-            m.entry("type").or_insert_with(|| "string".into());
+        let mut saw_null = false;
+        let mut cleaned: Vec<String> = Vec::new();
+        for v in vals {
+            if v.is_null() {
+                saw_null = true;
+                continue;
+            }
+            let s = scalar(v);
+            if s.trim().is_empty() {
+                continue;
+            }
+            if !cleaned.contains(&s) {
+                cleaned.push(s);
+            }
+        }
+        if saw_null {
+            m.insert("nullable".into(), true.into());
+        }
+        if !cleaned.is_empty() {
+            let boolean = m.get("type").and_then(Value::as_str) == Some("boolean");
+            if opts.drop_enums || boolean {
+                hint(&mut m, format!("Allowed: {}", cleaned.join(", ")));
+                m.entry("type").or_insert_with(|| "string".into());
+            } else {
+                m.insert("enum".into(), cleaned.into_iter().map(Value::String).collect::<Vec<_>>().into());
+                m.insert("type".into(), "string".into());
+            }
         } else {
-            m.insert("enum".into(), vals.into_iter().map(Value::String).collect::<Vec<_>>().into());
-            m.insert("type".into(), "string".into());
+            m.entry("type").or_insert_with(|| "string".into());
         }
     }
 
@@ -501,12 +556,19 @@ fn clean_branch(v: Value, opts: Opts) -> Value {
         None => {}
     }
 
-    // `required` may only name existing properties.
-    if let Some(Value::Array(mut req)) = m.remove("required") {
+    // `required` may only name existing properties, stably deduplicated.
+    if let Some(Value::Array(req)) = m.remove("required") {
         let props = m.get("properties").and_then(Value::as_object);
-        req.retain(|r| r.as_str().is_some_and(|name| props.is_some_and(|p| p.contains_key(name))));
-        if !req.is_empty() {
-            m.insert("required".into(), req.into());
+        let mut seen = std::collections::HashSet::new();
+        let deduped: Vec<Value> = req
+            .into_iter()
+            .filter_map(|r| {
+                let name = r.as_str()?;
+                (props.is_some_and(|p| p.contains_key(name)) && seen.insert(name.to_string())).then_some(r)
+            })
+            .collect();
+        if !deduped.is_empty() {
+            m.insert("required".into(), deduped.into());
         }
     }
     Value::Object(m)
@@ -686,5 +748,35 @@ mod tests {
         });
         let out = clean_response(&schema);
         assert_eq!(out["properties"]["root"]["properties"]["next"]["type"], "object");
+    }
+
+    #[test]
+    fn schema_cleaner_strips_blank_and_null_enums_handles_array_type_unions_and_dedupes_required() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "mixed_enum": { "type": "string", "enum": ["alpha", "", "   ", null, "alpha", "beta"] },
+                "only_blank_enum": { "type": "string", "enum": ["", "   ", null] },
+                "pure_null": { "type": ["null"] },
+                "union_array_type": {
+                    "anyOf": [
+                        { "type": "string" },
+                        { "type": ["object", "null"], "properties": { "k": { "type": "integer" } } }
+                    ]
+                }
+            },
+            "required": ["mixed_enum", 123, "mixed_enum", "pure_null", "missing"]
+        });
+        let resp = clean_response(&schema);
+        assert_eq!(resp["properties"]["mixed_enum"]["enum"], json!(["alpha", "beta"]));
+        assert_eq!(resp["properties"]["mixed_enum"]["nullable"], true);
+        assert!(resp["properties"]["only_blank_enum"].get("enum").is_none());
+        assert_eq!(resp["properties"]["only_blank_enum"]["nullable"], true);
+        assert_eq!(resp["properties"]["only_blank_enum"]["type"], "string");
+        assert_eq!(resp["properties"]["pure_null"]["type"], "null");
+        assert_eq!(resp["properties"]["union_array_type"]["type"], "object");
+        assert_eq!(resp["properties"]["union_array_type"]["nullable"], true);
+        assert!(resp["properties"]["union_array_type"]["properties"].get("k").is_some());
+        assert_eq!(resp["required"], json!(["mixed_enum", "pure_null"]));
     }
 }

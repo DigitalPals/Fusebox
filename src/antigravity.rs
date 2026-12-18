@@ -808,10 +808,13 @@ fn session_id(req: &Value, account_id: Option<&str>, session_salt: Option<&str>)
     format!("-{n}")
 }
 
-/// Cloud Code turns a response schema into a forced tool, which Opus and Sonnet 5.5
-/// reject. They get the schema as an instruction instead, so the JSON is not guaranteed.
+/// Cloud Code turns a response schema into a forced tool, which Opus 5.5, Sonnet 5.5,
+/// Fable and Mythos reject. They get the schema as an instruction instead, so the JSON is not guaranteed.
 fn schema_as_instruction(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
+    if m.contains("fable") || m.contains("mythos") {
+        return true;
+    }
     ["opus-5-5", "sonnet-5-5"].iter().any(|name| {
         m.match_indices(name).any(|(at, _)| !m[at + name.len()..].starts_with(|c: char| c.is_ascii_digit()))
     })
@@ -1394,5 +1397,19 @@ pub(crate) mod tests {
         let decls = wrapped["request"]["tools"][0]["functionDeclarations"].as_array().unwrap();
         assert_eq!(decls.len(), 1);
         assert_eq!(decls[0]["name"], "read");
+
+        // Claude Fable and Mythos also move response schema into systemInstruction.
+        for model in ["claude-fable-5-2", "claude-mythos-5-2"] {
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": {"type": "object"}}
+            });
+            let wrapped = envelope(req, model, Some("proj"));
+            assert!(wrapped["request"]["generationConfig"].get("responseJsonSchema").is_none(), "{model}");
+            assert!(
+                wrapped["request"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap().contains("JSON schema"),
+                "{model}"
+            );
+        }
     }
 }
