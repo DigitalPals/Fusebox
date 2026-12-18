@@ -302,10 +302,10 @@ pub fn faults(accounts: &[AccountView], now: DateTime<Utc>) -> Vec<Fault> {
             continue;
         }
         if a.account_on_hold {
-            let detail = a
-                .last_error
-                .as_deref()
-                .unwrap_or("Anthropic put this Claude account on hold. Check claude.ai and reconnect once cleared.");
+            let detail =
+                a.last_error.as_deref().filter(|e| e.to_ascii_lowercase().contains("account_on_hold")).unwrap_or(
+                    "Anthropic put this Claude account on hold. Check claude.ai and reconnect once cleared.",
+                );
             out.push(Fault {
                 kind: "hold",
                 level: "err",
@@ -495,18 +495,20 @@ pub fn faults(accounts: &[AccountView], now: DateTime<Utc>) -> Vec<Fault> {
             continue;
         }
         let name = &members[0].group_name;
+        let held = |a: &AccountView| a.account_on_hold || a.google_hold.is_some();
         let back = members
             .iter()
+            .filter(|a| !held(a))
             .filter_map(|a| a.pauses.get("*").filter(|(_, kind)| matches!(*kind, "quota" | "rate_limit")))
             .map(|(until, _)| *until)
             .min();
-        let used_up = members.iter().all(|a| matches!(a.pauses.get("*"), Some((_, "quota"))));
+        let used_up = members.iter().all(|a| !held(a) && matches!(a.pauses.get("*"), Some((_, "quota"))));
         let title = if used_up {
             format!("Every {name} account is used up")
         } else {
             format!("No {name} account can take requests")
         };
-        let all_on_hold = members.iter().all(|a| a.account_on_hold || a.google_hold.is_some());
+        let all_on_hold = members.iter().all(|a| held(a));
         let body = match back {
             Some(t) => format!("Requests for {name} models will fail. The first is back in {}.", span(t - now)),
             None if all_on_hold => {
@@ -902,8 +904,22 @@ mod tests {
         let m = claude.member();
         assert!(m.paused && !m.signed_in);
 
-        // Dismissing `last_error` must not make an active `account_on_hold` appear available.
+        // Dismissing `last_error` must not make an active `account_on_hold` appear available,
+        // and an exhausted quota pause on the held account must not produce a false recovery ETA
+        // or "Every Claude account is used up" title, nor display an unrelated error as hold detail.
+        claude.last_error = Some("403: unrelated error".into());
+        claude.pauses.insert("*".into(), (now + Duration::minutes(30), "quota"));
+        assert!(claude.unavailable());
+        let f_quota = faults(&[claude.clone()], now);
+        let hold_q = f_quota.iter().find(|f| f.key == "hold:a").unwrap();
+        assert!(hold_q.detail.as_deref().unwrap().contains("Anthropic put this Claude account on hold"));
+        let prov_q = f_quota.iter().find(|f| f.key == "provider:claude").unwrap();
+        assert_eq!(prov_q.title, "No Claude account can take requests");
+        assert!(prov_q.body.contains("account hold is cleared"), "{}", prov_q.body);
+        assert!(prov_q.until.is_none());
+
         claude.last_error = None;
+        claude.pauses.clear();
         assert!(claude.unavailable());
         let f_cleared = faults(&[claude.clone()], now);
         assert!(f_cleared.iter().any(|f| f.key == "hold:a"));

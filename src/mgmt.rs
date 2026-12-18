@@ -3535,6 +3535,27 @@ mod tests {
         let steps_after = app.pool.route_order("claude-opus-5-5", &cfg, None, &Default::default());
         assert_eq!(steps_after[0].state, "account_on_hold");
 
+        // Temporarily cooling accounts sort ahead of indefinitely held `account_on_hold` accounts.
+        let cfg2 = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![crate::config::KeyEntry { api_key: "sk-cooling".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app2 = App::new(cfg2.clone(), dir.join("config.yaml"));
+        for a in app2.pool.all() {
+            if a.is_oauth() {
+                a.state.lock().refresh_hold = Some(crate::accounts::RefreshHold::new_account_on_hold(
+                    "ref-1",
+                    "tok-1",
+                    "OAuth endpoint returned HTTP 400 (account_on_hold)".into(),
+                ));
+            } else {
+                a.cool(Some("claude-opus-5-5"), chrono::Utc::now() + chrono::Duration::minutes(5), "429");
+            }
+        }
+        let ordered = app2.pool.route_order("claude-opus-5-5", &cfg2, None, &Default::default());
+        assert_eq!(ordered.iter().map(|s| s.state).collect::<Vec<_>>(), vec!["cooling", "account_on_hold"]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

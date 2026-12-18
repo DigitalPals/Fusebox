@@ -496,7 +496,16 @@ pub fn supports_mid_session_system(model: &str) -> bool {
     if base.contains('[') || base.contains(']') {
         return false;
     }
-    let base = base.replace('.', "-");
+    let bytes = base.as_bytes();
+    let mut normalized_base = String::with_capacity(base.len());
+    for (i, ch) in base.char_indices() {
+        if ch == '.' && i > 0 && i + 1 < bytes.len() && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_digit() {
+            normalized_base.push('-');
+        } else {
+            normalized_base.push(ch);
+        }
+    }
+    let base = normalized_base.as_str();
     let is_date = |s: &str| s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit());
     let exact_or_dated = |prefix: &str| {
         base == prefix || base.strip_prefix(prefix).and_then(|r| r.strip_prefix('-')).is_some_and(is_date)

@@ -2959,7 +2959,9 @@ impl Pool {
             step.fallback = true;
             steps.push(step);
         }
-        rest.sort_by_key(|s| (s.state == "disabled", s.state == "signin" || s.state == "held", s.until));
+        rest.sort_by_key(|s| {
+            (s.state == "disabled", matches!(s.state, "signin" | "held" | "account_on_hold"), s.until)
+        });
         steps.extend(rest);
         steps
     }
@@ -3115,8 +3117,8 @@ impl Pool {
 pub struct RouteStep {
     pub account: String,
     pub upstream: String,
-    /// "ready", "cooling", "signin" (held out until a sign-in), "held" (Google holds the
-    /// account out) or "disabled".
+    /// "ready", "cooling", "signin" (held out until a sign-in), "account_on_hold" (Anthropic
+    /// holds the account out), "held" (Google holds the account out) or "disabled".
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,

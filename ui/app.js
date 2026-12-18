@@ -1404,8 +1404,8 @@ function alertsList() {
     if (st.hold) {
       out.push({ lvl: 'err', id: a.id, title: holdTitle(st.hold), detail: holdDetail(st.hold), act: 'View' });
     } else if (st.accountOnHold) {
-      out.push({ lvl: 'err', id: a.id, title: 'Account on hold',
-        detail: String(hideEmails(a.last_error || 'Anthropic put this account on hold. Check claude.ai and reconnect once cleared.')).slice(0, 160), act: 'View' });
+      const holdDetailText = /account_on_hold/i.test(a.last_error || '') ? a.last_error : 'Anthropic put this account on hold. Check claude.ai and reconnect once cleared.';
+      out.push({ lvl: 'err', id: a.id, title: 'Account on hold', detail: String(hideEmails(holdDetailText)).slice(0, 160), act: 'View' });
     } else if (st.cls === 'error') {
       out.push(st.signin
         ? { lvl: 'err', id: a.id, title: 'Sign-in expired', detail: 'Token refresh failed. Sign in again to put it back in rotation.', act: 'Sign in', signin: true }
@@ -3457,8 +3457,8 @@ function routeStepText(step, a) {
   const st = acctState(a);
   if (a.watch) return { txt: 'Watch only · skipped', short: 'Watch only', cls: 'off' };
   if (step.state === 'disabled' || a.disabled) return { txt: 'Disabled · skipped', short: 'Disabled', cls: 'off' };
-  // Held out until a sign-in, even after its error was cleared or the account reset.
   if (step.state === 'account_on_hold' || st.accountOnHold) return { txt: 'Account on hold · skipped', short: 'On hold', cls: 'err' };
+  // Held out until a sign-in, even after its error was cleared or the account reset.
   if (step.state === 'signin') return { txt: 'Sign-in expired · skipped', short: 'Sign-in expired', cls: 'err' };
   if (step.state === 'held' || st.hold) {
     const short = st.hold?.kind === 'verify' ? 'Verify with Google' : 'Suspended by Google';

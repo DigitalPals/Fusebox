@@ -1984,6 +1984,8 @@ mod tests {
             "claude-sonnet-5-5-legacy",
             "claude-opus-5-5-2026",
             "claude-opus-5-5[1m]extra",
+            "claude.opus.5",
+            "claude-mythos.preview",
             "anthropic/claude-opus-5-5",
             "custom-model",
             "",
