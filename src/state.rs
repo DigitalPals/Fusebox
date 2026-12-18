@@ -300,7 +300,9 @@ impl Http {
     /// Each signed-in subscription gets its own connections, as its own CLI would:
     /// requests for different accounts never share one HTTP/2 connection. Antigravity
     /// accounts use HTTP/1.1, as the IDE does; Google's backend treats shared HTTP/2
-    /// connections less kindly. API keys share a pool per proxy.
+    /// connections less kindly. Meta subscriptions use HTTP/1.1 too, and close idle
+    /// connections after a minute, before Meta's edge drops them. API keys share a
+    /// pool per proxy.
     pub fn for_account(&self, acct: &crate::accounts::Account) -> reqwest::Client {
         self.build(acct.proxy_url.as_deref(), Sharing::for_account(acct), false, false)
     }
@@ -337,9 +339,9 @@ impl Http {
             proxy.filter(|p| !p.is_empty()).map(String::from).unwrap_or_else(|| self.default_proxy.lock().clone());
         let account = match pool {
             Sharing::Shared => None,
-            Sharing::Account(acct) | Sharing::Http1(acct) => Some(AccountPool::new(acct)),
+            Sharing::Account(acct) | Sharing::Http1(acct, _) => Some(AccountPool::new(acct)),
         };
-        let http1 = matches!(pool, Sharing::Http1(_));
+        let (http1, idle) = pool.transport();
         let key = ClientPool { proxy: proxy.clone(), account, http1, reset, control };
         if let Some(c) = self.clients.read().get(&key) {
             return c.clone();
@@ -361,7 +363,7 @@ impl Http {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(600))
-            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_idle_timeout(idle)
             .tcp_keepalive(KEEPALIVE_IDLE)
             .tcp_keepalive_interval(KEEPALIVE_INTERVAL)
             .tcp_keepalive_retries(KEEPALIVE_RETRIES);
@@ -391,7 +393,7 @@ impl Http {
             }
         }
         if http1 {
-            b = b.http1_only().pool_idle_timeout(Duration::from_secs(200));
+            b = b.http1_only();
         }
         let c = b.build().expect("http client");
         clients.insert(key, c.clone());
@@ -405,16 +407,32 @@ enum Sharing<'a> {
     Shared,
     /// One account's own HTTP/2-capable pool.
     Account(&'a crate::accounts::Account),
-    /// One account's own HTTP/1.1 pool.
-    Http1(&'a crate::accounts::Account),
+    /// One account's own HTTP/1.1 pool, and how long an idle connection stays open.
+    Http1(&'a crate::accounts::Account, Duration),
 }
+
+/// How long an idle pooled connection stays open, unless its provider needs another time.
+const POOL_IDLE: Duration = Duration::from_secs(90);
+/// Antigravity's IDE keeps its HTTP/1.1 connections open for a long time.
+const ANTIGRAVITY_POOL_IDLE: Duration = Duration::from_secs(200);
+/// Meta's edge closes idle connections sooner, so a reused one would fail mid-request.
+const META_POOL_IDLE: Duration = Duration::from_secs(60);
 
 impl<'a> Sharing<'a> {
     fn for_account(acct: &'a crate::accounts::Account) -> Self {
         match acct.provider {
-            crate::accounts::Provider::Antigravity => Self::Http1(acct),
+            crate::accounts::Provider::Antigravity => Self::Http1(acct, ANTIGRAVITY_POOL_IDLE),
+            crate::accounts::Provider::Meta if acct.is_oauth() => Self::Http1(acct, META_POOL_IDLE),
             _ if acct.is_oauth() => Self::Account(acct),
             _ => Self::Shared,
+        }
+    }
+
+    /// Whether the pool speaks only HTTP/1.1, and how long its idle connections stay open.
+    fn transport(self) -> (bool, Duration) {
+        match self {
+            Self::Http1(_, idle) => (true, idle),
+            Self::Shared | Self::Account(_) => (false, POOL_IDLE),
         }
     }
 }
@@ -875,6 +893,68 @@ mod tests {
         http.retain_accounts(&[]);
         assert_eq!(count(), 1, "shared pools are never pruned");
         assert!(http.account_tls.lock().is_empty());
+    }
+
+    #[test]
+    fn meta_and_antigravity_accounts_get_http1_pools_with_their_own_idle_times() {
+        let dir = std::env::temp_dir().join(format!("fusebox-pool-shape-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, cred) in [
+            (
+                "meta-a.json",
+                serde_json::json!({"type": "meta", "auth_kind": "oauth", "api_key": "test-only",
+                    "base_url": "https://api.meta.ai/v1", "email": "m@example.invalid"}),
+            ),
+            (
+                "antigravity-a.json",
+                serde_json::json!({"type": "antigravity", "access_token": "t", "email": "a@example.invalid",
+                    "project_id": "p"}),
+            ),
+        ] {
+            std::fs::write(dir.join(name), cred.to_string()).unwrap();
+        }
+        let cfg = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: ["oauth", "key"]
+                .map(|key| crate::config::KeyEntry { api_key: key.into(), ..Default::default() })
+                .to_vec(),
+            ..Default::default()
+        };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        let accounts = pool.all();
+        let find = |pred: &dyn Fn(&crate::accounts::Account) -> bool| accounts.iter().find(|a| pred(a)).unwrap();
+        let meta = find(&|a| a.provider == crate::accounts::Provider::Meta);
+        let antigravity = find(&|a| a.provider == crate::accounts::Provider::Antigravity);
+        let claude: Vec<_> = accounts.iter().filter(|a| a.provider == crate::accounts::Provider::Claude).collect();
+        *claude[0].cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+            access_token: "token".into(),
+            ..Default::default()
+        });
+        assert!(meta.is_oauth(), "the Meta sign-in is a subscription");
+        let shape = |acct: &crate::accounts::Account| {
+            let sharing = Sharing::for_account(acct);
+            (matches!(sharing, Sharing::Shared), sharing.transport())
+        };
+        assert_eq!(shape(meta), (false, (true, Duration::from_secs(60))), "Meta: own HTTP/1.1 pool, 60 s idle");
+        assert_eq!(shape(antigravity), (false, (true, Duration::from_secs(200))), "Antigravity keeps 200 s");
+        assert_eq!(shape(claude[0]), (false, (false, Duration::from_secs(90))), "other subscriptions keep 90 s");
+        assert_eq!(shape(claude[1]), (true, (false, Duration::from_secs(90))), "API keys share a pool");
+
+        let http = Http::new("direct");
+        http.for_account(meta);
+        http.for_account(antigravity);
+        http.for_account(claude[0]);
+        let keys = http.clients.read();
+        let http1_of = |acct: &crate::accounts::Account| {
+            keys.keys().find(|k| k.account.as_ref().is_some_and(|a| a.id == acct.id)).map(|k| k.http1)
+        };
+        assert_eq!(http1_of(meta), Some(true));
+        assert_eq!(http1_of(antigravity), Some(true));
+        assert_eq!(http1_of(claude[0]), Some(false));
+        drop(keys);
+        assert_eq!(http.account_tls.lock().len(), 3, "each subscription keeps its own TLS tickets");
     }
 
     #[tokio::test]
