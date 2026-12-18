@@ -379,7 +379,9 @@ pub fn translate_args(args: Vec<String>) -> Vec<String> {
             }
             "no-browser" => rest.push("--no-browser".into()),
             "claude-login" => login = Some("claude".into()),
-            "codex-login" | "codex-device-login" => login = Some("codex".into()),
+            "codex-login" => login = Some("codex".into()),
+            // OpenAI's device-code sign-in, for machines without a browser or callback port.
+            "codex-device-login" => login = Some("codex-device".into()),
             "antigravity-login" => login = Some("antigravity".into()),
             "kimi-login" | "kimi-ai-login" => login = Some("kimi".into()),
             "xai-login" => login = Some("xai".into()),
@@ -566,5 +568,19 @@ disable-claude-cloak-mode: true
         assert_eq!(a(&["x", "-vertex-import", "k.json"]), ["x", "login", "vertex", "--file", "k.json"]);
         assert_eq!(a(&["x", "login", "codex", "--no-browser"]), ["x", "login", "codex", "--no-browser"]);
         assert_eq!(a(&["x", "-c", "a.yaml"]), ["x", "-c", "a.yaml"]);
+    }
+
+    /// CLIProxyAPI's `-codex-device-login` is the device-code sign-in, not the browser one.
+    #[test]
+    fn codex_device_login_is_its_own_sign_in() {
+        let a = |v: &[&str]| translate_args(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(a(&["x", "-codex-login"]), ["x", "login", "codex"]);
+        assert_eq!(a(&["x", "--codex-login", "-no-browser"]), ["x", "login", "codex", "--no-browser"]);
+        assert_eq!(a(&["x", "-codex-device-login"]), ["x", "login", "codex-device"]);
+        assert_eq!(
+            a(&["x", "--codex-device-login", "--no-browser", "-config", "/c.yaml"]),
+            ["x", "--config", "/c.yaml", "login", "codex-device", "--no-browser"]
+        );
+        assert_ne!(a(&["x", "-codex-device-login"]), a(&["x", "-codex-login"]));
     }
 }

@@ -105,12 +105,16 @@ enum Cmd {
     },
     /// Run the proxy server (default).
     Serve,
-    /// Sign in to an account: claude, codex, antigravity, kimi, xai, meta, devin or vertex.
+    /// Sign in to an account: claude, codex, antigravity, kimi, xai, meta, devin or vertex
+    /// (codex-device for Codex's device-code sign-in).
     Login {
         provider: String,
         /// Print the URL instead of opening a browser.
         #[arg(long)]
         no_browser: bool,
+        /// Codex: sign in with a code shown here instead of a browser redirect.
+        #[arg(long)]
+        device: bool,
         /// Vertex: path to a service account key (JSON).
         #[arg(long)]
         file: Option<PathBuf>,
@@ -258,8 +262,8 @@ async fn run() -> Result<()> {
 
     let app = tokio::task::spawn_blocking(move || App::new(cfg, path)).await?;
     match command {
-        Some(Cmd::Login { provider, no_browser, file, location }) => {
-            login(app, &provider, no_browser, file, &location).await
+        Some(Cmd::Login { provider, no_browser, device, file, location }) => {
+            login(app, &provider, no_browser, device, file, &location).await
         }
         _ => serve(app).await,
     }
@@ -673,10 +677,24 @@ async fn watch(app: Arc<App>) {
     }
 }
 
-async fn login(app: Arc<App>, provider: &str, no_browser: bool, file: Option<PathBuf>, location: &str) -> Result<()> {
-    let Some(provider) = Provider::parse(provider) else {
-        anyhow::bail!("unknown provider `{provider}` (claude, codex, antigravity, kimi, xai, meta, devin, vertex)")
+async fn login(
+    app: Arc<App>,
+    provider: &str,
+    no_browser: bool,
+    device: bool,
+    file: Option<PathBuf>,
+    location: &str,
+) -> Result<()> {
+    let Some((provider, device_target)) = mgmt::login_target(provider) else {
+        anyhow::bail!(
+            "unknown provider `{provider}` (claude, codex, codex-device, antigravity, kimi, xai, meta, devin, vertex)"
+        )
     };
+    // Kimi, xAI and Meta always sign in with a device code.
+    let codex_device = provider == Provider::Codex && (device || device_target);
+    if device && !matches!(provider, Provider::Codex | Provider::Kimi | Provider::Xai | Provider::Meta) {
+        anyhow::bail!("`--device` is for codex; {} signs in through the browser", provider.as_str());
+    }
     if provider == Provider::Vertex {
         let Some(path) = file else { anyhow::bail!("pass the service account key with --file key.json") };
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -684,7 +702,11 @@ async fn login(app: Arc<App>, provider: &str, no_browser: bool, file: Option<Pat
         println!("\n✓ Added Vertex service account {label}");
         return Ok(());
     }
-    let (state, login) = mgmt::start_login(&app, provider).await?;
+    let (state, login) = if codex_device {
+        mgmt::start_codex_device_login(&app).await?
+    } else {
+        mgmt::start_login(&app, provider).await?
+    };
     if login.kind == "device" {
         println!(
             "\nOpen this URL and enter the code:\n\n  {}\n\n  code: \x1b[1m{}\x1b[0m\n",

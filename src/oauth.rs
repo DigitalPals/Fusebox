@@ -368,40 +368,45 @@ pub async fn exchange(
                 vec![("expires_in", v["expires_in"].clone()), ("timestamp", Utc::now().timestamp_millis().into())];
             Ok((o, name, extra))
         }
-        _ => {
-            let form = [
-                ("grant_type", "authorization_code"),
-                ("client_id", codex::CLIENT_ID),
-                ("code", code),
-                ("redirect_uri", codex::REDIRECT),
-                ("code_verifier", verifier),
-            ];
-            let v = read_json(
-                http.post(codex::TOKEN_URL)
-                    .header("Accept", "application/json")
-                    .form(&form)
-                    .send()
-                    .await
-                    .map_err(transport_error)?,
-            )
-            .await?;
-            let id_token = v["id_token"].as_str().unwrap_or_default().to_string();
-            let claims = jwt_claims(&id_token);
-            let auth = &claims["https://api.openai.com/auth"];
-            let o = OAuth {
-                access_token: v["access_token"].as_str().unwrap_or_default().to_string(),
-                refresh_token: v["refresh_token"].as_str().unwrap_or_default().to_string(),
-                expires_at: expiry(&v),
-                email: claims["email"].as_str().map(String::from),
-                account_id: auth["chatgpt_account_id"].as_str().map(String::from),
-                ..Default::default()
-            };
-            let plan = auth["chatgpt_plan_type"].as_str().unwrap_or("free").to_string();
-            let name =
-                format!("codex-{}-{}.json", file_safe(o.email.as_deref().unwrap_or("account")), file_safe(&plan));
-            Ok((o, name, vec![("id_token", id_token.into()), ("plan_type", plan.into())]))
-        }
+        _ => codex_exchange(&http, codex::TOKEN_URL, code, codex::REDIRECT, verifier).await,
     }
+}
+
+/// Trades a Codex authorization code for tokens and names the credential file. The
+/// browser sign-in and the device-code sign-in (whose code and verifier OpenAI hands
+/// out itself, for its own redirect URI) both end here, so their files are alike.
+pub(crate) async fn codex_exchange(
+    http: &reqwest::Client,
+    token_url: &str,
+    code: &str,
+    redirect_uri: &str,
+    verifier: &str,
+) -> Result<(OAuth, String, Vec<(&'static str, Value)>)> {
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", codex::CLIENT_ID),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", verifier),
+    ];
+    let v = read_json(
+        http.post(token_url).header("Accept", "application/json").form(&form).send().await.map_err(transport_error)?,
+    )
+    .await?;
+    let id_token = v["id_token"].as_str().unwrap_or_default().to_string();
+    let claims = jwt_claims(&id_token);
+    let auth = &claims["https://api.openai.com/auth"];
+    let o = OAuth {
+        access_token: v["access_token"].as_str().unwrap_or_default().to_string(),
+        refresh_token: v["refresh_token"].as_str().unwrap_or_default().to_string(),
+        expires_at: expiry(&v),
+        email: claims["email"].as_str().map(String::from),
+        account_id: auth["chatgpt_account_id"].as_str().map(String::from),
+        ..Default::default()
+    };
+    let plan = auth["chatgpt_plan_type"].as_str().unwrap_or("free").to_string();
+    let name = format!("codex-{}-{}.json", file_safe(o.email.as_deref().unwrap_or("account")), file_safe(&plan));
+    Ok((o, name, vec![("id_token", id_token.into()), ("plan_type", plan.into())]))
 }
 
 /// The signed-in account and its organization, which says the subscription plan.
@@ -446,6 +451,161 @@ pub fn claude_plan_name(profile: &Value) -> Option<String> {
 
 pub fn file_safe(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || "@._-".contains(c) { c } else { '_' }).collect()
+}
+
+/// How long a refresh waits for another process (a CLI, a second Fusebox) that is
+/// refreshing the same credential file. Past this it refreshes without the lock rather
+/// than stall: a holder that died has already released it, so one still held is slow.
+const CREDENTIAL_LOCK_WAIT: Duration = Duration::from_secs(15);
+
+/// An exclusive advisory lock on `<credential>.lock`, the file CLIProxyAPI locks around
+/// its Codex token saves. Released when dropped.
+pub(crate) struct CredentialFileLock {
+    file: std::fs::File,
+}
+
+impl Drop for CredentialFileLock {
+    fn drop(&mut self) {
+        // By name: newer standard libraries have an inherent File::unlock. A forked child
+        // may still hold the descriptor, so release explicitly rather than on close.
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+/// `<credential>.lock`, beside the credential file. The account scan and the auth
+/// directory watcher read only `.json` files, so it is never taken for an account.
+pub(crate) fn credential_lock_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    name.into()
+}
+
+fn open_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    // A lock file another program made with looser permissions is made private too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata().is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(file)
+}
+
+/// Takes the lock, trying again until `wait` runs out: `Ok(None)` then. Blocks the
+/// calling thread, so async code goes through [`lock_credential_file`].
+fn lock_credential_file_blocking(
+    path: &std::path::Path,
+    wait: Duration,
+) -> std::io::Result<Option<CredentialFileLock>> {
+    let file = open_lock_file(&credential_lock_path(path))?;
+    let deadline = std::time::Instant::now() + wait;
+    let contended = fs2::lock_contended_error().raw_os_error();
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(Some(CredentialFileLock { file })),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == contended => {}
+            Err(e) => return Err(e),
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(left.min(Duration::from_millis(25)));
+    }
+}
+
+/// The cross-process lock on a credential file, taken off the async runtime and given up
+/// after `wait`. Best effort: when it can't be had (a read-only directory, a holder that
+/// takes too long) the caller goes on without it, as it did before there was a lock.
+pub(crate) async fn lock_credential_file(path: &std::path::Path, wait: Duration) -> Option<CredentialFileLock> {
+    let owned = path.to_path_buf();
+    match tokio::task::spawn_blocking(move || lock_credential_file_blocking(&owned, wait)).await {
+        Ok(Ok(Some(lock))) => Some(lock),
+        Ok(Ok(None)) => {
+            tracing::warn!("another process held the credential lock for {}s; refreshing without it", wait.as_secs());
+            None
+        }
+        Ok(Err(e)) => {
+            tracing::debug!("credential lock unavailable ({}); refreshing without it", e.kind());
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Under the credential file's lock, before asking the token endpoint: the file's copy
+/// when another process (a CLI, a second Fusebox) rotated the token since this account
+/// last read it, made the account's credential. The `bool` says its access token is
+/// fresh beyond `margin`, so no refresh is needed at all; otherwise the refresh goes on
+/// with the newer refresh token. `None` while a save is pending (memory is newer than the
+/// file), when the file holds another account (a reload replaces it), or when the file
+/// has nothing newer.
+fn adopt_newer_on_disk(acct: &Account, current: &OAuth, margin: chrono::Duration) -> Option<(OAuth, bool)> {
+    let path = acct.path.as_ref()?;
+    let pending = acct.pending_oauth_save.lock();
+    if pending.is_some() {
+        return None;
+    }
+    let (provider, disk, _, _) = crate::accounts::read_oauth_file(path)?;
+    if provider != acct.provider {
+        return None;
+    }
+    if matches!((disk.expires_at, current.expires_at), (Some(d), Some(c)) if d < c) {
+        return None;
+    }
+    let rotated = !disk.refresh_token.is_empty() && disk.refresh_token != current.refresh_token;
+    let fresh = !disk.access_token.is_empty()
+        && disk.access_token != current.access_token
+        && disk.expires_at.is_none_or(|t| t - Utc::now() >= margin);
+    if !rotated && !fresh {
+        return None;
+    }
+    let state = acct.state.lock();
+    let mut cred = acct.cred.write();
+    let identity = Credential::OAuth(disk.clone()).identity(provider);
+    if identity != state.credential_identity || cred.identity(provider) != state.credential_identity {
+        return None;
+    }
+    *cred = Credential::OAuth(disk.clone());
+    Some((disk, fresh))
+}
+
+/// The refresh itself, with the credential file locked against other processes for the
+/// whole of it: read the file again, use a token another process already rotated, and
+/// only otherwise ask the token endpoint and save what it answers.
+async fn refresh_file_locked(
+    acct: &Arc<Account>,
+    http: reqwest::Client,
+    mut old: OAuth,
+    margin: chrono::Duration,
+) -> Result<()> {
+    let _file_lock = match acct.path.as_deref() {
+        Some(path) => lock_credential_file(path, CREDENTIAL_LOCK_WAIT).await,
+        None => None,
+    };
+    if let Some((disk, fresh)) = adopt_newer_on_disk(acct, &old, margin) {
+        if fresh {
+            tracing::info!(account = %acct.label, "another process already refreshed the token; using it");
+            let mut st = acct.state.lock();
+            st.refresh_backoff = None;
+            if st.last_error(Utc::now()).is_some_and(refresh_failure) {
+                st.clear_error();
+            }
+            return Ok(());
+        }
+        tracing::info!(account = %acct.label, "the credential file holds a newer refresh token; refreshing with it");
+        old = disk;
+    }
+    refresh_and_report(acct, http, old, margin).await
 }
 
 /// Refreshes an account's access token if it expires within `margin`.
@@ -522,7 +682,7 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     let result = tokio::spawn(async move {
         let _registration = registration;
         let _guard = guard;
-        refresh_and_report(&refreshing, http, old, margin).await
+        refresh_file_locked(&refreshing, http, old, margin).await
     })
     .await
     .context("token refresh task failed")?;
@@ -1368,7 +1528,8 @@ mod tests {
         assert_eq!(account.state.lock().last_error(Utc::now()), None, "the sign-in error ends with the hold");
         assert_eq!(endpoint.calls(), 1);
 
-        // Another program rotated the token on disk before the refusal: use its token.
+        // Another program rotated the token on disk before the refresh: the file is read
+        // again under its lock, so the old refresh token is never sent.
         let directory = Directory::new();
         let app = signed_in(&directory, &endpoint, "FAKE_REFUSED", -chrono::Duration::minutes(1));
         let account = app.pool.all().pop().unwrap();
@@ -1379,13 +1540,200 @@ mod tests {
         )
         .unwrap();
         ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await.unwrap();
-        assert_eq!(endpoint.calls(), 3, "the refused token, then the one on disk");
+        assert_eq!(endpoint.calls(), 2, "only the token on disk");
         let Credential::OAuth(current) = account.cred.read().clone() else { unreachable!() };
         assert_eq!((current.access_token.as_str(), current.refresh_token.as_str()), ("FAKE_RENEWED", "FAKE_NEXT"));
         assert!(account.state.lock().refresh_hold.is_none());
         assert!(!account.held_out());
         let saved: Value = serde_json::from_slice(&std::fs::read(directory.0.join("account.json")).unwrap()).unwrap();
         assert_eq!(saved["refresh_token"], "FAKE_NEXT");
+    }
+
+    /// Writes what another process's refresh leaves in an xAI credential file.
+    fn rotate_on_disk(directory: &Directory, endpoint: &TokenEndpoint, access: &str, refresh: &str) {
+        std::fs::write(
+            directory.0.join("account.json"),
+            json!({"type":"xai", "access_token":access, "refresh_token":refresh,
+                "expired": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(), "token_endpoint":endpoint.url})
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_credential_lock_is_exclusive_private_and_never_waits_past_its_bound() {
+        let directory = Directory::new();
+        let path = directory.0.join("account.json");
+        let lock_path = credential_lock_path(&path);
+        assert_eq!(lock_path, directory.0.join("account.json.lock"));
+        // A lock file left behind, not held, with looser permissions: taken at once, made private.
+        std::fs::write(&lock_path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let first = lock_credential_file_blocking(&path, Duration::ZERO).unwrap().expect("a stale lock file is free");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // A second holder (another open, as another process has) waits, then gives up.
+        let started = std::time::Instant::now();
+        assert!(lock_credential_file_blocking(&path, Duration::from_millis(80)).unwrap().is_none());
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert!(started.elapsed() < Duration::from_secs(2), "bounded");
+        // Released by the first holder while the second waits: the second gets it.
+        let waiter = std::thread::spawn({
+            let path = path.clone();
+            move || lock_credential_file_blocking(&path, Duration::from_secs(10)).unwrap().is_some()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished(), "no overlap while the first holds it");
+        drop(first);
+        assert!(waiter.join().unwrap());
+        // The lock file is not a credential: the account scan skips it.
+        std::fs::write(&path, json!({"type":"codex","access_token":"FAKE_ACCESS"}).to_string()).unwrap();
+        let cfg = Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() };
+        let app = App::new(cfg, directory.0.join("config.yaml"));
+        assert_eq!(app.pool.all().len(), 1);
+        assert!(lock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_credential_lock_does_not_block_the_runtime() {
+        let directory = Directory::new();
+        let path = directory.0.join("account.json");
+        let held = lock_credential_file_blocking(&path, Duration::ZERO).unwrap().unwrap();
+        let waiting = tokio::spawn({
+            let path = path.clone();
+            async move { lock_credential_file(&path, Duration::from_secs(10)).await.is_some() }
+        });
+        // The runtime still runs other work while the lock is awaited.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        drop(held);
+        assert!(tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap());
+        // A lock that can't be had in time is given up, not waited on forever.
+        let _held = lock_credential_file_blocking(&path, Duration::ZERO).unwrap().unwrap();
+        assert!(lock_credential_file(&path, Duration::from_millis(50)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_token_another_process_refreshed_under_the_lock_is_used_without_asking_again() {
+        let endpoint = TokenEndpoint::new(vec![(
+            "FAKE_OLD",
+            200,
+            json!({"access_token":"FAKE_OURS", "refresh_token":"FAKE_OURS_NEXT", "expires_in":3600}),
+        )])
+        .await;
+        let directory = Directory::new();
+        let app = signed_in(&directory, &endpoint, "FAKE_OLD", -chrono::Duration::minutes(1));
+        let account = app.pool.all().pop().unwrap();
+        // Another process (a CLI, a second Fusebox) is refreshing the same file.
+        let path = directory.0.join("account.json");
+        let other = lock_credential_file_blocking(&path, Duration::ZERO).unwrap().unwrap();
+        let refresh = tokio::spawn({
+            let (app, account) = (app.clone(), account.clone());
+            async move { ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!refresh.is_finished(), "the refresh waits for the other process");
+        assert_eq!(endpoint.calls(), 0);
+        rotate_on_disk(&directory, &endpoint, "FAKE_THEIRS", "FAKE_THEIRS_NEXT");
+        drop(other);
+        tokio::time::timeout(Duration::from_secs(5), refresh).await.unwrap().unwrap().unwrap();
+        assert_eq!(endpoint.calls(), 0, "the rotated refresh token was never sent again");
+        let Credential::OAuth(current) = account.cred.read().clone() else { unreachable!() };
+        assert_eq!(
+            (current.access_token.as_str(), current.refresh_token.as_str()),
+            ("FAKE_THEIRS", "FAKE_THEIRS_NEXT")
+        );
+        assert!(account.pending_oauth_save.lock().is_none());
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["refresh_token"], "FAKE_THEIRS_NEXT");
+
+        // A fresh access token on disk under the same refresh token is used as well.
+        let directory = Directory::new();
+        let app = signed_in(&directory, &endpoint, "FAKE_OLD", -chrono::Duration::minutes(1));
+        let account = app.pool.all().pop().unwrap();
+        rotate_on_disk(&directory, &endpoint, "FAKE_THEIRS", "FAKE_OLD");
+        ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await.unwrap();
+        assert_eq!(endpoint.calls(), 0);
+        let Credential::OAuth(current) = account.cred.read().clone() else { unreachable!() };
+        assert_eq!(current.access_token, "FAKE_THEIRS");
+
+        // Nothing newer on disk: the refresh asks the endpoint once and saves under the lock.
+        let directory = Directory::new();
+        let app = signed_in(&directory, &endpoint, "FAKE_OLD", -chrono::Duration::minutes(1));
+        let account = app.pool.all().pop().unwrap();
+        ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await.unwrap();
+        assert_eq!(endpoint.calls(), 1);
+        let saved: Value = serde_json::from_slice(&std::fs::read(directory.0.join("account.json")).unwrap()).unwrap();
+        assert_eq!(saved["refresh_token"], "FAKE_OURS_NEXT");
+        // The lock is free again once the refresh is done.
+        assert!(lock_credential_file_blocking(&directory.0.join("account.json"), Duration::ZERO).unwrap().is_some());
+    }
+
+    /// A writer that doesn't take the lock can still rotate the token during the request:
+    /// the refusal of the old one then looks at the file once more, as before.
+    #[tokio::test]
+    async fn a_rotation_during_the_request_is_still_adopted_after_the_refusal() {
+        let directory = Directory::new();
+        let path = directory.0.join("account.json");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let router = axum::Router::new().route(
+            "/token",
+            axum::routing::post({
+                let (calls, path, url) = (calls.clone(), path.clone(), url.clone());
+                move |form: String| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (path, url) = (path.clone(), url.clone());
+                    async move {
+                        if form.contains("refresh_token=FAKE_REFUSED") {
+                            std::fs::write(
+                                &path,
+                                json!({"type":"xai", "access_token":"FAKE_ACCESS", "refresh_token":"FAKE_ON_DISK",
+                                    "expired": (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339(),
+                                    "token_endpoint":url})
+                                .to_string(),
+                            )
+                            .unwrap();
+                            return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error":"invalid_grant"})));
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(
+                                json!({"access_token":"FAKE_RENEWED", "refresh_token":"FAKE_NEXT", "expires_in":3600}),
+                            ),
+                        )
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        std::fs::write(
+            &path,
+            json!({"type":"xai", "access_token":"FAKE_ACCESS", "refresh_token":"FAKE_REFUSED",
+                "expired": (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339(), "token_endpoint":url})
+            .to_string(),
+        )
+        .unwrap();
+        let cfg =
+            Config { auth_dir: directory.0.to_string_lossy().into(), proxy_url: "direct".into(), ..Default::default() };
+        let app = App::new(cfg, directory.0.join("config.yaml"));
+        let account = app.pool.all().pop().unwrap();
+        ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "the refused token, then the one on disk");
+        let Credential::OAuth(current) = account.cred.read().clone() else { unreachable!() };
+        assert_eq!(current.refresh_token, "FAKE_NEXT");
+        assert!(account.state.lock().refresh_hold.is_none());
+        server.abort();
     }
 
     #[tokio::test]
@@ -1457,6 +1805,8 @@ mod tests {
         if let Credential::OAuth(o) = &mut *account.cred.write() {
             o.refresh_token = "FAKE_WORKS".into();
         }
+        crate::accounts::set_file_field(&directory.0.join("account.json"), "refresh_token", Some(json!("FAKE_WORKS")))
+            .unwrap();
         ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await.unwrap();
         assert_eq!(account.state.lock().last_error(Utc::now()), None);
         // Other errors are not the refresh's to clear.

@@ -140,6 +140,46 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
     }
 }
 
+/// OpenAI's device-code sign-in for a Codex account: shows a code to enter at OpenAI's
+/// page, for machines where the browser sign-in's localhost callback can't be reached.
+/// The account is saved as a browser sign-in saves it.
+pub async fn start_codex_device_login(app: &Arc<App>) -> Result<(String, Login)> {
+    let provider = Provider::Codex;
+    let state = oauth::random_state(provider);
+    let dev = crate::device::codex_start(app).await?;
+    let login = Login {
+        provider,
+        status: "pending",
+        message: None,
+        url: dev.verification_uri.clone(),
+        callback: true,
+        kind: "device",
+        user_code: Some(dev.user_code.clone()),
+        verifier: String::new(),
+        created: Instant::now(),
+    };
+    remember(app, &state, &login);
+    let (app2, state2) = (app.clone(), state.clone());
+    tokio::spawn(async move {
+        let result = async {
+            let signed = crate::device::codex_wait(&app2, &dev).await?;
+            save_signed(&app2, provider, signed).await
+        }
+        .await;
+        settle(&app2, &state2, &result);
+    });
+    Ok((state, login))
+}
+
+/// A sign-in target of the management API or the CLI: a provider, or `codex-device` for
+/// Codex's device-code sign-in. `None` for an unknown name.
+pub fn login_target(target: &str) -> Option<(Provider, bool)> {
+    match target.trim().to_ascii_lowercase().as_str() {
+        "codex-device" | "codex_device" => Some((Provider::Codex, true)),
+        other => Provider::parse(other).map(|p| (p, false)),
+    }
+}
+
 /// Where a new sign-in is saved: `name`, unless Fusebox already has this account in a
 /// file named otherwise (older releases used other names). That file is then signed in
 /// again, so the account keeps its ID, selections and settings, and no stale copy is left
@@ -1549,6 +1589,8 @@ async fn delete_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
             let mut pending = acct.pending_oauth_save.lock();
             let res = std::fs::remove_file(path);
             if res.is_ok() {
+                // The refresh lock beside it goes too; nothing refreshes a removed file.
+                let _ = std::fs::remove_file(oauth::credential_lock_path(path));
                 *pending = None;
                 let mut state = acct.state.lock();
                 state.disabled = true;
@@ -1803,8 +1845,11 @@ async fn patch_settings(State(app): State<Arc<App>>, Json(body): Json<SettingsBo
 }
 
 async fn login_start(State(app): State<Arc<App>>, Path(target): Path<String>) -> Response {
-    let Some(provider) = Provider::parse(&target) else { return err(StatusCode::BAD_REQUEST, "unknown provider") };
-    match start_login(&app, provider).await {
+    let Some((provider, device)) = login_target(&target) else {
+        return err(StatusCode::BAD_REQUEST, "unknown provider");
+    };
+    let started = if device { start_codex_device_login(&app).await } else { start_login(&app, provider).await };
+    match started {
         Ok((state, l)) => Json(json!({
             "state": state, "url": l.url, "callback": l.callback, "kind": l.kind, "user_code": l.user_code,
         }))
