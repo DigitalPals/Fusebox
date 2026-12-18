@@ -41,23 +41,79 @@ fn is_google_vertex_host(host: &str) -> bool {
             && h.len() > "aiplatform..rep.googleapis.com".len())
 }
 
+/// Trailing Vertex resource prefix recognized at the end of a configured base URL path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrailingVertexResource {
+    /// Ends in `.../projects/<p>/locations/<loc>/publishers/<pub>/models` (with `loc` index)
+    /// or `.../publishers/<pub>/models` (`loc_idx = None`).
+    Models { loc_idx: Option<usize> },
+    /// Ends in `.../projects/<p>/locations/<loc>/publishers/<pub>` (with `loc` index)
+    /// or `.../publishers/<pub>` (`loc_idx = None`).
+    Publisher { loc_idx: Option<usize> },
+    /// Ends in `.../projects/<p>/locations/<loc>` (with `loc` index).
+    Location { loc_idx: usize },
+}
+
+fn trailing_vertex_resource(segs: &[String]) -> Option<TrailingVertexResource> {
+    let mut n = segs.len();
+    while n > 0 && segs[n - 1].is_empty() {
+        n -= 1;
+    }
+    if n >= 7
+        && segs[n - 7] == "projects"
+        && !segs[n - 6].is_empty()
+        && segs[n - 5] == "locations"
+        && !segs[n - 4].is_empty()
+        && segs[n - 3] == "publishers"
+        && !segs[n - 2].is_empty()
+        && segs[n - 1] == "models"
+    {
+        return Some(TrailingVertexResource::Models { loc_idx: Some(n - 4) });
+    }
+    if n >= 6
+        && segs[n - 6] == "projects"
+        && !segs[n - 5].is_empty()
+        && segs[n - 4] == "locations"
+        && !segs[n - 3].is_empty()
+        && segs[n - 2] == "publishers"
+        && !segs[n - 1].is_empty()
+    {
+        return Some(TrailingVertexResource::Publisher { loc_idx: Some(n - 3) });
+    }
+    if n >= 4
+        && segs[n - 4] == "projects"
+        && !segs[n - 3].is_empty()
+        && segs[n - 2] == "locations"
+        && !segs[n - 1].is_empty()
+    {
+        return Some(TrailingVertexResource::Location { loc_idx: n - 1 });
+    }
+    if n >= 3 && segs[n - 3] == "publishers" && !segs[n - 2].is_empty() && segs[n - 1] == "models" {
+        return Some(TrailingVertexResource::Models { loc_idx: None });
+    }
+    if n >= 2 && segs[n - 2] == "publishers" && !segs[n - 1].is_empty() {
+        return Some(TrailingVertexResource::Publisher { loc_idx: None });
+    }
+    None
+}
+
 fn rewrite_url_for_location(url: &mut url::Url, location: &str) {
     let loc = location.trim();
     if loc.is_empty() {
         return;
     }
     let mut segs: Vec<String> = url.path().split('/').map(str::to_string).collect();
-    let mut changed = false;
-    for i in 0..segs.len().saturating_sub(3) {
-        if segs[i] == "projects" && !segs[i + 1].is_empty() && segs[i + 2] == "locations" && !segs[i + 3].is_empty() {
-            if segs[i + 3] != loc {
-                segs[i + 3] = loc.to_string();
-                changed = true;
-            }
-            break;
+    let loc_idx = match trailing_vertex_resource(&segs) {
+        Some(TrailingVertexResource::Models { loc_idx }) | Some(TrailingVertexResource::Publisher { loc_idx }) => {
+            loc_idx
         }
-    }
-    if changed {
+        Some(TrailingVertexResource::Location { loc_idx }) => Some(loc_idx),
+        None => None,
+    };
+    if let Some(idx) = loc_idx
+        && segs[idx] != loc
+    {
+        segs[idx] = loc.to_string();
         url.set_path(&segs.join("/"));
     }
     if url.scheme() == "https"
@@ -129,21 +185,18 @@ pub fn endpoint_url(
     if global_only {
         rewrite_url_for_location(&mut url, "global");
     }
+    let segs: Vec<String> = url.path().split('/').map(str::to_string).collect();
     let existing = url.path().trim_end_matches('/');
-    let full_path = if existing.contains("/publishers/") {
-        if existing.ends_with("/models") {
-            format!("{existing}/{model}:{action_name}")
-        } else {
-            format!("{existing}/models/{model}:{action_name}")
+    let full_path = match trailing_vertex_resource(&segs) {
+        Some(TrailingVertexResource::Models { .. }) => format!("{existing}/{model}:{action_name}"),
+        Some(TrailingVertexResource::Publisher { .. }) => format!("{existing}/models/{model}:{action_name}"),
+        Some(TrailingVertexResource::Location { .. }) => {
+            format!("{existing}/publishers/google/models/{model}:{action_name}")
         }
-    } else if existing.contains("/projects/") && existing.contains("/locations/") {
-        format!("{existing}/publishers/google/models/{model}:{action_name}")
-    } else if oauth {
-        format!(
+        None if oauth => format!(
             "{existing}/v1/projects/{project}/locations/{effective_location}/publishers/google/models/{model}:{action_name}"
-        )
-    } else {
-        format!("{existing}/v1/publishers/google/models/{model}:{action_name}")
+        ),
+        None => format!("{existing}/v1/publishers/google/models/{model}:{action_name}"),
     };
     url.set_path(&full_path);
     if let Some(query) = action_query {
@@ -382,6 +435,31 @@ mod tests {
                 "generateContent",
             ),
             "https://relay.example.invalid/v1/projects/p/locations/global/publishers/google/models/gemini-nano-banana-3:generateContent?tenant=a"
+        );
+        // Only the trailing Vertex resource path is rewritten; earlier proxy segments stay intact.
+        assert_eq!(
+            endpoint_url(
+                Some(
+                    "https://relay.example.invalid/projects/tenant/locations/eu/proxy/v1/projects/p/locations/us-central1"
+                ),
+                true,
+                "p",
+                "us-central1",
+                "gemini-nano-banana-3",
+                "generateContent",
+            ),
+            "https://relay.example.invalid/projects/tenant/locations/eu/proxy/v1/projects/p/locations/global/publishers/google/models/gemini-nano-banana-3:generateContent"
+        );
+        assert_eq!(
+            endpoint_url(
+                Some("https://relay.example.invalid/projects/tenant/locations/eu/proxy"),
+                true,
+                "p",
+                "us-central1",
+                "gemini-nano-banana-3",
+                "generateContent",
+            ),
+            "https://relay.example.invalid/projects/tenant/locations/eu/proxy/v1/projects/p/locations/global/publishers/google/models/gemini-nano-banana-3:generateContent"
         );
 
         let dir = std::env::temp_dir().join(format!("fusebox-vertex-global-{}", uuid::Uuid::new_v4()));
