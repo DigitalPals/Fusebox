@@ -161,7 +161,11 @@ impl Document {
             if !is_base64 {
                 return None;
             }
-            let mime = meta.split(';').next().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("application/pdf");
+            let mime = meta.split(';').next().map(str::trim).filter(|m| !m.is_empty()).unwrap_or_else(|| {
+                let is_pdf = filename.as_deref().is_some_and(|n| n.to_ascii_lowercase().ends_with(".pdf"))
+                    || data.starts_with("JVBERi0");
+                if is_pdf { "application/pdf" } else { "application/octet-stream" }
+            });
             return Some(Document::Base64 {
                 mime: mime.to_string(),
                 data: data.to_string(),
@@ -195,15 +199,29 @@ impl Document {
     }
 
     /// Safe human-readable label for text placeholders. Strips URL userinfo, query
-    /// parameters, and fragments so signed URL credentials are never echoed to a model.
+    /// parameters, and fragments (including when supplied in `title` or `filename`)
+    /// so signed URL credentials are never echoed to a model.
     pub fn safe_label(&self) -> String {
+        fn redact_if_url(s: &str) -> String {
+            let trimmed = s.trim();
+            if let Ok(mut parsed) = url::Url::parse(trimmed) {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+                return parsed.to_string();
+            }
+            trimmed.split(['?', '#']).next().unwrap_or("document").to_string()
+        }
         match self {
             Document::Base64 { filename, title, mime, .. } => {
-                filename.as_deref().or(title.as_deref()).filter(|s| !s.is_empty()).unwrap_or(mime.as_str()).to_string()
+                let raw =
+                    filename.as_deref().or(title.as_deref()).filter(|s| !s.trim().is_empty()).unwrap_or(mime.as_str());
+                redact_if_url(raw)
             }
             Document::Url { url, title, .. } => {
-                if let Some(t) = title.as_deref().filter(|s| !s.is_empty()) {
-                    return t.to_string();
+                if let Some(t) = title.as_deref().filter(|s| !s.trim().is_empty()) {
+                    return redact_if_url(t);
                 }
                 if let Ok(mut parsed) = url::Url::parse(url) {
                     let _ = parsed.set_username("");

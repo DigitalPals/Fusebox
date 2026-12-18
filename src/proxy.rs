@@ -1916,6 +1916,9 @@ struct FirstError {
 impl FirstError {
     /// The failure a stream event reports, if it reports one.
     fn of(event: &Value) -> Option<Self> {
+        if let Value::Array(items) = event {
+            return items.iter().find_map(Self::of);
+        }
         let (error, typed) = if event["type"] == "response.failed" {
             (&event["response"]["error"], true)
         } else if event["error"].is_object() {
@@ -3166,7 +3169,9 @@ pub(crate) fn plan_attempt(
                     chatgpt_backend: provider == Provider::Codex && acct.is_oauth(),
                     custom_tools: native_custom_tools(provider),
                     default_reasoning: provider == Provider::Codex,
-                    supports_input_file: provider == Provider::Codex,
+                    // Only API-key Codex (`!acct.is_oauth()`) sends native `input_file`; ChatGPT OAuth
+                    // backend and non-Codex Responses providers get safe decoded text / placeholders.
+                    supports_input_file: provider == Provider::Codex && !acct.is_oauth(),
                 },
             ),
             Format::Gemini => formats::gemini::build_request(req, upstream_model),
@@ -7974,6 +7979,11 @@ mod fast_relay_tests {
         let Reply::Error(status, body) = reply else { panic!("expected Reply::Error") };
         assert_eq!(status, 400);
         assert!(body["error"]["message"].as_str().unwrap().starts_with("prompt is too long: "));
+
+        // FirstError::of unwraps array-wrapped Gemini stream error frames.
+        let fe = FirstError::of(&json!([{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota"}}]))
+            .expect("expected FirstError from array-wrapped error");
+        assert!(fe.raw.contains("RESOURCE_EXHAUSTED"));
 
         server.abort();
     }

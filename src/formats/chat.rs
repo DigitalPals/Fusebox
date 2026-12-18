@@ -325,19 +325,28 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                             let result = if super::has_openai_breakpoints(c) {
                                 Value::Array(cached_text_parts(c))
                             } else {
-                                Value::String(parts_text(c))
+                                let mut text = parts_text(c);
+                                for doc in
+                                    c.iter().filter_map(|p| if let Part::Document(d) = p { Some(d) } else { None })
+                                {
+                                    if !text.is_empty() {
+                                        text.push('\n');
+                                    }
+                                    if let Some(plain) = doc.decode_plain_text() {
+                                        text.push_str(&plain);
+                                    } else {
+                                        text.push_str(&format!("[document: {}]", doc.safe_label()));
+                                    }
+                                }
+                                Value::String(text)
                             };
                             messages.push(super::object([
                                 ("role", "tool".into()),
                                 ("tool_call_id", id.as_str().into()),
                                 ("content", result),
                             ]));
-                            for part in c {
-                                match part {
-                                    Part::Image(img) => content.push(image_part(img)),
-                                    Part::Document(doc) => content.push(document_part(doc)),
-                                    _ => {}
-                                }
+                            for img in c.iter().filter_map(|p| if let Part::Image(i) = p { Some(i) } else { None }) {
+                                content.push(image_part(img));
                             }
                         }
                         Part::Text(t) => content.push(json!({ "type": "text", "text": t })),

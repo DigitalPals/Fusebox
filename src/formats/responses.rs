@@ -182,7 +182,15 @@ pub fn parse_items(items: &[Value], req: &mut Request) {
                     Value::Array(_) => content_parts(&it["output"]),
                     Value::Object(_) => {
                         let parsed = content_parts(&Value::Array(vec![it["output"].clone()]));
-                        if parsed.is_empty() { vec![Part::Text(it["output"].to_string())] } else { parsed }
+                        if !parsed.is_empty() {
+                            parsed
+                        } else if matches!(it["output"]["type"].as_str(), Some("input_file" | "input_image")) {
+                            // Never dump raw unredacted JSON (which may carry signed URLs or base64)
+                            // for malformed single-object media outputs.
+                            vec![Part::Text(format!("[{}]", it["output"]["type"].as_str().unwrap_or("media")))]
+                        } else {
+                            vec![Part::Text(it["output"].to_string())]
+                        }
                     }
                     other => vec![Part::Text(other.to_string())],
                 };
@@ -270,23 +278,32 @@ pub struct BuildOpts {
     pub supports_input_file: bool,
 }
 
-fn input_file_part(doc: &Document, allow_input_file: bool) -> Value {
-    if allow_input_file {
-        match doc {
-            Document::Base64 { mime, .. } if mime.eq_ignore_ascii_case("application/pdf") => {
-                if let Some(file_data) = doc.data_url() {
-                    return super::object([
-                        ("type", "input_file".into()),
-                        ("filename", doc.default_filename().into()),
-                        ("file_data", file_data.into()),
-                    ]);
-                }
-            }
-            Document::Url { url, .. } if url.starts_with("http://") || url.starts_with("https://") => {
-                return super::object([("type", "input_file".into()), ("file_url", url.as_str().into())]);
-            }
-            _ => {}
+fn native_input_file_part(doc: &Document, allow_input_file: bool) -> Option<Value> {
+    if !allow_input_file {
+        return None;
+    }
+    match doc {
+        Document::Base64 { mime, .. } if mime.eq_ignore_ascii_case("application/pdf") => {
+            let file_data = doc.data_url()?;
+            Some(super::object([
+                ("type", "input_file".into()),
+                ("filename", doc.default_filename().into()),
+                ("file_data", file_data.into()),
+            ]))
         }
+        Document::Url { url, mime, .. }
+            if (url.starts_with("http://") || url.starts_with("https://"))
+                && mime.as_deref().is_none_or(|m| m.eq_ignore_ascii_case("application/pdf")) =>
+        {
+            Some(super::object([("type", "input_file".into()), ("file_url", url.as_str().into())]))
+        }
+        _ => None,
+    }
+}
+
+fn input_file_part(doc: &Document, allow_input_file: bool) -> Value {
+    if let Some(native) = native_input_file_part(doc, allow_input_file) {
+        return native;
     }
     if let Some(text) = doc.decode_plain_text() {
         json!({ "type": "input_text", "text": text })
@@ -370,16 +387,29 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                 Part::ToolResult { id, content: c, .. } => {
                     flush(&mut content, &mut input);
                     let ty = if custom_calls.contains(id) { "custom_tool_call_output" } else { "function_call_output" };
-                    let media: Vec<Value> = c
-                        .iter()
-                        .filter_map(|p| match p {
+                    let mut media: Vec<Value> = Vec::new();
+                    let mut extra_text: Vec<String> = Vec::new();
+                    for p in c {
+                        match p {
                             Part::Image(i) => {
-                                Some(super::object([("type", "input_image".into()), ("image_url", i.to_url().into())]))
+                                media.push(super::object([
+                                    ("type", "input_image".into()),
+                                    ("image_url", i.to_url().into()),
+                                ]));
                             }
-                            Part::Document(d) => Some(input_file_part(d, opts.supports_input_file)),
-                            _ => None,
-                        })
-                        .collect();
+                            Part::Document(d) => {
+                                if let Some(native) = native_input_file_part(d, opts.supports_input_file) {
+                                    media.push(native);
+                                } else {
+                                    extra_text.push(
+                                        d.decode_plain_text()
+                                            .unwrap_or_else(|| format!("[document: {}]", d.safe_label())),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     let output = if super::has_openai_breakpoints(c) {
                         let mut content = Vec::new();
                         for part in c {
@@ -398,10 +428,23 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                         }
                         Value::Array(content)
                     } else if media.is_empty() {
-                        Value::String(parts_text(c))
+                        let mut text = parts_text(c);
+                        for piece in extra_text {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&piece);
+                        }
+                        Value::String(text)
                     } else {
-                        let mut arr =
-                            vec![super::object([("type", "input_text".into()), ("text", parts_text(c).into())])];
+                        let mut text = parts_text(c);
+                        for piece in extra_text {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&piece);
+                        }
+                        let mut arr = vec![super::object([("type", "input_text".into()), ("text", text.into())])];
                         arr.extend(media);
                         Value::Array(arr)
                     };
@@ -621,16 +664,22 @@ pub struct Parser {
     reasoning_parts: HashMap<usize, u64>,
     /// Emitted content part indices for messages carrying an `item_id` (zero-alloc lookup on deltas).
     seen_parts_by_id: HashMap<String, HashSet<usize>>,
-    /// Emitted content part indices for messages that had no `item_id`, keyed by `(output_index, content_index)`.
+    /// Emitted `(output_index, content_index)` for deltas/items that had NO `item_id`.
     seen_parts_by_idx: HashSet<(usize, usize)>,
-    /// True once any text/refusal delta arrived without both `output_index` and `item_id`.
-    unkeyed_delta_seen: bool,
+    /// Emitted `(output_index, content_index)` for ANY delta/item with `output_index`
+    /// (including id-bearing deltas, so an id-less terminal snapshot at the same index never duplicates).
+    seen_parts_by_idx_any: HashSet<(usize, usize)>,
+    /// Emitted `content_index` values from deltas lacking both `output_index` and `item_id`.
+    unkeyed_parts: HashSet<usize>,
     produced_output: bool,
     reject_empty_incomplete: bool,
 }
 
 impl Parser {
     fn record_part(&mut self, output_index: Option<usize>, item_id: Option<&str>, content_index: usize) {
+        if let Some(idx) = output_index {
+            self.seen_parts_by_idx_any.insert((idx, content_index));
+        }
         if let Some(id) = item_id.filter(|s| !s.is_empty()) {
             if let Some(parts) = self.seen_parts_by_id.get_mut(id) {
                 parts.insert(content_index);
@@ -642,23 +691,23 @@ impl Parser {
         } else if let Some(idx) = output_index {
             self.seen_parts_by_idx.insert((idx, content_index));
         } else {
-            self.unkeyed_delta_seen = true;
+            self.unkeyed_parts.insert(content_index);
             self.seen_parts_by_idx.insert((0, content_index));
+            self.seen_parts_by_idx_any.insert((0, content_index));
         }
     }
 
     fn part_seen(&self, output_index: usize, item_id: Option<&str>, content_index: usize) -> bool {
-        if self.unkeyed_delta_seen {
-            return true;
-        }
         if let Some(id) = item_id.filter(|s| !s.is_empty()) {
             if self.seen_parts_by_id.get(id).is_some_and(|parts| parts.contains(&content_index)) {
                 return true;
             }
-            // Also match deltas that arrived with `output_index` only (no `item_id`).
-            return self.seen_parts_by_idx.contains(&(output_index, content_index));
+            // Match id-less deltas at this exact index, or unkeyed deltas on the first message only.
+            return self.seen_parts_by_idx.contains(&(output_index, content_index))
+                || (output_index == 0 && self.unkeyed_parts.contains(&content_index));
         }
-        self.seen_parts_by_idx.contains(&(output_index, content_index))
+        self.seen_parts_by_idx_any.contains(&(output_index, content_index))
+            || (output_index == 0 && self.unkeyed_parts.contains(&content_index))
     }
 
     fn emit_message_parts(&mut self, output_index: usize, item: &Value, out: &mut Vec<Event>) {
@@ -1885,5 +1934,51 @@ mod tests {
             out7.iter().all(|e| !matches!(e, Event::Text(_))),
             "fast-path item_id must suppress duplicate: {out7:?}"
         );
+
+        // 8. Keyed delta (`item_id: "m1"`, `output_index: 0`) followed by id-less response.completed (codex_sse_ok shape)
+        // must emit text once, not twice.
+        let mut p8 = Parser::default();
+        let mut out8 = Vec::new();
+        p8.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.output_text.delta", "item_id": "m1", "output_index": 0, "content_index": 0, "delta": "ok"})),
+            &mut out8,
+        );
+        p8.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {"status": "completed", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}]}
+            })),
+            &mut out8,
+        );
+        let texts8: Vec<&str> =
+            out8.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts8, vec!["ok"]);
+
+        // 9. One unkeyed delta (no output_index, no item_id) covers message 0 without dropping message 1.
+        let mut p9 = Parser::default();
+        let mut out9 = Vec::new();
+        p9.feed_event(None, "", Some(&json!({"type": "response.output_text.delta", "delta": "first"})), &mut out9);
+        p9.feed_event(
+            None,
+            "",
+            Some(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"id": "m0", "type": "message", "content": [{"type": "output_text", "text": "first"}]},
+                        {"id": "m1", "type": "message", "content": [{"type": "output_text", "text": "second"}]}
+                    ]
+                }
+            })),
+            &mut out9,
+        );
+        let texts9: Vec<&str> =
+            out9.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(texts9, vec!["first", "second"]);
     }
 }

@@ -612,8 +612,12 @@ impl Parser {
                     out.push(Event::ToolSig { key, sig: s });
                 }
             } else if let Some(img) = p.get("inlineData").or_else(|| p.get("inline_data")) {
-                if let Some(data) = img["data"].as_str() {
-                    let mime = g(img, "mimeType", "mime_type").as_str().unwrap_or("image/png").to_string();
+                if let Some(data) = img["data"].as_str().filter(|d| !d.is_empty()) {
+                    let mime = g(img, "mimeType", "mime_type")
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("image/png")
+                        .to_string();
                     out.push(Event::Image { mime, data: data.to_string() });
                 }
             } else if let Some(t) = p["text"].as_str() {

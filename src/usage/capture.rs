@@ -312,11 +312,13 @@ fn observe_server_tools(o: &mut Observation, v: &Value) {
     if let Some(output) = response["output"].as_array() {
         let searches = output.iter().filter(|item| item["type"].as_str() == Some("web_search_call")).count() as u64;
         let prev = o.numeric_metadata.get("web_search_requests").copied().unwrap_or(0);
+        let terminal =
+            matches!(v["type"].as_str(), Some("response.completed" | "response.done" | "response.incomplete"));
         if !output.is_empty() {
-            if searches > 0 || v["type"].as_str() == Some("response.completed") {
+            if searches > 0 || terminal {
                 o.numeric_metadata.insert("web_search_requests".into(), searches);
             }
-        } else if v["type"].as_str() == Some("response.completed") && prev == 0 {
+        } else if terminal && prev == 0 {
             o.numeric_metadata.insert("web_search_requests".into(), 0);
         }
     } else if v["type"].as_str() == Some("response.output_item.done")
@@ -839,5 +841,9 @@ mod tests {
             &json!({"type": "response.completed", "response": {"output": [{"type": "web_search_call"}, {"type": "message"}]}}),
         );
         assert_eq!(o.numeric_metadata.get("web_search_requests").copied(), Some(1));
+
+        // Populated response.done with zero searches clears stale count too.
+        observe(&mut o, &json!({"type": "response.done", "response": {"output": [{"type": "message"}]}}));
+        assert_eq!(o.numeric_metadata.get("web_search_requests").copied(), Some(0));
     }
 }

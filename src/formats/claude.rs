@@ -437,8 +437,10 @@ fn document_block(doc: &Document) -> Value {
                 return placeholder();
             }
         }
-        Document::Url { url, title, context, .. } => {
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+        Document::Url { url, mime, title, context, .. } => {
+            if !(url.starts_with("http://") || url.starts_with("https://"))
+                || !mime.as_deref().is_none_or(|m| m.eq_ignore_ascii_case("application/pdf"))
+            {
                 return placeholder();
             }
             (json!({ "type": "document", "source": { "type": "url", "url": url } }), title, context)

@@ -1855,5 +1855,59 @@ mod tests {
         assert_eq!(tr_content[0]["type"], "document");
         assert_eq!(tr_content[0]["source"]["media_type"], "application/pdf");
         assert_eq!(c_from_r["messages"][1]["content"][1]["source"]["url"], "https://example.com/b.pdf");
+
+        // Chat tool-result documents stay inside `role: "tool"` (never promoted to a `role: "user"` message),
+        // and non-Codex Responses tool-result documents stay a plain string in `function_call_output.output`.
+        let chat_from_tr = chat::build_request(&claude_tr, "kimi-k3");
+        let ch_msgs = chat_from_tr["messages"].as_array().unwrap();
+        assert_eq!(ch_msgs.len(), 2);
+        assert_eq!(ch_msgs[1]["role"], "tool");
+        assert!(ch_msgs[1]["content"].as_str().unwrap().contains("[document:"));
+
+        let xai_from_tr = responses::build_request(&claude_tr, "grok-4.7", &responses::BuildOpts::default());
+        assert!(xai_from_tr["input"][1]["output"].is_string(), "downgraded tool doc must stay a string");
+
+        // Signed URL placed in title/filename is still redacted, and malformed single-object input_file never dumps raw JSON.
+        let title_leak = crate::ir::Document::Url {
+            url: "https://example.com/x.pdf".into(),
+            mime: Some("audio/mpeg".into()),
+            title: Some("https://u:p@example.com/x.mp3?sig=secret#f".into()),
+            context: None,
+        };
+        assert!(!title_leak.safe_label().contains("secret") && !title_leak.safe_label().contains("u:p"));
+        let non_pdf_url_req = gemini::parse_request(&json!({
+            "contents": [{"role": "user", "parts": [{"fileData": {"mimeType": "audio/mpeg", "fileUri": "https://example.com/a.mp3"}}]}]
+        }))
+        .unwrap();
+        let claude_non_pdf = claude::build_request(&non_pdf_url_req, "claude-opus-5-5");
+        assert_eq!(claude_non_pdf["messages"][0]["content"][0]["type"], "text");
+        let codex_non_pdf = responses::build_request(
+            &non_pdf_url_req,
+            "gpt-6-astra",
+            &responses::BuildOpts { supports_input_file: true, ..Default::default() },
+        );
+        assert_eq!(codex_non_pdf["input"][0]["content"][0]["type"], "input_text");
+
+        let malformed_obj = responses::parse_request(&json!({
+            "model": "gpt-6-astra",
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": {"type": "input_file", "file_url": "ftp://u:p@host/a.pdf?token=secret"}
+            }]
+        }))
+        .unwrap();
+        assert!(!format!("{:?}", malformed_obj.messages).contains("secret"));
+
+        // Empty Gemini inlineData image in stream does not emit Event::Image.
+        let mut gp = gemini::Parser::default();
+        let mut gout = Vec::new();
+        gp.feed_event(
+            None,
+            "",
+            Some(&json!({"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": ""}}]}}]})),
+            &mut gout,
+        );
+        assert!(gout.iter().all(|e| !matches!(e, Event::Image { .. })));
     }
 }
