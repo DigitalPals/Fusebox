@@ -492,6 +492,7 @@ pub struct Tracker {
     /// The attempt's slot on its account (`max-concurrent-per-account`), until it ends.
     pub(crate) slot: Option<crate::accounts::ConcurrencyPermit>,
     done: bool,
+    suppress_account_effects: bool,
     analytics: Option<crate::usage::capture::RequestUsage>,
     downstream: crate::diagnostics::Downstream,
     logical_final: bool,
@@ -515,6 +516,7 @@ impl Tracker {
     /// The request failed for a reason of its own, not the account's: its failure is not
     /// counted against the account.
     pub fn not_the_accounts_failure(&mut self) {
+        self.suppress_account_effects = true;
         self.log.account_id.clear();
     }
 
@@ -547,6 +549,7 @@ impl Tracker {
             load: None,
             slot: None,
             done: false,
+            suppress_account_effects: false,
             log: RequestLog {
                 id: app.stats.next_id(),
                 ts: Utc::now(),
@@ -612,6 +615,7 @@ impl Tracker {
         self.account_attempt(acct);
     }
     fn account_attempt(&mut self, acct: &Arc<Account>) {
+        self.suppress_account_effects = false;
         self.cache_diagnostics.reset();
         self.load = Some(crate::accounts::RequestLoad::new(acct));
         self.log.attempts += 1;
@@ -925,7 +929,9 @@ impl Tracker {
         self.log.speed = captured.as_deref().map_or("standard", |o| o.speed().as_str());
         self.log.stream_ms = crate::usage::types::stream_ms(output, speed_start, self.log.latency_ms);
         self.log.error = error.map(|e| e.chars().take(400).collect());
-        if let Some(a) = &self.acct {
+        if !self.suppress_account_effects
+            && let Some(a) = &self.acct
+        {
             if let Some(message) = &self.log.error
                 && quota_exhausted(a, &self.log.model, status, message)
             {
@@ -1200,6 +1206,7 @@ fn claude_fable_weekly_until(acct: &Account, headers: &reqwest::header::HeaderMa
 /// goes to the client as it is; no account or model pauses and no other account is tried.
 fn claude_fast_refusal(
     acct: &Account,
+    model: &str,
     cfg: &crate::config::Config,
     fast: bool,
     status: u16,
@@ -1210,8 +1217,12 @@ fn claude_fast_refusal(
         && cfg.claude_subscription_fast_mode
         && acct.provider == Provider::Claude
         && acct.is_oauth()
-        && !claude_five_hour_or_weekly_rejected(headers)
+        && !claude_window_rejected(headers)
         && claude_limit_status(headers, "7d_oi").as_deref() != Some("rejected")
+        && !headers.get("anthropic-ratelimit-unified-representative-claim").and_then(|v| v.to_str().ok()).is_some_and(
+            |claim| matches!(claim.trim().to_ascii_lowercase().as_str(), "seven_day_overage_included" | "7d_oi"),
+        )
+        && acct.exhausted_until(model).is_none()
 }
 
 /// A failure worth retrying on the same account, and how long to wait first:
@@ -2494,6 +2505,7 @@ fn group_moves_on(reply: &Reply) -> bool {
 }
 
 struct RetryBudget {
+    devin_turns: crate::devin::RequestTurns,
     recovery: Recovery,
     started: Instant,
     remaining_accounts: usize,
@@ -2511,6 +2523,7 @@ impl RetryBudget {
         Self {
             started: Instant::now(),
             recovery: Recovery::default(),
+            devin_turns: Default::default(),
             remaining_accounts: (attempts as usize).clamp(1, MAX_ACCOUNTS),
             remaining_attempts: MAX_ACCOUNTS,
             selected: Default::default(),
@@ -2824,6 +2837,7 @@ pub(crate) fn plan_attempt(
     upstream_model: &str,
     provider_session: &str,
     memo: &mut PlanMemo,
+    devin_turns: &mut crate::devin::RequestTurns,
 ) -> Result<Plan, Box<Refusal>> {
     let shape = attempt_shape(&input, acct)?;
     let AttemptShape { passthrough, native, upstream_stream, devin } = shape;
@@ -3038,6 +3052,7 @@ pub(crate) fn plan_attempt(
         },
         body,
         credentials,
+        devin_turns,
     );
     let mut policy = match input.raw_body {
         Some(raw) if !deferred.is_empty() => {
@@ -3051,6 +3066,7 @@ pub(crate) fn plan_attempt(
     let mut prepared = prepared;
     // A 1h breakpoint in a field left unparsed still needs its beta.
     if provider == Provider::Claude
+        && !(passthrough && upstream::is_claude_code(input.headers))
         && let Some(raw) = input.raw_body.filter(|_| !deferred.is_empty())
         && deferred.iter().any(|field| raw.raw(field).is_some_and(upstream::raw_has_long_cache_ttl))
     {
@@ -3490,7 +3506,14 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         {
             cached.clone()
         } else {
-            let mut plan = match plan_attempt(input, &acct, &upstream_model, &provider_session, &mut memo) {
+            let mut plan = match plan_attempt(
+                input,
+                &acct,
+                &upstream_model,
+                &provider_session,
+                &mut memo,
+                &mut budget.devin_turns,
+            ) {
                 Ok(plan) => plan,
                 Err(refusal) => return refuse(&mut tracker, *refusal),
             };
@@ -3748,7 +3771,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 }
             }
             // Fast mode's usage credits ran short: this request fails, the account is fine.
-            if claude_fast_refusal(&acct, &cfg, prepared.fast, status, &headers) {
+            if claude_fast_refusal(&acct, &model, &cfg, prepared.fast, status, &headers) {
                 tracing::info!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                     "Claude refused fast mode on a subscription; answering without a pause or another account");
                 let client_body = match upstream_retry_after(&headers) {
@@ -4039,6 +4062,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         // A stream is held back until it shows content, so an overload or rate limit
         // that arrives inside a 200 still goes to another account (see `bootstrap`).
         let mut body: Option<ByteStream> = None;
+        let mut stalled = false;
         if is_sse && !devin {
             // A wait the provider names for a failure inside the stream is in these headers.
             let stream_headers = resp.as_ref().map(|r| r.headers().clone()).unwrap_or_default();
@@ -4077,8 +4101,16 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     let mut dec = SseDecoder::with_limit(cfg.stream_limits.for_model(&upstream_model));
                     let mut events: Vec<_> = held.iter().flat_map(|chunk| dec.push_bytes(chunk)).collect();
                     events.extend(dec.finish_bytes());
+                    // Record usage, but leave the refusal to the handler below.
+                    // observe_sse would set a fallback cooldown without Retry-After
+                    // and mask the actual reset in the response headers.
                     for sse in &events {
-                        observe_sse(&acct, &model, &tap, sse);
+                        if let Ok(value) = serde_json::from_slice::<Value>(&sse.data) {
+                            if provider == Provider::Meta {
+                                crate::quota::observe_meta_frame(&acct, &value);
+                            }
+                            tap.wire(&value);
+                        }
                     }
                     if let Some(c) = &tap.usage {
                         c.headers(&HeaderMap::new(), status);
@@ -4139,7 +4171,12 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         && (quota_exhausted(&acct, &model, status, &message)
                             || first_error.as_ref().is_some_and(|e| quota_exhausted(&acct, &model, status, &e.raw)))
                     {
-                        mark_quota_exhausted(&acct, &model, &reqwest::header::HeaderMap::new(), &message);
+                        mark_quota_exhausted(
+                            &acct,
+                            &model,
+                            &stream_headers,
+                            first_error.as_ref().map_or(message.as_str(), |e| e.raw.as_str()),
+                        );
                     } else if status == 429 && !capacity {
                         acct.rate_limit(&model, Utc::now() + Duration::seconds(30), &format!("429: {message}"));
                     } else if matches!(status, 429 | 500 | 502 | 503 | 529) {
@@ -4169,26 +4206,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     last_error = Some((status, body));
                     continue;
                 }
-                Boot::Stalled => {
-                    if absolute_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
-                        let msg = "upstream pre-output deadline exceeded; inference may still be running";
-                        tracker.finish(504, &Usage::default(), Some(msg.into()));
-                        return error_reply(call.format, 504, msg);
-                    }
-                    let msg = stalled_message(first_token);
-                    tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_stalled"));
-                    let benched =
-                        bench_stalled(&app, &acct, &model, only.as_ref(), &residency_excluded, &msg, codex_client);
-                    tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
-                        benched, "upstream stream stayed silent past the first-token deadline; trying another account");
-                    if let Some(c) = tracker.usage_tap() {
-                        c.headers(&HeaderMap::new(), 504);
-                    }
-                    app.broadcast("accounts", Value::Null);
-                    tried.push(acct.id.clone());
-                    last_error = Some((504, formats::error_body(call.format, 504, &msg)));
-                    continue;
-                }
+                Boot::Stalled => stalled = true,
             }
         }
         // Devin's frames are decoded here, not by `bootstrap`. Its first event comes with
@@ -4218,9 +4236,27 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 Some(Some(event)) => {
                     devin_events = Some(Box::pin(futures::stream::once(async move { event }).chain(events)));
                 }
-                // Ended without an event, or slower than the first-token deadline: as it is.
-                Some(None) | None => devin_events = Some(events),
+                Some(None) | None => stalled = true,
             }
+        }
+        if stalled {
+            if absolute_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                let msg = "upstream pre-output deadline exceeded; inference may still be running";
+                tracker.finish(504, &Usage::default(), Some(msg.into()));
+                return error_reply(call.format, 504, msg);
+            }
+            let msg = stalled_message(first_token);
+            tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_stalled"));
+            let benched = bench_stalled(&app, &acct, &model, only.as_ref(), &residency_excluded, &msg, codex_client);
+            tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                        benched, "upstream stream stayed silent past the first-token deadline; trying another account");
+            if let Some(c) = tracker.usage_tap() {
+                c.headers(&HeaderMap::new(), 504);
+            }
+            app.broadcast("accounts", Value::Null);
+            tried.push(acct.id.clone());
+            last_error = Some((504, formats::error_body(call.format, 504, &msg)));
+            continue;
         }
         acct.record_ok();
         let account = acct.label.clone();
@@ -6672,7 +6708,7 @@ mod fast_relay_tests {
                     ("anthropic-ratelimit-unified-5h-status", five_hour.lock().to_string()),
                     ("anthropic-ratelimit-unified-7d-status", "allowed".into()),
                 ],
-                json!({"type":"error","error":{"type":"rate_limit_error","message":"Fast mode needs usage credits"}})
+                json!({"type":"error","error":{"type":"rate_limit_error","message":"Fast mode credits exhausted"}})
                     .to_string(),
             )
         })
@@ -6682,11 +6718,13 @@ mod fast_relay_tests {
             "messages":[{"role":"user","content":"q"}]});
         let reply = execute(app.clone(), claude_call(fast.clone())).await;
         let Reply::Error(429, body) = reply else { panic!("expected Anthropic's 429, got {}", reply_status(&reply)) };
-        assert_eq!(body["error"]["message"], "Fast mode needs usage credits");
+        assert_eq!(body["error"]["message"], "Fast mode credits exhausted");
         assert_eq!(retry_after_of(&body), Some(7));
         assert_eq!(seen.lock().len(), 1, "no other account, no same-account retry");
         for acct in app.pool.all() {
             assert!(acct.cooling_until("claude-opus-5-5").is_none(), "no pause");
+            assert!(acct.exhausted_until("claude-opus-5-5").is_none());
+            assert_eq!(acct.state.lock().counters.failures, 0);
             assert!(acct.state.lock().last_error(Utc::now()).is_none(), "no account error");
         }
 
@@ -6841,19 +6879,29 @@ mod fast_relay_tests {
 
         // Fast mode on a subscription: request-scoped unless a window refused.
         let mut fast = Config::default();
-        assert!(!claude_fast_refusal(&acct, &fast, true, 429, &headers(&[])), "only with the setting on");
+        assert!(!claude_fast_refusal(&acct, "opus", &fast, true, 429, &headers(&[])), "only with the setting on");
         fast.claude_subscription_fast_mode = true;
         assert!(claude_fast_refusal(
             &acct,
+            "opus",
             &fast,
             true,
             429,
             &headers(&[("anthropic-ratelimit-unified-5h-status", "allowed")])
         ));
-        assert!(!claude_fast_refusal(&acct, &fast, false, 429, &headers(&[])), "only fast requests");
-        assert!(!claude_fast_refusal(&acct, &fast, true, 529, &headers(&[])));
-        assert!(!claude_fast_refusal(&acct, &fast, true, 429, &spent));
-        assert!(!claude_fast_refusal(&acct, &fast, true, 429, &headers(&fable)));
+        assert!(!claude_fast_refusal(&acct, "opus", &fast, false, 429, &headers(&[])), "only fast requests");
+        assert!(!claude_fast_refusal(&acct, "opus", &fast, true, 529, &headers(&[])));
+        assert!(!claude_fast_refusal(&acct, "opus", &fast, true, 429, &spent));
+        assert!(!claude_fast_refusal(&acct, "opus", &fast, true, 429, &headers(&fable)));
+        for claim in ["five_hour", "seven_day", "seven_day_overage_included", "7d_oi"] {
+            let h = headers(&[
+                ("anthropic-ratelimit-unified-status", "rejected"),
+                ("anthropic-ratelimit-unified-representative-claim", claim),
+            ]);
+            assert!(!claude_fast_refusal(&acct, "opus", &fast, true, 429, &h), "{claim}");
+        }
+        acct.exhaust("opus", Utc::now() + Duration::minutes(10), "spent");
+        assert!(!claude_fast_refusal(&acct, "opus", &fast, true, 429, &headers(&[])));
     }
 
     #[test]
@@ -7079,6 +7127,7 @@ mod fast_relay_tests {
                 "claude-opus-5-5",
                 "11111111-2222-4333-8444-555555555555",
                 &mut PlanMemo::default(),
+                &mut Default::default(),
             )
             .unwrap_or_else(|_| panic!("planned"))
             .wire
@@ -7103,6 +7152,54 @@ mod fast_relay_tests {
         let sent: Value = serde_json::from_slice(&wire.payload).unwrap();
         assert!(sent.get("thinking").is_none(), "{sent}");
         assert!(!beta(&wire).contains(upstream::CLAUDE_THINKING_BINDING_BETA));
+        assert!(!beta(&wire).contains(upstream::CLAUDE_EXTENDED_CACHE_TTL_BETA));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_429_preserves_provider_codes_reset_fields_and_headers() {
+        for (provider, retry, expected) in
+            [("xai", None, 86_400), ("xai", Some("3600"), 3600), ("antigravity", None, 7200)]
+        {
+            let ag = provider == "antigravity";
+            let error = if ag {
+                json!({"error":{"code":429,"message":"spent","details":[{"reason":"QUOTA_EXHAUSTED","retryDelay":"7200s"}]}})
+            } else {
+                json!({"type":"response.failed","response":{"error":{"code":"free-usage-exhausted","message":"spent"}}})
+            };
+            let server = crate::routing_tests::serve(axum::Router::new().fallback(move || {
+                let payload = format!("data: {error}\n\n");
+                async move {
+                    let mut response = axum::response::Response::builder().header("content-type", "text/event-stream");
+                    if let Some(wait) = retry {
+                        response = response.header("retry-after", wait);
+                    }
+                    response.body(axum::body::Body::from(payload)).unwrap()
+                }
+            }))
+            .await;
+            let dir = std::env::temp_dir().join(format!("fusebox-bootstrap-quota-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("acct.json"),
+                json!({"type":provider,"access_token":"fake","project_id":"p","base_url":server.url}).to_string(),
+            )
+            .unwrap();
+            let app = App::new(
+                Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() },
+                dir.join("config.yaml"),
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+            let model = if ag { "gemini-4-neon-high" } else { "grok-4.7" };
+            let reply = execute(app.clone(), codex_call(json!({"model":model,"input":"hello","stream":true}))).await;
+            assert_eq!(reply_status(&reply), 429, "{provider}");
+            let acct = app.pool.all().remove(0);
+            let until = acct.exhausted_until(model).expect("quota pause");
+            let wait = (until - Utc::now()).num_seconds();
+            assert!((expected - 10..=expected).contains(&wait), "{provider}: {wait}");
+            if ag {
+                assert_eq!(acct.exhausted_until("gemini-4-neon-medium"), Some(until));
+            }
+        }
     }
 
     #[test]

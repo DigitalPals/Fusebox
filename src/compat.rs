@@ -178,9 +178,8 @@ pub fn normalize(doc: &mut Yaml) -> Vec<String> {
         && let Some(raw) = path(doc, &["oauth", "providers", "antigravity", "tos-pause-window"]).cloned()
     {
         let secs = raw.as_u64().or_else(|| raw.as_str().and_then(parse_go_duration_seconds));
-        if let Some(secs) = secs {
-            doc.as_object_mut().unwrap().insert(mkey("antigravity-tos-pause-seconds"), Yaml::from(secs));
-        }
+        // Preserve invalid values for Config::parse to reject.
+        doc.as_object_mut().unwrap().insert(mkey("antigravity-tos-pause-seconds"), secs.map(Yaml::from).unwrap_or(raw));
     }
 
     let disable_cloak = path(doc, &["oauth", "providers", "claude", "disable-claude-cloak-mode"])
@@ -734,6 +733,11 @@ api-keys:
         let yaml = "config-version: 8\noauth:\n  providers:\n    antigravity:\n      tos-pause-window: 6h\n";
         let cfg = Config::parse(yaml).unwrap();
         assert_eq!(cfg.antigravity_tos_pause_seconds, 21_600);
+        for bad in ["-5m", "5w", "not-a-duration", "31d", "2592001", "18446744073709551615"] {
+            assert!(Config::parse(&yaml.replace("6h", bad)).is_err(), "{bad}");
+        }
+        assert!(Config::parse("antigravity-tos-pause-seconds: 2592001").is_err());
+        assert_eq!(Config::parse(&yaml.replace("6h", "30d")).unwrap().antigravity_tos_pause_seconds, 30 * 86_400);
         // Flat setting wins if both are present.
         let both =
             "antigravity-tos-pause-seconds: 600\noauth:\n  providers:\n    antigravity:\n      tos-pause-window: 6h\n";

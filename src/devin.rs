@@ -407,6 +407,20 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     })
 }
 
+// Retried attempts need a fresh generation id but keep the same turn on
+// each account, even across a model group's fallbacks.
+#[derive(Default)]
+pub(crate) struct RequestTurns(HashMap<String, (Uuid, u64)>);
+
+impl RequestTurns {
+    fn get(&mut self, account: &str, session: Option<&str>, cache: Option<&str>) -> (Uuid, u64) {
+        *self.0.entry(account.to_owned()).or_insert_with(|| session_turn(account, session, cache))
+    }
+}
+
+type TurnMap = HashMap<Uuid, (u64, Instant)>;
+static TURNS: LazyLock<Mutex<TurnMap>> = LazyLock::new(Mutex::default);
+
 /// The full history still travels in field 3. Devin uses the cascade as a
 /// prompt cache key and numbers requests within it, starting at zero.
 fn session_turn(account: &str, provider_session: Option<&str>, cache_key: Option<&str>) -> (Uuid, u64) {
@@ -422,8 +436,9 @@ fn session_turn(account: &str, provider_session: Option<&str>, cache_key: Option
     let id = uuid::Builder::from_sha1_bytes(hash.finish().as_ref()[..16].try_into().unwrap()).into_uuid();
 
     const MAX_SESSIONS: usize = 5_000;
-    type TurnMap = HashMap<Uuid, (u64, Instant)>;
-    static TURNS: LazyLock<Mutex<TurnMap>> = LazyLock::new(Mutex::default);
+    if crate::upstream::is_inspecting() {
+        return (id, 0);
+    }
     let mut turns = TURNS.lock();
     let now = Instant::now();
     if let Some((turn, last)) = turns.get_mut(&id) {
@@ -535,7 +550,7 @@ fn sentry_trace() -> String {
     format!("{}-{}-1", hex::encode(&b[..16]), hex::encode(&b[16..]))
 }
 
-pub fn prepare(t: &Target, body: Value) -> Prepared {
+pub(crate) fn prepare(t: &Target, body: Value, turns: &mut RequestTurns) -> Prepared {
     let (token, base, seed) = match &*t.acct.cred.read() {
         Credential::OAuth(o) => (
             o.access_token.clone(),
@@ -545,7 +560,7 @@ pub fn prepare(t: &Target, body: Value) -> Prepared {
         Credential::ApiKey { key, base_url } => (key.clone(), base_url.clone(), t.acct.device_id.clone()),
     };
     let base = base.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| SERVER.into());
-    let session = session_turn(&t.acct.id, t.provider_session, t.cache_key);
+    let session = turns.get(&t.acct.id, t.provider_session, t.cache_key);
     let raw = frame(0, &encode(&body, &token, &seed, session));
     Prepared {
         url: format!("{}{CHAT_PATH}", base.trim_end_matches('/')),
@@ -702,6 +717,7 @@ struct Tool {
     id: String,
     // Field 4 can split a bare patch anywhere, including inside a code point.
     patch: Option<Vec<u8>>,
+    args_tail: Utf8Tail,
 }
 
 #[derive(Default)]
@@ -816,7 +832,11 @@ impl Decoder {
                     let key = self.tools.len();
                     let id = if id.is_empty() { crate::ir::new_id("call_") } else { id };
                     let name = names.get(&name).cloned().unwrap_or(name);
-                    self.tools.push(Tool { id: id.clone(), patch: (name == "apply_patch").then(Vec::new) });
+                    self.tools.push(Tool {
+                        id: id.clone(),
+                        args_tail: Utf8Tail::default(),
+                        patch: (name == "apply_patch").then(Vec::new),
+                    });
                     out.push(Event::ToolStart { key, id, name });
                     key
                 }
@@ -831,8 +851,10 @@ impl Decoder {
             } else {
                 invalid
             };
-            if !delta.is_empty() {
-                out.push(Event::ToolArgs { key, delta: String::from_utf8_lossy(delta).into_owned() });
+            let mut decoded = String::new();
+            self.tools[key].args_tail.feed(delta, &mut decoded);
+            if !decoded.is_empty() {
+                out.push(Event::ToolArgs { key, delta: decoded });
             }
         }
         if !text.is_empty() {
@@ -866,6 +888,13 @@ impl Decoder {
         }
         self.start(out);
         self.flush_patch(out);
+        // Tool ids can interleave. Only the trailer ends all pending arguments.
+        for (key, tool) in self.tools.iter_mut().enumerate() {
+            let delta = tool.args_tail.finish();
+            if !delta.is_empty() {
+                out.push(Event::ToolArgs { key, delta });
+            }
+        }
         if !thought.is_empty() {
             self.thinking = true;
             out.push(Event::Reasoning(thought));
@@ -1063,7 +1092,13 @@ mod tests {
                 cache_defaults: true,
                 siwc: None,
             };
-            let raw = prepare(&target, json!({"prompts": [{"source": 1}, {"source": 2}, {"source": 1}]})).raw.unwrap();
+            let raw = prepare(
+                &target,
+                json!({"prompts": [{"source": 1}, {"source": 2}, {"source": 1}]}),
+                &mut RequestTurns::default(),
+            )
+            .raw
+            .unwrap();
             let request = &raw[5..];
             assert_eq!(fields(request).iter().filter(|(n, _)| *n == 3).count(), 3);
             let session = bytes_field(request, 15).unwrap();
@@ -1085,6 +1120,65 @@ mod tests {
         let fallback = request(0, None, Some("cache"));
         assert_eq!(request(0, Some(" "), Some("cache")).0, fallback.0);
         assert_ne!(request(0, None, None).0, request(0, None, None).0);
+    }
+
+    #[tokio::test]
+    async fn inspecting_devin_neither_creates_nor_touches_a_turn() {
+        let dir = std::env::temp_dir().join(format!("fusebox-inspect-devin-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{}.json", Uuid::new_v4())),
+            json!({"type":"devin","session_token":"fake"}).to_string(),
+        )
+        .unwrap();
+        let app = App::new(
+            crate::config::Config {
+                auth_dir: dir.to_string_lossy().into(),
+                management_key: "test-key".into(),
+                ..Default::default()
+            },
+            dir.join("config.yaml"),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        let proxy = crate::routing_tests::serve(crate::server::router(app.clone())).await;
+        let acct = app.pool.all().remove(0);
+        let turn = || session_turn(&acct.id, Some(crate::inspect::PLACEHOLDER_SESSION), None);
+        let id = crate::upstream::inspecting(turn).0;
+        for existing in [false, true] {
+            if existing {
+                turn();
+            }
+            let before = TURNS.lock().get(&id).copied();
+            assert_eq!(before.is_some(), existing);
+            let shown: Value = reqwest::Client::new()
+                .post(format!("{}/api/inspect", proxy.url))
+                .bearer_auth("test-key")
+                .json(&json!({"format":"chat","body":{"model":"swe-2","messages":[{"role":"user","content":"hello"}]}}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(shown["account"]["provider"], "devin", "{shown}");
+            assert!(shown["request"]["bytes"].as_u64().unwrap() > 0);
+            assert_eq!(TURNS.lock().get(&id).copied(), before);
+        }
+    }
+
+    #[test]
+    fn retries_reuse_one_turn_per_account_for_the_whole_request() {
+        let session = Uuid::new_v4().to_string();
+        let mut turns = RequestTurns::default();
+        let a = turns.get("a", Some(&session), None);
+        let b = turns.get("b", Some(&session), None);
+        assert_ne!(a.0, b.0);
+        assert_eq!(turns.get("a", Some(&session), None), a);
+        assert_eq!(turns.get("b", Some(&session), None), b);
+        assert_eq!(session_turn("a", Some(&session), None), (a.0, 1));
+        assert_eq!(session_turn("b", Some(&session), None), (b.0, 1));
     }
 
     #[test]
@@ -1311,6 +1405,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interleaved_json_tool_arguments_keep_independent_utf8_tails() {
+        let chunk = |id: &str, field, bytes: &[u8]| {
+            let mut tool = Vec::new();
+            put_str(&mut tool, 1, id);
+            put_str(&mut tool, 2, "run");
+            put_bytes(&mut tool, field, bytes);
+            let mut msg = Vec::new();
+            put_bytes(&mut msg, 6, &tool);
+            msg
+        };
+        let a = r#"{"x":"😀"}"#;
+        let b = r#"{"x":"想"}"#;
+        let events = decode(&[
+            chunk("a", 3, &a.as_bytes()[..8]),
+            chunk("b", 4, &b.as_bytes()[..7]),
+            chunk("a", 3, &a.as_bytes()[8..]),
+            chunk("b", 4, &b.as_bytes()[7..]),
+            chunk("c", 3, &[0xf0, 0x9f]),
+        ])
+        .await;
+        let agg = aggregate(&events);
+        for (part, expected) in agg.parts.iter().zip([a, b, "�"]) {
+            assert!(matches!(part,Part::ToolCall{args,..} if args == expected));
+        }
+        assert_eq!(agg.parts.len(), 3);
+    }
+
+    #[tokio::test]
     async fn only_complete_bare_apply_patch_arguments_are_wrapped() {
         let patch = "*** Begin Patch\n*** Add File: a\n+hello 世界\n*** End Patch";
         let split = patch.find('世').unwrap() + 1;
@@ -1359,6 +1481,16 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_completion_before_any_content_is_answered_by_another_account() {
+        check_first_event(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn silent_devin_stream_fails_over_or_stops_at_absolute_deadline() {
+        check_first_event(true, false).await;
+        check_first_event(true, true).await;
+    }
+
+    async fn check_first_event(stall: bool, absolute: bool) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let mut usage = Vec::new();
         put_uint(&mut usage, 2, 10);
@@ -1376,8 +1508,17 @@ mod tests {
                 let calls = calls.clone();
                 move || {
                     // The first account answers with nothing; the next one with text.
-                    let message = if calls.fetch_add(1, Ordering::SeqCst) == 0 { empty.clone() } else { text.clone() };
+                    let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                    let message = if first { empty.clone() } else { text.clone() };
                     async move {
+                        if first && stall {
+                            let stream =
+                                futures::stream::pending::<std::result::Result<bytes::Bytes, std::io::Error>>();
+                            return axum::response::Response::builder()
+                                .header("content-type", "application/connect+proto")
+                                .body(axum::body::Body::from_stream(stream))
+                                .unwrap();
+                        }
                         let mut wire = frame(0, &message);
                         wire.extend(frame(2, b"{}"));
                         axum::response::Response::builder()
@@ -1399,7 +1540,12 @@ mod tests {
                 "email": format!("{name}@example.invalid")});
             std::fs::write(dir.join(format!("devin-{name}.json")), cred.to_string()).unwrap();
         }
-        let cfg = crate::config::Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let mut cfg = crate::config::Config {
+            auth_dir: dir.to_string_lossy().into(),
+            first_token_timeout_seconds: if absolute { 5 } else { 1 },
+            ..Default::default()
+        };
+        cfg.stream_limits.pre_output_timeout_seconds = if absolute { 1 } else { 0 };
         let app = App::new(cfg, dir.join("config.yaml"));
         let _ = std::fs::remove_dir_all(&dir);
         let model = "claude-opus-5-5";
@@ -1416,14 +1562,23 @@ mod tests {
             routing_selection: None,
             pinned_account: None,
         };
-        let body = match crate::proxy::execute(app.clone(), call).await {
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), crate::proxy::execute(app.clone(), call))
+            .await
+            .unwrap();
+        if absolute {
+            assert!(matches!(reply, crate::proxy::Reply::Error(504, _)));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            server.abort();
+            return;
+        }
+        let body = match reply {
             crate::proxy::Reply::Error(status, body) => panic!("expected an answer, got {status}: {body}"),
             reply => reply.into_json_value().expect("a JSON answer"),
         };
         assert_eq!(body["choices"][0]["message"]["content"], "hello from the second account", "{body}");
         assert_eq!(calls.load(Ordering::SeqCst), 2, "one more account was asked");
+        assert_eq!(app.pool.all().iter().filter(|a| a.cooling_until(model).is_some()).count(), usize::from(stall));
         for acct in app.pool.all() {
-            assert!(acct.cooling_until(model).is_none(), "an empty completion pauses no account");
             assert!(acct.exhausted_until(model).is_none());
         }
         server.abort();

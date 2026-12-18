@@ -576,6 +576,7 @@ pub fn usage_of(u: &Value) -> Option<Usage> {
 fn status_of_code(code: &str) -> u16 {
     match code {
         "rate_limit_exceeded"
+        | "free-usage-exhausted"
         | "usage_limit_reached"
         | "credit_balance_exhausted"
         | "subscription_sharing_usage_limit_exceeded"

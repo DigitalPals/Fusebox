@@ -515,20 +515,25 @@ pub fn deferred_fields(
 }
 
 pub fn prepare(t: &Target, body: Value) -> Prepared {
-    prepare_with_credentials(t, body, None)
+    prepare_with_credentials(t, body, None, &mut Default::default())
 }
 
-pub(crate) fn prepare_with_credentials(t: &Target, body: Value, credentials: Option<Credentials>) -> Prepared {
+pub(crate) fn prepare_with_credentials(
+    t: &Target,
+    body: Value,
+    credentials: Option<Credentials>,
+    devin_turns: &mut crate::devin::RequestTurns,
+) -> Prepared {
     use crate::accounts::Provider::*;
     let mut p = match t.acct.provider {
-        Claude => claude(t, body, credentials.unwrap_or_else(|| creds(t.acct))),
+        Claude => return claude(t, body, credentials.unwrap_or_else(|| creds(t.acct))),
         Codex => codex(t, body, credentials.unwrap_or_else(|| creds(t.acct))),
         Gemini => gemini(t, body),
         Vertex => vertex(t, body),
         Antigravity => antigravity(t, body),
         Kimi => kimi(t, body),
         Xai | Meta => responses_api(t, body),
-        Devin => crate::devin::prepare(t, body),
+        Devin => crate::devin::prepare(t, body, devin_turns),
         Compat => compat(t, body),
     };
     push_custom(t.acct, t.client_headers, &mut p.headers);
@@ -632,7 +637,7 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
         // Anthropic refuses `thinking.block_binding` without its beta.
         ensure_claude_beta(&mut headers, CLAUDE_THINKING_BINDING_BETA);
     }
-    if !t.count_tokens && claude_has_long_cache_ttl(&body) {
+    if !native_cc && !t.count_tokens && claude_has_long_cache_ttl(&body) {
         // Only a caller's own 1h breakpoint asks for it; Fusebox never lengthens caching.
         ensure_claude_beta(&mut headers, CLAUDE_EXTENDED_CACHE_TTL_BETA);
     }
@@ -642,6 +647,8 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
     if !headers.iter().any(|(name, _)| name == "user-agent") {
         headers.push(("user-agent".into(), format!("Fusebox/{}", env!("CARGO_PKG_VERSION"))));
     }
+    // Include configured runtime headers in the device identity.
+    push_custom(t.acct, t.client_headers, &mut headers);
     if oauth {
         ensure_claude_beta(&mut headers, "oauth-2025-04-20");
         let session = t.provider_session.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -653,7 +660,7 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
                 body["metadata"] = json!({});
             }
             body["metadata"]["user_id"] = json!({
-                "device_id": claude_device_id(t, native_cc),
+                "device_id": claude_device_id(&t.acct.device_id, &headers),
                 "account_uuid": account_uuid.unwrap_or_default(),
                 "session_id": session,
             })
@@ -715,20 +722,13 @@ const CC_COUNT_TOKENS_BETAS: [&str; 5] = [
 pub(crate) const CLAUDE_THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 pub(crate) const CLAUDE_EXTENDED_CACHE_TTL_BETA: &str = "extended-cache-ttl-2025-04-11";
 
-/// The `device_id` in a Claude subscription request's `metadata.user_id`. Claude Code
-/// keeps one per machine, so native Claude Code from a machine other than the default
-/// macOS/arm64 profile gets its own stable id, derived from the account's. Generated
-/// (cloaked) requests present the default profile and keep the account's id.
-fn claude_device_id(t: &Target, native_cc: bool) -> String {
-    let base = &t.acct.device_id;
-    if !native_cc {
-        return base.clone();
-    }
-    let os = header(t.client_headers, "x-stainless-os").map_or_else(|| "macos".to_string(), |os| stainless_os(&os));
-    let arch =
-        header(t.client_headers, "x-stainless-arch").map_or_else(|| "arm64".to_string(), |arch| stainless_arch(&arch));
+/// One stable device per account and outgoing runtime profile.
+fn claude_device_id(base: &str, headers: &[(String, String)]) -> String {
+    let get = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+    let os = stainless_os(get("x-stainless-os").unwrap_or("MacOS"));
+    let arch = stainless_arch(get("x-stainless-arch").unwrap_or("arm64"));
     if os == "macos" && arch == "arm64" {
-        return base.clone();
+        return base.to_owned();
     }
     hex::encode(Sha256::digest(format!("{base}\0{os}\0{arch}").as_bytes()))
 }
@@ -1884,9 +1884,8 @@ fn kimi(t: &Target, mut body: Value) -> Prepared {
 /// when a Messages-wire request routes to Kimi so Anthropic metadata never leaks into Kimi prompts.
 fn strip_anthropic_billing_header(body: &mut Value) {
     let starts_with_billing = |s: &str| {
-        let trimmed = s.trim_start();
-        trimmed.len() >= "x-anthropic-billing-header:".len()
-            && trimmed[.."x-anthropic-billing-header:".len()].eq_ignore_ascii_case("x-anthropic-billing-header:")
+        let prefix = "x-anthropic-billing-header:";
+        s.trim_start().get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
     };
     let remove_system = match body.get_mut("system") {
         Some(Value::Array(items)) => {
@@ -2200,7 +2199,12 @@ fn normalize_xai_tool_schema(tool: &mut Value, namespace: Option<&str>, orig_nam
         return;
     }
     if schema_has_ref(params) {
-        *params = crate::schema::inline_only(params);
+        let Some(inlined) = crate::schema::try_inline_only(params) else {
+            *params = safe_params();
+            relax_strict(tool);
+            return;
+        };
+        *params = inlined;
     }
     let Some(obj) = params.as_object_mut() else { return };
     let has_root_union = ["anyOf", "oneOf"].iter().any(|k| obj.get(*k).is_some_and(Value::is_array));
@@ -2267,7 +2271,9 @@ fn xai_tool_dedup_key(tool: &Value) -> Option<String> {
         return None;
     }
     match t {
-        "function" | "custom" | "namespace" => {
+        // All namespace fragments are flattened together below.
+        "namespace" => None,
+        "function" | "custom" => {
             let name = tool.get("name").and_then(Value::as_str).unwrap_or_default().trim();
             (!name.is_empty()).then(|| format!("{t}:{name}"))
         }
@@ -2301,7 +2307,10 @@ fn normalize_xai_responses_tools(body: &mut Value) -> Option<XaiToolRestore> {
     }
     if !promoted.is_empty() {
         let tools = body.as_object_mut().and_then(|o| {
-            let entry = o.entry("tools").or_insert_with(|| Value::Array(Vec::new()));
+            let entry = o.entry("tools").or_insert(Value::Null);
+            if entry.is_null() {
+                *entry = Value::Array(Vec::new());
+            }
             entry.as_array_mut()
         });
         if let Some(tools) = tools {
@@ -2332,6 +2341,7 @@ fn normalize_xai_responses_tools(body: &mut Value) -> Option<XaiToolRestore> {
 
     // 3. Flatten namespaces, alias client `web_search` functions, and normalize tool schemas.
     let mut restore = XaiToolRestore::default();
+    let mut members = HashSet::new();
     let mut ns_forward: HashMap<(String, String), String> = HashMap::new();
     let mut web_search_alias: Option<String> = None;
     let mut rebuilt: Vec<Value> = Vec::with_capacity(tools_arr.len());
@@ -2343,8 +2353,11 @@ fn normalize_xai_responses_tools(body: &mut Value) -> Option<XaiToolRestore> {
             let subtools = tool.get_mut("tools").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
             for mut sub in subtools {
                 let sub_type = sub.get("type").and_then(Value::as_str).unwrap_or("function").trim().to_string();
+                let orig_name = sub.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+                if !members.insert((ns.clone(), sub_type.clone(), orig_name.clone())) {
+                    continue;
+                }
                 if matches!(sub_type.as_str(), "function" | "custom") {
-                    let orig_name = sub.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string();
                     normalize_xai_tool_schema(&mut sub, (!ns.is_empty()).then_some(ns.as_str()), &orig_name);
                     if let Some(obj) = sub.as_object_mut() {
                         obj.insert("type".into(), "function".into());
@@ -2527,6 +2540,47 @@ fn compat(t: &Target, mut body: Value) -> Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kimi_preserves_unicode_system_prompts_across_the_billing_prefix_boundary() {
+        for prompt in ["a中文提示中文提示中文提示", "😀".repeat(10).as_str()] {
+            assert!(!prompt.is_char_boundary("x-anthropic-billing-header:".len()));
+            for system in [json!(prompt), json!([{"type":"text","text":prompt}])] {
+                let mut body = json!({"system":system});
+                strip_anthropic_billing_header(&mut body);
+                assert_eq!(body["system"], system);
+            }
+        }
+    }
+
+    #[test]
+    fn xai_falls_back_on_excessive_schema_expansion() {
+        let mut tool = json!({"strict": true, "parameters":crate::schema::diamond_schema(25)});
+        normalize_xai_tool_schema(&mut tool, None, "test");
+        assert_eq!(tool["parameters"], json!({"type":"object","additionalProperties":true}));
+        assert_eq!(tool["strict"], false);
+    }
+
+    #[test]
+    fn xai_promotes_into_null_and_merges_namespace_members_first_wins() {
+        let extra = json!({"type":"namespace","name":"ns","tools":[
+            {"type":"function","name":"a","description":"extra"},
+            {"type":"function","name":"b"}, {"type":"function","name":"b"}]});
+        for tools in [
+            Value::Null,
+            json!([{"type":"namespace","name":"ns","tools":[
+            {"type":"function","name":"a","description":"original"}]}]),
+        ] {
+            let mut body = json!({"tools":tools,"input":[{"type":"additional_tools","tools":[extra]}]});
+            let restore = normalize_xai_responses_tools(&mut body).unwrap();
+            assert_eq!(body["input"], json!([]));
+            assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+            assert_eq!(body["tools"][0]["description"], if tools.is_null() { "extra" } else { "original" });
+            for name in ["ns__a", "ns__b"] {
+                assert_eq!(restore.by_upstream[name].namespace.as_deref(), Some("ns"));
+            }
+        }
+    }
 
     #[test]
     fn kimi_k31_chat_omits_fixed_sampling_and_preserves_explicit_completion_limit() {
@@ -4145,6 +4199,16 @@ mod tests {
         let third_party = request_headers(&[("user-agent", "third-party/1.0"), ("x-stainless-os", "Linux")]);
         let cloaked = prepare_claude(&acct, &cfg, &third_party, true, "claude-sonnet-4-6", json!({"messages":[]}));
         assert_eq!(device_of(&cloaked), base);
+        let mut configured = claude_subscription();
+        let account = std::sync::Arc::get_mut(&mut configured).unwrap();
+        account.headers.insert("x-stainless-os".into(), "Linux".into());
+        account.headers.insert("x-stainless-arch".into(), "amd64".into());
+        for agent in [CC_USER_AGENT, "third-party/1.0"] {
+            let headers = request_headers(&[("user-agent", agent), ("x-stainless-os", "Windows")]);
+            let sent = prepare_claude(account, &cfg, &headers, true, "claude-sonnet-4-6", json!({"messages":[]}));
+            assert_eq!(get_header(&sent.headers, "x-stainless-os"), Some("Linux"));
+            assert_eq!(device_of(&sent), hex::encode(Sha256::digest(format!("{}\0linux\0x64", account.device_id))));
+        }
     }
 
     #[test]
@@ -4298,7 +4362,7 @@ mod tests {
                 json!({"messages":[{"role":"user","content":[{"type":"text","text":"q","cache_control": long}]}]}),
                 json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"r","cache_control": long}]}]}]}),
             ] {
-                assert!(has_beta(&send(body.clone())), "native={native} {body}");
+                assert_eq!(has_beta(&send(body.clone())), !native, "native={native} {body}");
             }
             // Five-minute caching, the default, and a "1h" that is only tool input ask for nothing.
             for body in [

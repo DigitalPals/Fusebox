@@ -171,6 +171,7 @@ fn setting_path(doc: &Yaml, field: &str) -> (Vec<Value>, bool) {
         "oauth-excluded-models" => &["oauth", "excluded-models"],
         "debug" => &["observability", "logs", "debug"],
         "signin-with-chatgpt-identifier" => &["oauth", "providers", "codex", "signin-with-chatgpt-identifier"],
+        "antigravity-tos-pause-seconds" => &["oauth", "providers", "antigravity", "tos-pause-window"],
         "claude-request-compression" => &["upstream", "claude", "upstream-request-compression"],
         _ => &[],
     };
@@ -839,6 +840,10 @@ pub fn apply(text: &str, changes: &Map<String, Value>) -> Result<(String, Config
             let old =
                 if inverse { json!(!before_values[field].as_bool().unwrap()) } else { before_values[field].clone() };
             delta(&mut raw, &old, &value)?;
+            if field == "antigravity-tos-pause-seconds" && path.len() > 1 {
+                after.as_object_mut().unwrap().remove(field);
+                raw = json!(format!("{value}s"));
+            }
             set_path(&mut after, &path, raw)?;
         }
     }
@@ -1396,8 +1401,17 @@ mod tests {
 
     #[test]
     fn antigravity_tos_pause_seconds_round_trips_and_validates() {
-        for source in ["port: 8317\n", "config-version: 8\nserver:\n  port: 8317\n"] {
+        for source in [
+            "port: 8317\n",
+            "config-version: 8\nserver:\n  port: 8317\n",
+            "config-version: 8\nantigravity-tos-pause-seconds: 900\noauth:\n  providers:\n    antigravity:\n      tos-pause-window: 1h\n",
+        ] {
             let (out, cfg) = edit(source, json!({"antigravity-tos-pause-seconds": 21600}));
+            if source.starts_with("config-version") {
+                let doc = yaml(&out).unwrap();
+                assert!(doc.get("antigravity-tos-pause-seconds").is_none());
+                assert_eq!(doc["oauth"]["providers"]["antigravity"]["tos-pause-window"], "21600s");
+            }
             assert_eq!(cfg.antigravity_tos_pause_seconds, 21600);
             assert_eq!(values(&out).unwrap()["antigravity-tos-pause-seconds"], 21600);
             let (_, cfg) = edit(&out, json!({"antigravity-tos-pause-seconds": 0}));

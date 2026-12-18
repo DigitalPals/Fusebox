@@ -446,62 +446,93 @@ fn account_uuid_backoff(failures: u32, refused: bool) -> Duration {
     Duration::from_secs((300u64 << failures.saturating_sub(1).min(7)).min(6 * 3600))
 }
 
-/// Fills in a Claude sign-in's missing account uuid from its profile, before its first
-/// request and after a refresh. One read at a time per account, with a growing wait after
-/// failures, so a refused profile is not asked on every request. Never fails the caller.
-pub(crate) async fn backfill_claude_account_uuid(app: &App, acct: &Arc<Account>) {
-    if !lacks_account_uuid(acct) {
+/// Claim a single background read per sign-in. The request never waits for the
+/// profile endpoint or the credential file. Shutdown drains accepted writes.
+fn backfill_claude_account_uuid(app: &Arc<App>, acct: &Arc<Account>) {
+    if !lacks_account_uuid(acct) || app.shutdown.is_cancelled() {
         return;
     }
     #[cfg(test)]
-    let url = match app.claude_profile_test_url.lock().clone() {
-        Some(url) => url,
-        // Tests never reach Anthropic.
-        None => return,
-    };
+    let Some(url) = app.claude_profile_test_url.lock().clone() else { return };
     #[cfg(not(test))]
     let url = claude::PROFILE_URL.to_string();
-    let failures = {
+    let Ok(registration) = app.refresh_tasks.register() else { return };
+    let epoch = {
         let mut st = acct.state.lock();
-        let now = std::time::Instant::now();
-        if st.account_uuid_backoff.is_some_and(|(at, _)| at > now) {
+        if st.account_uuid_in_flight || st.account_uuid_backoff.is_some_and(|(at, _)| at > std::time::Instant::now()) {
             return;
         }
-        let failures = st.account_uuid_backoff.map_or(0, |(_, n)| n);
-        // Claimed: requests meanwhile don't ask too.
-        st.account_uuid_backoff = Some((now + Duration::from_secs(30), failures));
-        failures
+        st.account_uuid_in_flight = true;
+        st.identity_epoch
     };
-    let token = match &*acct.cred.read() {
-        Credential::OAuth(o) => o.access_token.clone(),
-        Credential::ApiKey { .. } => return,
-    };
+    let (app, acct) = (app.clone(), acct.clone());
+    tokio::spawn(async move {
+        let _registration = registration;
+        let result = tokio::select! {
+            _ = app.shutdown.cancelled() => None,
+            result = read_account_uuid(&app, &acct, &url, epoch) => Some(result),
+        };
+        let refused = match result {
+            Some(Ok(uuid)) if adopt_claude_account_uuid(&acct, &uuid, epoch).await => {
+                tracing::info!(account = %acct.label, "filled in the Claude account uuid from its profile");
+                false
+            }
+            Some(Err(refused)) => refused,
+            _ => false,
+        };
+        let mut st = acct.state.lock();
+        // Rebinding (including successful adoption) clears the old claim.
+        if st.identity_epoch == epoch {
+            st.account_uuid_in_flight = false;
+            if !app.shutdown.is_cancelled() {
+                let failures = st.account_uuid_backoff.map_or(1, |(_, n)| n.saturating_add(1));
+                st.account_uuid_backoff =
+                    Some((std::time::Instant::now() + account_uuid_backoff(failures, refused), failures));
+            }
+        }
+    });
+}
+
+/// A 401 can be a stale access token. Retry once with a fresh token before
+/// treating it as a profile-scope refusal. Other failures use the shorter backoff.
+async fn read_account_uuid(app: &App, acct: &Arc<Account>, url: &str, epoch: u64) -> Result<String, bool> {
     let http = app.http.control_for_account(acct);
-    let read = tokio::time::timeout(Duration::from_secs(5), claude_profile_at(&http, &url, &token)).await;
-    let uuid = match &read {
-        Ok(Ok(profile)) => profile["account"]["uuid"].as_str().map(str::trim).filter(|u| valid_account_uuid(u)),
-        _ => None,
-    };
-    if let Some(uuid) = uuid
-        && adopt_claude_account_uuid(acct, uuid).await
-    {
-        acct.state.lock().account_uuid_backoff = None;
-        tracing::info!(account = %acct.label, "filled in the Claude account uuid from its profile");
-        return;
+    for attempt in 0..=1 {
+        if acct.state.lock().identity_epoch != epoch || !lacks_account_uuid(acct) {
+            return Err(false);
+        }
+        let (token, can_refresh) = match &*acct.cred.read() {
+            Credential::OAuth(o) => (o.access_token.clone(), !o.refresh_token.is_empty()),
+            _ => return Err(false),
+        };
+        let read = tokio::time::timeout(Duration::from_secs(5), claude_profile_at(&http, url, &token)).await;
+        let status = match read {
+            Ok(Ok(profile)) => {
+                return profile["account"]["uuid"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|u| valid_account_uuid(u))
+                    .map(String::from)
+                    .ok_or(false);
+            }
+            Ok(Err(e)) => e.downcast_ref::<OAuthResponseFailure>().map(|f| f.status.as_u16()),
+            Err(_) => None,
+        };
+        if status != Some(401) || attempt == 1 || !can_refresh {
+            return Err(matches!(status, Some(401 | 403)));
+        }
+        if matches!(&*acct.cred.read(), Credential::OAuth(o) if o.access_token == token) {
+            ensure_fresh(app, acct, chrono::Duration::minutes(5), true).await.map_err(|_| false)?;
+        }
     }
-    let refused = matches!(&read, Ok(Err(e)) if e.downcast_ref::<OAuthResponseFailure>()
-        .is_some_and(|f| matches!(f.status.as_u16(), 401 | 403)));
-    let failures = failures + 1;
-    acct.state.lock().account_uuid_backoff =
-        Some((std::time::Instant::now() + account_uuid_backoff(failures, refused), failures));
-    tracing::debug!(account = %acct.label, refused, failures, "Claude account uuid not filled in");
+    unreachable!()
 }
 
 /// Makes `uuid` the Claude sign-in's account uuid, in its file and in memory, when the
 /// account still lacks one. The file is written first, under the refresh lock and the
 /// credential file's lock, so a refresh or another process never loses it, and only the
 /// one field changes. The account keeps its quota, pauses and history.
-pub(crate) async fn adopt_claude_account_uuid(acct: &Arc<Account>, uuid: &str) -> bool {
+pub(crate) async fn adopt_claude_account_uuid(acct: &Arc<Account>, uuid: &str, epoch: u64) -> bool {
     let uuid = uuid.trim();
     if !valid_account_uuid(uuid) || !lacks_account_uuid(acct) {
         return false;
@@ -516,53 +547,68 @@ pub(crate) async fn adopt_claude_account_uuid(acct: &Arc<Account>, uuid: &str) -
         },
         None => None,
     };
-    let saved = adopt_claude_account_uuid_locked(acct, uuid);
-    if saved == Some(true) {
-        retry_pending_save(acct, true);
-    }
-    saved.is_some()
+    let (acct, uuid) = (acct.clone(), uuid.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let _locks = (_guard, _file_lock);
+        adopt_claude_account_uuid_locked(&acct, &uuid, epoch, crate::accounts::set_file_field).is_some()
+    })
+    .await
+    .unwrap_or(false)
 }
 
-/// `Some(true)` when a pending save now carries the uuid and should be written.
-fn adopt_claude_account_uuid_locked(acct: &Account, uuid: &str) -> Option<bool> {
-    let mut pending = acct.pending_oauth_save.lock();
+fn adopt_claude_account_uuid_locked(
+    acct: &Account,
+    uuid: &str,
+    epoch: u64,
+    write: impl FnOnce(&std::path::Path, &str, Option<Value>) -> std::io::Result<()>,
+) -> Option<()> {
+    let identity = {
+        let state = acct.state.lock();
+        let cred = acct.cred.read();
+        if state.identity_epoch != epoch
+            || cred.identity(acct.provider) != state.credential_identity
+            || !matches!(&*cred, Credential::OAuth(o) if o.account_id.is_none() && o.base_url.is_none())
+        {
+            return None;
+        }
+        state.credential_identity.clone()
+    };
+    if let Some(path) = acct.path.as_deref() {
+        // Finish a pending rotation first, so it cannot overwrite the uuid later.
+        retry_pending_save(acct, true);
+        if acct.pending_oauth_save.lock().is_some() {
+            return None;
+        }
+        // Only the refresh and file locks span disk I/O. A concurrent reload can
+        // change the allocation, so verify it again before publishing.
+        let (provider, disk, _, _) = crate::accounts::read_oauth_file(path)?;
+        if provider != acct.provider
+            || disk.account_id.is_some()
+            || Credential::OAuth(disk).identity(provider) != identity
+        {
+            return None;
+        }
+        if let Err(error) = write(path, "account_uuid", Some(uuid.into())) {
+            tracing::warn!(account = %acct.label, "saving the Claude account uuid failed: {error}");
+            return None;
+        }
+    }
     let mut state = acct.state.lock();
     let mut cred = acct.cred.write();
-    let identity = cred.identity(acct.provider);
-    if identity != state.credential_identity {
+    if state.identity_epoch != epoch
+        || state.credential_identity != identity
+        || cred.identity(acct.provider) != identity
+    {
         return None;
     }
     let Credential::OAuth(o) = &mut *cred else { return None };
     if o.account_id.is_some() || o.base_url.is_some() {
         return None;
     }
-    match (pending.as_mut(), acct.path.as_deref()) {
-        // A rotated credential waits to be saved: it carries the uuid when it is.
-        (Some(save), _) => {
-            save.credential.account_id = Some(uuid.to_string());
-            save.credential.raw.insert("account_uuid".into(), uuid.into());
-        }
-        (None, Some(path)) => {
-            // The file must still hold this sign-in, without a uuid: a replacement is the
-            // reload's to sort out.
-            let (provider, disk, _, _) = crate::accounts::read_oauth_file(path)?;
-            if provider != acct.provider
-                || disk.account_id.is_some()
-                || Credential::OAuth(disk).identity(provider) != identity
-            {
-                return None;
-            }
-            if let Err(error) = crate::accounts::set_file_field(path, "account_uuid", Some(uuid.into())) {
-                tracing::warn!(account = %acct.label, "saving the Claude account uuid failed: {error}");
-                return None;
-            }
-        }
-        (None, None) => {}
-    }
     o.account_id = Some(uuid.to_string());
     o.raw.insert("account_uuid".into(), uuid.into());
     state.rebind_identity(cred.identity(acct.provider));
-    Some(pending.is_some())
+    Some(())
 }
 
 /// The plan a Claude profile names, written the way ChatGPT names its plans: `max_20x`,
@@ -1148,10 +1194,11 @@ async fn refresh_locked(acct: &Arc<Account>, http: reqwest::Client, old: OAuth) 
                 "refresh_token": old.refresh_token,
                 "scope": claude::SCOPE,
             });
-            let v = read_json(
-                claude_headers(http.post(claude::TOKEN_URL)).json(&body).send().await.map_err(transport_error)?,
-            )
-            .await?;
+            let token_url = claude::TOKEN_URL;
+            #[cfg(test)]
+            let token_url = old.field("token_endpoint").unwrap_or(token_url);
+            let v = read_json(claude_headers(http.post(token_url)).json(&body).send().await.map_err(transport_error)?)
+                .await?;
             OAuth {
                 email: v["account"]["email_address"].as_str().map(String::from).or(old.email.clone()),
                 account_id: v["account"]["uuid"].as_str().map(String::from).or(old.account_id.clone()),
@@ -1200,7 +1247,11 @@ async fn refresh_locked(acct: &Arc<Account>, http: reqwest::Client, old: OAuth) 
         }
         Provider::Kimi => {
             let device_id = old.field("device_id").map(String::from).unwrap_or_else(|| acct.device_id.clone());
-            let token_url = device::kimi::token_url(device::kimi::domain_of(&old));
+            let domain = device::kimi::domain_of(&old);
+            extra.push(("domain", domain.into()));
+            let token_url = device::kimi::token_url(domain);
+            #[cfg(test)]
+            let token_url = old.field("token_endpoint").unwrap_or(token_url);
             let form = [
                 ("client_id", device::kimi::CLIENT_ID),
                 ("grant_type", "refresh_token"),
@@ -1387,12 +1438,12 @@ fn access_of(v: &Value) -> Result<String> {
 
 /// Fresh credentials plus any per-provider setup (Antigravity's Cloud project, a Claude
 /// sign-in's account uuid).
-pub async fn ensure_ready(app: &App, acct: &Arc<Account>) -> Result<()> {
+pub async fn ensure_ready(app: &Arc<App>, acct: &Arc<Account>) -> Result<()> {
     ensure_fresh(app, acct, chrono::Duration::minutes(5), false).await?;
     if acct.provider == Provider::Antigravity && acct.is_oauth() {
         antigravity::ensure_ready(app, acct).await.map_err(sanitize_custom_error)?;
     }
-    backfill_claude_account_uuid(app, acct).await;
+    backfill_claude_account_uuid(app, acct);
     Ok(())
 }
 
@@ -1546,6 +1597,86 @@ mod tests {
         path
     }
 
+    async fn wait_for_profile(acct: &Account) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while acct.state.lock().account_uuid_in_flight {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("background profile task finished");
+    }
+
+    #[tokio::test]
+    async fn kimi_refresh_persists_the_resolved_domain_after_normalizing_the_file_type() {
+        for (kind, domain) in [("kimi-ai", "kimi.ai"), ("kimi", "kimi.com")] {
+            let directory = Directory::new();
+            let endpoint =
+                TokenEndpoint::new(vec![("old", 200, json!({"access_token":"new","expires_in":3600}))]).await;
+            let path = directory.0.join("account.json");
+            std::fs::write(
+                &path,
+                json!({"type":kind,"access_token":"old","refresh_token":"old","token_endpoint":endpoint.url})
+                    .to_string(),
+            )
+            .unwrap();
+            let app = App::new(
+                Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+                directory.0.join("config.yaml"),
+            );
+            let acct = app.pool.all().remove(0);
+            ensure_fresh(&app, &acct, chrono::Duration::zero(), true).await.unwrap();
+            let (_, disk, _, _) = crate::accounts::read_oauth_file(&path).unwrap();
+            assert_eq!(disk.field("type"), Some("kimi"));
+            assert_eq!(disk.field("domain"), Some(domain));
+            assert_eq!(device::kimi::domain_of(&disk), domain);
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_401_refreshes_once_and_retries_with_the_new_access_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let server = crate::routing_tests::serve(
+            axum::Router::new()
+                .route(
+                    "/token",
+                    axum::routing::post(|| async { axum::Json(json!({"access_token":"renewed","expires_in":3600})) }),
+                )
+                .route(
+                    "/profile",
+                    axum::routing::get(move |headers: axum::http::HeaderMap| {
+                        let n = seen.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if n == 0 {
+                                assert_eq!(headers["authorization"], "Bearer FAKE_ACCESS");
+                                (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({})))
+                            } else {
+                                assert_eq!(headers["authorization"], "Bearer renewed");
+                                (axum::http::StatusCode::OK, axum::Json(json!({"account":{"uuid":"renewed-uuid"}})))
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let directory = Directory::new();
+        let path = claude_file_without_uuid(&directory);
+        crate::accounts::set_file_field(&path, "token_endpoint", Some(json!(format!("{}/token", server.url)))).unwrap();
+        let app = App::new(
+            Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+            directory.0.join("config.yaml"),
+        );
+        *app.claude_profile_test_url.lock() = Some(format!("{}/profile", server.url));
+        let acct = app.pool.all().remove(0);
+        ensure_ready(&app, &acct).await.unwrap();
+        wait_for_profile(&acct).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(crate::upstream::creds(&acct).3.as_deref(), Some("renewed-uuid"));
+        assert!(acct.state.lock().account_uuid_backoff.is_none());
+    }
+
     #[tokio::test]
     async fn a_claude_sign_in_without_account_uuid_gets_it_from_its_profile_once() {
         use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
@@ -1591,7 +1722,9 @@ mod tests {
 
         // A refused profile (a setup token) isn't asked again on the next request.
         ensure_ready(&app, &account).await.unwrap();
+        assert!(account.state.lock().account_uuid_in_flight, "ensure_ready returns before the profile read");
         ensure_ready(&app, &account).await.unwrap();
+        wait_for_profile(&account).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(lacks_account_uuid(&account));
         let (retry_at, failures) = account.state.lock().account_uuid_backoff.unwrap();
@@ -1602,6 +1735,7 @@ mod tests {
         status.store(200, Ordering::SeqCst);
         account.state.lock().account_uuid_backoff = None;
         ensure_ready(&app, &account).await.unwrap();
+        wait_for_profile(&account).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(crate::upstream::creds(&account).3.as_deref(), Some("acct-uuid-1"));
         let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1628,6 +1762,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uuid_save_releases_account_locks_and_rechecks_the_epoch_after_io() {
+        let directory = Directory::new();
+        let path = claude_file_without_uuid(&directory);
+        let app = App::new(
+            Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+            directory.0.join("config.yaml"),
+        );
+        let acct = app.pool.all().remove(0);
+        let epoch = acct.state.lock().identity_epoch;
+        let _guard = acct.refresh_lock.lock().await;
+        let _file = lock_credential_file(&path, CREDENTIAL_LOCK_WAIT).await.unwrap();
+        let mut wrote = false;
+        let saved = adopt_claude_account_uuid_locked(&acct, "uuid", epoch, |path, key, value| {
+            assert!(acct.cred.try_write().is_some());
+            let mut state = acct.state.try_lock().expect("state lock released for disk I/O");
+            state.identity_epoch += 1;
+            drop(state);
+            wrote = true;
+            crate::accounts::set_file_field(path, key, value)
+        });
+        assert!(wrote && saved.is_none());
+        assert!(lacks_account_uuid(&acct));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_stalled_profile_read_and_drains_its_registration() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let server = crate::routing_tests::serve(axum::Router::new().fallback(move || {
+            signal.notify_one();
+            std::future::pending::<String>()
+        }))
+        .await;
+        let dir = Directory::new();
+        claude_file_without_uuid(&dir);
+        let app = App::new(
+            Config { auth_dir: dir.0.to_string_lossy().into(), ..Default::default() },
+            dir.0.join("config.yaml"),
+        );
+        *app.claude_profile_test_url.lock() = Some(server.url.clone());
+        let acct = app.pool.all().remove(0);
+        tokio::time::timeout(Duration::from_secs(2), ensure_ready(&app, &acct)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+        app.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), app.refresh_tasks.shutdown()).await.unwrap();
+        assert!(!acct.state.lock().account_uuid_in_flight);
+        assert!(acct.state.lock().account_uuid_backoff.is_none());
+        assert!(lacks_account_uuid(&acct));
+    }
+
+    #[tokio::test]
     async fn an_account_uuid_is_only_adopted_for_the_sign_in_the_file_still_holds() {
         let directory = Directory::new();
         let path = claude_file_without_uuid(&directory);
@@ -1636,11 +1821,12 @@ mod tests {
             directory.0.join("config.yaml"),
         );
         let account = app.pool.all()[0].clone();
-        assert!(!adopt_claude_account_uuid(&account, "bad uuid with spaces").await);
-        assert!(!adopt_claude_account_uuid(&account, "").await);
+        let epoch = account.state.lock().identity_epoch;
+        assert!(!adopt_claude_account_uuid(&account, "bad uuid with spaces", epoch).await);
+        assert!(!adopt_claude_account_uuid(&account, "", epoch).await);
         // Another sign-in replaced the file meanwhile: the reload sorts that out.
         crate::accounts::set_file_field(&path, "email", Some(json!("someone-else@example.test"))).unwrap();
-        assert!(!adopt_claude_account_uuid(&account, "acct-uuid-1").await);
+        assert!(!adopt_claude_account_uuid(&account, "acct-uuid-1", epoch).await);
         assert!(lacks_account_uuid(&account));
         let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(disk.get("account_uuid").is_none());
@@ -1649,7 +1835,7 @@ mod tests {
         crate::accounts::set_file_field(&path, "base_url", Some(json!("https://gateway.example"))).unwrap();
         app.reload_accounts();
         assert!(!lacks_account_uuid(&app.pool.all()[0]));
-        assert!(!adopt_claude_account_uuid(&app.pool.all()[0], "acct-uuid-1").await);
+        assert!(!adopt_claude_account_uuid(&app.pool.all()[0], "acct-uuid-1", epoch).await);
         // Backoff: refusals wait six hours, other failures from five minutes up.
         assert_eq!(account_uuid_backoff(1, true), Duration::from_secs(6 * 3600));
         assert_eq!(account_uuid_backoff(1, false), Duration::from_secs(300));

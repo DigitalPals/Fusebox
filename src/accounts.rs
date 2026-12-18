@@ -592,6 +592,7 @@ pub struct AccountState {
     /// Reading a Claude sign-in's account uuid from its profile: not again before this,
     /// and how many reads failed in a row (`oauth::backfill_claude_account_uuid`).
     pub account_uuid_backoff: Option<(std::time::Instant, u32)>,
+    pub account_uuid_in_flight: bool,
     last_error: Option<AccountError>,
     pub last_used: Option<DateTime<Utc>>,
     pub counters: Counters,
@@ -632,6 +633,8 @@ impl AccountState {
         self.google_hold = None;
         self.watch = None;
         self.refresh_backoff = None;
+        self.account_uuid_backoff = None;
+        self.account_uuid_in_flight = false;
         self.no_refresh_reported = None;
         self.clear_error();
         true
@@ -644,6 +647,8 @@ impl AccountState {
         if self.credential_identity != identity {
             self.credential_identity = identity;
             self.identity_epoch += 1;
+            self.account_uuid_backoff = None;
+            self.account_uuid_in_flight = false;
         }
     }
 

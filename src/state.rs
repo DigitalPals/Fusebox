@@ -101,6 +101,7 @@ pub struct AdvisorOwners {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 struct AdvisorInner {
     /// id -> (owner account, expiry, position in `order`)
     entries: HashMap<String, (String, std::time::Instant, u64)>,
@@ -121,7 +122,17 @@ impl AdvisorOwners {
 
     /// The account that made advisor call `id`, if it is known; a hit keeps it a day longer.
     pub fn lookup(&self, id: &str) -> Option<String> {
+        if crate::upstream::is_inspecting() {
+            return self.peek(id);
+        }
         self.lookup_at(id, std::time::Instant::now())
+    }
+
+    /// Inspect live ownership without refreshing or evicting any entry.
+    pub fn peek(&self, id: &str) -> Option<String> {
+        let inner = self.inner.lock();
+        let (owner, expires, _) = inner.entries.get(id)?;
+        (std::time::Instant::now() < *expires).then(|| owner.clone())
     }
 
     pub fn lookup_at(&self, id: &str, now: std::time::Instant) -> Option<String> {
@@ -192,6 +203,7 @@ pub struct SignatureOwners {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 struct SignatureInner {
     /// SHA-256(signature) -> (owner account id, expiry, position in `order`)
     entries: HashMap<[u8; 32], (String, std::time::Instant, u64)>,
@@ -220,7 +232,17 @@ impl SignatureOwners {
 
     /// Returns the account that emitted `signature`, if known; a hit refreshes its TTL and LRU rank.
     pub fn lookup(&self, signature: &str) -> Option<String> {
+        if crate::upstream::is_inspecting() {
+            return self.peek(signature);
+        }
         self.lookup_at(signature, std::time::Instant::now())
+    }
+
+    /// Inspect live ownership without refreshing or evicting any entry.
+    pub fn peek(&self, signature: &str) -> Option<String> {
+        let inner = self.inner.lock();
+        let (owner, expires, _) = inner.entries.get(&Self::key(signature)?)?;
+        (std::time::Instant::now() < *expires).then(|| owner.clone())
     }
 
     pub fn lookup_at(&self, signature: &str, now: std::time::Instant) -> Option<String> {
@@ -414,7 +436,7 @@ impl App {
         if seconds == 0 {
             return None;
         }
-        let deadline = Utc::now() + chrono::Duration::seconds(seconds.min(i64::MAX as u64) as i64);
+        let deadline = Utc::now().checked_add_signed(chrono::Duration::seconds(seconds.min(30 * 86_400) as i64))?;
         let mut guard = self.antigravity_tos_pause_until.lock();
         let next = guard.map_or(deadline, |prev| prev.max(deadline));
         *guard = Some(next);
@@ -1052,6 +1074,76 @@ pub fn usage_tokens(u: &Usage) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inspecting_live_and_expired_owners_preserves_entries_ttls_and_lru_order() {
+        use serde_json::{Value, json};
+        for (provider, request) in [
+            (
+                "claude",
+                json!({"format":"messages","body":{"model":"claude-sonnet-4-6","max_tokens":10,"messages":[
+                {"role":"user","content":"start"},
+                {"role":"assistant","content":[
+                    {"type":"server_tool_use","id":"srvtoolu_live","name":"advisor","input":{}},
+                    {"type":"server_tool_use","id":"srvtoolu_old","name":"advisor","input":{}},
+                    {"type":"text","text":"ok"}]},
+                {"role":"user","content":"continue"}]}}),
+            ),
+            (
+                "antigravity",
+                json!({"format":"gemini","model":"gemini-4-neon-high","body":{"contents":[
+                {"role":"model","parts":[{"thought":true,"text":"foreign","thoughtSignature":"live"},
+                    {"thought":true,"text":"old","thoughtSignature":"old"},{"text":"ok"}]},
+                {"role":"user","parts":[{"text":"continue"}]}]}}),
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!("fusebox-inspect-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("acct.json"),
+                json!({"type":provider,"access_token":"fake","project_id":"p"}).to_string(),
+            )
+            .unwrap();
+            let app = App::new(
+                Config {
+                    auth_dir: dir.to_string_lossy().into(),
+                    management_key: "test-key".into(),
+                    ..Default::default()
+                },
+                dir.join("config.yaml"),
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+            let now = std::time::Instant::now();
+            let expired = now - Duration::from_secs(90_000);
+            for (key, time) in [("live", now), ("old", expired), ("other", now)] {
+                app.advisor_owners.remember_at(&format!("srvtoolu_{key}"), "other", time);
+                app.ag_signatures.remember_at(key, "other", time);
+            }
+            let advisors = app.advisor_owners.inner.lock().clone();
+            let signatures = app.ag_signatures.inner.lock().clone();
+            let proxy = crate::routing_tests::serve(crate::server::router(app.clone())).await;
+            let shown: Value = reqwest::Client::new()
+                .post(format!("{}/api/inspect", proxy.url))
+                .bearer_auth("test-key")
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(shown["account"]["provider"], provider, "{shown}");
+            assert!(shown["request"]["body"].is_object(), "{shown}");
+            let sent = shown["request"]["body"].to_string();
+            assert!(!sent.contains("srvtoolu_live") && !sent.contains("foreign"), "{sent}");
+            assert_eq!(*app.advisor_owners.inner.lock(), advisors);
+            assert_eq!(*app.ag_signatures.inner.lock(), signatures);
+            assert_eq!(app.advisor_owners.peek("srvtoolu_old"), None);
+            assert_eq!(app.ag_signatures.peek("old"), None);
+        }
+    }
 
     #[test]
     fn advisor_owners_are_bounded_first_claimed_and_kept_a_day_past_their_last_use() {

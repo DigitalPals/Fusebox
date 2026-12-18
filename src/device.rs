@@ -41,7 +41,11 @@ pub mod kimi {
         if o.field("type").is_some_and(|t| t.eq_ignore_ascii_case("kimi-ai")) {
             return DOMAIN_AI;
         }
-        if o.base_url.as_deref().is_some_and(|u| u.to_ascii_lowercase().contains("kimi.ai")) {
+        if o.base_url
+            .as_deref()
+            .and_then(|u| url::Url::parse(u).ok())
+            .is_some_and(|u| u.host_str().is_some_and(|host| host == DOMAIN_AI || host.ends_with(".kimi.ai")))
+        {
             return DOMAIN_AI;
         }
         DOMAIN_COM
@@ -680,6 +684,12 @@ mod tests {
         legacy_ai.raw.insert("type".into(), "kimi-ai".into());
         assert_eq!(kimi::domain_of(&legacy_ai), "kimi.ai");
 
+        for url in ["https://kimi.ai", "https://API.KIMI.AI:443/coding"] {
+            assert_eq!(kimi::domain_of(&OAuth { base_url: Some(url.into()), ..Default::default() }), "kimi.ai");
+        }
+        for url in ["https://kimi.ai.evil.com", "https://notkimi.ai", "https://kimi.ai@evil.com/kimi.ai", "kimi.ai"] {
+            assert_eq!(kimi::domain_of(&OAuth { base_url: Some(url.into()), ..Default::default() }), "kimi.com");
+        }
         let hdrs = kimi_headers("dev-1");
         assert!(hdrs.iter().any(|(k, v)| k == "X-Msh-Platform" && v == "CLIProxyAPI"));
     }

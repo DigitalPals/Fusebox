@@ -899,7 +899,10 @@ pub async fn poll_plan(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
     if !matches!(acct.provider, Provider::Claude | Provider::Codex | Provider::Antigravity) || acct.watch.is_some() {
         return Ok(());
     }
-    let epoch = acct.quota_epoch();
+    let (epoch, identity_epoch) = {
+        let st = acct.state.lock();
+        (st.quota_epoch, st.identity_epoch)
+    };
     let (token, account_id) = match &*acct.cred.read() {
         Credential::OAuth(o) if o.base_url.is_none() => (o.access_token.clone(), o.account_id.clone()),
         _ => return Ok(()),
@@ -911,9 +914,8 @@ pub async fn poll_plan(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
                 // The profile names the account uuid a sign-in's file may lack.
                 if account_id.is_none()
                     && let Some(uuid) = profile["account"]["uuid"].as_str()
-                    && crate::oauth::adopt_claude_account_uuid(acct, uuid).await
                 {
-                    acct.state.lock().account_uuid_backoff = None;
+                    crate::oauth::adopt_claude_account_uuid(acct, uuid, identity_epoch).await;
                 }
                 Ok(PlanDetails::Named(crate::oauth::claude_plan(&profile), crate::oauth::claude_plan_name(&profile)))
             }
@@ -1142,6 +1144,9 @@ async fn poll_batch<F: std::future::Future<Output = bool>>(checks: impl IntoIter
 }
 
 async fn poll_account(app: &Arc<App>, acct: Arc<Account>) -> bool {
+    if acct.provider == Provider::Antigravity && acct.watch.is_none() && app.antigravity_tos_paused_until().is_some() {
+        return false;
+    }
     let mut changed = false;
     // Find an Antigravity account's project without waiting for a request; its model
     // list and quota need it.
@@ -1412,6 +1417,33 @@ mod tests {
         q.checked(now + chrono::Duration::minutes(32), true);
         assert_eq!(q.refusal_fault(now + chrono::Duration::hours(3)), None);
         assert_eq!(q.refused_checks, 0);
+    }
+
+    #[tokio::test]
+    async fn a_bounded_tos_pause_skips_background_antigravity_checks() {
+        let dir = std::env::temp_dir().join(format!("fusebox-ag-pause-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ag.json"),
+            json!({"type":"antigravity","access_token":"fake",
+            "project_id":"test","expired":"2000-01-01T00:00:00Z"})
+            .to_string(),
+        )
+        .unwrap();
+        let app = App::new(
+            crate::config::Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() },
+            dir.join("config.yaml"),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        let acct = app.pool.all().remove(0);
+        let before = Utc::now();
+        let until = app.arm_antigravity_tos_pause(u64::MAX).unwrap();
+        assert!((before + chrono::Duration::days(30)..=Utc::now() + chrono::Duration::days(30)).contains(&until));
+        assert!(!poll_account(&app, acct.clone()).await);
+        assert!(acct.state.lock().last_error(Utc::now()).is_none());
+        *app.antigravity_tos_pause_until.lock() = Some(before);
+        poll_account(&app, acct.clone()).await;
+        assert!(acct.state.lock().last_error(Utc::now()).is_some(), "refresh attempted after pause");
     }
 
     #[tokio::test]

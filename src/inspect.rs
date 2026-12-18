@@ -350,7 +350,14 @@ fn inspect_model(app: &App, cfg: &crate::config::Config, call: &Call, mut out: V
         ag_signatures: Some(&app.ag_signatures),
     };
     let planned = crate::upstream::inspecting(|| {
-        crate::proxy::plan_attempt(input.clone(), &acct, &step.upstream, PLACEHOLDER_SESSION, &mut PlanMemo::default())
+        crate::proxy::plan_attempt(
+            input.clone(),
+            &acct,
+            &step.upstream,
+            PLACEHOLDER_SESSION,
+            &mut PlanMemo::default(),
+            &mut Default::default(),
+        )
     });
     match planned {
         Ok(plan) => {

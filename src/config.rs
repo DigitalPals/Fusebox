@@ -953,6 +953,10 @@ impl Config {
         cfg.banked_reset_policy.validate().map_err(anyhow::Error::msg)?;
         cfg.window_starter.validate()?;
         anyhow::ensure!(
+            cfg.antigravity_tos_pause_seconds <= 30 * 86_400,
+            "antigravity-tos-pause-seconds must be between 0 and 2592000"
+        );
+        anyhow::ensure!(
             (1..=86_400).contains(&cfg.provider_session_idle_seconds),
             "provider-session-idle-seconds must be between 1 and 86400"
         );

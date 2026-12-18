@@ -87,12 +87,17 @@ pub fn clean_response(schema: &Value) -> Value {
 
 /// Only resolves local `$ref`s (and drops the definitions); everything else is kept.
 pub fn inline_only(schema: &Value) -> Value {
-    let mut out = inline_refs(schema, schema, &mut Vec::new());
-    if let Some(o) = out.as_object_mut() {
-        o.remove("$defs");
-        o.remove("definitions");
+    try_inline_only(schema).unwrap_or_else(|| json!({"type":"object","additionalProperties":true}))
+}
+
+pub(crate) fn try_inline_only(schema: &Value) -> Option<Value> {
+    let mut out = Inliner::new(schema, false).expand(schema, 0, true)?;
+    // A root reference can itself resolve to a schema with definitions.
+    if let Some(fields) = out.as_object_mut() {
+        fields.remove("$defs");
+        fields.remove("definitions");
     }
-    out
+    Some(out)
 }
 
 /// Safely inlines local `#/...` `$ref`s without altering schemas that carry nested `$id`,
@@ -103,7 +108,7 @@ pub fn inline_local_refs_safe(schema: &Value) -> Option<Value> {
     if !contains_ref_outside_defs(schema) || has_schema_resources(schema, true) {
         return None;
     }
-    let mut out = inline_refs_preserving_cycles(schema, schema, &mut Vec::new(), true);
+    let mut out = Inliner::new(schema, true).expand(schema, 0, true)?;
     if !contains_ref_outside_defs(&out)
         && let Some(o) = out.as_object_mut()
     {
@@ -179,57 +184,88 @@ fn definition<'a>(schema: &'a Value, reference: &str) -> Option<&'a Value> {
     }
 }
 
-fn inline_refs_preserving_cycles<'a>(
-    v: &'a Value,
+/// Charge every visit, including repeated references and overwritten siblings. A
+/// small acyclic graph can otherwise produce an exponentially large output.
+struct Inliner<'a> {
     schema: &'a Value,
-    stack: &mut Vec<&'a str>,
-    is_root: bool,
-) -> Value {
-    match v {
-        Value::Object(m) => {
-            if let Some(r) = m.get("$ref").and_then(Value::as_str)
-                && !stack.contains(&r)
-                && let Some(target) = resolve_pointer(schema, r)
-            {
-                stack.push(r);
-                let mut resolved = inline_refs_preserving_cycles(target, schema, stack, false);
-                stack.pop();
-                if let Value::Object(rm) = &mut resolved {
-                    for (k, sv) in m {
-                        if k != "$ref" {
-                            let next = if is_root && matches!(k.as_str(), "$defs" | "definitions") {
-                                sv.clone()
-                            } else {
-                                inline_refs_preserving_cycles(sv, schema, stack, false)
-                            };
-                            rm.insert(k.clone(), next);
+    preserve_cycles: bool,
+    stack: Vec<&'a str>,
+    nodes_left: usize,
+    bytes_left: usize,
+}
+
+impl<'a> Inliner<'a> {
+    fn new(schema: &'a Value, preserve_cycles: bool) -> Self {
+        Self { schema, preserve_cycles, stack: Vec::new(), nodes_left: 16_384, bytes_left: 1 << 20 }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Option<()> {
+        self.bytes_left = self.bytes_left.checked_sub(bytes)?;
+        Some(())
+    }
+
+    fn expand(&mut self, v: &'a Value, depth: usize, resolve: bool) -> Option<Value> {
+        if depth > 32 {
+            return None;
+        }
+        self.nodes_left = self.nodes_left.checked_sub(1)?;
+        // Estimate JSON punctuation, scalars and UTF-8 bytes before allocating.
+        self.charge(8 + v.as_str().map_or(0, str::len))?;
+        match v {
+            Value::Object(m) => {
+                let mut out = Map::new();
+                let mut inlined = false;
+                if resolve && let Some(r) = m.get("$ref").and_then(Value::as_str) {
+                    self.charge(r.len())?;
+                    if self.stack.contains(&r) {
+                        if !self.preserve_cycles {
+                            let name = r.rsplit('/').next().unwrap_or(r);
+                            self.charge(64)?;
+                            self.nodes_left = self.nodes_left.checked_sub(2)?;
+                            return Some(
+                                json!({"type":"object","description":format!("(recursive reference to {name})")}),
+                            );
                         }
+                    } else if let Some(target) =
+                        if self.preserve_cycles { resolve_pointer(self.schema, r) } else { definition(self.schema, r) }
+                    {
+                        self.stack.push(r);
+                        let resolved = self.expand(target, depth + 1, true)?;
+                        self.stack.pop();
+                        let Value::Object(fields) = resolved else { return Some(resolved) };
+                        out = fields;
+                        inlined = true;
                     }
                 }
-                return resolved;
+                for (key, val) in m {
+                    if inlined && key == "$ref" {
+                        continue;
+                    }
+                    let defs = depth == 0 && matches!(key.as_str(), "$defs" | "definitions");
+                    if defs && !self.preserve_cycles {
+                        continue;
+                    }
+                    self.charge(key.len() + 4)?;
+                    // Meta may still need the original definitions for cycles.
+                    let next = self.expand(val, depth + 1, resolve && !defs)?;
+                    out.insert(key.clone(), next);
+                }
+                Some(Value::Object(out))
             }
-            Value::Object(
-                m.iter()
-                    .map(|(k, val)| {
-                        let next = if is_root && matches!(k.as_str(), "$defs" | "definitions") {
-                            val.clone()
-                        } else {
-                            inline_refs_preserving_cycles(val, schema, stack, false)
-                        };
-                        (k.clone(), next)
-                    })
-                    .collect(),
-            )
+            Value::Array(items) => {
+                let mut out = Vec::new();
+                for item in items {
+                    out.push(self.expand(item, depth + 1, resolve)?);
+                }
+                Some(Value::Array(out))
+            }
+            other => Some(other.clone()),
         }
-        Value::Array(a) => {
-            Value::Array(a.iter().map(|x| inline_refs_preserving_cycles(x, schema, stack, false)).collect())
-        }
-        other => other.clone(),
     }
 }
 
 fn clean_root(schema: &Value, opts: Opts) -> Value {
-    let mut out = clean(inline_refs(schema, schema, &mut Vec::new()), opts);
+    let mut out = clean(inline_only(schema), opts);
     if !out.is_object() {
         out = json!({ "type": "object", "properties": {} });
     }
@@ -240,36 +276,6 @@ fn clean_root(schema: &Value, opts: Opts) -> Value {
         add_placeholders(&mut out, true);
     }
     out
-}
-
-fn inline_refs<'a>(v: &'a Value, schema: &'a Value, stack: &mut Vec<&'a str>) -> Value {
-    match v {
-        Value::Object(m) => {
-            if let Some(r) = m.get("$ref").and_then(Value::as_str) {
-                if stack.contains(&r) {
-                    let name = r.rsplit('/').next().unwrap_or(r);
-                    return json!({ "type": "object", "description": format!("(recursive reference to {name})") });
-                }
-                if let Some(target) = definition(schema, r) {
-                    stack.push(r);
-                    let mut resolved = inline_refs(target, schema, stack);
-                    stack.pop();
-                    // Sibling keywords (usually a description) win over the target's.
-                    if let Value::Object(rm) = &mut resolved {
-                        for (k, sv) in m {
-                            if k != "$ref" {
-                                rm.insert(k.clone(), inline_refs(sv, schema, stack));
-                            }
-                        }
-                    }
-                    return resolved;
-                }
-            }
-            Value::Object(m.iter().map(|(k, v)| (k.clone(), inline_refs(v, schema, stack))).collect())
-        }
-        Value::Array(a) => Value::Array(a.iter().map(|x| inline_refs(x, schema, stack)).collect()),
-        other => other.clone(),
-    }
 }
 
 fn hint(m: &mut Map<String, Value>, text: String) {
@@ -522,8 +528,38 @@ fn add_placeholders(v: &mut Value, root: bool) {
 }
 
 #[cfg(test)]
+pub(crate) fn diamond_schema(levels: usize) -> Value {
+    let mut defs = json!({"0":{"type":"string"}});
+    for i in 1..=levels {
+        let child = json!({"$ref": format!("#/$defs/{}", i - 1)});
+        defs[i.to_string()] = json!({"properties":{"left":child,"right":child}});
+    }
+    json!({"$defs":defs,"$ref":format!("#/$defs/{levels}")})
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expansion_limits_cover_depth_nodes_and_bytes_even_without_cycles() {
+        let mut deep = json!({"$ref":"#/$defs/leaf"});
+        for _ in 0..33 {
+            deep = json!([deep]);
+        }
+        for schema in [
+            diamond_schema(25),
+            json!({"$defs":{"leaf":deep},"$ref":"#/$defs/leaf"}),
+            json!({"$defs":{"leaf":vec![0; 16_384]},"$ref":"#/$defs/leaf"}),
+            json!({"$defs":{"leaf":"x".repeat(1 << 20)},"$ref":"#/$defs/leaf"}),
+        ] {
+            assert!(inline_local_refs_safe(&schema).is_none());
+            assert!(try_inline_only(&schema).is_none());
+            assert_eq!(clean_tool(&schema, false)["type"], "object");
+        }
+        assert!(inline_local_refs_safe(&diamond_schema(3)).is_some());
+        assert!(try_inline_only(&diamond_schema(3)).is_some());
+    }
 
     #[test]
     fn refs_unions_and_constraints_are_flattened() {
