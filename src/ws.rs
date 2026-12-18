@@ -1051,9 +1051,12 @@ async fn native_turn(
     let mut evs = Vec::new();
     let mut error: Option<(u16, String)> = None;
     let mut handshake = Handshake::default();
-    // Held frames reach the client within 20 s, or by the pre-output deadline if sooner.
-    let hold_limit = tokio::time::Instant::now() + Duration::from_secs(20);
-    let release_at = pre_output_deadline.map_or(hold_limit, |d| d.min(hold_limit));
+    // Held frames reach the client within 20 s, or halfway to the pre-output deadline
+    // when that is shorter, so the client sees `response.created` before timeout.
+    let now = tokio::time::Instant::now();
+    let hold_limit = Duration::from_secs(20);
+    let release_at =
+        now + pre_output_deadline.map_or(hold_limit, |d| (d.saturating_duration_since(now) / 2).min(hold_limit));
     let mut saw_first_token = false;
     let mut terminal = false;
     let drop_private = !proxy::reads_private_events(headers);
