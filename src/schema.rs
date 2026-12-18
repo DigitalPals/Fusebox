@@ -304,24 +304,26 @@ fn scalar(v: Value) -> String {
     }
 }
 
+fn strongest_type<'a>(types: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut best: Option<(&'a str, i32)> = None;
+    for t in types {
+        let score = match t {
+            "object" => 3,
+            "array" => 2,
+            "null" => 0,
+            _ => 1,
+        };
+        if best.is_none_or(|(_, s)| score > s) {
+            best = Some((t, score));
+        }
+    }
+    best.map(|(t, _)| t)
+}
+
 fn type_of(v: &Value) -> Option<&str> {
     match v.get("type") {
         Some(Value::String(s)) => Some(s.as_str()),
-        Some(Value::Array(ts)) => {
-            let mut best: Option<(&str, i32)> = None;
-            for t in ts.iter().filter_map(Value::as_str) {
-                let score = match t {
-                    "object" => 3,
-                    "array" => 2,
-                    "null" => 0,
-                    _ => 1,
-                };
-                if best.is_none_or(|(_, s)| score > s) {
-                    best = Some((t, score));
-                }
-            }
-            best.map(|(t, _)| t)
-        }
+        Some(Value::Array(ts)) => strongest_type(ts.iter().filter_map(Value::as_str)),
         _ => None,
     }
 }
@@ -445,7 +447,8 @@ fn clean_branch(v: Value, opts: Opts) -> Value {
         }
     }
 
-    // ["string", "null"] -> "string" + nullable; pure ["null"] stays "null".
+    // ["string", "null"] -> "string" + nullable; ["string", "object"] -> strongest ("object");
+    // pure ["null"] stays "null".
     if let Some(Value::Array(ts)) = m.get_mut("type").filter(|ty| ty.is_array()).map(Value::take) {
         let has_null = ts.iter().any(|t| t == "null");
         let non_null: Vec<&str> = ts.iter().filter_map(Value::as_str).filter(|t| *t != "null").collect();
@@ -455,8 +458,8 @@ fn clean_branch(v: Value, opts: Opts) -> Value {
         if non_null.len() > 1 {
             hint(&mut m, format!("Accepts: {}", non_null.join(" | ")));
         }
-        let chosen = if let Some(&first) = non_null.first() {
-            first
+        let chosen = if let Some(best) = strongest_type(non_null.iter().copied()) {
+            best
         } else if has_null {
             "null"
         } else {
@@ -470,7 +473,8 @@ fn clean_branch(v: Value, opts: Opts) -> Value {
     }
     if let Some(Value::Array(vals)) = m.remove("enum") {
         let mut saw_null = false;
-        let mut cleaned: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::with_capacity(vals.len());
+        let mut cleaned: Vec<String> = Vec::with_capacity(vals.len());
         for v in vals {
             if v.is_null() {
                 saw_null = true;
@@ -480,11 +484,11 @@ fn clean_branch(v: Value, opts: Opts) -> Value {
             if s.trim().is_empty() {
                 continue;
             }
-            if !cleaned.contains(&s) {
+            if seen.insert(s.clone()) {
                 cleaned.push(s);
             }
         }
-        if saw_null {
+        if saw_null && m.get("type").and_then(Value::as_str) != Some("null") {
             m.insert("nullable".into(), true.into());
         }
         if !cleaned.is_empty() {
@@ -757,7 +761,9 @@ mod tests {
             "properties": {
                 "mixed_enum": { "type": "string", "enum": ["alpha", "", "   ", null, "alpha", "beta"] },
                 "only_blank_enum": { "type": "string", "enum": ["", "   ", null] },
-                "pure_null": { "type": ["null"] },
+                "pure_null": { "type": ["null"], "enum": [null] },
+                "str_obj": { "type": ["string", "object"], "properties": { "a": { "type": "string" } } },
+                "str_arr": { "type": ["string", "array"], "items": { "type": "integer" } },
                 "union_array_type": {
                     "anyOf": [
                         { "type": "string" },
@@ -774,6 +780,11 @@ mod tests {
         assert_eq!(resp["properties"]["only_blank_enum"]["nullable"], true);
         assert_eq!(resp["properties"]["only_blank_enum"]["type"], "string");
         assert_eq!(resp["properties"]["pure_null"]["type"], "null");
+        assert!(resp["properties"]["pure_null"].get("nullable").is_none());
+        assert_eq!(resp["properties"]["str_obj"]["type"], "object");
+        assert!(resp["properties"]["str_obj"]["properties"].get("a").is_some());
+        assert_eq!(resp["properties"]["str_arr"]["type"], "array");
+        assert_eq!(resp["properties"]["str_arr"]["items"]["type"], "integer");
         assert_eq!(resp["properties"]["union_array_type"]["type"], "object");
         assert_eq!(resp["properties"]["union_array_type"]["nullable"], true);
         assert!(resp["properties"]["union_array_type"]["properties"].get("k").is_some());

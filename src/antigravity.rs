@@ -554,6 +554,7 @@ pub fn quota_family(model: &str) -> Option<QuotaFamily> {
         || m.starts_with("sonnet-")
         || m.starts_with("haiku-")
         || m.starts_with("fable-")
+        || m.starts_with("mythos-")
     {
         Some(QuotaFamily::ThirdParty)
     } else {
@@ -574,6 +575,7 @@ pub fn is_claude_model(model: &str) -> bool {
         || m.starts_with("opus-")
         || m.starts_with("sonnet-")
         || m.starts_with("fable-")
+        || m.starts_with("mythos-")
         || m.starts_with("haiku-")
 }
 
@@ -877,7 +879,7 @@ pub fn envelope_for(
     account_id: Option<&str>,
     session_salt: Option<&str>,
 ) -> Value {
-    let claude = model.contains("claude");
+    let claude = is_claude_model(model);
     let image = model.contains("image");
     if let Some(o) = req.as_object_mut() {
         o.remove("model");
@@ -1398,14 +1400,19 @@ pub(crate) mod tests {
         assert_eq!(decls.len(), 1);
         assert_eq!(decls[0]["name"], "read");
 
-        // Claude Fable and Mythos also move response schema into systemInstruction.
-        for model in ["claude-fable-5-2", "claude-mythos-5-2"] {
+        // Claude Fable and Mythos (including bare names) move response schema into systemInstruction
+        // and switch toolConfig to AUTO.
+        for model in ["claude-fable-5-2", "claude-mythos-5-2", "mythos-5-2"] {
+            assert!(is_claude_model(model), "{model}");
+            assert_eq!(quota_family(model), Some(QuotaFamily::ThirdParty), "{model}");
             let req = json!({
                 "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
-                "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": {"type": "object"}}
+                "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": {"type": "object"}},
+                "tools": [{"functionDeclarations": [{"name": "read", "parameters": {"type": "object"}}]}]
             });
             let wrapped = envelope(req, model, Some("proj"));
             assert!(wrapped["request"]["generationConfig"].get("responseJsonSchema").is_none(), "{model}");
+            assert_eq!(wrapped["request"]["toolConfig"]["functionCallingConfig"]["mode"], "AUTO", "{model}");
             assert!(
                 wrapped["request"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap().contains("JSON schema"),
                 "{model}"

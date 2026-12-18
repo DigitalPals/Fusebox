@@ -312,8 +312,10 @@ fn observe_server_tools(o: &mut Observation, v: &Value) {
     if let Some(output) = response["output"].as_array() {
         let searches = output.iter().filter(|item| item["type"].as_str() == Some("web_search_call")).count() as u64;
         let prev = o.numeric_metadata.get("web_search_requests").copied().unwrap_or(0);
-        if searches > 0 {
-            o.numeric_metadata.insert("web_search_requests".into(), searches.max(prev));
+        if !output.is_empty() {
+            if searches > 0 || v["type"].as_str() == Some("response.completed") {
+                o.numeric_metadata.insert("web_search_requests".into(), searches);
+            }
         } else if v["type"].as_str() == Some("response.completed") && prev == 0 {
             o.numeric_metadata.insert("web_search_requests".into(), 0);
         }
@@ -827,6 +829,15 @@ mod tests {
         observe(&mut o, &json!({"type": "response.output_item.done", "item": {"type": "web_search_call"}}));
         assert_eq!(o.numeric_metadata.get("web_search_requests").copied(), Some(1));
         observe(&mut o, &json!({"type": "response.completed", "response": {"output": []}}));
+        assert_eq!(o.numeric_metadata.get("web_search_requests").copied(), Some(1));
+
+        // A populated authoritative final snapshot corrects duplicate streamed counts.
+        observe(&mut o, &json!({"type": "response.output_item.done", "item": {"type": "web_search_call"}}));
+        assert_eq!(o.numeric_metadata.get("web_search_requests").copied(), Some(2));
+        observe(
+            &mut o,
+            &json!({"type": "response.completed", "response": {"output": [{"type": "web_search_call"}, {"type": "message"}]}}),
+        );
         assert_eq!(o.numeric_metadata.get("web_search_requests").copied(), Some(1));
     }
 }
