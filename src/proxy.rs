@@ -3149,7 +3149,11 @@ pub(crate) fn plan_attempt(
         } else {
             parsed
         };
-        let hoisted = (devin || !matches!(native, Format::Chat | Format::Responses))
+        let in_place_claude_system = provider == Provider::Claude
+            && native == Format::Claude
+            && !devin
+            && formats::claude::supports_mid_session_system(upstream_model);
+        let hoisted = (devin || (!matches!(native, Format::Chat | Format::Responses) && !in_place_claude_system))
             .then(|| formats::hoist_instructions(req))
             .flatten();
         let req = hoisted.as_ref().unwrap_or(req);
@@ -8080,6 +8084,77 @@ mod fast_relay_tests {
         assert!(!acct.held_out());
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_attempt_keeps_mid_session_system_in_place_only_for_allowlisted_claude() {
+        let dir = std::env::temp_dir().join(format!("fusebox-mid-sys-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("devin.json"), json!({"type": "devin", "access_token": "devin-tok"}).to_string())
+            .unwrap();
+        let cfg = Config {
+            auth_dir: dir.display().to_string(),
+            claude_api_key: vec![crate::config::KeyEntry { api_key: "sk-test".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg.clone(), dir.join("config.yaml"));
+        let all = app.pool.all();
+        let claude_acct = all.iter().find(|a| a.provider == Provider::Claude).unwrap();
+        let devin_acct = all.iter().find(|a| a.provider == Provider::Devin).unwrap();
+        let headers = HeaderMap::new();
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "system", "content": "leading"},
+                {"role": "user", "content": "q1"},
+                {"role": "developer", "content": "mid-rule"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "user", "content": "q2"}
+            ]
+        });
+        let plan_for = |acct: &Account, model: &str| {
+            let mut memo = PlanMemo::default();
+            let mut turns = crate::devin::RequestTurns::default();
+            let requested_cache = crate::cache::Requested::of(&body);
+            let input = PlanInput {
+                format: Format::Chat,
+                body: Cow::Borrowed(&body),
+                raw_body: None,
+                headers: &headers,
+                stream: false,
+                model,
+                suffix: None,
+                cfg: &cfg,
+                requested_cache: &requested_cache,
+                cache_key: None,
+                cache_scope: "none",
+                residency: false,
+                advisor_owners: None,
+                ag_signatures: None,
+            };
+            plan_attempt(input, acct, model, "sess-1", &mut memo, &mut turns).unwrap_or_else(|_| panic!("planned"))
+        };
+
+        let opus_plan = plan_for(claude_acct, "claude-opus-5-5");
+        let opus_json: Value = serde_json::from_slice(&opus_plan.wire.payload).unwrap();
+        assert_eq!(opus_json["system"], json!([{"type": "text", "text": "leading"}]));
+        assert_eq!(opus_json["messages"][1]["role"], "system");
+        assert_eq!(opus_json["messages"][1]["content"][0]["text"], "mid-rule");
+
+        // Sonnet 5 on Claude must still hoist mid-session system to top-level `system`.
+        let sonnet5_plan = plan_for(claude_acct, "claude-sonnet-5");
+        let sonnet5_json: Value = serde_json::from_slice(&sonnet5_plan.wire.payload).unwrap();
+        assert_eq!(
+            sonnet5_json["system"],
+            json!([{"type": "text", "text": "leading"}, {"type": "text", "text": "mid-rule"}])
+        );
+        assert!(sonnet5_json["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
+
+        // Devin serving `claude-opus-5-5` must hoist mid-session system (never emit in-place system turns).
+        let devin_plan = plan_for(devin_acct, "claude-opus-5-5");
+        let raw_devin = String::from_utf8_lossy(&devin_plan.wire.payload);
+        assert!(raw_devin.contains("leading") && raw_devin.contains("mid-rule"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

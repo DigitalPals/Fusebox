@@ -1943,4 +1943,168 @@ mod tests {
         );
         assert!(gout.iter().all(|e| !matches!(e, Event::Image { .. })));
     }
+
+    #[test]
+    fn claude_mid_session_system_turns_allowlist_and_placement() {
+        // Strict allowlist: verified models accept in-place role=system; legacy, Sonnet 5, and unknown hoist.
+        for allowed in [
+            "claude-opus-4-8",
+            "claude-opus-4-8-20260601",
+            "claude-opus-4-8[1m]",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-opus-5-5-20261101",
+            "claude-fable-5",
+            "claude-fable-5-2",
+            "claude-mythos-5",
+            "claude-mythos-preview",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "anthropic/claude-opus-5-5",
+        ] {
+            assert!(claude::supports_mid_session_system(allowed), "{allowed} should be allowlisted");
+        }
+        for rejected in [
+            "claude-sonnet-5",
+            "claude-sonnet-5-20260701",
+            "claude-haiku-5",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-3-7-sonnet-20250219",
+            "claude-opus-50",
+            "custom-model",
+            "",
+        ] {
+            assert!(!claude::supports_mid_session_system(rejected), "{rejected} must hoist");
+        }
+
+        // Golden placement 1: mid-session developer/system turns stay in place after the current or next user turn.
+        let chat_req = chat::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "system", "content": "leading"},
+                {"role": "user", "content": "q1"},
+                {"role": "developer", "content": "mid-1"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "system", "content": "mid-2"},
+                {"role": "user", "content": "q2"}
+            ]
+        }))
+        .unwrap();
+        let built = claude::build_request(&chat_req, "claude-opus-5-5");
+        assert_eq!(built["system"], json!([{"type": "text", "text": "leading"}]));
+        assert_eq!(
+            built["messages"],
+            json!([
+                {"role": "user", "content": [{"type": "text", "text": "q1"}]},
+                {"role": "system", "content": [{"type": "text", "text": "mid-1"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "a1"}]},
+                {"role": "user", "content": [{"type": "text", "text": "q2"}]},
+                {"role": "system", "content": [{"type": "text", "text": "mid-2"}]}
+            ])
+        );
+
+        // Golden placement 2: Sonnet 5 and legacy models hoist all mid-session system turns to top-level `system`.
+        for model in ["claude-sonnet-5", "claude-sonnet-4-6", "claude-opus-4-7", "unknown-model"] {
+            let hoisted = claude::build_request(&chat_req, model);
+            assert_eq!(
+                hoisted["system"],
+                json!([
+                    {"type": "text", "text": "leading"},
+                    {"type": "text", "text": "mid-1"},
+                    {"type": "text", "text": "mid-2"}
+                ]),
+                "{model}"
+            );
+            assert!(
+                hoisted["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"),
+                "{model} must not emit role=system in messages"
+            );
+        }
+
+        // Golden placement 3: User -> System -> User merges the user turns so `system` never sits between two users;
+        // consecutive system turns stay separate (never merged).
+        let merged_user = responses::parse_request(&json!({
+            "model": "claude-sonnet-5-5",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "u1"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "s1"}]},
+                {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "s2"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "u2"}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a1"}]}
+            ]
+        }))
+        .unwrap();
+        let built_merged = claude::build_request(&merged_user, "claude-sonnet-5-5");
+        assert!(built_merged.get("system").is_none());
+        assert_eq!(
+            built_merged["messages"],
+            json!([
+                {"role": "user", "content": [{"type": "text", "text": "u1"}, {"type": "text", "text": "u2"}]},
+                {"role": "system", "content": [{"type": "text", "text": "s1"}]},
+                {"role": "system", "content": [{"type": "text", "text": "s2"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "a1"}]}
+            ])
+        );
+
+        // Golden placement 4: trailing system after assistant (no following user) hoists to top-level `system`.
+        let trailing = chat::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "system", "content": "base"},
+                {"role": "user", "content": "q1"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "developer", "content": "trailing"}
+            ]
+        }))
+        .unwrap();
+        let built_trailing = claude::build_request(&trailing, "claude-opus-5-5");
+        assert_eq!(
+            built_trailing["system"],
+            json!([{"type": "text", "text": "base"}, {"type": "text", "text": "trailing"}])
+        );
+        assert!(built_trailing["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
+
+        // Golden placement 5: non-text mid-session system (image) and system before any non-empty user turn hoist.
+        let non_text = chat::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "   "},
+                {"role": "system", "content": "before-real-user"},
+                {"role": "user", "content": "hello"},
+                {"role": "system", "content": [
+                    {"type": "text", "text": "with-img"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+                ]},
+                {"role": "assistant", "content": "hi"}
+            ]
+        }))
+        .unwrap();
+        let built_non_text = claude::build_request(&non_text, "claude-opus-5-5");
+        assert_eq!(
+            built_non_text["system"],
+            json!([{"type": "text", "text": "before-real-user"}, {"type": "text", "text": "with-img"}])
+        );
+        assert!(built_non_text["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
+        assert_eq!(built_non_text["messages"][0]["role"], "user");
+
+        // Golden placement 6: tool_use -> system -> tool_result preserves tool_result directly after tool_use.
+        let tool_mid = chat::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "run"},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
+                {"role": "developer", "content": "careful"},
+                {"role": "tool", "tool_call_id": "c1", "content": "done"}
+            ]
+        }))
+        .unwrap();
+        let built_tool = claude::build_request(&tool_mid, "claude-opus-5-5");
+        let roles: Vec<&str> =
+            built_tool["messages"].as_array().unwrap().iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user", "system"]);
+        assert_eq!(built_tool["messages"][2]["content"][0]["type"], "tool_result");
+    }
 }
