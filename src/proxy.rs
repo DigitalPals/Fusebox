@@ -4906,7 +4906,8 @@ mod fast_relay_tests {
 
     #[tokio::test]
     async fn codex_zstd_request_compression_round_trips_and_respects_exclusions_and_kill_switch() {
-        let seen: Arc<parking_lot::Mutex<Vec<(Option<String>, bytes::Bytes)>>> = Default::default();
+        type Recorded = Arc<parking_lot::Mutex<Vec<(Option<String>, bytes::Bytes)>>>;
+        let seen: Recorded = Default::default();
         let seen_cb = seen.clone();
         let router = axum::Router::new().route(
             "/responses",

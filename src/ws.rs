@@ -1331,17 +1331,18 @@ mod tests {
         assert_eq!(reply_json["type"], "error");
         assert_eq!(reply_json["status"], 429);
 
-        let acct = &app.pool.all()[0];
-        let st = acct.state.lock();
-        assert_eq!(st.quota.five_hour_remaining("gpt-6.1-sol"), Some(12.0));
-        let wait = st
-            .cooldowns
-            .get("gpt-6.1-sol")
-            .expect("429 should set model cooldown")
-            .signed_duration_since(chrono::Utc::now())
-            .num_seconds();
-        assert!(wait > 120, "retry-after header should drive cooldown (>120s), got {wait}s");
-        drop(st);
+        {
+            let acct = &app.pool.all()[0];
+            let st = acct.state.lock();
+            assert_eq!(st.quota.five_hour_remaining("gpt-6.1-sol"), Some(12.0));
+            let wait = st
+                .cooldowns
+                .get("gpt-6.1-sol")
+                .expect("429 should set model cooldown")
+                .signed_duration_since(chrono::Utc::now())
+                .num_seconds();
+            assert!(wait > 120, "retry-after header should drive cooldown (>120s), got {wait}s");
+        }
 
         proxy_task.abort();
         upstream_task.await.unwrap();
@@ -1355,6 +1356,7 @@ mod tests {
         let seen_hint_cb = seen_hint.clone();
         let upstream_task = tokio::spawn(async move {
             let (socket, _) = upstream_listener.accept().await.unwrap();
+            #[allow(clippy::result_large_err)]
             let mut ws = tokio_tungstenite::accept_hdr_async(
                 socket,
                 move |req: &tungstenite::handshake::server::Request, resp: tungstenite::handshake::server::Response| {
@@ -1528,11 +1530,13 @@ mod tests {
         async fn wait_recent(app: &App, expected_len: usize) -> u16 {
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    let recent = app.stats.recent.lock();
-                    if recent.len() >= expected_len {
-                        return recent.back().unwrap().status;
+                    let status = {
+                        let recent = app.stats.recent.lock();
+                        (recent.len() >= expected_len).then(|| recent.back().unwrap().status)
+                    };
+                    if let Some(status) = status {
+                        return status;
                     }
-                    drop(recent);
                     tokio::task::yield_now().await;
                 }
             })
