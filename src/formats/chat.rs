@@ -113,6 +113,31 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     req.tool_choice = match &v["tool_choice"] {
         Value::String(s) if s == "none" => ToolChoice::None,
         Value::String(s) if s == "required" => ToolChoice::Required,
+        Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("allowed_tools") => {
+            let cfg = o.get("allowed_tools").filter(|v| v.is_object()).unwrap_or(&v["tool_choice"]);
+            let mode = cfg["mode"].as_str().unwrap_or("auto");
+            if mode == "none" {
+                ToolChoice::None
+            } else {
+                let tools: Vec<String> = cfg["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| {
+                        item["function"]["name"]
+                            .as_str()
+                            .or_else(|| item["name"].as_str())
+                            .filter(|n| !n.is_empty())
+                            .map(String::from)
+                    })
+                    .collect();
+                if tools.is_empty() {
+                    ToolChoice::None
+                } else {
+                    ToolChoice::Allowed { required: mode == "required", tools }
+                }
+            }
+        }
         Value::Object(o) => o
             .get("function")
             .and_then(|f| f["name"].as_str())
@@ -327,24 +352,32 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         o.insert("service_tier".into(), tier.clone().into());
     }
     if !req.tools.is_empty() {
-        o.insert(
-            "tools".into(),
-            req.tools
-                .iter()
-                .map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters } }))
-                .collect(),
-        );
-        o.insert(
-            "tool_choice".into(),
-            match &req.tool_choice {
-                ToolChoice::Auto => json!("auto"),
-                ToolChoice::None => json!("none"),
-                ToolChoice::Required => json!("required"),
-                ToolChoice::Tool(n) => json!({ "type": "function", "function": { "name": n } }),
-            },
-        );
-        if let Some(p) = req.parallel_tool_calls {
-            o.insert("parallel_tool_calls".into(), p.into());
+        let permitted = match &req.tool_choice {
+            ToolChoice::Allowed { .. } => req.permitted_tools(),
+            _ => req.tools.iter().collect(),
+        };
+        if !permitted.is_empty() {
+            o.insert(
+                "tools".into(),
+                permitted
+                    .iter()
+                    .map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters } }))
+                    .collect(),
+            );
+            o.insert(
+                "tool_choice".into(),
+                match &req.tool_choice {
+                    ToolChoice::Auto => json!("auto"),
+                    ToolChoice::None => json!("none"),
+                    ToolChoice::Required => json!("required"),
+                    ToolChoice::Tool(n) => json!({ "type": "function", "function": { "name": n } }),
+                    ToolChoice::Allowed { required: true, .. } => json!("required"),
+                    ToolChoice::Allowed { required: false, .. } => json!("auto"),
+                },
+            );
+            if let Some(p) = req.parallel_tool_calls {
+                o.insert("parallel_tool_calls".into(), p.into());
+            }
         }
     }
     if let Some(m) = req.max_tokens {

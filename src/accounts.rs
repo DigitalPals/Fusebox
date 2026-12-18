@@ -1457,16 +1457,78 @@ impl Account {
 
     /// The provider refused the access token of an account whose refresh token it refused
     /// too, so the account goes out of rotation now rather than when the token expires.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn refuse_access(&self) -> bool {
+        self.refuse_access_for(None)
+    }
+
+    /// Same as [`Self::refuse_access`], but ignores stale 401s for an access token that has
+    /// already been replaced by a newer token on this account.
+    pub fn refuse_access_for(&self, sent: Option<&str>) -> bool {
         let mut st = self.state.lock();
         let cred = self.cred.read();
         let (Some(hold), Credential::OAuth(o)) = (st.refresh_hold.as_mut(), &*cred) else { return false };
         if !hold.applies(o) {
             return false;
         }
+        if let Some(sent) = sent.filter(|s| !s.is_empty())
+            && !o.access_token.is_empty()
+            && token_digest(sent) != token_digest(&o.access_token)
+        {
+            return false;
+        }
         hold.access_refused = Some(token_digest(&o.access_token));
         drop(cred);
         st.report_held_out();
+        true
+    }
+
+    /// True when `sent` is a non-empty token that no longer matches the account's current
+    /// OAuth access token (another request or reload already rotated it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn access_token_rotated(&self, sent: Option<&str>) -> bool {
+        let Some(sent) = sent.filter(|s| !s.is_empty()) else { return false };
+        matches!(&*self.cred.read(), Credential::OAuth(o)
+            if !o.access_token.is_empty() && token_digest(sent) != token_digest(&o.access_token))
+    }
+
+    /// Atomically applies a 401/403 refusal against the current credential under one lock
+    /// acquisition: ignores stale 401s for an already-replaced OAuth token, marks a matching
+    /// held token refused (when `allow_refuse` is true) instead of cooling, and otherwise
+    /// cools the account until `cool_until`.
+    pub fn handle_auth_failure(
+        &self,
+        status: u16,
+        sent: Option<&str>,
+        cool_until: DateTime<Utc>,
+        reason: &str,
+        allow_refuse: bool,
+    ) -> bool {
+        let mut st = self.state.lock();
+        let cred = self.cred.read();
+        if status == 401
+            && let Credential::OAuth(o) = &*cred
+        {
+            if let Some(sent) = sent.filter(|s| !s.is_empty())
+                && !o.access_token.is_empty()
+                && token_digest(sent) != token_digest(&o.access_token)
+            {
+                return false;
+            }
+            if allow_refuse
+                && let Some(hold) = st.refresh_hold.as_mut()
+                && hold.applies(o)
+            {
+                hold.access_refused = Some(token_digest(&o.access_token));
+                drop(cred);
+                st.report_held_out();
+                return true;
+            }
+        }
+        drop(cred);
+        st.cooldowns.insert("*".to_string(), cool_until);
+        st.limit_pauses.remove("*");
+        st.set_error(reason);
         true
     }
 
@@ -4117,5 +4179,71 @@ claude-api-key:
         assert!(renamed.public_models().contains(&"opus".to_string()));
         let forked = acct(vec![a(true)]);
         assert_eq!(forked.resolve("claude-opus-5-5").as_deref(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn handle_auth_failure_atomically_guards_stale_tokens_holds_and_cooldowns() {
+        let make_oauth = |access: &str, refresh: &str| Account {
+            id: "oauth-1".into(),
+            provider: Provider::Codex,
+            label: "oauth".into(),
+            path: None,
+            group: None,
+            models: vec![],
+            headers: BTreeMap::new(),
+            proxy_url: None,
+            cred: Arc::new(RwLock::new(Credential::OAuth(OAuth {
+                access_token: access.into(),
+                refresh_token: refresh.into(),
+                ..Default::default()
+            }))),
+            state: Arc::new(Mutex::new(AccountState::default())),
+            refresh_lock: Arc::default(),
+            pending_oauth_save: Arc::default(),
+            device_id: String::new(),
+            session_id: String::new(),
+            discovered: RwLock::new(vec![]),
+            unoffered: RwLock::default(),
+            extra: vec![],
+            prefix: None,
+            excluded: vec![],
+            aliases: vec![],
+            priority: 0,
+            billing: None,
+            watch: None,
+            watch_account: None,
+            max_concurrent: None,
+        };
+        let until = Utc::now() + chrono::Duration::minutes(10);
+
+        // 1. Stale 401 after rotation: neither cooled nor held out.
+        let a = make_oauth("tok-new", "ref-1");
+        a.state.lock().refresh_hold = Some(RefreshHold::new("ref-1", "invalid_grant".into()));
+        a.handle_auth_failure(401, Some("tok-old"), until, "401: stale", true);
+        assert!(a.cooling_until("gpt-6-astra").is_none());
+        assert!(!a.held_out());
+
+        // 2. Current-token 401 with refresh hold and allow_refuse=true: held out, not cooled.
+        a.handle_auth_failure(401, Some("tok-new"), until, "401: revoked", true);
+        assert!(a.held_out());
+        assert!(a.cooling_until("gpt-6-astra").is_none());
+
+        // 3. Current-token 401 with refresh hold and allow_refuse=false: cooled, not held out.
+        let b = make_oauth("tok-cur", "ref-1");
+        b.state.lock().refresh_hold = Some(RefreshHold::new("ref-1", "invalid_grant".into()));
+        b.handle_auth_failure(401, Some("tok-cur"), until, "401: revoked", false);
+        assert!(!b.held_out());
+        assert!(b.cooling_until("gpt-6-astra").is_some());
+
+        // 4. Current-token 403: cooled.
+        let c = make_oauth("tok-cur", "ref-1");
+        c.handle_auth_failure(403, Some("tok-cur"), until, "403: forbidden", true);
+        assert!(c.cooling_until("gpt-6-astra").is_some());
+
+        // 5. API-key account: cooled on 401.
+        let api = make_oauth("unused", "");
+        *api.cred.write() = Credential::ApiKey { key: "k".into(), base_url: None };
+        api.handle_auth_failure(401, None, until, "401: bad key", true);
+        assert!(api.cooling_until("gpt-6-astra").is_some());
     }
 }

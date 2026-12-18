@@ -912,16 +912,69 @@ pub fn envelope_for(
         }
     }
     if claude && req["tools"].as_array().is_some_and(|t| !t.is_empty()) {
-        let calling = &mut req["toolConfig"]["functionCallingConfig"];
-        if schema_in_instruction {
-            // Forced modes are rejected too; AUTO takes no allowed-function list.
+        // Normalize snake_case `tool_config.function_calling_config` so passthrough requests
+        // never end up with conflicting camelCase and snake_case toolConfig objects.
+        if let Some(obj) = req.as_object_mut()
+            && let Some(snake_tc) = obj.remove("tool_config")
+            && !obj.contains_key("toolConfig")
+        {
+            obj.insert("toolConfig".into(), snake_tc);
+        }
+        if let Some(tc) = req.get_mut("toolConfig").and_then(Value::as_object_mut)
+            && let Some(snake_fcc) = tc.remove("function_calling_config")
+            && !tc.contains_key("functionCallingConfig")
+        {
+            tc.insert("functionCallingConfig".into(), snake_fcc);
+        }
+        let allowed_before: Vec<String> = {
+            let fcc = &req["toolConfig"]["functionCallingConfig"];
+            fcc.get("allowedFunctionNames")
+                .or_else(|| fcc.get("allowed_function_names"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
+                .collect()
+        };
+        let is_none =
+            req["toolConfig"]["functionCallingConfig"]["mode"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("NONE"));
+        if is_none {
+            let calling = &mut req["toolConfig"]["functionCallingConfig"];
+            // Respect explicit NONE; never widen it to VALIDATED or AUTO.
+            calling["mode"] = "NONE".into();
+            if let Some(c) = calling.as_object_mut() {
+                c.remove("allowedFunctionNames");
+                c.remove("allowed_function_names");
+            }
+        } else if schema_in_instruction {
+            // Forced modes are rejected too; AUTO takes no allowed-function list, so
+            // preserve any allowlist by filtering declarations before removing it.
+            if !allowed_before.is_empty() {
+                let allowed: std::collections::HashSet<&str> = allowed_before.iter().map(String::as_str).collect();
+                if let Some(tools) = req.get_mut("tools").and_then(Value::as_array_mut) {
+                    for tool in tools.iter_mut() {
+                        for key in ["functionDeclarations", "function_declarations"] {
+                            if let Some(decls) = tool.get_mut(key).and_then(Value::as_array_mut) {
+                                decls.retain(|d| d["name"].as_str().is_some_and(|n| allowed.contains(n)));
+                            }
+                        }
+                    }
+                    tools.retain(|tool| {
+                        tool.get("functionDeclarations")
+                            .or_else(|| tool.get("function_declarations"))
+                            .and_then(Value::as_array)
+                            .is_none_or(|decls| !decls.is_empty())
+                    });
+                }
+            }
+            let calling = &mut req["toolConfig"]["functionCallingConfig"];
             calling["mode"] = "AUTO".into();
             if let Some(c) = calling.as_object_mut() {
                 c.remove("allowedFunctionNames");
                 c.remove("allowed_function_names");
             }
         } else {
-            calling["mode"] = "VALIDATED".into();
+            req["toolConfig"]["functionCallingConfig"]["mode"] = "VALIDATED".into();
         }
     }
     let mut env = json!({
@@ -1300,5 +1353,46 @@ pub(crate) mod tests {
             assert!(mparts[2].get("thoughtSignature").is_none());
             assert!(!claude_req.to_string().contains(SKIP_THOUGHT_SIGNATURE), "{model}");
         }
+    }
+
+    #[test]
+    fn wrap_preserves_explicit_none_function_calling_mode_for_claude() {
+        let body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "shell", "parameters": {"type": "object"}}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "NONE", "allowedFunctionNames": ["shell"]}}
+        });
+        for model in ["claude-sonnet-4-6", "claude-opus-5-5"] {
+            let wrapped = envelope(body.clone(), model, Some("proj"));
+            let fcc = &wrapped["request"]["toolConfig"]["functionCallingConfig"];
+            assert_eq!(fcc["mode"], "NONE", "{model}");
+            assert!(fcc.get("allowedFunctionNames").is_none(), "{model}");
+        }
+        // Snake_case `tool_config.function_calling_config` is normalized without creating a conflicting object.
+        let snake = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "shell", "parameters": {"type": "object"}}]}],
+            "tool_config": {"function_calling_config": {"mode": "NONE", "allowed_function_names": ["shell"]}}
+        });
+        let wrapped = envelope(snake, "claude-opus-5-5", Some("proj"));
+        assert!(wrapped["request"].get("tool_config").is_none());
+        assert_eq!(wrapped["request"]["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+
+        // When schema_in_instruction switches opus-5-5 to AUTO, allowlisted declarations are filtered first.
+        let schema_req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": {"type": "object"}},
+            "tools": [{"functionDeclarations": [
+                {"name": "read", "parameters": {"type": "object"}},
+                {"name": "delete", "parameters": {"type": "object"}}
+            ]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["read"]}}
+        });
+        let wrapped = envelope(schema_req, "claude-opus-5-5", Some("proj"));
+        assert_eq!(wrapped["request"]["toolConfig"]["functionCallingConfig"]["mode"], "AUTO");
+        assert!(wrapped["request"]["toolConfig"]["functionCallingConfig"].get("allowedFunctionNames").is_none());
+        let decls = wrapped["request"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+        assert_eq!(decls.len(), 1);
+        assert_eq!(decls[0]["name"], "read");
     }
 }

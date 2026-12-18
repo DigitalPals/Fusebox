@@ -283,8 +283,12 @@ fn ws_error_headers(v: &Value) -> reqwest::header::HeaderMap {
     const MAX_HEADERS: usize = 64;
     const MAX_VALUE_LEN: usize = 1024;
     let mut out = reqwest::header::HeaderMap::new();
-    let candidates =
-        [v.get("error").and_then(|e| e.get("headers")), v.get("body").and_then(|b| b.get("headers")), v.get("headers")];
+    let candidates = [
+        v.get("response").and_then(|r| r.get("error")).and_then(|e| e.get("headers")),
+        v.get("error").and_then(|e| e.get("headers")),
+        v.get("body").and_then(|b| b.get("headers")),
+        v.get("headers"),
+    ];
     for map in candidates.into_iter().flatten().filter_map(Value::as_object) {
         for (key, value) in map {
             if out.len() >= MAX_HEADERS {
@@ -311,6 +315,35 @@ fn ws_error_headers(v: &Value) -> reqwest::header::HeaderMap {
         }
     }
     out
+}
+
+fn normalize_ws_error_frame(raw: Utf8Bytes, v: &mut Value, cf_1010: bool) -> Utf8Bytes {
+    let kind = v["type"].as_str().unwrap_or_default();
+    let mut changed = false;
+    let mut fix_code = |obj: &mut serde_json::Map<String, Value>| {
+        if cf_1010 {
+            obj.insert("code".into(), "unauthorized_client".into());
+            changed = true;
+        } else if let Some(code) = obj.get_mut("code")
+            && !code.is_string()
+            && !code.is_null()
+        {
+            *code = Value::String(code.to_string());
+            changed = true;
+        }
+    };
+    if kind == "error" {
+        if let Some(err) = v.get_mut("error").and_then(Value::as_object_mut) {
+            fix_code(err);
+        } else if let Some(root) = v.as_object_mut() {
+            fix_code(root);
+        }
+    } else if kind == "response.failed"
+        && let Some(err) = v.get_mut("response").and_then(|r| r.get_mut("error")).and_then(Value::as_object_mut)
+    {
+        fix_code(err);
+    }
+    if changed { v.to_string().into() } else { raw }
 }
 
 fn error_event(status: u16, body: &Value) -> String {
@@ -611,7 +644,33 @@ async fn turn(
     match proxy::execute_with_recovery(app.clone(), call, recovery).await {
         Reply::Stream { mut frames, .. } => {
             while let Some(f) = frames.next().await {
-                send(tx, Utf8Bytes::try_from(f.data).expect("frame contains UTF-8")).await?;
+                let raw = Utf8Bytes::try_from(f.data).expect("frame contains UTF-8");
+                let frame = if raw.contains("\"error\"") || raw.contains("response.failed") {
+                    match serde_json::from_str::<Value>(&raw) {
+                        Ok(mut v) => {
+                            let status = v["status"]
+                                .as_u64()
+                                .or_else(|| v["error"]["status"].as_u64())
+                                .or_else(|| v["response"]["error"]["status"].as_u64())
+                                .or_else(|| v["error"]["code"].as_u64())
+                                .or_else(|| v["response"]["error"]["code"].as_u64())
+                                .or_else(|| v["code"].as_u64())
+                                .and_then(|n| u16::try_from(n).ok())
+                                .unwrap_or(0);
+                            let msg = v["error"]["message"]
+                                .as_str()
+                                .or_else(|| v["response"]["error"]["message"].as_str())
+                                .or_else(|| v["message"].as_str())
+                                .unwrap_or_default();
+                            let cf_1010 = proxy::cloudflare_signature_block(status, msg);
+                            normalize_ws_error_frame(raw, &mut v, cf_1010)
+                        }
+                        Err(_) => raw,
+                    }
+                } else {
+                    raw
+                };
+                send(tx, frame).await?;
             }
             Ok(())
         }
@@ -1167,7 +1226,11 @@ async fn native_turn(
         let mut v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         tracker.observe_wire(&v);
         let kind = v["type"].as_str().unwrap_or_default();
-        let err_headers = if kind == "error" { ws_error_headers(&v) } else { reqwest::header::HeaderMap::new() };
+        let err_headers = if matches!(kind, "error" | "response.failed") {
+            ws_error_headers(&v)
+        } else {
+            reqwest::header::HeaderMap::new()
+        };
         if !err_headers.is_empty() {
             crate::quota::observe(&acct, &err_headers, quota_epoch);
         }
@@ -1236,16 +1299,25 @@ async fn native_turn(
                     recovery.skip = Some(acct.id.clone());
                     fallback = Some("siwc_unsupported");
                 }
+            } else if proxy::cloudflare_signature_block(status, &msg)
+                || proxy::request_scoped_status(acct.provider, status)
+            {
+                tracker.not_the_accounts_failure();
             } else if siwc && matches!(status, 401 | 403) {
                 // The grant was refused: renew it (never the outer sign-in) and try again
                 // once. The account isn't cooled: Codex clients still use the outer one.
                 let mut retry = false;
                 if status == 401 && recovery.refreshed.is_none() {
                     recovery.refreshed = Some(acct.id.clone());
-                    let newer = Some(crate::siwc::credentials(&acct).0).filter(|t| !t.is_empty()).as_deref()
-                        != sess.upstream_token.as_deref();
-                    retry =
-                        newer || crate::siwc::ensure_fresh(app, &acct, crate::siwc::refresh_lead(), true).await.is_ok();
+                    retry = crate::siwc::ensure_fresh_for_token(
+                        app,
+                        &acct,
+                        crate::siwc::refresh_lead(),
+                        true,
+                        sess.upstream_token.as_deref(),
+                    )
+                    .await
+                    .is_ok();
                 }
                 if retry && uncommitted {
                     sess.discard_upstream();
@@ -1278,13 +1350,10 @@ async fn native_turn(
                 }
                 if recovery.refreshed.is_none() {
                     recovery.refreshed = Some(acct.id.clone());
-                    let newer = matches!(&*acct.cred.read(), crate::accounts::Credential::OAuth(o)
-                        if Some(o.access_token.as_str()) != sess.upstream_token.as_deref());
-                    let refreshed = if newer {
-                        Ok(())
-                    } else {
-                        crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), true).await
-                    };
+                    let sent = sess.upstream_token.as_deref();
+                    let refreshed =
+                        crate::oauth::ensure_fresh_for_token(app, &acct, chrono::Duration::minutes(5), true, sent)
+                            .await;
                     if refreshed.is_ok() {
                         if uncommitted {
                             sess.discard_upstream();
@@ -1292,13 +1361,23 @@ async fn native_turn(
                             tracker.cancel();
                             return Native::Retry;
                         }
-                    } else if refreshed.as_ref().err().is_none_or(|e| !crate::oauth::lock_busy(e))
-                        && (status != 401 || !acct.refuse_access())
-                    {
-                        acct.cool(None, chrono::Utc::now() + chrono::Duration::seconds(60), "token refresh failed");
+                    } else if refreshed.as_ref().err().is_none_or(|e| !crate::oauth::lock_busy(e)) {
+                        acct.handle_auth_failure(
+                            status,
+                            sent,
+                            chrono::Utc::now() + chrono::Duration::seconds(60),
+                            "token refresh failed",
+                            true,
+                        );
                     }
                 } else {
-                    acct.cool(None, chrono::Utc::now() + chrono::Duration::seconds(60), "refreshed token refused");
+                    acct.handle_auth_failure(
+                        status,
+                        sess.upstream_token.as_deref(),
+                        chrono::Utc::now() + chrono::Duration::seconds(60),
+                        "refreshed token refused",
+                        false,
+                    );
                 }
                 error = Some((status, msg.clone()));
                 if uncommitted && elsewhere() {
@@ -1358,13 +1437,15 @@ async fn native_turn(
                 return Native::Fallback(reason);
             }
         }
+        let cf_1010 = error.as_ref().is_some_and(|(s, m)| proxy::cloudflare_signature_block(*s, m));
         if error.is_none()
             && matches!(kind, "response.completed" | "response.incomplete")
             && let Some(response) = v.get_mut("response")
         {
             capture(app, headers, sess, response, full, &aggregate);
         }
-        if handshake.forward(tx, text, hold).await.is_err() {
+        let out_frame = normalize_ws_error_frame(text, &mut v, cf_1010);
+        if handshake.forward(tx, out_frame, hold).await.is_err() {
             sess.discard_upstream();
             tracker.finish(499, &usage, Some("client disconnected".into()));
             return Native::Gone;
@@ -1574,6 +1655,17 @@ mod tests {
         assert!(headers.get("x-object").is_none());
         assert_eq!(headers.len(), 64);
 
+        let failed = json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": "rate_limit_exceeded",
+                    "headers": { "retry-after": "42" }
+                }
+            }
+        });
+        assert_eq!(ws_error_headers(&failed).get("retry-after").and_then(|v| v.to_str().ok()), Some("42"));
+
         // Smaller map verifies body + top-level fallback when error.headers does not fill the cap.
         let layered = ws_error_headers(&json!({
             "type": "error",
@@ -1584,6 +1676,44 @@ mod tests {
         assert_eq!(layered.get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
         assert_eq!(layered.get("x-flag").and_then(|v| v.to_str().ok()), Some("true"));
         assert_eq!(layered.get("x-codex-primary-used-percent").and_then(|v| v.to_str().ok()), Some("75"));
+    }
+
+    #[test]
+    fn ws_error_frame_normalizes_numeric_codes_and_cloudflare_1010() {
+        let normalize = |mut v: Value, cf_1010: bool| -> Value {
+            let raw = Utf8Bytes::from(v.to_string());
+            let out = normalize_ws_error_frame(raw, &mut v, cf_1010);
+            serde_json::from_str(out.as_str()).unwrap()
+        };
+
+        // Nested error.code number becomes a string.
+        let out = normalize(json!({"type": "error", "status": 429, "error": {"code": 429, "message": "limit"}}), false);
+        assert_eq!(out["error"]["code"], "429");
+
+        // Flat top-level code number on error frame becomes a string.
+        let out = normalize(json!({"type": "error", "code": 500, "message": "boom"}), false);
+        assert_eq!(out["code"], "500");
+
+        // Nested response.failed.response.error.code number becomes a string.
+        let out = normalize(
+            json!({
+                "type": "response.failed",
+                "response": { "status": "failed", "error": { "code": 400, "message": "bad" } }
+            }),
+            false,
+        );
+        assert_eq!(out["response"]["error"]["code"], "400");
+
+        // Cloudflare 403 `error code: 1010` gets unauthorized_client on WS error frames too.
+        let out = normalize(
+            json!({
+                "type": "error",
+                "status": 403,
+                "error": { "code": 403, "message": "error code: 1010" }
+            }),
+            true,
+        );
+        assert_eq!(out["error"]["code"], "unauthorized_client");
     }
 
     #[tokio::test]

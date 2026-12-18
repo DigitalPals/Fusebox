@@ -396,7 +396,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         }
     }
     let tools: Vec<Value> =
-        req.tools.iter().map(|t| json!([t.name, t.description, t.parameters.to_string()])).collect();
+        req.restricted_tools().iter().map(|t| json!([t.name, t.description, t.parameters.to_string()])).collect();
     json!({
         "model_uid": model_uid(model, effort.as_deref()),
         "system": sanitize_system(&req.system.join("\n\n")),
@@ -579,6 +579,17 @@ pub(crate) fn prepare(t: &Target, body: Value, turns: &mut RequestTurns) -> Prep
 
 // --------------------------------------------------------------------- stream
 
+/// Devin's MCP tool configuration and content-policy 403 rejections are caused by
+/// the request payload rather than credential permissions.
+pub(crate) fn is_request_permission_denied(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() || !lower.contains("permission_denied") {
+        return false;
+    }
+    lower.contains("blocked by our content policy")
+        || lower.contains("unable to process request due to an mcp configuration issue")
+}
+
 /// Connect end-of-stream trailer: `{"error": {"code": "...", "message": "..."}}`.
 pub fn trailer_error(payload: &[u8]) -> Option<(u16, String)> {
     let v: Value = serde_json::from_slice(payload).ok()?;
@@ -597,6 +608,16 @@ pub fn trailer_error(payload: &[u8]) -> Option<(u16, String)> {
         "deadline_exceeded" => 504,
         "not_found" => 404,
         _ => 502,
+    };
+    let msg = if status == 403
+        && code == "permission_denied"
+        && !lower.contains("permission_denied")
+        && (lower.contains("blocked by our content policy")
+            || lower.contains("unable to process request due to an mcp configuration issue"))
+    {
+        format!("permission_denied: {msg}")
+    } else {
+        msg
     };
     Some((status, msg))
 }

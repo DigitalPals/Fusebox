@@ -152,6 +152,41 @@ pub enum ToolChoice {
     None,
     Required,
     Tool(String),
+    /// Restrict callable tools to the named subset (`allowed_tools` / `allowedFunctionNames`).
+    Allowed {
+        required: bool,
+        tools: Vec<String>,
+    },
+}
+
+impl Request {
+    /// Tools permitted by `tool_choice`. Returns empty for `ToolChoice::None`, and
+    /// filters to the explicit allowlist (in O(n) via `HashSet`) for `ToolChoice::Allowed`.
+    pub fn permitted_tools(&self) -> Vec<&Tool> {
+        match &self.tool_choice {
+            ToolChoice::None => Vec::new(),
+            ToolChoice::Allowed { tools, .. } => {
+                let allowed: std::collections::HashSet<&str> = tools.iter().map(String::as_str).collect();
+                self.tools.iter().filter(|t| allowed.contains(t.name.as_str())).collect()
+            }
+            _ => self.tools.iter().collect(),
+        }
+    }
+
+    /// Tools permitted when the target has no native `tool_choice` field (Devin).
+    /// Returns empty for `ToolChoice::None`, and filters to the named or allowed subset
+    /// for `ToolChoice::Tool` and `ToolChoice::Allowed`.
+    pub fn restricted_tools(&self) -> Vec<&Tool> {
+        match &self.tool_choice {
+            ToolChoice::None => Vec::new(),
+            ToolChoice::Tool(name) => self.tools.iter().filter(|t| t.name == *name).collect(),
+            ToolChoice::Allowed { tools, .. } => {
+                let allowed: std::collections::HashSet<&str> = tools.iter().map(String::as_str).collect();
+                self.tools.iter().filter(|t| allowed.contains(t.name.as_str())).collect()
+            }
+            _ => self.tools.iter().collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

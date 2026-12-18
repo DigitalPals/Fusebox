@@ -851,6 +851,19 @@ async fn refresh_file_locked(
 
 /// Refreshes an account's access token if it expires within `margin`.
 pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Duration, force: bool) -> Result<()> {
+    ensure_fresh_for_token(app, acct, margin, force, None).await
+}
+
+/// Refreshes an account's access token if it expires within `margin`, or if `force` is set
+/// and the account still holds `rejected_token`. If another request or reload already
+/// installed a different, non-expiring token, skips redundant rotation and returns `Ok(())`.
+pub async fn ensure_fresh_for_token(
+    app: &App,
+    acct: &Arc<Account>,
+    margin: chrono::Duration,
+    force: bool,
+    rejected_token: Option<&str>,
+) -> Result<()> {
     // Nothing reaches the provider for a watch-only account: model lists, quota checks,
     // tests and refreshes all start here.
     if acct.watch.is_some() {
@@ -870,16 +883,26 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
         bail!("account identity changed; reload accounts");
     }
     lift_stale_hold(acct);
+    let rejected_digest = rejected_token.filter(|t| !t.is_empty()).map(crate::accounts::token_digest);
+    let rotated = |o: &OAuth| {
+        rejected_digest
+            .is_some_and(|d| !o.access_token.is_empty() && crate::accounts::token_digest(&o.access_token) != d)
+    };
     let needs = |acct: &Account| match &*acct.cred.read() {
         Credential::OAuth(o) => {
-            force || o.access_token.is_empty() || o.expires_at.is_some_and(|t| t - Utc::now() < margin)
+            let effective_force = force && !rotated(o);
+            effective_force || o.access_token.is_empty() || o.expires_at.is_some_and(|t| t - Utc::now() < margin)
         }
         _ => false,
     };
     if !needs(acct) {
         return Ok(());
     }
-    if let Some(answer) = refresh_gate(acct, force) {
+    let force_here = match &*acct.cred.read() {
+        Credential::OAuth(o) => force && !rotated(o),
+        _ => force,
+    };
+    if let Some(answer) = refresh_gate(acct, force_here) {
         return answer;
     }
     let token_before = match &*acct.cred.read() {
@@ -899,7 +922,7 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     if old.access_token != token_before || !needs(acct) {
         return Ok(());
     }
-    if let Some(answer) = refresh_gate(acct, force) {
+    if let Some(answer) = refresh_gate(acct, force && !rotated(&old)) {
         return answer;
     }
     let self_minted = matches!(acct.provider, Provider::Vertex | Provider::Meta);
@@ -935,9 +958,13 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     }
     // Another process is refreshing this file: its new token is read on the next try, and
     // until then the current one serves if it still can.
+    let still_forced = match &*acct.cred.read() {
+        Credential::OAuth(o) => force && !rotated(o),
+        _ => force,
+    };
     if let Err(e) = &result
         && lock_busy(e)
-        && !force
+        && !still_forced
         && matches!(&*acct.cred.read(), Credential::OAuth(o)
             if !o.access_token.is_empty() && o.expires_at.is_none_or(|t| t > Utc::now()))
     {
@@ -946,7 +973,7 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     }
     // A final answer still leaves the access token to serve with until it expires.
     if result.is_err()
-        && let Some(answer) = refresh_gate(acct, force)
+        && let Some(answer) = refresh_gate(acct, still_forced)
     {
         return answer;
     }
@@ -2929,5 +2956,51 @@ mod tests {
             meta_tier_fields(&saved(Some("Max"), Some("t1")), &json!({"subs_tier_id":"t2","subs_tier_name":"  "}))
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn stale_401_does_not_rotate_or_hold_out_a_newer_token() {
+        let dir = std::env::temp_dir().join(format!("fusebox-stale-401-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("codex-a.json");
+        let fresh_exp = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "type": "codex",
+                "email": "a@example.com",
+                "access_token": "tok-new",
+                "refresh_token": "ref-new",
+                "expired": fresh_exp,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cfg = Config { auth_dir: dir.display().to_string(), ..Default::default() };
+        let app = App::new(cfg, dir.join("config.yaml"));
+        let acct = app.pool.all().into_iter().next().unwrap();
+
+        // A delayed 401 for the old token returns Ok without calling any token endpoint.
+        ensure_fresh_for_token(&app, &acct, chrono::Duration::minutes(5), true, Some("tok-old"))
+            .await
+            .expect("stale 401 should see newer token and skip rotation");
+        assert!(acct.access_token_rotated(Some("tok-old")));
+        assert!(!acct.access_token_rotated(Some("tok-new")));
+
+        // Even if a refresh hold exists for the current refresh token, a stale 401 for the old
+        // access token must not mark the newer access token refused.
+        let o = match &*acct.cred.read() {
+            Credential::OAuth(o) => o.clone(),
+            _ => unreachable!(),
+        };
+        acct.state.lock().refresh_hold = Some(crate::accounts::RefreshHold::new(
+            &o.refresh_token,
+            "OAuth endpoint returned HTTP 400 (invalid_grant)".into(),
+        ));
+        assert!(!acct.refuse_access_for(Some("tok-old")));
+        assert!(!acct.held_out(), "stale 401 must not hold out newer token");
+        assert!(acct.refuse_access_for(Some("tok-new")));
+        assert!(acct.held_out(), "matching 401 holds out the account");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

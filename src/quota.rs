@@ -1229,6 +1229,10 @@ async fn poll_account(app: &Arc<App>, acct: Arc<Account>) -> bool {
         return changed;
     }
     let before = acct.state.lock().quota.refreshed_at;
+    let token_before_poll = match &*acct.cred.read() {
+        crate::accounts::Credential::OAuth(o) => Some(o.access_token.clone()),
+        _ => None,
+    };
     let mut result = poll(app, &acct).await;
     // A refused read says little while the token may simply be stale: the token
     // above was refreshed only if it was near expiry. So the first refusal of a
@@ -1237,7 +1241,15 @@ async fn poll_account(app: &Arc<App>, acct: Arc<Account>) -> bool {
     // fault reports it.
     let mut countable = true;
     if refused(&result).is_some() && acct.state.lock().quota.refused_checks == 0 {
-        match crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), true).await {
+        match crate::oauth::ensure_fresh_for_token(
+            app,
+            &acct,
+            chrono::Duration::minutes(5),
+            true,
+            token_before_poll.as_deref(),
+        )
+        .await
+        {
             Ok(()) => result = poll(app, &acct).await,
             Err(e) => {
                 countable = false;

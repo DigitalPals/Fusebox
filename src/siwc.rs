@@ -877,6 +877,16 @@ fn gate(acct: &Account, token: &Token, margin: chrono::Duration, force: bool) ->
 /// ([`Origin`]): a reload that gives its file to another sign-in meanwhile stops the
 /// renewal before OpenAI is asked, or drops what it renewed.
 pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Duration, force: bool) -> Result<()> {
+    ensure_fresh_for_token(app, acct, margin, force, None).await
+}
+
+pub async fn ensure_fresh_for_token(
+    app: &App,
+    acct: &Arc<Account>,
+    margin: chrono::Duration,
+    force: bool,
+    rejected_token: Option<&str>,
+) -> Result<()> {
     if acct.provider != Provider::Codex || !acct.is_oauth() {
         bail!("Sign in with ChatGPT is only for Codex sign-ins");
     }
@@ -888,8 +898,13 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
         app.reload_accounts();
         bail!("account identity changed; reload accounts");
     }
+    let rejected_digest = rejected_token.filter(|t| !t.is_empty()).map(crate::accounts::token_digest);
+    let rotated = |t: &Token| {
+        rejected_digest
+            .is_some_and(|d| !t.access_token.is_empty() && crate::accounts::token_digest(&t.access_token) != d)
+    };
     let token = current(acct).ok_or_else(|| anyhow!(NO_GRANT))?;
-    if let Some(answer) = gate(acct, &token, margin, force) {
+    if let Some(answer) = gate(acct, &token, margin, force && !rotated(&token)) {
         return answer;
     }
     let guard = acct.refresh_lock.clone().lock_owned().await;
@@ -897,8 +912,8 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
         bail!("account identity changed; reload accounts");
     }
     let now_token = current(acct).ok_or_else(|| anyhow!("Sign in with ChatGPT was unbound from this account"))?;
-    // Another task renewed it while this one waited.
-    let renewed = now_token.access_token != token.access_token;
+    // Another task renewed it while this one waited (or before this stale 401 arrived).
+    let renewed = now_token.access_token != token.access_token || rotated(&now_token);
     if let Some(answer) = gate(acct, &now_token, margin, force && !renewed) {
         return answer;
     }
@@ -1038,11 +1053,20 @@ async fn renew(
 /// renewal didn't fix: non-Codex callers move on until the grant changes. Nothing about
 /// the outer sign-in changes, and the account is not cooled.
 pub fn refuse_access(acct: &Account, sent: Option<&str>) {
-    let sent = match sent {
-        Some(token) => token.to_string(),
-        None => current(acct).map(|t| t.access_token).unwrap_or_default(),
-    };
     let mut st = acct.state.lock();
+    let current_token = current(acct).map(|t| t.access_token).unwrap_or_default();
+    let sent = match sent.filter(|s| !s.is_empty()) {
+        Some(token) => {
+            if !current_token.is_empty()
+                && crate::accounts::token_digest(token) != crate::accounts::token_digest(&current_token)
+            {
+                // A newer grant token is already installed; ignore the stale 401.
+                return;
+            }
+            token.to_string()
+        }
+        None => current_token,
+    };
     st.siwc.access_refused = Some(crate::accounts::token_digest(&sent));
     st.siwc.error = Some("OpenAI refused the Sign in with ChatGPT access token".into());
 }

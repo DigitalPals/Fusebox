@@ -99,6 +99,29 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     req.tool_choice = match &v["tool_choice"] {
         Value::String(s) if s == "none" => ToolChoice::None,
         Value::String(s) if s == "required" => ToolChoice::Required,
+        Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("allowed_tools") => {
+            let mode = o.get("mode").and_then(Value::as_str).unwrap_or("auto");
+            if mode == "none" {
+                ToolChoice::None
+            } else {
+                let tools: Vec<String> = o
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| {
+                        item.get("namespace").is_none_or(Value::is_null)
+                            && matches!(item.get("type").and_then(Value::as_str), None | Some("function" | "custom"))
+                    })
+                    .filter_map(|item| item["name"].as_str().filter(|n| !n.is_empty()).map(String::from))
+                    .collect();
+                if tools.is_empty() {
+                    ToolChoice::None
+                } else {
+                    ToolChoice::Allowed { required: mode == "required", tools }
+                }
+            }
+        }
         Value::Object(o) => {
             o.get("name").and_then(Value::as_str).map(|n| ToolChoice::Tool(n.to_string())).unwrap_or_default()
         }
@@ -370,7 +393,36 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                 ToolChoice::Auto => json!("auto"),
                 ToolChoice::None => json!("none"),
                 ToolChoice::Required => json!("required"),
-                ToolChoice::Tool(n) => json!({ "type": "function", "name": n }),
+                ToolChoice::Tool(n) => {
+                    if custom.contains(n.as_str()) {
+                        json!({ "type": "custom", "name": n })
+                    } else {
+                        json!({ "type": "function", "name": n })
+                    }
+                }
+                ToolChoice::Allowed { required, tools } => {
+                    let declared: HashSet<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+                    let allowed: Vec<Value> = tools
+                        .iter()
+                        .filter(|n| declared.contains(n.as_str()))
+                        .map(|n| {
+                            if custom.contains(n.as_str()) {
+                                json!({ "type": "custom", "name": n })
+                            } else {
+                                json!({ "type": "function", "name": n })
+                            }
+                        })
+                        .collect();
+                    if allowed.is_empty() {
+                        json!("none")
+                    } else {
+                        json!({
+                            "type": "allowed_tools",
+                            "mode": if *required { "required" } else { "auto" },
+                            "tools": allowed,
+                        })
+                    }
+                }
             },
         );
     }
@@ -574,8 +626,9 @@ pub fn usage_of(u: &Value) -> Option<Usage> {
 }
 
 fn status_of_code(code: &str) -> u16 {
-    match code {
+    match code.trim().to_ascii_lowercase().as_str() {
         "rate_limit_exceeded"
+        | "rate_limit_error"
         | "free-usage-exhausted"
         | "usage_limit_reached"
         | "credit_balance_exhausted"
@@ -585,9 +638,21 @@ fn status_of_code(code: &str) -> u16 {
         | "turn_rate_limit_exceeded" => 429,
         "invalid_prompt"
         | "invalid_request_error"
+        | "invalid_request"
         | "context_length_exceeded"
-        | "subscription_sharing_unsupported_capability" => 400,
-        "server_is_overloaded" | "slow_down" => 503,
+        | "subscription_sharing_unsupported_capability"
+        | "cyber_policy"
+        | "cyber_policy_violation"
+        | "bio_policy"
+        | "misalignment_policy_violation"
+        | "content_policy_violation"
+        | "image_content_policy_violation"
+        | "previous_response_not_found"
+        | "invalid_value"
+        | "unsupported_value"
+        | "message_too_big"
+        | "string_above_max_length" => 400,
+        "server_is_overloaded" | "overloaded_error" | "slow_down" => 503,
         _ => 500,
     }
 }
@@ -600,12 +665,36 @@ fn finish_of(resp: &Value) -> Finish {
     }
 }
 
-fn failure_of(response: &Value) -> Event {
-    let error = &response["error"];
-    Event::Error {
-        status: status_of_code(error["code"].as_str().unwrap_or_default()),
-        message: error["message"].as_str().unwrap_or("response failed").to_string(),
+fn parse_http_status(v: &Value) -> Option<u16> {
+    v.as_u64().and_then(|s| u16::try_from(s).ok()).filter(|s| (400..=599).contains(s))
+}
+
+pub(crate) fn parse_error_event(envelope: &Value, default_message: &str) -> Event {
+    let raw_err = &envelope["error"];
+    if let Some(msg) = raw_err.as_str() {
+        let message = if msg.trim().is_empty() { default_message.to_string() } else { msg.to_string() };
+        let status = parse_http_status(&envelope["status"]).unwrap_or(500);
+        return Event::Error { status, message };
     }
+    let e = if raw_err.is_object() { raw_err } else { envelope };
+    let code = e["code"].as_str().unwrap_or_default().trim();
+    let err_type = e["type"].as_str().unwrap_or_default().trim();
+    let status = parse_http_status(&envelope["status"])
+        .or_else(|| parse_http_status(&e["status"]))
+        .or_else(|| parse_http_status(&e["code"]))
+        .unwrap_or_else(|| if !code.is_empty() { status_of_code(code) } else { status_of_code(err_type) });
+    let message = e["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!code.is_empty()).then_some(code))
+        .unwrap_or(default_message)
+        .to_string();
+    Event::Error { status, message }
+}
+
+fn failure_of(response: &Value) -> Event {
+    parse_error_event(response, "response failed")
 }
 
 impl StreamParser for Parser {
@@ -747,13 +836,7 @@ impl StreamParser for Parser {
                 out.push(failure_of(r));
             }
             "error" => {
-                let e = if v["error"].is_object() { &v["error"] } else { v };
-                out.push(Event::Error {
-                    status: v["status"].as_u64().map(|s| s as u16).unwrap_or_else(|| {
-                        status_of_code(e["code"].as_str().or(e["type"].as_str()).unwrap_or_default())
-                    }),
-                    message: e["message"].as_str().unwrap_or("upstream error").to_string(),
-                });
+                out.push(parse_error_event(v, "upstream error"));
             }
             _ => {}
         }
@@ -1112,6 +1195,11 @@ fn request_echo(req: &Request) -> Value {
             ToolChoice::None => json!("none"),
             ToolChoice::Required => json!("required"),
             ToolChoice::Tool(n) => json!({ "type": "function", "name": n }),
+            ToolChoice::Allowed { required, tools } => json!({
+                "type": "allowed_tools",
+                "mode": if *required { "required" } else { "auto" },
+                "tools": tools.iter().map(|n| json!({ "type": "function", "name": n })).collect::<Vec<_>>(),
+            }),
         },
         "tools": [],
         "store": false,
@@ -1127,6 +1215,16 @@ pub(crate) fn error_code(status: u16) -> &'static str {
         503 | 529 => "server_is_overloaded",
         _ => "server_error",
     }
+}
+
+pub(crate) fn error_code_for(status: u16, message: &str) -> &'static str {
+    if status == 403
+        && (crate::proxy::cloudflare_signature_block(status, message)
+            || crate::devin::is_request_permission_denied(message))
+    {
+        return "unauthorized_client";
+    }
+    error_code(status)
 }
 
 fn usage_json(u: &Usage) -> Value {
@@ -1222,7 +1320,7 @@ impl StreamRenderer for Renderer {
                 self.done = true;
                 let mut r = self.response("failed", self.output.clone());
                 r["usage"] = usage_json(&self.usage);
-                r["error"] = json!({ "code": error_code(*status), "message": message });
+                r["error"] = json!({ "code": error_code_for(*status, message), "message": message });
                 self.emit("response.failed", super::object([("response", r)]), out);
             }
             _ => {}
@@ -1414,5 +1512,74 @@ mod tests {
         let mut out = Vec::new();
         p_allowed.feed_event(None, "", Some(&empty), &mut out);
         assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));
+    }
+
+    #[test]
+    fn policy_and_request_fault_codes_classify_as_400_across_failed_and_error_events() {
+        for code in [
+            "cyber_policy",
+            "cyber_policy_violation",
+            "bio_policy",
+            "misalignment_policy_violation",
+            "content_policy_violation",
+            "image_content_policy_violation",
+            "previous_response_not_found",
+            "invalid_value",
+            "unsupported_value",
+            "message_too_big",
+            "string_above_max_length",
+        ] {
+            let mut p = Parser::default();
+            let mut out = Vec::new();
+            let ev = json!({
+                "type": "response.failed",
+                "response": {"status": "failed", "error": {"code": code, "message": "   "}}
+            });
+            p.feed_event(None, "", Some(&ev), &mut out);
+            assert!(
+                matches!(out.last(), Some(Event::Error { status: 400, message }) if message == code),
+                "{code}: {out:?}"
+            );
+        }
+
+        // Typeless invalid_request, nested status, and bare string errors.
+        let mut p = Parser::default();
+        let mut out = Vec::new();
+        p.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.failed", "response": {"error": {"type": "invalid_request", "message": "bad"}}})),
+            &mut out,
+        );
+        assert!(matches!(out.last(), Some(Event::Error { status: 400, message }) if message == "bad"));
+
+        out.clear();
+        p.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.failed", "response": {"error": {"status": 429, "message": "limit"}}})),
+            &mut out,
+        );
+        assert!(matches!(out.last(), Some(Event::Error { status: 429, message }) if message == "limit"));
+
+        out.clear();
+        p.feed_event(None, "", Some(&json!({"type": "error", "error": "plain failure"})), &mut out);
+        assert!(matches!(out.last(), Some(Event::Error { status: 500, message }) if message == "plain failure"));
+
+        // Explicit unknown/auth_unavailable code keeps its own 500 classification even when
+        // paired with type=invalid_request_error (matches diagnostic & failover behavior).
+        out.clear();
+        p.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.failed", "response": {"error": {"code": "auth_unavailable", "type": "invalid_request_error", "message": "expired"}}})),
+            &mut out,
+        );
+        assert!(matches!(out.last(), Some(Event::Error { status: 500, message }) if message == "expired"));
+
+        // Cloudflare 1010 and Devin policy refusals emit unauthorized_client on Responses streams.
+        assert_eq!(error_code_for(403, "error code: 1010"), "unauthorized_client");
+        assert_eq!(error_code_for(403, "permission_denied: blocked by our content policy"), "unauthorized_client");
+        assert_eq!(error_code_for(403, "forbidden"), "invalid_api_key");
     }
 }

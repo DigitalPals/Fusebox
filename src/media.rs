@@ -29,6 +29,28 @@ const CODEX_IMAGE_HOST_MODEL: &str = "gpt-5.4-mini";
 
 pub type Outcome = Result<Value, (u16, Value)>;
 
+/// Internal media error carrying out-of-band request-fault classification so no synthetic
+/// marker ever touches client-facing JSON (including shared `/v1/embeddings` callers).
+struct MediaError {
+    status: u16,
+    body: Value,
+    request_fault: bool,
+}
+
+impl MediaError {
+    fn into_pair(self) -> (u16, Value) {
+        (self.status, self.body)
+    }
+}
+
+impl From<(u16, Value)> for MediaError {
+    fn from((status, body): (u16, Value)) -> Self {
+        Self { status, body, request_fault: false }
+    }
+}
+
+type MediaOutcome = Result<Value, MediaError>;
+
 pub(crate) fn fail(status: u16, msg: impl Into<String>) -> (u16, Value) {
     (status, formats::error_body(Format::Chat, status, &msg.into()))
 }
@@ -144,18 +166,36 @@ pub(crate) async fn send(
     headers: &[(String, String)],
     body: &Value,
 ) -> Result<reqwest::Response, (u16, Value)> {
+    send_checked(app, acct, url, headers, body).await.map_err(MediaError::into_pair)
+}
+
+async fn send_checked(
+    app: &App,
+    acct: &Account,
+    url: &str,
+    headers: &[(String, String)],
+    body: &Value,
+) -> Result<reqwest::Response, MediaError> {
     let mut rb = app.http.for_account(acct).post(url);
     for (k, v) in headers {
         rb = rb.header(k.as_str(), v.as_str());
     }
     let epoch = acct.quota_epoch();
-    let resp = rb.json(body).send().await.map_err(|e| fail(502, format!("upstream connection failed: {e}")))?;
+    let resp = rb
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| MediaError::from(fail(502, format!("upstream connection failed: {e}"))))?;
     crate::quota::observe(acct, resp.headers(), epoch);
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let response_headers = resp.headers().clone();
-        let text = resp.text().await.unwrap_or_default();
-        if crate::proxy::quota_exhausted(acct, body["model"].as_str().unwrap_or_default(), status, &text) {
+        let text = crate::proxy::read_bounded_error_body(resp).await.unwrap_or_default();
+        let cf_1010 = crate::proxy::cloudflare_signature_block(status, &text);
+        let request_fault = cf_1010 || crate::proxy::request_scoped_status(acct.provider, status);
+        if !request_fault
+            && crate::proxy::quota_exhausted(acct, body["model"].as_str().unwrap_or_default(), status, &text)
+        {
             crate::proxy::mark_quota_exhausted(
                 acct,
                 body["model"].as_str().unwrap_or_default(),
@@ -163,27 +203,44 @@ pub(crate) async fn send(
                 &text,
             );
         }
-        let error = serde_json::from_str::<Value>(&text)
+        let mut error = serde_json::from_str::<Value>(&text)
             .ok()
             .filter(|v| v["error"].is_object())
             .unwrap_or_else(|| formats::error_body(Format::Chat, status, &error_message(&text)));
-        return Err((status, error));
+        if cf_1010 && let Some(err) = error.get_mut("error").and_then(Value::as_object_mut) {
+            err.insert("code".into(), "unauthorized_client".into());
+        }
+        return Err(MediaError { status, body: error, request_fault });
     }
     Ok(resp)
 }
 
 pub(crate) async fn read_json(resp: reqwest::Response) -> Outcome {
+    read_json_checked(resp).await.map_err(MediaError::into_pair)
+}
+
+async fn read_json_checked(resp: reqwest::Response) -> MediaOutcome {
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
-    if status >= 400 {
-        return Err((status, formats::error_body(Format::Chat, status, &error_message(&text))));
+    if !resp.status().is_success() {
+        let text = crate::proxy::read_bounded_error_body(resp).await.unwrap_or_default();
+        if status < 400 {
+            return Err(MediaError::from(fail(502, format!("upstream returned unexpected HTTP {status}"))));
+        }
+        let cf_1010 = crate::proxy::cloudflare_signature_block(status, &text);
+        let request_fault = cf_1010 || status == 405;
+        let mut error = formats::error_body(Format::Chat, status, &error_message(&text));
+        if cf_1010 && let Some(err) = error.get_mut("error").and_then(Value::as_object_mut) {
+            err.insert("code".into(), "unauthorized_client".into());
+        }
+        return Err(MediaError { status, body: error, request_fault });
     }
-    serde_json::from_str(&text).map_err(|_| fail(502, "upstream returned invalid JSON"))
+    let text = resp.text().await.unwrap_or_default();
+    serde_json::from_str(&text).map_err(|_| MediaError::from(fail(502, "upstream returned invalid JSON")))
 }
 
 // ---------------------------------------------------------------------- images
 
-async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Value, edit: bool) -> Outcome {
+async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Value, edit: bool) -> MediaOutcome {
     let mut tool = json!({
         "type": "image_generation",
         "action": if edit { "edit" } else { "generate" },
@@ -235,9 +292,9 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
         siwc: None,
     };
     let prepared = upstream::prepare(&target, req);
-    let resp = send(app, acct, &prepared.url, &prepared.headers, &prepared.body).await?;
+    let resp = send_checked(app, acct, &prepared.url, &prepared.headers, &prepared.body).await?;
     if !resp.status().is_success() {
-        return read_json(resp).await;
+        return read_json_checked(resp).await;
     }
     let mut stream = resp.bytes_stream();
     // Generated images arrive base64-encoded inside a single event.
@@ -245,9 +302,10 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
     let mut images: Vec<(String, String)> = Vec::new();
     let mut meta = json!({});
     let mut usage = Value::Null;
-    let mut handle = |data: &str, images: &mut Vec<(String, String)>| -> Option<(u16, Value)> {
+    let mut handle = |event: Option<&str>, data: &str, images: &mut Vec<(String, String)>| -> Option<MediaError> {
         let v: Value = serde_json::from_str(data).ok()?;
-        match v["type"].as_str()? {
+        let kind = v["type"].as_str().or(event)?;
+        match kind {
             "response.output_item.done" if v["item"]["type"] == "image_generation_call" => {
                 let it = &v["item"];
                 if let Some(r) = it["result"].as_str().filter(|r| !r.is_empty()) {
@@ -264,36 +322,46 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
                 }
             }
             "response.completed" => usage = v["response"]["tool_usage"]["image_gen"].clone(),
-            "response.failed" | "error" => {
-                let e = if v["response"]["error"].is_object() { &v["response"]["error"] } else { &v["error"] };
-                let msg = e["message"].as_str().unwrap_or("image generation failed").to_string();
-                return Some(fail(502, msg));
+            "response.failed" | "error" | "response.done"
+                if kind != "response.done" || v["response"]["status"].as_str() == Some("failed") =>
+            {
+                let env = if v["response"].is_object() { &v["response"] } else { &v };
+                let (status, msg) = match crate::formats::responses::parse_error_event(env, "image generation failed") {
+                    crate::ir::Event::Error { status, message } => (if status == 500 { 502 } else { status }, message),
+                    _ => (502, "image generation failed".into()),
+                };
+                let cf_1010 = crate::proxy::cloudflare_signature_block(status, &msg);
+                let mut body = formats::error_body(Format::Chat, status, &msg);
+                if cf_1010 && let Some(err) = body.get_mut("error").and_then(Value::as_object_mut) {
+                    err.insert("code".into(), "unauthorized_client".into());
+                }
+                return Some(MediaError { status, body, request_fault: status == 400 || cf_1010 });
             }
             _ => {}
         }
         None
     };
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| fail(502, format!("upstream stream error: {e}")))?;
+        let chunk = chunk.map_err(|e| MediaError::from(fail(502, format!("upstream stream error: {e}"))))?;
         for ev in dec.push(&chunk) {
-            if let Some(err) = handle(&ev.data, &mut images) {
+            if let Some(err) = handle(ev.event.as_deref(), &ev.data, &mut images) {
                 return Err(err);
             }
         }
         if dec.failed() {
-            return Err(fail(502, crate::sse::LIMIT_ERROR));
+            return Err(MediaError::from(fail(502, crate::sse::LIMIT_ERROR)));
         }
     }
     for ev in dec.finish() {
-        if let Some(err) = handle(&ev.data, &mut images) {
+        if let Some(err) = handle(ev.event.as_deref(), &ev.data, &mut images) {
             return Err(err);
         }
     }
     if dec.failed() {
-        return Err(fail(502, crate::sse::LIMIT_ERROR));
+        return Err(MediaError::from(fail(502, crate::sse::LIMIT_ERROR)));
     }
     if images.is_empty() {
-        return Err(fail(502, "the upstream did not return an image"));
+        return Err(MediaError::from(fail(502, "the upstream did not return an image")));
     }
     let revised = meta.as_object_mut().and_then(|m| m.remove("revised_prompt"));
     let mut out = images_response(images, body, meta);
@@ -308,7 +376,7 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
     Ok(out)
 }
 
-async fn imagen(app: &App, acct: &Account, headers: &HeaderMap, model: &str, body: &Value) -> Outcome {
+async fn imagen(app: &App, acct: &Account, headers: &HeaderMap, model: &str, body: &Value) -> MediaOutcome {
     let cfg = app.cfg();
     let t = Target {
         acct,
@@ -334,7 +402,7 @@ async fn imagen(app: &App, acct: &Account, headers: &HeaderMap, model: &str, bod
         params["negativePrompt"] = n.into();
     }
     let req = json!({ "instances": [{ "prompt": body["prompt"].as_str().unwrap_or_default() }], "parameters": params });
-    let v = read_json(send(app, acct, &url, &p.headers, &req).await?).await?;
+    let v = read_json_checked(send_checked(app, acct, &url, &p.headers, &req).await?).await?;
     let images: Vec<(String, String)> = v["predictions"]
         .as_array()
         .into_iter()
@@ -345,12 +413,12 @@ async fn imagen(app: &App, acct: &Account, headers: &HeaderMap, model: &str, bod
         })
         .collect();
     if images.is_empty() {
-        return Err(fail(502, "Imagen returned no images (the prompt may have been filtered)"));
+        return Err(MediaError::from(fail(502, "Imagen returned no images (the prompt may have been filtered)")));
     }
     Ok(images_response(images, body, json!({})))
 }
 
-async fn gemini_image(app: &App, acct: &Account, headers: &HeaderMap, model: &str, body: &Value) -> Outcome {
+async fn gemini_image(app: &App, acct: &Account, headers: &HeaderMap, model: &str, body: &Value) -> MediaOutcome {
     let mut parts = vec![json!({ "text": body["prompt"].as_str().unwrap_or_default() })];
     for img in image_inputs(body) {
         match crate::ir::Image::from_url(&img) {
@@ -384,7 +452,9 @@ async fn gemini_image(app: &App, acct: &Account, headers: &HeaderMap, model: &st
     let mut images = Vec::new();
     for _ in 0..n {
         let p = upstream::prepare(&t, req.clone());
-        let v = crate::antigravity::unwrap(read_json(send(app, acct, &p.url, &p.headers, &p.body).await?).await?);
+        let v = crate::antigravity::unwrap(
+            read_json_checked(send_checked(app, acct, &p.url, &p.headers, &p.body).await?).await?,
+        );
         for part in v["candidates"][0]["content"]["parts"].as_array().into_iter().flatten() {
             let inline = part.get("inlineData").or_else(|| part.get("inline_data"));
             if let Some(d) = inline.and_then(|i| i["data"].as_str()) {
@@ -394,12 +464,19 @@ async fn gemini_image(app: &App, acct: &Account, headers: &HeaderMap, model: &st
         }
     }
     if images.is_empty() {
-        return Err(fail(502, "the model answered without an image"));
+        return Err(MediaError::from(fail(502, "the model answered without an image")));
     }
     Ok(images_response(images, body, json!({})))
 }
 
-async fn image_once(app: &App, acct: &Account, headers: &HeaderMap, model: &str, body: &Value, edit: bool) -> Outcome {
+async fn image_once(
+    app: &App,
+    acct: &Account,
+    headers: &HeaderMap,
+    model: &str,
+    body: &Value,
+    edit: bool,
+) -> MediaOutcome {
     let (_, oauth) = creds(acct);
     match acct.provider {
         Provider::Codex if oauth => codex_image(app, acct, headers, body, edit).await,
@@ -411,13 +488,13 @@ async fn image_once(app: &App, acct: &Account, headers: &HeaderMap, model: &str,
                 o.remove("stream");
             }
             let path = if edit { "images/edits" } else { "images/generations" };
-            read_json(send(app, acct, &format!("{base}/{path}"), &h, &req).await?).await
+            read_json_checked(send_checked(app, acct, &format!("{base}/{path}"), &h, &req).await?).await
         }
         Provider::Vertex if model.starts_with("imagen-") => imagen(app, acct, headers, model, body).await,
         Provider::Gemini | Provider::Vertex | Provider::Antigravity => {
             gemini_image(app, acct, headers, model, body).await
         }
-        p => Err(fail(400, format!("{} accounts can't generate images", p.as_str()))),
+        p => Err(MediaError::from(fail(400, format!("{} accounts can't generate images", p.as_str())))),
     }
 }
 
@@ -432,7 +509,7 @@ async fn with_accounts<F, Fut>(
 ) -> Outcome
 where
     F: FnMut(Arc<Account>, String) -> Fut,
-    Fut: std::future::Future<Output = Outcome>,
+    Fut: std::future::Future<Output = MediaOutcome>,
 {
     let cfg = app.cfg();
     let residency = upstream::residency_requirement(client_headers).map_err(|message| fail(400, message))?;
@@ -495,6 +572,10 @@ where
             last = Some(fail(401, format!("token refresh failed: {e}")));
             continue;
         }
+        let token_before = match &*acct.cred.read() {
+            Credential::OAuth(o) => Some(o.access_token.clone()),
+            _ => None,
+        };
         match op(acct.clone(), upstream_model.clone()).await {
             Ok(v) => {
                 tracker.observe_wire(&v);
@@ -507,12 +588,17 @@ where
                 tracker.finish(200, &usage, None);
                 return Ok(v);
             }
-            Err((status, body)) => {
+            Err(MediaError { status, body, request_fault }) => {
                 tracker.observe_wire(&body);
                 if let Some(c) = tracker.usage_tap() {
                     c.headers(&HeaderMap::new(), status);
                 }
                 let msg = error_message(&body.to_string());
+                if request_fault || crate::proxy::request_scoped_status(acct.provider, status) {
+                    tracker.not_the_accounts_failure();
+                    tracker.finish(status, &Usage::default(), Some(msg));
+                    return Err((status, body));
+                }
                 if crate::proxy::quota_exhausted(&acct, &model, status, &body.to_string()) {
                     crate::proxy::mark_quota_exhausted(
                         &acct,
@@ -542,7 +628,15 @@ where
                         );
                         app.broadcast("accounts", Value::Null);
                     }
-                    401 | 403 => acct.cool(None, Utc::now() + Duration::minutes(10), &format!("{status}: {msg}")),
+                    401 | 403 => {
+                        acct.handle_auth_failure(
+                            status,
+                            token_before.as_deref(),
+                            Utc::now() + Duration::minutes(10),
+                            &format!("{status}: {msg}"),
+                            false,
+                        );
+                    }
                     // A gateway timeout can leave a generation running upstream.
                     // Answer it without starting the same work on another account.
                     400 | 404 | 413 | 422 | 504 => {
@@ -625,7 +719,7 @@ pub async fn video_create(app: Arc<App>, headers: HeaderMap, body: Value, kind: 
         let (app, headers, body, kind) = (app2.clone(), headers.clone(), body.clone(), kind.clone());
         async move {
             if acct.provider != Provider::Xai {
-                return Err(fail(400, "video generation needs an xAI account"));
+                return Err(MediaError::from(fail(400, "video generation needs an xAI account")));
             }
             let (base, mut h) = openai_base(&app, &acct, &headers, &upstream_model, &body);
             if let Some(k) = headers.get("x-idempotency-key").and_then(|v| v.to_str().ok()) {
@@ -633,7 +727,8 @@ pub async fn video_create(app: Arc<App>, headers: HeaderMap, body: Value, kind: 
             }
             let mut req = body;
             req["model"] = upstream_model.into();
-            let v = read_json(send(&app, &acct, &format!("{base}/videos/{kind}"), &h, &req).await?).await?;
+            let v =
+                read_json_checked(send_checked(&app, &acct, &format!("{base}/videos/{kind}"), &h, &req).await?).await?;
             if let Some(id) = v["request_id"].as_str().or(v["id"].as_str()) {
                 let mut map = VIDEOS.lock();
                 map.push((id.to_string(), acct.id.clone()));
@@ -665,9 +760,14 @@ pub async fn video_status(app: Arc<App>, headers: HeaderMap, id: String) -> Outc
             rb = rb.header(k.as_str(), v.as_str());
         }
         match rb.send().await {
-            Ok(r) => match read_json(r).await {
+            Ok(r) => match read_json_checked(r).await {
                 Ok(v) => return Ok(v),
-                Err(e) => last = e,
+                Err(MediaError { status, body, request_fault }) => {
+                    if request_fault || crate::proxy::request_scoped_status(acct.provider, status) {
+                        return Err((status, body));
+                    }
+                    last = (status, body);
+                }
             },
             Err(e) => last = fail(502, format!("upstream connection failed: {e}")),
         }
@@ -688,7 +788,10 @@ pub async fn compact(app: Arc<App>, headers: HeaderMap, body: Value) -> Outcome 
         let (app, headers, body) = (app2.clone(), headers.clone(), body.clone());
         async move {
             if !matches!(acct.provider, Provider::Codex | Provider::Xai) {
-                return Err(fail(501, format!("{} has no compaction endpoint", acct.provider.as_str())));
+                return Err(MediaError::from(fail(
+                    501,
+                    format!("{} has no compaction endpoint", acct.provider.as_str()),
+                )));
             }
             let (_, oauth) = creds(&acct);
             let mut req = body;
@@ -704,7 +807,7 @@ pub async fn compact(app: Arc<App>, headers: HeaderMap, body: Value) -> Outcome 
             if acct.provider == Provider::Xai && base == crate::device::xai::CLI_BASE {
                 base = crate::device::xai::API_BASE.into();
             }
-            read_json(send(&app, &acct, &format!("{base}/responses/compact"), &h, &req).await?).await
+            read_json_checked(send_checked(&app, &acct, &format!("{base}/responses/compact"), &h, &req).await?).await
         }
     })
     .await
@@ -754,5 +857,121 @@ mod tests {
         let hint =
             oauth_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-codex-routing-hint")).map(|(_, v)| v.as_str());
         assert_eq!(hint, Some("model=gpt-6-astra;tier=priority"));
+    }
+
+    #[tokio::test]
+    async fn media_errors_classify_out_of_band_and_never_fail_over_image_policy_blocks() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mode = Arc::new(Mutex::new("cf1010"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mode_ref = mode.clone();
+        let calls_ref = calls.clone();
+        let router = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move || {
+                let mode = mode_ref.clone();
+                let calls = calls_ref.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    match *mode.lock() {
+                        "cf1010" => (axum::http::StatusCode::FORBIDDEN, "error code: 1010").into_response(),
+                        "spoof" => (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(json!({
+                                "error": { "message": "upstream boom" },
+                                "_fusebox_request_fault": true
+                            })),
+                        )
+                            .into_response(),
+                        "redirect" => (
+                            axum::http::StatusCode::FOUND,
+                            [(axum::http::header::LOCATION, "https://example.com/")],
+                            "r".repeat(600 * 1024),
+                        )
+                            .into_response(),
+                        "policy_done_sse" => (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            "event: response.done\ndata: {\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"image_content_policy_violation\",\"message\":\"safety block\"}}}\n\n",
+                        )
+                            .into_response(),
+                        "cf1010_sse" => (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":403,\"message\":\"error code: 1010\"}}}\n\n",
+                        )
+                            .into_response(),
+                        _ => (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"image_content_policy_violation\",\"message\":\"safety block\"}}}\n\n",
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![
+                crate::config::KeyEntry { api_key: "k1".into(), base_url: Some(origin.clone()), ..Default::default() },
+                crate::config::KeyEntry { api_key: "k2".into(), base_url: Some(origin.clone()), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        let acct = app.pool.all()[0].clone();
+
+        // 1. Cloudflare 1010 via `send` (used by embeddings) never leaks any synthetic marker.
+        *mode.lock() = "cf1010";
+        let (status, body) = send(&app, &acct, &format!("{origin}/responses"), &[], &json!({})).await.unwrap_err();
+        assert_eq!(status, 403);
+        assert_eq!(body["error"]["code"], "unauthorized_client");
+        assert!(body.get("_fusebox_request_fault").is_none());
+
+        // 2. Upstream JSON attempting to spoof `_fusebox_request_fault` is not treated as a request fault.
+        *mode.lock() = "spoof";
+        let err = send_checked(&app, &acct, &format!("{origin}/responses"), &[], &json!({})).await.unwrap_err();
+        assert_eq!(err.status, 500);
+        assert!(!err.request_fault);
+
+        // 3. Redirects (3xx) are bounded and turned into 502 instead of parsed as success JSON.
+        *mode.lock() = "redirect";
+        let resp = app.http.for_account(&acct).post(format!("{origin}/responses")).send().await.unwrap();
+        let err = read_json_checked(resp).await.unwrap_err();
+        assert_eq!(err.status, 502);
+        assert!(!err.request_fault);
+
+        // 4. Codex image SSE `image_content_policy_violation` returns 400 with zero failover or cooldown.
+        for a in app.pool.all() {
+            *a.cred.write() = Credential::OAuth(crate::accounts::OAuth {
+                access_token: "tok".into(),
+                base_url: Some(origin.clone()),
+                ..Default::default()
+            });
+            a.state.lock().credential_identity = a.cred.read().identity(a.provider);
+        }
+        for (case, want_status) in [("policy", 400), ("policy_done_sse", 400), ("cf1010_sse", 403)] {
+            calls.store(0, Ordering::SeqCst);
+            *mode.lock() = case;
+            let err =
+                images(app.clone(), HeaderMap::new(), json!({ "model": "gpt-image-2", "prompt": "blocked" }), false)
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.0, want_status, "{case}");
+            if case == "cf1010_sse" {
+                assert_eq!(err.1["error"]["code"], "unauthorized_client");
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}: must not fail over across accounts");
+            for a in app.pool.all() {
+                assert!(a.cooling_until("gpt-image-2").is_none());
+                assert!(a.state.lock().last_error(Utc::now()).is_none());
+            }
+        }
+
+        server.abort();
     }
 }
