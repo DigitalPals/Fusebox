@@ -89,6 +89,11 @@ pub struct Config {
     /// default: subscriptions bill fast mode to usage credits only, and without credits
     /// Anthropic refuses it with a 429, so Fusebox sends those requests at standard speed.
     pub claude_subscription_fast_mode: bool,
+    /// Gzip-compress large request bodies sent to Anthropic's own API for Claude accounts
+    /// (CLIProxyAPI's `upstream.claude.upstream-request-compression`). Off by default. An
+    /// endpoint that refuses a compressed body gets that request again uncompressed, and
+    /// only uncompressed ones from then on.
+    pub claude_request_compression: bool,
     /// Check Claude and ChatGPT subscriptions for banked rate-limit resets and allow
     /// spending them from the dashboard. Off by default: it uses unofficial endpoints.
     pub banked_resets: bool,
@@ -580,6 +585,7 @@ impl Default for Config {
             signin_with_chatgpt_identifier: crate::siwc::DEFAULT_IDENTIFIER.into(),
             claude_cloak: true,
             claude_subscription_fast_mode: false,
+            claude_request_compression: false,
             banked_resets: false,
             banked_reset_policy: Default::default(),
             window_starter: Default::default(),
@@ -675,6 +681,7 @@ codex-request-compression: true # zstd-compress ChatGPT Codex OAuth HTTP request
 # signin-with-chatgpt-identifier: Fusebox # how Sign in with ChatGPT names Fusebox to OpenAI
 claude-cloak: true          # make non-Claude-Code clients look like Claude Code on OAuth accounts
 claude-subscription-fast-mode: false # pass fast mode to Claude subscriptions (needs usage credits)
+claude-request-compression: false # gzip large request bodies to api.anthropic.com
 banked-resets: false        # show and spend banked Claude/ChatGPT limit resets (unofficial endpoints)
 window-starter:
   mode: off                # off | always | working-hours; sends small subscription requests

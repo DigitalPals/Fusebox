@@ -312,11 +312,14 @@ pub async fn exchange(
                 account_id: v["account"]["uuid"].as_str().map(String::from),
                 ..Default::default()
             };
-            if o.email.is_none()
+            // Requests name the account uuid; without one in the token answer, the profile has it.
+            if (o.email.is_none() || o.account_id.is_none())
                 && let Ok(p) = claude_profile(&http, &o.access_token).await
             {
-                o.email = p["account"]["email"].as_str().map(String::from);
-                o.account_id = o.account_id.or_else(|| p["account"]["uuid"].as_str().map(String::from));
+                o.email = o.email.or_else(|| p["account"]["email"].as_str().map(String::from));
+                o.account_id = o.account_id.or_else(|| {
+                    p["account"]["uuid"].as_str().map(str::trim).filter(|u| valid_account_uuid(u)).map(String::from)
+                });
             }
             let name = format!("claude-{}.json", file_safe(o.email.as_deref().unwrap_or("account")));
             let device: String = (0..32).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
@@ -411,9 +414,152 @@ pub(crate) async fn codex_exchange(
 
 /// The signed-in account and its organization, which says the subscription plan.
 pub(crate) async fn claude_profile(http: &reqwest::Client, token: &str) -> Result<Value> {
-    let resp =
-        claude_headers(http.get(claude::PROFILE_URL)).bearer_auth(token).send().await.map_err(transport_error)?;
+    claude_profile_at(http, claude::PROFILE_URL, token).await
+}
+
+async fn claude_profile_at(http: &reqwest::Client, url: &str, token: &str) -> Result<Value> {
+    let resp = claude_headers(http.get(url)).bearer_auth(token).send().await.map_err(transport_error)?;
     read_json(resp).await
+}
+
+/// A Claude account uuid as the profile gives it: one plain token, nothing to escape.
+fn valid_account_uuid(uuid: &str) -> bool {
+    (1..=128).contains(&uuid.len()) && uuid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A Claude sign-in whose file has no `account_uuid`: its requests would carry an empty
+/// one in `metadata.user_id`. Gateways (`base_url`) and watch-only accounts are left alone.
+pub(crate) fn lacks_account_uuid(acct: &Account) -> bool {
+    acct.provider == Provider::Claude
+        && acct.watch.is_none()
+        && matches!(&*acct.cred.read(), Credential::OAuth(o)
+            if o.account_id.is_none() && o.base_url.is_none() && !o.access_token.is_empty())
+}
+
+/// How long until a failed profile read for the account uuid is tried again: a refusal
+/// (a setup token has no profile scope) waits six hours, other failures from five minutes
+/// up, doubling.
+fn account_uuid_backoff(failures: u32, refused: bool) -> Duration {
+    if refused {
+        return Duration::from_secs(6 * 3600);
+    }
+    Duration::from_secs((300u64 << failures.saturating_sub(1).min(7)).min(6 * 3600))
+}
+
+/// Fills in a Claude sign-in's missing account uuid from its profile, before its first
+/// request and after a refresh. One read at a time per account, with a growing wait after
+/// failures, so a refused profile is not asked on every request. Never fails the caller.
+pub(crate) async fn backfill_claude_account_uuid(app: &App, acct: &Arc<Account>) {
+    if !lacks_account_uuid(acct) {
+        return;
+    }
+    #[cfg(test)]
+    let url = match app.claude_profile_test_url.lock().clone() {
+        Some(url) => url,
+        // Tests never reach Anthropic.
+        None => return,
+    };
+    #[cfg(not(test))]
+    let url = claude::PROFILE_URL.to_string();
+    let failures = {
+        let mut st = acct.state.lock();
+        let now = std::time::Instant::now();
+        if st.account_uuid_backoff.is_some_and(|(at, _)| at > now) {
+            return;
+        }
+        let failures = st.account_uuid_backoff.map_or(0, |(_, n)| n);
+        // Claimed: requests meanwhile don't ask too.
+        st.account_uuid_backoff = Some((now + Duration::from_secs(30), failures));
+        failures
+    };
+    let token = match &*acct.cred.read() {
+        Credential::OAuth(o) => o.access_token.clone(),
+        Credential::ApiKey { .. } => return,
+    };
+    let http = app.http.control_for_account(acct);
+    let read = tokio::time::timeout(Duration::from_secs(5), claude_profile_at(&http, &url, &token)).await;
+    let uuid = match &read {
+        Ok(Ok(profile)) => profile["account"]["uuid"].as_str().map(str::trim).filter(|u| valid_account_uuid(u)),
+        _ => None,
+    };
+    if let Some(uuid) = uuid
+        && adopt_claude_account_uuid(acct, uuid).await
+    {
+        acct.state.lock().account_uuid_backoff = None;
+        tracing::info!(account = %acct.label, "filled in the Claude account uuid from its profile");
+        return;
+    }
+    let refused = matches!(&read, Ok(Err(e)) if e.downcast_ref::<OAuthResponseFailure>()
+        .is_some_and(|f| matches!(f.status.as_u16(), 401 | 403)));
+    let failures = failures + 1;
+    acct.state.lock().account_uuid_backoff =
+        Some((std::time::Instant::now() + account_uuid_backoff(failures, refused), failures));
+    tracing::debug!(account = %acct.label, refused, failures, "Claude account uuid not filled in");
+}
+
+/// Makes `uuid` the Claude sign-in's account uuid, in its file and in memory, when the
+/// account still lacks one. The file is written first, under the refresh lock and the
+/// credential file's lock, so a refresh or another process never loses it, and only the
+/// one field changes. The account keeps its quota, pauses and history.
+pub(crate) async fn adopt_claude_account_uuid(acct: &Arc<Account>, uuid: &str) -> bool {
+    let uuid = uuid.trim();
+    if !valid_account_uuid(uuid) || !lacks_account_uuid(acct) {
+        return false;
+    }
+    let Ok(_guard) = tokio::time::timeout(CREDENTIAL_LOCK_WAIT, acct.refresh_lock.clone().lock_owned()).await else {
+        return false;
+    };
+    let _file_lock = match acct.path.as_deref() {
+        Some(path) => lock_credential_file(path, CREDENTIAL_LOCK_WAIT).await,
+        None => None,
+    };
+    let saved = adopt_claude_account_uuid_locked(acct, uuid);
+    if saved == Some(true) {
+        retry_pending_save(acct, true);
+    }
+    saved.is_some()
+}
+
+/// `Some(true)` when a pending save now carries the uuid and should be written.
+fn adopt_claude_account_uuid_locked(acct: &Account, uuid: &str) -> Option<bool> {
+    let mut pending = acct.pending_oauth_save.lock();
+    let mut state = acct.state.lock();
+    let mut cred = acct.cred.write();
+    let identity = cred.identity(acct.provider);
+    if identity != state.credential_identity {
+        return None;
+    }
+    let Credential::OAuth(o) = &mut *cred else { return None };
+    if o.account_id.is_some() || o.base_url.is_some() {
+        return None;
+    }
+    match (pending.as_mut(), acct.path.as_deref()) {
+        // A rotated credential waits to be saved: it carries the uuid when it is.
+        (Some(save), _) => {
+            save.credential.account_id = Some(uuid.to_string());
+            save.credential.raw.insert("account_uuid".into(), uuid.into());
+        }
+        (None, Some(path)) => {
+            // The file must still hold this sign-in, without a uuid: a replacement is the
+            // reload's to sort out.
+            let (provider, disk, _, _) = crate::accounts::read_oauth_file(path)?;
+            if provider != acct.provider
+                || disk.account_id.is_some()
+                || Credential::OAuth(disk).identity(provider) != identity
+            {
+                return None;
+            }
+            if let Err(error) = crate::accounts::set_file_field(path, "account_uuid", Some(uuid.into())) {
+                tracing::warn!(account = %acct.label, "saving the Claude account uuid failed: {error}");
+                return None;
+            }
+        }
+        (None, None) => {}
+    }
+    o.account_id = Some(uuid.to_string());
+    o.raw.insert("account_uuid".into(), uuid.into());
+    state.rebind_identity(cred.identity(acct.provider));
+    Some(pending.is_some())
 }
 
 /// The plan a Claude profile names, written the way ChatGPT names its plans: `max_20x`,
@@ -1094,8 +1240,18 @@ pub(crate) fn publish_refreshed(acct: &Account, mut credential: OAuth, extra: Ve
             .as_ref()
             .map(|save| save.expected_identity.clone())
             .unwrap_or_else(|| state.credential_identity.clone());
+        // A Claude refresh that names the account uuid the file lacked is the same sign-in.
+        let gained_uuid = acct.provider == Provider::Claude
+            && matches!(&*cred, Credential::OAuth(old) if old.account_id.is_none()
+                && credential.account_id.is_some()
+                && old.base_url == credential.base_url
+                && (old.email.is_none() || old.email == credential.email));
         *cred = refreshed;
-        state.update_identity(identity);
+        if gained_uuid {
+            state.rebind_identity(identity);
+        } else {
+            state.update_identity(identity);
+        }
         if acct.path.is_some() {
             *pending = Some(PendingOAuthSave {
                 credential,
@@ -1154,12 +1310,14 @@ fn access_of(v: &Value) -> Result<String> {
     Ok(v["access_token"].as_str().ok_or_else(|| anyhow!("missing access_token"))?.to_string())
 }
 
-/// Fresh credentials plus any per-provider setup (Antigravity's Cloud project).
+/// Fresh credentials plus any per-provider setup (Antigravity's Cloud project, a Claude
+/// sign-in's account uuid).
 pub async fn ensure_ready(app: &App, acct: &Arc<Account>) -> Result<()> {
     ensure_fresh(app, acct, chrono::Duration::minutes(5), false).await?;
     if acct.provider == Provider::Antigravity && acct.is_oauth() {
         antigravity::ensure_ready(app, acct).await.map_err(sanitize_custom_error)?;
     }
+    backfill_claude_account_uuid(app, acct).await;
     Ok(())
 }
 
@@ -1297,6 +1455,155 @@ mod tests {
         app.reload_accounts();
         assert!(!app.pool.all()[0].state.lock().disabled);
         assert_eq!(app.pool.all()[0].priority, 0);
+    }
+
+    fn claude_file_without_uuid(directory: &Directory) -> std::path::PathBuf {
+        let path = directory.0.join("claude-user.json");
+        std::fs::write(
+            &path,
+            json!({"type":"claude","access_token":"FAKE_ACCESS","refresh_token":"FAKE_REFRESH",
+                "email":"user@example.test","retained":"keep"})
+            .to_string(),
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn a_claude_sign_in_without_account_uuid_gets_it_from_its_profile_once() {
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let status = Arc::new(AtomicU16::new(403));
+        let (seen, answer) = (calls.clone(), status.clone());
+        let router = axum::Router::new().route(
+            "/api/oauth/profile",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let (seen, answer) = (seen.clone(), answer.clone());
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(headers["authorization"], "Bearer FAKE_ACCESS");
+                    let status = answer.load(Ordering::SeqCst);
+                    let body = if status == 200 {
+                        json!({"account":{"uuid":"acct-uuid-1","email":"user@example.test"}})
+                    } else {
+                        json!({"error":{"type":"permission_error","message":"setup tokens have no profile"}})
+                    };
+                    (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let directory = Directory::new();
+        let path = claude_file_without_uuid(&directory);
+        let app = App::new(
+            Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+            directory.0.join("config.yaml"),
+        );
+        *app.claude_profile_test_url.lock() = Some(format!("{origin}/api/oauth/profile"));
+        let account = app.pool.all()[0].clone();
+        assert!(lacks_account_uuid(&account));
+        let paused = Utc::now() + chrono::Duration::minutes(10);
+        account.rate_limit("claude-opus-5-5", paused, "429: limited");
+        let (identity, epoch) = {
+            let st = account.state.lock();
+            (st.credential_identity.clone(), st.identity_epoch)
+        };
+
+        // A refused profile (a setup token) isn't asked again on the next request.
+        ensure_ready(&app, &account).await.unwrap();
+        ensure_ready(&app, &account).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(lacks_account_uuid(&account));
+        let (retry_at, failures) = account.state.lock().account_uuid_backoff.unwrap();
+        assert_eq!(failures, 1);
+        assert!(retry_at > std::time::Instant::now() + Duration::from_secs(5 * 3600));
+
+        // Once it answers, the uuid is in the file and in memory, and nothing else moves.
+        status.store(200, Ordering::SeqCst);
+        account.state.lock().account_uuid_backoff = None;
+        ensure_ready(&app, &account).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(crate::upstream::creds(&account).3.as_deref(), Some("acct-uuid-1"));
+        let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["account_uuid"], "acct-uuid-1");
+        assert_eq!((&disk["access_token"], &disk["refresh_token"]), (&json!("FAKE_ACCESS"), &json!("FAKE_REFRESH")));
+        assert_eq!(disk["retained"], "keep");
+        {
+            let st = account.state.lock();
+            assert_eq!(st.credential_identity, account.cred.read().identity(Provider::Claude));
+            assert_ne!(st.credential_identity, identity);
+            assert_eq!(st.identity_epoch, epoch + 1, "prepared requests carry the new uuid");
+            assert!(st.account_uuid_backoff.is_none());
+        }
+        assert_eq!(account.cooling_until("claude-opus-5-5"), Some(paused), "the account keeps its pauses");
+        // A reload finds the same sign-in.
+        app.reload_accounts();
+        let reloaded = app.pool.all()[0].clone();
+        assert_eq!(reloaded.cooling_until("claude-opus-5-5"), Some(paused));
+        assert_eq!(reloaded.state.lock().identity_epoch, epoch + 1);
+        // Nothing more to ask.
+        ensure_ready(&app, &reloaded).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_account_uuid_is_only_adopted_for_the_sign_in_the_file_still_holds() {
+        let directory = Directory::new();
+        let path = claude_file_without_uuid(&directory);
+        let app = App::new(
+            Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+            directory.0.join("config.yaml"),
+        );
+        let account = app.pool.all()[0].clone();
+        assert!(!adopt_claude_account_uuid(&account, "bad uuid with spaces").await);
+        assert!(!adopt_claude_account_uuid(&account, "").await);
+        // Another sign-in replaced the file meanwhile: the reload sorts that out.
+        crate::accounts::set_file_field(&path, "email", Some(json!("someone-else@example.test"))).unwrap();
+        assert!(!adopt_claude_account_uuid(&account, "acct-uuid-1").await);
+        assert!(lacks_account_uuid(&account));
+        let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk.get("account_uuid").is_none());
+        // A gateway sign-in (`base_url`) is left alone.
+        crate::accounts::set_file_field(&path, "email", Some(json!("user@example.test"))).unwrap();
+        crate::accounts::set_file_field(&path, "base_url", Some(json!("https://gateway.example"))).unwrap();
+        app.reload_accounts();
+        assert!(!lacks_account_uuid(&app.pool.all()[0]));
+        assert!(!adopt_claude_account_uuid(&app.pool.all()[0], "acct-uuid-1").await);
+        // Backoff: refusals wait six hours, other failures from five minutes up.
+        assert_eq!(account_uuid_backoff(1, true), Duration::from_secs(6 * 3600));
+        assert_eq!(account_uuid_backoff(1, false), Duration::from_secs(300));
+        assert_eq!(account_uuid_backoff(3, false), Duration::from_secs(1200));
+        assert_eq!(account_uuid_backoff(30, false), Duration::from_secs(6 * 3600));
+    }
+
+    #[test]
+    fn a_claude_refresh_that_names_the_missing_uuid_keeps_the_accounts_state() {
+        let directory = Directory::new();
+        let path = claude_file_without_uuid(&directory);
+        let app = App::new(
+            Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+            directory.0.join("config.yaml"),
+        );
+        let account = app.pool.all()[0].clone();
+        let paused = Utc::now() + chrono::Duration::minutes(10);
+        account.rate_limit("claude-opus-5-5", paused, "429: limited");
+        let epoch = account.state.lock().identity_epoch;
+        let Credential::OAuth(mut credential) = account.cred.read().clone() else { unreachable!() };
+        credential.access_token = "FAKE_ROTATED".into();
+        credential.account_id = Some("acct-uuid-1".into());
+        assert!(publish_refreshed(&account, credential.clone(), vec![]));
+        assert_eq!(account.cooling_until("claude-opus-5-5"), Some(paused));
+        assert_eq!(account.state.lock().identity_epoch, epoch + 1);
+        let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["account_uuid"], "acct-uuid-1");
+        // A different sign-in is still a new account.
+        credential.account_id = Some("acct-uuid-2".into());
+        assert!(publish_refreshed(&account, credential, vec![]));
+        assert!(account.cooling_until("claude-opus-5-5").is_none());
     }
 
     #[test]

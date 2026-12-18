@@ -7,7 +7,7 @@ authorization: Bearer golden-token
 content-length: 453
 content-type: application/json
 host: <upstream>
-user-agent: claude-cli/2.1.318 (external, cli)
+user-agent: claude-cli/2.1.351 (external, cli)
 x-app: cli
 x-claude-code-session-id: <uuid-1>
 x-client-request-id: <uuid-2>

@@ -114,6 +114,7 @@ pub fn normalize(doc: &mut Yaml) -> Vec<String> {
         "signin-with-chatgpt-identifier",
         true,
     );
+    lift(doc, &["upstream", "claude", "upstream-request-compression"], "claude-request-compression", true);
 
     let disable_cloak = path(doc, &["oauth", "providers", "claude", "disable-claude-cloak-mode"])
         .or_else(|| path(doc, &["disable-claude-cloak-mode"]))
@@ -542,6 +543,17 @@ api-keys:
         assert_eq!((cfg.max_concurrent_per_account, cfg.account_concurrency_wait_seconds), (4, 10));
         let limits: Vec<_> = cfg.codex_api_key.iter().map(|k| k.max_concurrent).collect();
         assert_eq!(limits, vec![Some(2), Some(5)], "a key's own limit wins over its group's");
+    }
+
+    #[test]
+    fn reads_cliproxyapi_claude_request_compression() {
+        let nested = "config-version: 8\nupstream:\n  claude:\n    upstream-request-compression: true\n";
+        assert!(Config::parse(nested).unwrap().claude_request_compression);
+        // The nested CLIProxyAPI spelling wins over a stale flat one.
+        let both = format!("claude-request-compression: false\n{nested}");
+        assert!(Config::parse(&both).unwrap().claude_request_compression);
+        assert!(Config::parse("claude-request-compression: true\n").unwrap().claude_request_compression);
+        assert!(!Config::parse("port: 8317\n").unwrap().claude_request_compression, "off by default");
     }
 
     #[test]

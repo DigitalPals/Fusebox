@@ -43,6 +43,18 @@ pub struct App {
     pub codex_compression_test_origin: Mutex<Option<String>>,
     #[cfg(test)]
     pub codex_compression_calls: std::sync::atomic::AtomicUsize,
+    /// `account id + origin` pairs whose Anthropic endpoint refused a gzip-compressed
+    /// request: they get uncompressed requests until `claude-request-compression` is
+    /// turned on again.
+    pub claude_compression_rejected: Mutex<std::collections::HashSet<String>>,
+    /// Lets tests compress Claude requests to a local server.
+    #[cfg(test)]
+    pub claude_compression_test_origin: Mutex<Option<String>>,
+    /// Which Claude account made each advisor tool call, for cross-account failover.
+    pub advisor_owners: Arc<AdvisorOwners>,
+    /// Where tests send Claude's account profile reads.
+    #[cfg(test)]
+    pub claude_profile_test_url: Mutex<Option<String>>,
     /// Where tests send Sign in with ChatGPT's token requests.
     #[cfg(test)]
     pub siwc_token_test_url: Mutex<Option<String>>,
@@ -68,6 +80,99 @@ pub struct App {
     pub addresses: Arc<crate::addresses::Addresses>,
     /// Live activity reported by collectors (e.g. T3 Code active runs and turns).
     pub collector_live: crate::watch::CollectorLive,
+}
+
+/// Which Claude account made each advisor tool call. Advisor blocks are encrypted for
+/// that account, so a conversation that moves to another account drops them (see
+/// `upstream::strip_foreign_advisor_blocks`). Bounded and least-recently-used first;
+/// an entry lives a day past its last use, and the first account to claim an id keeps it.
+pub struct AdvisorOwners {
+    inner: Mutex<AdvisorInner>,
+    limit: usize,
+    ttl: Duration,
+}
+
+#[derive(Default)]
+struct AdvisorInner {
+    /// id -> (owner account, expiry, position in `order`)
+    entries: HashMap<String, (String, std::time::Instant, u64)>,
+    order: std::collections::BTreeMap<u64, String>,
+    next: u64,
+}
+
+impl Default for AdvisorOwners {
+    fn default() -> Self {
+        Self::new(4096, Duration::from_secs(24 * 3600))
+    }
+}
+
+impl AdvisorOwners {
+    pub fn new(limit: usize, ttl: Duration) -> Self {
+        Self { inner: Mutex::default(), limit: limit.max(1), ttl }
+    }
+
+    /// The account that made advisor call `id`, if it is known; a hit keeps it a day longer.
+    pub fn lookup(&self, id: &str) -> Option<String> {
+        self.lookup_at(id, std::time::Instant::now())
+    }
+
+    pub fn lookup_at(&self, id: &str, now: std::time::Instant) -> Option<String> {
+        let mut inner = self.inner.lock();
+        let inner = &mut *inner;
+        let (owner, expires, position) = inner.entries.get_mut(id)?;
+        if now >= *expires {
+            let position = *position;
+            inner.order.remove(&position);
+            inner.entries.remove(id);
+            return None;
+        }
+        *expires = now + self.ttl;
+        let owner = owner.clone();
+        inner.order.remove(&*position);
+        *position = inner.next;
+        inner.order.insert(inner.next, id.to_string());
+        inner.next += 1;
+        Some(owner)
+    }
+
+    /// Records that `owner` made advisor call `id`, unless a live entry already says who did.
+    pub fn remember(&self, id: &str, owner: &str) {
+        self.remember_at(id, owner, std::time::Instant::now());
+    }
+
+    pub fn remember_at(&self, id: &str, owner: &str, now: std::time::Instant) {
+        let id = id.trim();
+        if id.is_empty() || owner.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        let inner = &mut *inner;
+        if let Some((_, expires, position)) = inner.entries.get(id) {
+            if now < *expires {
+                return;
+            }
+            let position = *position;
+            inner.order.remove(&position);
+        }
+        let position = inner.next;
+        inner.next += 1;
+        inner.entries.insert(id.to_string(), (owner.to_string(), now + self.ttl, position));
+        inner.order.insert(position, id.to_string());
+        while inner.entries.len() > self.limit {
+            let Some((_, oldest)) = inner.order.pop_first() else { break };
+            inner.entries.remove(&oldest);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl App {
@@ -137,6 +242,12 @@ impl App {
             codex_compression_test_origin: Mutex::new(None),
             #[cfg(test)]
             codex_compression_calls: Default::default(),
+            claude_compression_rejected: Default::default(),
+            #[cfg(test)]
+            claude_compression_test_origin: Mutex::new(None),
+            advisor_owners: Default::default(),
+            #[cfg(test)]
+            claude_profile_test_url: Mutex::new(None),
             #[cfg(test)]
             siwc_token_test_url: Mutex::new(None),
             started: Utc::now(),
@@ -162,6 +273,7 @@ impl App {
         let prev = self.cfg();
         let reset_embedding_cache = prev.embeddings != cfg.embeddings;
         let reenable_compression = !prev.codex_request_compression && cfg.codex_request_compression;
+        let reenable_claude_compression = !prev.claude_request_compression && cfg.claude_request_compression;
         crate::clients::configure(&cfg.client_identities);
         self.http.set_default_proxy(&cfg.proxy_url);
         self.pool.reload(&cfg);
@@ -173,6 +285,9 @@ impl App {
         }
         if reenable_compression {
             self.codex_compression_disabled.store(false, Ordering::Relaxed);
+        }
+        if reenable_claude_compression {
+            self.claude_compression_rejected.lock().clear();
         }
         self.broadcast("accounts", serde_json::Value::Null);
     }
@@ -793,6 +908,52 @@ pub fn usage_tokens(u: &Usage) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advisor_owners_are_bounded_first_claimed_and_kept_a_day_past_their_last_use() {
+        let owners = AdvisorOwners::new(3, Duration::from_secs(60));
+        let start = std::time::Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        owners.remember_at("a", "account-1", at(0));
+        // The first account to claim an id keeps it while the entry lives.
+        owners.remember_at("a", "account-2", at(1));
+        assert_eq!(owners.lookup_at("a", at(2)).as_deref(), Some("account-1"));
+        // A lookup keeps it longer: 60 s past the lookup at 50, not past the claim at 0.
+        assert_eq!(owners.lookup_at("a", at(50)).as_deref(), Some("account-1"));
+        assert_eq!(owners.lookup_at("a", at(100)).as_deref(), Some("account-1"));
+        // Unused past its life, it is gone, and the next claim wins.
+        assert_eq!(owners.lookup_at("a", at(161)), None);
+        owners.remember_at("a", "account-2", at(162));
+        assert_eq!(owners.lookup_at("a", at(163)).as_deref(), Some("account-2"));
+        // Bounded: the least recently used goes first.
+        owners.remember_at("b", "account-1", at(164));
+        owners.remember_at("c", "account-1", at(165));
+        assert_eq!(owners.lookup_at("a", at(166)).as_deref(), Some("account-2"));
+        owners.remember_at("d", "account-1", at(167));
+        assert_eq!(owners.len(), 3);
+        assert_eq!(owners.lookup_at("b", at(168)), None, "b was used least recently");
+        assert!(owners.lookup_at("a", at(168)).is_some() && owners.lookup_at("c", at(168)).is_some());
+        // Blank ids and owners are not recorded.
+        owners.remember_at(" ", "account-1", at(169));
+        owners.remember_at("e", "", at(169));
+        assert_eq!(owners.lookup_at("e", at(170)), None);
+        // The default holds 4,096 ids for a day.
+        let default = AdvisorOwners::default();
+        assert_eq!((default.limit, default.ttl), (4096, Duration::from_secs(24 * 3600)));
+        assert!(default.is_empty());
+    }
+
+    #[test]
+    fn turning_claude_request_compression_on_again_clears_refused_endpoints() {
+        let cfg = Config { auth_dir: "/nonexistent".into(), claude_request_compression: true, ..Default::default() };
+        let app = App::new(cfg.clone(), "/nonexistent/config.yaml".into());
+        app.claude_compression_rejected.lock().insert("account\nhttps://api.anthropic.com".into());
+        app.set_config(cfg.clone());
+        assert_eq!(app.claude_compression_rejected.lock().len(), 1, "a reload alone keeps it");
+        app.set_config(Config { claude_request_compression: false, ..cfg.clone() });
+        app.set_config(cfg);
+        assert!(app.claude_compression_rejected.lock().is_empty());
+    }
 
     fn log(minute: i64, tokens: u64) -> RequestLog {
         RequestLog {

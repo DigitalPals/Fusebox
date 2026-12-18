@@ -906,9 +906,19 @@ pub async fn poll_plan(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
     };
     let http = app.http.control_for_account(acct);
     let details = match acct.provider {
-        Provider::Claude => crate::oauth::claude_profile(&http, &token).await.map(|profile| {
-            PlanDetails::Named(crate::oauth::claude_plan(&profile), crate::oauth::claude_plan_name(&profile))
-        }),
+        Provider::Claude => match crate::oauth::claude_profile(&http, &token).await {
+            Ok(profile) => {
+                // The profile names the account uuid a sign-in's file may lack.
+                if account_id.is_none()
+                    && let Some(uuid) = profile["account"]["uuid"].as_str()
+                    && crate::oauth::adopt_claude_account_uuid(acct, uuid).await
+                {
+                    acct.state.lock().account_uuid_backoff = None;
+                }
+                Ok(PlanDetails::Named(crate::oauth::claude_plan(&profile), crate::oauth::claude_plan_name(&profile)))
+            }
+            Err(e) => Err(e),
+        },
         Provider::Codex => {
             async {
                 let Some(id) = account_id.as_deref().filter(|id| !id.is_empty()) else {

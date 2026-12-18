@@ -51,6 +51,7 @@ codex-request-compression: true # zstd-compress ChatGPT Codex OAuth HTTP `/respo
 signin-with-chatgpt-identifier: Fusebox # how Sign in with ChatGPT names Fusebox to OpenAI (User-Agent)
 claude-cloak: true            # present non-Claude-Code clients as Claude Code on OAuth accounts
 claude-subscription-fast-mode: false # send Claude fast mode to subscriptions only with usage credits
+claude-request-compression: false # gzip Claude request bodies of 4 KB or more to api.anthropic.com
 banked-resets: false          # show and spend banked Claude/ChatGPT limit resets (unofficial endpoints)
 tls:                          # serve HTTPS directly (or a proxy in front: install.md)
   enable: false

@@ -145,8 +145,12 @@ pub(crate) struct WireRequest {
     pub(crate) names: HashMap<String, String>,
     /// Whether the body sent asks for Claude fast mode (`speed: "fast"`).
     pub(crate) fast: bool,
-    /// Whether `payload` is zstd-compressed with `content-encoding: zstd`.
+    /// Whether `payload` is compressed with a `content-encoding`: zstd for ChatGPT Codex,
+    /// gzip for Anthropic.
     pub(crate) compressed: bool,
+    /// Advisor tool calls in the request no account is known to have made: the account
+    /// that accepts it made them (`upstream::strip_foreign_advisor_blocks`).
+    pub(crate) advisor_ids: Vec<String>,
 }
 
 const CODEX_ZSTD_LEVEL: i32 = 3;
@@ -242,11 +246,194 @@ fn compression_rejected(status: u16, body: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
+/// Claude bodies smaller than this go uncompressed, as from Claude Code.
+const CLAUDE_GZIP_MIN_BYTES: usize = 4096;
+
+/// Anthropic's own Messages endpoint. Gateways and other base URLs may not take gzip.
+fn is_official_claude_messages_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case("api.anthropic.com"))
+            && u.port().is_none()
+            && u.path() == "/v1/messages"
+            && u.fragment().is_none()
+    })
+}
+
+/// Where a refused gzip body was sent, by account and origin: only that pair stops
+/// compressing (`App::claude_compression_rejected`).
+fn claude_compression_key(acct: &Account, url: &str) -> String {
+    let origin = url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| url.to_string());
+    format!("{}\n{origin}", acct.id)
+}
+
+/// Whether to gzip this Claude request: `claude-request-compression` is on, the body is
+/// large enough, it goes to Anthropic's own API, and that endpoint never refused gzip.
+fn should_compress_claude_request(
+    app: &App,
+    cfg: &crate::config::Config,
+    acct: &Account,
+    url: &str,
+    headers: &[(String, String)],
+    len: usize,
+    uncompressed_fallback: bool,
+) -> bool {
+    if uncompressed_fallback
+        || !cfg.claude_request_compression
+        || acct.provider != Provider::Claude
+        || len < CLAUDE_GZIP_MIN_BYTES
+        || headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+    {
+        return false;
+    }
+    #[cfg(test)]
+    let test_origin = app.claude_compression_test_origin.lock().as_deref().is_some_and(|origin| {
+        url.strip_prefix(origin.trim_end_matches('/')).is_some_and(|path| path.starts_with("/v1/messages"))
+    });
+    #[cfg(not(test))]
+    let test_origin = false;
+    (is_official_claude_messages_url(url) || test_origin)
+        && !app.claude_compression_rejected.lock().contains(&claude_compression_key(acct, url))
+}
+
+/// The gzip-compressed body, or `None` when compressing doesn't make it smaller.
+async fn compress_claude_gzip(payload: bytes::Bytes) -> Option<bytes::Bytes> {
+    let len = payload.len();
+    let encode = move || {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(len / 4), flate2::Compression::default());
+        encoder.write_all(&payload).ok()?;
+        let compressed = encoder.finish().ok()?;
+        (compressed.len() < len).then(|| bytes::Bytes::from(compressed))
+    };
+    if len >= CODEX_ZSTD_BLOCKING_THRESHOLD { tokio::task::spawn_blocking(encode).await.ok()? } else { encode() }
+}
+
+async fn decompress_claude_gzip(payload: bytes::Bytes) -> Result<bytes::Bytes, String> {
+    let decode = move || {
+        use std::io::Read;
+        let mut out = Vec::with_capacity(payload.len() * 4);
+        flate2::read::GzDecoder::new(payload.as_ref()).read_to_end(&mut out).map_err(|e| e.to_string())?;
+        Ok(bytes::Bytes::from(out))
+    };
+    tokio::task::spawn_blocking(decode).await.map_err(|e| e.to_string())?
+}
+
+/// Anthropic refused a gzip-compressed body as such: a 415, or a 400 whose error is a
+/// `request_body_encoding_*` one or says the Content-Encoding header was refused. Any
+/// other 400 is about the request, which was read.
+fn claude_compression_rejected(status: u16, body: &str) -> bool {
+    if status == 415 {
+        return true;
+    }
+    if status != 400 {
+        return false;
+    }
+    let parsed: Value = serde_json::from_str(body.trim()).unwrap_or_default();
+    let field = |error: &str, top: &str| {
+        parsed["error"][error]
+            .as_str()
+            .or_else(|| parsed[top].as_str().filter(|kind| *kind != "error"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+    };
+    if [field("type", "type"), field("code", "code")].iter().any(|v| v.starts_with("request_body_encoding_")) {
+        return true;
+    }
+    let message = if parsed.is_object() { field("message", "message") } else { body.to_ascii_lowercase() };
+    if message.contains("request_body_encoding_") {
+        return true;
+    }
+    let names_header = ["content-encoding", "content encoding"].iter().any(|needle| {
+        message.match_indices(needle).any(|(at, _)| {
+            let before = message[..at].trim_end_matches([' ', '\t', '\'', '"', ':', '(', '[']);
+            ![
+                "parameter",
+                "param",
+                "property",
+                "field",
+                "argument",
+                "attribute",
+                "key",
+                "tool",
+                "schema",
+                "input",
+                "name",
+            ]
+            .iter()
+            .any(|noun| before.ends_with(noun))
+        })
+    });
+    names_header
+        && [
+            "unsupported",
+            "not supported",
+            "not accepted",
+            "not allowed",
+            "unrecognized",
+            "unknown",
+            "invalid",
+            "bad",
+            "failed to decode",
+            "failed to decompress",
+            "cannot decode",
+            "cannot decompress",
+            "decompression",
+            "corrupt",
+            "malformed",
+            "rejected",
+            "disallowed",
+        ]
+        .iter()
+        .any(|phrase| message.contains(phrase))
+}
+
+/// Whether `provider`'s endpoint refused the compressed body as such.
+fn request_compression_rejected(provider: Provider, status: u16, body: &str) -> bool {
+    match provider {
+        Provider::Claude => claude_compression_rejected(status, body),
+        _ => compression_rejected(status, body),
+    }
+}
+
+/// Stops compressing what an endpoint confirmed it refuses: ChatGPT Codex for the rest of
+/// the process, a Claude account's origin until `claude-request-compression` is turned on again.
+fn latch_compression_off(app: &App, acct: &Account, url: &str) {
+    match acct.provider {
+        Provider::Claude => {
+            app.claude_compression_rejected.lock().insert(claude_compression_key(acct, url));
+        }
+        _ => app.codex_compression_disabled.store(true, std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// The Claude account an attempt went to, with the table of who made which advisor call.
+type AdvisorTap = (Arc<crate::state::AdvisorOwners>, Arc<str>);
+
+/// Records the advisor calls a Claude response makes as the answering account's: a
+/// streamed `content_block_start`, or the blocks of a whole message.
+fn observe_advisor((owners, account): &AdvisorTap, value: &Value) {
+    let blocks = match value["type"].as_str() {
+        Some("content_block_start") => std::slice::from_ref(&value["content_block"]),
+        Some("message") => value["content"].as_array().map(Vec::as_slice).unwrap_or_default(),
+        _ => return,
+    };
+    for block in blocks {
+        if let Some(id) = upstream::advisor_block_id(block) {
+            owners.remember(id, account);
+        }
+    }
+}
+
 /// The same upstream value feeds accounting and sanitized cache diagnostics.
 #[derive(Clone)]
 struct WireTap {
     usage: Option<crate::usage::capture::Capture>,
     diagnostics: crate::cache::DiagnosticObserver,
+    advisor: Option<AdvisorTap>,
 }
 
 impl WireTap {
@@ -254,6 +441,9 @@ impl WireTap {
         self.diagnostics.observe(value);
         if let Some(capture) = &self.usage {
             capture.wire(value);
+        }
+        if let Some(advisor) = &self.advisor {
+            observe_advisor(advisor, value);
         }
     }
 }
@@ -299,6 +489,8 @@ pub struct Tracker {
     batch_completeness: Option<&'static str>,
     /// Keeps the request on the dashboard's connected list until it ends.
     connected: Option<crate::addresses::Guard>,
+    /// Set while a Claude account answers: its advisor calls are recorded as its own.
+    advisor: Option<AdvisorTap>,
 }
 
 impl Tracker {
@@ -324,6 +516,7 @@ impl Tracker {
             latency_context: None,
             latency_model: None,
             connected: None,
+            advisor: None,
             started: Instant::now(),
             attempt_started: Instant::now(),
             prepared_ms: None,
@@ -411,6 +604,8 @@ impl Tracker {
         self.log.provider = acct.provider.as_str().to_string();
         self.log.account = acct.label.clone();
         self.log.account_id = acct.id.clone();
+        self.advisor = (acct.provider == Provider::Claude)
+            .then(|| (self.app.advisor_owners.clone(), Arc::<str>::from(acct.id.as_str())));
         self.acct = Some(acct.clone());
     }
 
@@ -553,7 +748,7 @@ impl Tracker {
         self.analytics.as_ref().and_then(|a| a.tap())
     }
     fn wire_tap(&self) -> WireTap {
-        WireTap { usage: self.usage_tap(), diagnostics: self.cache_diagnostics.clone() }
+        WireTap { usage: self.usage_tap(), diagnostics: self.cache_diagnostics.clone(), advisor: self.advisor.clone() }
     }
     pub(crate) fn observe_wire(&self, value: &Value) {
         self.wire_tap().wire(value);
@@ -826,10 +1021,14 @@ pub(crate) fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> O
         return Some(Utc::now() + Duration::seconds(s.clamp(1, 6 * 3600)));
     }
     // The reset of Claude's representative limit, unless that limit is the paid overage:
-    // its reset is the monthly billing boundary, not the subscription window's.
+    // its reset is the monthly billing boundary, not the subscription window's. A reset
+    // equal to the overage reset is that boundary too, whatever the claim says.
     let overage =
         h("anthropic-ratelimit-unified-representative-claim").is_some_and(|c| c.eq_ignore_ascii_case("overage"));
-    if !overage && let Some(ts) = h("anthropic-ratelimit-unified-reset").and_then(|s| s.parse::<i64>().ok()) {
+    if !overage
+        && !claude_reset_is_overage_boundary(headers)
+        && let Some(ts) = h("anthropic-ratelimit-unified-reset").and_then(|s| s.parse::<i64>().ok())
+    {
         // No subscription window is longer than a week.
         return chrono::DateTime::from_timestamp(ts, 0).map(|t| t.min(Utc::now() + Duration::days(7)));
     }
@@ -853,6 +1052,123 @@ pub(crate) fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> O
         }
     }
     None
+}
+
+/// Anthropic's `unified-reset` is the paid overage's monthly billing boundary when it
+/// equals `unified-overage-reset`, whichever limit the refusal names.
+fn claude_reset_is_overage_boundary(headers: &reqwest::header::HeaderMap) -> bool {
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty());
+    let at = |n: &str| h(n).and_then(|s| s.parse::<f64>().ok()).map(|t| t as i64);
+    at("anthropic-ratelimit-unified-reset")
+        .is_some_and(|reset| at("anthropic-ratelimit-unified-overage-reset") == Some(reset))
+}
+
+/// The status Anthropic gives one of a subscription's limits (`5h`, `7d`, `7d_oi`), lowercased.
+fn claude_limit_status(headers: &reqwest::header::HeaderMap, limit: &str) -> Option<String> {
+    let name = format!("anthropic-ratelimit-unified-{limit}-status");
+    headers
+        .get(name.as_str())
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+/// Whether a Claude refusal says the five-hour or a weekly subscription window is spent:
+/// by that window's own status, or by the overall status naming it.
+fn claude_window_rejected(headers: &reqwest::header::HeaderMap) -> bool {
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_ascii_lowercase());
+    claude_five_hour_or_weekly_rejected(headers)
+        || (h("anthropic-ratelimit-unified-status").as_deref() == Some("rejected")
+            && h("anthropic-ratelimit-unified-representative-claim").is_some_and(|claim| {
+                matches!(claim.as_str(), "five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet")
+            }))
+}
+
+/// The longest any Claude limit keeps a model away: a week, and an hour's leeway.
+fn claude_limit_cap() -> chrono::DateTime<Utc> {
+    Utc::now() + Duration::days(7) + Duration::hours(1)
+}
+
+/// The longest Retry-After a per-minute Claude limit (requests, input or output tokens
+/// per minute) is taken at its word for.
+const CLAUDE_PER_MINUTE_RETRY: i64 = 120;
+
+/// A Claude 429 from a per-minute limit (requests, input or output tokens per minute):
+/// a Retry-After of at most two minutes while neither subscription window refused. The
+/// model waits that long and no longer: `unified-reset` names a window's reset, hours
+/// away, which this refusal doesn't concern.
+fn claude_per_minute_until(
+    provider: Provider,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> Option<chrono::DateTime<Utc>> {
+    if provider != Provider::Claude || claude_five_hour_or_weekly_rejected(headers) {
+        return None;
+    }
+    let retry = headers.get("retry-after")?.to_str().ok()?.trim().parse::<f64>().ok()?;
+    if !(retry > 0.0 && retry <= CLAUDE_PER_MINUTE_RETRY as f64) {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+    let message = parsed["error"]["message"].as_str().unwrap_or_default().to_ascii_lowercase();
+    // Anthropic says so ("would exceed the requests per minute rate limit"), or nothing
+    // says a subscription limit refused it.
+    let per_minute = parsed["error"]["type"] == "rate_limit_error" && message.contains("per minute");
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_ascii_lowercase());
+    let unified_rejected = h("anthropic-ratelimit-unified-status").as_deref() == Some("rejected");
+    (per_minute || (!unified_rejected && !claude_window_rejected(headers)))
+        .then(|| Utc::now() + Duration::milliseconds((retry * 1000.0).ceil() as i64))
+}
+
+/// The five-hour or weekly window's own status says it refused.
+fn claude_five_hour_or_weekly_rejected(headers: &reqwest::header::HeaderMap) -> bool {
+    ["5h", "7d"].iter().any(|limit| claude_limit_status(headers, limit).as_deref() == Some("rejected"))
+}
+
+/// A Claude subscription's 429 from its Fable weekly limit (`7d_oi`, which Anthropic
+/// names `seven_day_overage_included`) alone, while the five-hour and weekly windows still
+/// allow: only the requested model sits out, until that limit resets.
+fn claude_fable_weekly_until(acct: &Account, headers: &reqwest::header::HeaderMap) -> Option<chrono::DateTime<Utc>> {
+    if acct.provider != Provider::Claude || !acct.is_oauth() || claude_window_rejected(headers) {
+        return None;
+    }
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_ascii_lowercase());
+    let claim = h("anthropic-ratelimit-unified-representative-claim").unwrap_or_default();
+    let oi_rejected = claude_limit_status(headers, "7d_oi").as_deref() == Some("rejected")
+        || (h("anthropic-ratelimit-unified-status").as_deref() == Some("rejected")
+            && matches!(claim.as_str(), "seven_day_overage_included" | "7d_oi"));
+    let allowed = |limit| claude_limit_status(headers, limit).is_some_and(|s| s == "allowed" || s == "allowed_warning");
+    if !oi_rejected || !(allowed("5h") || allowed("7d")) {
+        return None;
+    }
+    let at = |n: &str| {
+        h(n).and_then(|s| s.parse::<f64>().ok())
+            .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
+            .filter(|t| *t > Utc::now())
+    };
+    let resets = at("anthropic-ratelimit-unified-7d_oi-reset")
+        .or_else(|| at("anthropic-ratelimit-unified-reset").filter(|_| !claude_reset_is_overage_boundary(headers)));
+    Some(resets.unwrap_or_else(|| Utc::now() + Duration::minutes(5)).min(claude_limit_cap()))
+}
+
+/// A Claude subscription's 429 for a fast-mode request (`speed: "fast"`, sent because
+/// `claude-subscription-fast-mode` is on) while neither subscription window refused: fast
+/// mode's usage credits ran short, which concerns this request alone. Anthropic's answer
+/// goes to the client as it is; no account or model pauses and no other account is tried.
+fn claude_fast_refusal(
+    acct: &Account,
+    cfg: &crate::config::Config,
+    fast: bool,
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+) -> bool {
+    status == 429
+        && fast
+        && cfg.claude_subscription_fast_mode
+        && acct.provider == Provider::Claude
+        && acct.is_oauth()
+        && !claude_five_hour_or_weekly_rejected(headers)
+        && claude_limit_status(headers, "7d_oi").as_deref() != Some("rejected")
 }
 
 /// A failure worth retrying on the same account, and how long to wait first:
@@ -1109,6 +1425,9 @@ fn claimed_limit(
     let claim = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_overage_included"]
         .into_iter()
         .find(|known| named.eq_ignore_ascii_case(known))?;
+    if claude_reset_is_overage_boundary(headers) {
+        return None;
+    }
     let resets = h("anthropic-ratelimit-unified-reset")?.parse::<i64>().ok()?;
     let resets = chrono::DateTime::from_timestamp(resets, 0).filter(|at| *at > Utc::now())?;
     Some((claim, resets))
@@ -2283,6 +2602,8 @@ pub(crate) struct PlanInput<'a> {
     pub(crate) cache_scope: &'static str,
     /// The client asked for a Codex residency.
     pub(crate) residency: bool,
+    /// Which Claude account made each advisor call, so another account gets none of them.
+    pub(crate) advisor_owners: Option<&'a crate::state::AdvisorOwners>,
 }
 
 /// Translation work the attempts of one request share.
@@ -2413,7 +2734,21 @@ pub(crate) fn plan_attempt(
     {
         deferred.retain(|field| *field != "input");
     }
+    // Advisor blocks another account made are taken out, which needs the messages parsed.
+    let advisor_owners = input.advisor_owners.filter(|_| provider == Provider::Claude && passthrough);
+    if advisor_owners.is_some()
+        && raw_native.and_then(|raw| raw.raw("messages")).is_some_and(upstream::raw_may_have_advisor_blocks)
+    {
+        deferred.retain(|field| *field != "messages");
+    }
+    // A request that isn't native Claude Code replaying signed thinking with its messages
+    // left unparsed: whether it does is read from the raw text.
+    let signed_raw_thinking = provider == Provider::Claude
+        && !upstream::is_claude_code(input.headers)
+        && deferred.contains(&"messages")
+        && raw_native.and_then(|raw| raw.raw("messages")).is_some_and(upstream::raw_messages_may_have_signed_thinking);
     let mut names = HashMap::new();
+    let mut advisor_ids = Vec::new();
     let (mut body, original) = if passthrough {
         let mut b = match input.raw_body {
             Some(raw) if !deferred.is_empty() => raw.with_deferred(&deferred),
@@ -2422,6 +2757,20 @@ pub(crate) fn plan_attempt(
         };
         if let Some(r) = input.suffix {
             apply_native_reasoning(native, &mut b, r, upstream_model);
+        }
+        if let Some(owners) = advisor_owners {
+            let strip = upstream::strip_foreign_advisor_blocks(&mut b, &acct.id, |id| owners.lookup(id));
+            if strip.stripped > 0 {
+                tracing::info!(account = ?crate::diagnostics::fingerprint(Some(&acct.id)), stripped = strip.stripped,
+                    "removed advisor blocks another Claude account made");
+                // The history changed under any signed thinking, native Claude Code's too.
+                let signed = upstream::messages_have_signed_thinking(&b["messages"]);
+                upstream::bind_preserved_thinking(&mut b, upstream_model, signed);
+            }
+            advisor_ids = strip.unknown;
+        }
+        if signed_raw_thinking {
+            upstream::bind_preserved_thinking(&mut b, upstream_model, true);
         }
         (b, None)
     } else {
@@ -2568,6 +2917,14 @@ pub(crate) fn plan_attempt(
     if prepared.headers.iter().any(|(name, _)| name == "x-grok-conv-id") {
         policy.key_scope = input.cache_scope;
     }
+    let mut prepared = prepared;
+    // A 1h breakpoint in a field left unparsed still needs its beta.
+    if provider == Provider::Claude
+        && let Some(raw) = input.raw_body.filter(|_| !deferred.is_empty())
+        && deferred.iter().any(|field| raw.raw(field).is_some_and(upstream::raw_has_long_cache_ttl))
+    {
+        upstream::ensure_claude_beta(&mut prepared.headers, upstream::CLAUDE_EXTENDED_CACHE_TTL_BETA);
+    }
     let fast = prepared.body.get("speed").and_then(Value::as_str) == Some("fast");
     let payload = match (prepared.raw, input.raw_body) {
         (Some(raw), _) => raw.into(),
@@ -2589,6 +2946,7 @@ pub(crate) fn plan_attempt(
             names,
             fast,
             compressed: false,
+            advisor_ids,
         },
         control_downgrades,
     })
@@ -2879,6 +3237,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             cache_key: cache_key.as_deref(),
             cache_scope,
             residency: residency.is_some(),
+            advisor_owners: Some(&app.advisor_owners),
         };
         let AttemptShape { passthrough, native, upstream_stream, devin } = match attempt_shape(&input, &acct) {
             Ok(shape) => shape,
@@ -2893,12 +3252,13 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             && provider == Provider::Codex
             && acct.is_oauth()
             && upstream_stream;
+        let compress_claude = cfg.claude_request_compression && !uncompressed_fallback && provider == Provider::Claude;
         let preparation_key = (
             acct.id.clone(),
             upstream_model.clone(),
             native,
             format!("{}:{provider_session}", upstream::credential_stamp(&acct)),
-            compress_codex,
+            compress_codex || compress_claude,
         );
         // Antigravity and Devin stamp each prepared request with fresh request and
         // session ids, so a retry must prepare again rather than resend them.
@@ -2956,6 +3316,26 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         );
                     }
                 }
+            }
+            if should_compress_claude_request(
+                &app,
+                &cfg,
+                &acct,
+                &plan.wire.url,
+                &plan.wire.headers,
+                plan.wire.payload.len(),
+                uncompressed_fallback,
+            ) && let Some(compressed) = compress_claude_gzip(plan.wire.payload.clone()).await
+            {
+                tracing::debug!(
+                    request_id = tracker.log.id,
+                    pre_compression_bytes = plan.wire.payload.len(),
+                    post_compression_bytes = compressed.len(),
+                    "compressed Claude upstream request with gzip"
+                );
+                plan.wire.payload = compressed;
+                plan.wire.headers.push(("content-encoding".into(), "gzip".into()));
+                plan.wire.compressed = true;
             }
             if cfg.debug {
                 tracing::debug!(provider = provider.as_str(), "upstream request prepared");
@@ -3073,31 +3453,37 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             };
             if let Some((_, initial_status)) = compression_latch {
                 let confirmed = if initial_status == 415 {
-                    !compression_rejected(status, &text) && !matches!(status, 429 | 500..=599)
+                    !request_compression_rejected(provider, status, &text) && !matches!(status, 429 | 500..=599)
                 } else {
-                    matches!(status, 400 | 422) && !compression_rejected(status, &text)
+                    matches!(status, 400 | 422) && !request_compression_rejected(provider, status, &text)
                 };
                 if confirmed {
-                    app.codex_compression_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    latch_compression_off(&app, &acct, &prepared.url);
                     tracing::warn!(
                         request_id = tracker.log.id,
                         account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                        provider = provider.as_str(),
                         initial_status,
                         status,
-                        "confirmed ChatGPT Codex rejected zstd compression; disabling request compression until reload or restart"
+                        "confirmed the upstream rejected request compression; sending this endpoint uncompressed requests"
                     );
                 }
             }
-            if prepared.compressed && !uncompressed_fallback && compression_rejected(status, &text) {
+            if prepared.compressed && !uncompressed_fallback && request_compression_rejected(provider, status, &text) {
                 uncompressed_fallback = true;
                 pending_compression_latch = Some((acct.id.clone(), status));
                 tracing::warn!(
                     request_id = tracker.log.id,
                     account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                    provider = provider.as_str(),
                     status,
-                    "ChatGPT Codex upstream rejected zstd request body; retrying once uncompressed"
+                    "upstream rejected the compressed request body; retrying once uncompressed"
                 );
-                if let Ok(plain) = decompress_codex_zstd(prepared.payload.clone()).await {
+                let plain = match provider {
+                    Provider::Claude => decompress_claude_gzip(prepared.payload.clone()).await,
+                    _ => decompress_codex_zstd(prepared.payload.clone()).await,
+                };
+                if let Ok(plain) = plain {
                     let mut headers = prepared.headers.clone();
                     headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
                     let plain_wire = Arc::new(WireRequest {
@@ -3108,6 +3494,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         names: prepared.names.clone(),
                         fast: prepared.fast,
                         compressed: false,
+                        advisor_ids: prepared.advisor_ids.clone(),
                     });
                     let mut fallback_key = preparation_key.clone();
                     fallback_key.4 = false;
@@ -3135,6 +3522,30 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         return Reply::Error(400, client_body);
                     }
                 }
+            }
+            // Fast mode's usage credits ran short: this request fails, the account is fine.
+            if claude_fast_refusal(&acct, &cfg, prepared.fast, status, &headers) {
+                tracing::info!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                    "Claude refused fast mode on a subscription; answering without a pause or another account");
+                let client_body = match upstream_retry_after(&headers) {
+                    Some(wait) => with_retry_after(client_body, wait),
+                    None => client_body,
+                };
+                budget.terminal = true;
+                tracker.not_the_accounts_failure();
+                tracker.finish(status, &Usage::default(), Some(msg));
+                return Reply::Error(status, client_body);
+            }
+            // Only the Fable weekly limit is spent: only this model sits out on this account.
+            if status == 429
+                && let Some(until) = claude_fable_weekly_until(&acct, &headers)
+            {
+                acct.exhaust(&model, until, &format!("Fable weekly limit reached: {msg}"));
+                acct.name_limit(&model, until, "seven_day_overage_included", until);
+                app.broadcast("accounts", Value::Null);
+                tried.push(acct.id.clone());
+                last_error = Some((status, client_body));
+                continue;
             }
             // The request itself is refused: answered at once, and the account is fine.
             if protection_refused(provider, status, &msg) {
@@ -3233,10 +3644,14 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 .flatten();
             match status {
                 429 => {
-                    // Quota exhaustion was handled above; this is a rate limit.
-                    let until = reset_after(&headers, &text).unwrap_or_else(|| backoff(&acct));
+                    // Quota exhaustion was handled above; this is a rate limit. A per-minute
+                    // limit waits its own short Retry-After and names no subscription window.
+                    let per_minute = claude_per_minute_until(provider, &headers, &text);
+                    let until = per_minute.or_else(|| reset_after(&headers, &text)).unwrap_or_else(|| backoff(&acct));
                     acct.rate_limit(&model, until, &format!("429: {msg}"));
-                    if let Some((claim, resets)) = claimed_limit(&acct, &headers) {
+                    if per_minute.is_none()
+                        && let Some((claim, resets)) = claimed_limit(&acct, &headers)
+                    {
                         acct.name_limit(&model, until, claim, resets);
                     }
                     app.broadcast("accounts", Value::Null);
@@ -3334,12 +3749,17 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             continue;
         }
 
+        // The account accepted the advisor calls nobody was known to have made: they are its own.
+        for id in &prepared.advisor_ids {
+            app.advisor_owners.remember(id, &acct.id);
+        }
         if compression_latch.is_some() {
-            app.codex_compression_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
+            latch_compression_off(&app, &acct, &prepared.url);
             tracing::warn!(
                 request_id = tracker.log.id,
                 account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
-                "uncompressed Codex retry succeeded after encoding rejection; disabling request compression until reload or restart"
+                provider = provider.as_str(),
+                "uncompressed retry succeeded after an encoding rejection; sending this endpoint uncompressed requests"
             );
         }
 
@@ -3573,6 +3993,13 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 && !unwrap
                 && let Some(raw) = native_json_metadata(native, &body, reject_empty_incomplete)
             {
+                // Only the metadata is parsed here; a message with advisor calls is read whole.
+                if let Some(advisor) = &tracker.advisor
+                    && body.windows(8).any(|window| window == b"\"advisor")
+                    && let Ok(message) = serde_json::from_slice::<Value>(&body)
+                {
+                    observe_advisor(advisor, &message);
+                }
                 tracker.observe_wire(&raw.metadata);
                 tracker.finish(status, &raw.usage, None);
                 return Reply::RawJson { bytes: raw.bytes, response: raw.response };
@@ -4529,6 +4956,8 @@ pub async fn count_tokens(app: Arc<App>, headers: HeaderMap, mut body: Value) ->
         app.sessions.persist_selection(&selected).await;
         let acct = selected.account;
         let upstream_model = selected.model;
+        let mut body = body.clone();
+        upstream::strip_foreign_advisor_blocks(&mut body, &acct.id, |id| app.advisor_owners.lookup(id));
         let p = upstream::prepare(
             &Target {
                 acct: &acct,
@@ -4544,7 +4973,7 @@ pub async fn count_tokens(app: Arc<App>, headers: HeaderMap, mut body: Value) ->
                 cache_defaults: true,
                 siwc: None,
             },
-            body.clone(),
+            body,
         );
         let mut rb = app.http.control_for_account(&acct).post(&p.url);
         for (k, v) in &p.headers {
@@ -5681,5 +6110,551 @@ mod fast_relay_tests {
         assert!(events.iter().any(|e| matches!(e, Event::Error { status: 502, .. })));
         let events_other = checked_full_events(Format::Responses, &empty_incomplete["response"], false);
         assert!(events_other.iter().any(|e| matches!(e, Event::Finish(crate::ir::Finish::Stop))));
+    }
+
+    type ClaudeAnswer = (u16, Vec<(&'static str, String)>, String);
+    type ClaudeSeen = Arc<parking_lot::Mutex<Vec<(String, Option<String>, Value)>>>;
+
+    fn claude_message() -> String {
+        json!({"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5",
+            "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","stop_sequence":null,
+            "usage":{"input_tokens":1,"output_tokens":1}})
+        .to_string()
+    }
+
+    /// A local Anthropic: what each request carried (key, content-encoding, body), and an
+    /// answer from `answer`.
+    async fn claude_mock(
+        answer: impl Fn(&str, Option<&str>, &Value) -> ClaudeAnswer + Send + Sync + 'static,
+    ) -> (String, ClaudeSeen, tokio::task::JoinHandle<()>) {
+        let seen: ClaudeSeen = Default::default();
+        let answer = Arc::new(answer);
+        let record = seen.clone();
+        let router = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move |headers: HeaderMap, body: bytes::Bytes| {
+                let (answer, record) = (answer.clone(), record.clone());
+                async move {
+                    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(String::from);
+                    let key = header("x-api-key")
+                        .or_else(|| header("authorization").map(|v| v.trim_start_matches("Bearer ").to_string()))
+                        .unwrap_or_default();
+                    let encoding = header("content-encoding");
+                    let plain = if encoding.as_deref() == Some("gzip") {
+                        use std::io::Read;
+                        let mut out = Vec::new();
+                        flate2::read::GzDecoder::new(body.as_ref()).read_to_end(&mut out).unwrap();
+                        out
+                    } else {
+                        body.to_vec()
+                    };
+                    let parsed: Value = serde_json::from_slice(&plain).unwrap_or_default();
+                    let (status, extra, text) = answer(&key, encoding.as_deref(), &parsed);
+                    record.lock().push((key, encoding, parsed));
+                    let mut response =
+                        axum::response::Response::builder().status(status).header("content-type", "application/json");
+                    for (name, value) in extra {
+                        response = response.header(name, value);
+                    }
+                    response.body(axum::body::Body::from(text)).unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (origin, seen, server)
+    }
+
+    /// Claude accounts with these keys on `base`; with `oauth`, as subscriptions whose
+    /// access tokens are the keys.
+    fn mock_claude_app(base: &str, keys: &[&str], oauth: bool, edit: impl FnOnce(&mut Config)) -> Arc<App> {
+        let mut cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            claude_api_key: keys
+                .iter()
+                .map(|key| crate::config::KeyEntry {
+                    api_key: key.to_string(),
+                    base_url: Some(base.into()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        edit(&mut cfg);
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        if oauth {
+            for acct in app.pool.all() {
+                let (key, ..) = upstream::creds(&acct);
+                *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                    access_token: key,
+                    base_url: Some(base.into()),
+                    ..Default::default()
+                });
+                acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+            }
+        }
+        app
+    }
+
+    fn claude_call(body: Value) -> Call {
+        Call { format: Format::Claude, stream: false, ..codex_call(body) }
+    }
+
+    fn by_key(app: &App, key: &str) -> Arc<Account> {
+        app.pool.all().into_iter().find(|acct| upstream::creds(acct).0 == key).unwrap()
+    }
+
+    fn reply_status(reply: &Reply) -> u16 {
+        match reply {
+            Reply::Error(status, _) => *status,
+            _ => 200,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fast_mode_429_on_a_subscription_answers_without_pausing_or_moving_on() {
+        let windows = Arc::new(parking_lot::Mutex::new("allowed"));
+        let five_hour = windows.clone();
+        let (origin, seen, server) = claude_mock(move |_, _, body| {
+            assert_eq!(body["speed"], "fast");
+            let retry = if *five_hour.lock() == "allowed" { "7" } else { "600" };
+            (
+                429,
+                vec![
+                    ("retry-after", retry.into()),
+                    ("anthropic-ratelimit-unified-5h-status", five_hour.lock().to_string()),
+                    ("anthropic-ratelimit-unified-7d-status", "allowed".into()),
+                ],
+                json!({"type":"error","error":{"type":"rate_limit_error","message":"Fast mode needs usage credits"}})
+                    .to_string(),
+            )
+        })
+        .await;
+        let app = mock_claude_app(&origin, &["a", "b"], true, |cfg| cfg.claude_subscription_fast_mode = true);
+        let fast = json!({"model":"claude-opus-5-5","max_tokens":16,"speed":"fast",
+            "messages":[{"role":"user","content":"q"}]});
+        let reply = execute(app.clone(), claude_call(fast.clone())).await;
+        let Reply::Error(429, body) = reply else { panic!("expected Anthropic's 429, got {}", reply_status(&reply)) };
+        assert_eq!(body["error"]["message"], "Fast mode needs usage credits");
+        assert_eq!(retry_after_of(&body), Some(7));
+        assert_eq!(seen.lock().len(), 1, "no other account, no same-account retry");
+        for acct in app.pool.all() {
+            assert!(acct.cooling_until("claude-opus-5-5").is_none(), "no pause");
+            assert!(acct.state.lock().last_error(Utc::now()).is_none(), "no account error");
+        }
+
+        // A spent five-hour window is the account's, as before: paused, and the next tried.
+        *windows.lock() = "rejected";
+        seen.lock().clear();
+        let reply = execute(app.clone(), claude_call(fast)).await;
+        assert_eq!(reply_status(&reply), 429);
+        assert_eq!(seen.lock().len(), 2);
+        assert!(app.pool.all().iter().all(|acct| acct.cooling_until("claude-opus-5-5").is_some()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_fable_weekly_429_pauses_only_the_model_and_a_per_minute_429_names_no_window() {
+        let now = Utc::now().timestamp();
+        let (origin, _seen, server) = claude_mock(move |_, _, body| {
+            if body["model"] == "claude-fable-5-2" {
+                (
+                    429,
+                    vec![
+                        ("anthropic-ratelimit-unified-status", "rejected".into()),
+                        ("anthropic-ratelimit-unified-representative-claim", "seven_day_overage_included".into()),
+                        ("anthropic-ratelimit-unified-7d_oi-status", "rejected".into()),
+                        ("anthropic-ratelimit-unified-7d_oi-reset", (now + 3 * 86_400).to_string()),
+                        ("anthropic-ratelimit-unified-5h-status", "allowed".into()),
+                        ("anthropic-ratelimit-unified-7d-status", "allowed".into()),
+                        ("anthropic-ratelimit-unified-reset", (now + 3 * 86_400).to_string()),
+                    ],
+                    json!({"type":"error","error":{"type":"rate_limit_error","message":"Fable weekly limit"}}).to_string(),
+                )
+            } else {
+                (
+                    429,
+                    vec![
+                        ("retry-after", "45".into()),
+                        ("anthropic-ratelimit-unified-status", "rejected".into()),
+                        ("anthropic-ratelimit-unified-representative-claim", "five_hour".into()),
+                        ("anthropic-ratelimit-unified-5h-status", "allowed".into()),
+                        ("anthropic-ratelimit-unified-reset", (now + 3 * 3600).to_string()),
+                    ],
+                    json!({"type":"error","error":{"type":"rate_limit_error",
+                        "message":"This request would exceed the input tokens per minute rate limit. Please try again later."}})
+                    .to_string(),
+                )
+            }
+        })
+        .await;
+        let app = mock_claude_app(&origin, &["a"], true, |_| {});
+        let acct = app.pool.all()[0].clone();
+        let ask = |model: &str| {
+            claude_call(json!({"model": model,"max_tokens":16,"messages":[{"role":"user","content":"q"}]}))
+        };
+
+        assert_eq!(reply_status(&execute(app.clone(), ask("claude-fable-5-2")).await), 429);
+        let until = acct.exhausted_until("claude-fable-5-2").expect("Fable sits out");
+        assert!((until.timestamp() - (now + 3 * 86_400)).abs() <= 2, "until the Fable limit resets");
+        assert_eq!(
+            acct.spent_limit("claude-fable-5-2", until).map(|(claim, _)| claim),
+            Some("seven_day_overage_included")
+        );
+        assert!(acct.cooling_until("claude-opus-5-5").is_none(), "other models still serve");
+
+        assert_eq!(reply_status(&execute(app.clone(), ask("claude-opus-5-5")).await), 429);
+        let paused = acct.cooling_until("claude-opus-5-5").expect("paused for the minute");
+        assert!(paused <= Utc::now() + Duration::seconds(46), "the Retry-After, not the window's reset: {paused}");
+        assert!(acct.spent_limit("claude-opus-5-5", paused).is_none(), "no five-hour limit is named");
+        server.abort();
+    }
+
+    #[test]
+    fn claude_limit_headers_are_read_as_anthropic_means_them() {
+        let now = Utc::now().timestamp();
+        let headers = |pairs: &[(&'static str, &str)]| -> reqwest::header::HeaderMap {
+            pairs
+                .iter()
+                .map(|(name, value)| (reqwest::header::HeaderName::from_static(name), value.parse().unwrap()))
+                .collect()
+        };
+        let per_minute = r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed the requests per minute rate limit. Please try again later."}}"#;
+        // Per-minute limits: a short Retry-After while neither window refused.
+        let short = headers(&[("retry-after", "30")]);
+        let until = claude_per_minute_until(Provider::Claude, &short, "{}").unwrap();
+        assert!(until <= Utc::now() + Duration::seconds(30) && until > Utc::now() + Duration::seconds(25));
+        assert!(claude_per_minute_until(Provider::Codex, &short, per_minute).is_none());
+        assert!(claude_per_minute_until(Provider::Claude, &headers(&[("retry-after", "600")]), per_minute).is_none());
+        assert!(claude_per_minute_until(Provider::Claude, &headers(&[]), per_minute).is_none());
+        let spent = headers(&[("retry-after", "30"), ("anthropic-ratelimit-unified-5h-status", "rejected")]);
+        assert!(claude_per_minute_until(Provider::Claude, &spent, per_minute).is_none());
+        let named = [
+            ("retry-after", "30"),
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            ("anthropic-ratelimit-unified-representative-claim", "seven_day"),
+        ];
+        assert!(claude_per_minute_until(Provider::Claude, &headers(&named), "{}").is_none());
+        assert!(claude_per_minute_until(Provider::Claude, &headers(&named), per_minute).is_some(), "the body says so");
+
+        // A unified reset equal to the overage reset is the billing boundary, whatever the claim.
+        let month = (now + 20 * 86_400).to_string();
+        let boundary = headers(&[
+            ("anthropic-ratelimit-unified-reset", month.as_str()),
+            ("anthropic-ratelimit-unified-overage-reset", month.as_str()),
+            ("anthropic-ratelimit-unified-representative-claim", "five_hour"),
+            ("anthropic-ratelimit-unified-status", "rejected"),
+        ]);
+        assert_eq!(reset_after(&boundary, ""), None);
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            claude_api_key: vec![crate::config::KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        let acct = app.pool.all()[0].clone();
+        *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+            access_token: "t".into(),
+            ..Default::default()
+        });
+        assert!(claimed_limit(&acct, &boundary).is_none());
+        let in_two_hours = (now + 7200).to_string();
+        let distinct = headers(&[
+            ("anthropic-ratelimit-unified-reset", in_two_hours.as_str()),
+            ("anthropic-ratelimit-unified-overage-reset", month.as_str()),
+        ]);
+        assert_eq!(reset_after(&distinct, "").map(|t| t.timestamp()), Some(now + 7200));
+
+        // Fable's weekly limit alone, by its status or by the claim, while the windows allow.
+        let oi_reset = (now + 86_400).to_string();
+        let fable = [
+            ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d_oi-reset", oi_reset.as_str()),
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed_warning"),
+        ];
+        assert_eq!(claude_fable_weekly_until(&acct, &headers(&fable)).map(|t| t.timestamp()), Some(now + 86_400));
+        let by_claim = headers(&[
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            ("anthropic-ratelimit-unified-representative-claim", "seven_day_overage_included"),
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-reset", in_two_hours.as_str()),
+        ]);
+        assert_eq!(claude_fable_weekly_until(&acct, &by_claim).map(|t| t.timestamp()), Some(now + 7200));
+        let mut weekly_spent = fable.to_vec();
+        weekly_spent[3] = ("anthropic-ratelimit-unified-7d-status", "rejected");
+        assert!(
+            claude_fable_weekly_until(&acct, &headers(&weekly_spent)).is_none(),
+            "the weekly window is the account's"
+        );
+        assert!(
+            claude_fable_weekly_until(&acct, &headers(&fable[..2])).is_none(),
+            "the windows must be known to allow"
+        );
+
+        // Fast mode on a subscription: request-scoped unless a window refused.
+        let mut fast = Config::default();
+        assert!(!claude_fast_refusal(&acct, &fast, true, 429, &headers(&[])), "only with the setting on");
+        fast.claude_subscription_fast_mode = true;
+        assert!(claude_fast_refusal(
+            &acct,
+            &fast,
+            true,
+            429,
+            &headers(&[("anthropic-ratelimit-unified-5h-status", "allowed")])
+        ));
+        assert!(!claude_fast_refusal(&acct, &fast, false, 429, &headers(&[])), "only fast requests");
+        assert!(!claude_fast_refusal(&acct, &fast, true, 529, &headers(&[])));
+        assert!(!claude_fast_refusal(&acct, &fast, true, 429, &spent));
+        assert!(!claude_fast_refusal(&acct, &fast, true, 429, &headers(&fable)));
+    }
+
+    #[test]
+    fn claude_gzip_goes_only_to_anthropic_and_stops_where_refused() {
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            claude_request_compression: true,
+            claude_api_key: vec![
+                crate::config::KeyEntry { api_key: "a".into(), ..Default::default() },
+                crate::config::KeyEntry { api_key: "b".into(), ..Default::default() },
+                crate::config::KeyEntry {
+                    api_key: "gateway".into(),
+                    base_url: Some("https://gateway.example".into()),
+                    ..Default::default()
+                },
+            ],
+            kimi_api_key: vec![crate::config::KeyEntry { api_key: "kimi".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg.clone(), "/nonexistent/config.yaml".into());
+        let (a, b) = (by_key(&app, "a"), by_key(&app, "b"));
+        let kimi = app.pool.all().into_iter().find(|acct| acct.provider == Provider::Kimi).unwrap();
+        let official = "https://api.anthropic.com/v1/messages?beta=true";
+        let go = |acct: &Account, url: &str, len: usize| {
+            should_compress_claude_request(&app, &cfg, acct, url, &[], len, false)
+        };
+        assert!(go(&a, official, 4096));
+        assert!(go(&a, "https://api.anthropic.com/v1/messages", 100_000));
+        assert!(!go(&a, official, 4095), "small bodies stay plain");
+        assert!(!go(&a, "https://gateway.example/v1/messages", 100_000), "custom base URLs never");
+        assert!(!go(&a, "https://api.anthropic.com:8443/v1/messages", 100_000));
+        assert!(!go(&a, "http://api.anthropic.com/v1/messages", 100_000));
+        assert!(!go(&a, "https://api.anthropic.com/v1/messages/count_tokens", 100_000));
+        assert!(!go(&kimi, official, 100_000), "Kimi never");
+        assert!(
+            !should_compress_claude_request(&app, &cfg, &a, official, &[], 100_000, true),
+            "not on the plain retry"
+        );
+        let encoded = [("content-encoding".to_string(), "br".to_string())];
+        assert!(!should_compress_claude_request(&app, &cfg, &a, official, &encoded, 100_000, false));
+        let off = Config { claude_request_compression: false, ..cfg.clone() };
+        assert!(!should_compress_claude_request(&app, &off, &a, official, &[], 100_000, false), "off by default");
+        // A refusal stops it for that account and origin only.
+        latch_compression_off(&app, &a, official);
+        assert!(!go(&a, official, 100_000));
+        assert!(go(&b, official, 100_000));
+        assert!(!app.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed), "Codex unaffected");
+
+        // What counts as refusing the encoding.
+        assert!(claude_compression_rejected(415, ""));
+        for refusal in [
+            r#"{"type":"error","error":{"type":"request_body_encoding_unsupported","message":"x"}}"#,
+            r#"{"type":"error","error":{"type":"invalid_request_error","code":"request_body_encoding_invalid"}}"#,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Unsupported Content-Encoding header: gzip"}}"#,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"failed to decompress body (content-encoding gzip)"}}"#,
+            "unsupported content encoding",
+        ] {
+            assert!(claude_compression_rejected(400, refusal), "{refusal}");
+        }
+        for ordinary in [
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages: field required"}}"#,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid tool input: parameter 'content-encoding' is unknown"}}"#,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}"#,
+        ] {
+            assert!(!claude_compression_rejected(400, ordinary), "{ordinary}");
+        }
+        assert!(!claude_compression_rejected(500, "unsupported content-encoding"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_gzip_body_is_sent_once_more_plain_and_that_endpoint_gets_plain_ones() {
+        let refuse = Arc::new(parking_lot::Mutex::new(415u16));
+        let status = refuse.clone();
+        let (origin, seen, server) = claude_mock(move |_, encoding, _| match (encoding, *status.lock()) {
+            (Some("gzip"), 415) => (415, vec![], r#"{"type":"error","error":{"message":"unsupported"}}"#.into()),
+            (Some("gzip"), 400) => (
+                400,
+                vec![],
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages: field required"}}"#
+                    .into(),
+            ),
+            _ => (200, vec![], claude_message()),
+        })
+        .await;
+        let app = mock_claude_app(&origin, &["a"], false, |cfg| cfg.claude_request_compression = true);
+        *app.claude_compression_test_origin.lock() = Some(origin.clone());
+        let big = || {
+            claude_call(json!({"model":"claude-opus-5-5","max_tokens":16,
+                "messages":[{"role":"user","content":"compressible ".repeat(1000)}]}))
+        };
+        let encodings = |seen: &ClaudeSeen| seen.lock().iter().map(|(_, e, _)| e.clone()).collect::<Vec<_>>();
+        assert_eq!(reply_status(&execute(app.clone(), big()).await), 200);
+        assert_eq!(encodings(&seen), [Some("gzip".to_string()), None]);
+        let bodies: Vec<Value> = seen.lock().iter().map(|(_, _, body)| body.clone()).collect();
+        assert_eq!(bodies[0], bodies[1], "the same request, decompressed");
+        let acct = app.pool.all()[0].clone();
+        assert!(acct.state.lock().last_error(Utc::now()).is_none(), "no account error");
+        seen.lock().clear();
+        assert_eq!(reply_status(&execute(app.clone(), big()).await), 200);
+        assert_eq!(encodings(&seen), [None], "plain from now on");
+        // Small bodies were never compressed.
+        let app = mock_claude_app(&origin, &["a"], false, |cfg| cfg.claude_request_compression = true);
+        *app.claude_compression_test_origin.lock() = Some(origin.clone());
+        seen.lock().clear();
+        let small =
+            claude_call(json!({"model":"claude-opus-5-5","max_tokens":16,"messages":[{"role":"user","content":"q"}]}));
+        assert_eq!(reply_status(&execute(app.clone(), small).await), 200);
+        assert_eq!(encodings(&seen), [None]);
+        // A 400 about the request itself is answered, not retried plain, and stops nothing.
+        *refuse.lock() = 400;
+        seen.lock().clear();
+        assert_eq!(reply_status(&execute(app.clone(), big()).await), 400);
+        assert_eq!(encodings(&seen), [Some("gzip".to_string())]);
+        assert!(app.claude_compression_rejected.lock().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn advisor_calls_belong_to_the_account_that_made_them() {
+        // Account "a" answers with an advisor call; "b" answers plainly.
+        let (origin, seen, server) = claude_mock(move |key, _, _| {
+            let content = if key == "a" {
+                json!([{"type":"server_tool_use","id":"srvtoolu_new","name":"advisor","input":{}},{"type":"text","text":"ok"}])
+            } else {
+                json!([{"type":"text","text":"ok"}])
+            };
+            let message = json!({"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5",
+                "content": content,"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}});
+            (200, vec![], message.to_string())
+        })
+        .await;
+        let app = mock_claude_app(&origin, &["a", "b"], false, |_| {});
+        let (a, b) = (by_key(&app, "a"), by_key(&app, "b"));
+        let pinned =
+            |acct: &Arc<Account>, body: Value| Call { pinned_account: Some(acct.clone()), ..claude_call(body) };
+        let history = |ids: &[&str]| {
+            let mut messages = vec![json!({"role":"user","content":"plan"})];
+            for id in ids {
+                messages.push(json!({"role":"assistant","content":[
+                    {"type":"server_tool_use","id": id,"name":"advisor","input":{}},
+                    {"type":"advisor_tool_result","tool_use_id": id,"content":{"type":"advisor_redacted_result","encrypted_content":"x"}},
+                    {"type":"text","text":"noted"}]}));
+                messages.push(json!({"role":"user","content":"go on"}));
+            }
+            json!({"model":"claude-opus-5-5","max_tokens":16,"messages": messages})
+        };
+
+        // An answer's advisor call is its account's, from a whole message.
+        assert_eq!(reply_status(&execute(app.clone(), pinned(&a, history(&[]))).await), 200);
+        assert_eq!(app.advisor_owners.lookup("srvtoolu_new").as_deref(), Some(a.id.as_str()));
+        // A call nobody was known to have made belongs to the account that accepts it.
+        assert_eq!(reply_status(&execute(app.clone(), pinned(&b, history(&["srvtoolu_old"]))).await), 200);
+        assert_eq!(app.advisor_owners.lookup("srvtoolu_old").as_deref(), Some(b.id.as_str()));
+        // On "b", "a"'s advisor blocks go; its own stay.
+        seen.lock().clear();
+        assert_eq!(
+            reply_status(&execute(app.clone(), pinned(&b, history(&["srvtoolu_new", "srvtoolu_old"]))).await),
+            200
+        );
+        let sent = seen.lock()[0].2.clone();
+        let ids: Vec<&str> = sent["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter_map(|block| upstream::advisor_block_id(block))
+            .collect();
+        assert_eq!(ids, ["srvtoolu_old", "srvtoolu_old"], "{sent}");
+        assert!(sent.to_string().contains("noted"), "the rest of that turn stays");
+        // Streamed answers record theirs too.
+        let tap: AdvisorTap = (app.advisor_owners.clone(), Arc::from("account-c"));
+        observe_advisor(
+            &tap,
+            &json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"server_tool_use","id":"srvtoolu_streamed","name":"advisor","input":{}}}),
+        );
+        observe_advisor(
+            &tap,
+            &json!({"type":"content_block_start","index":1,
+            "content_block":{"type":"server_tool_use","id":"srvtoolu_other_tool","name":"web_search","input":{}}}),
+        );
+        assert_eq!(app.advisor_owners.lookup("srvtoolu_streamed").as_deref(), Some("account-c"));
+        assert_eq!(app.advisor_owners.lookup("srvtoolu_other_tool"), None);
+        server.abort();
+    }
+
+    #[test]
+    fn unparsed_claude_messages_still_get_thinking_binding_and_the_long_cache_beta() {
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            claude_api_key: vec![crate::config::KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg.clone(), "/nonexistent/config.yaml".into());
+        let acct = app.pool.all()[0].clone();
+        let body = json!({"model":"claude-opus-5-5","max_tokens":16,"messages":[
+            {"role":"user","content":[{"type":"text","text":"q","cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig"},{"type":"text","text":"a"}]},
+            {"role":"user","content":[{"type":"text","text":"again"}]}]});
+        let raw = LazyBody::parse(bytes::Bytes::from(body.to_string())).unwrap();
+        assert!(raw.raw("messages").is_some(), "the fast path leaves messages unparsed");
+        let requested = crate::cache::Requested::of(&body);
+        let plan = |headers: &HeaderMap| {
+            let input = PlanInput {
+                format: Format::Claude,
+                body: std::borrow::Cow::Borrowed(&body),
+                raw_body: Some(&raw),
+                headers,
+                stream: false,
+                model: "claude-opus-5-5",
+                suffix: None,
+                cfg: &cfg,
+                requested_cache: &requested,
+                cache_key: None,
+                cache_scope: "none",
+                residency: false,
+                advisor_owners: Some(&app.advisor_owners),
+            };
+            plan_attempt(
+                input,
+                &acct,
+                "claude-opus-5-5",
+                "11111111-2222-4333-8444-555555555555",
+                &mut PlanMemo::default(),
+            )
+            .unwrap_or_else(|_| panic!("planned"))
+            .wire
+        };
+        let beta = |wire: &WireRequest| {
+            wire.headers.iter().find(|(name, _)| name == "anthropic-beta").map(|(_, v)| v.clone()).unwrap_or_default()
+        };
+        let third_party = HeaderMap::new();
+        let wire = plan(&third_party);
+        let sent: Value = serde_json::from_slice(&wire.payload).unwrap();
+        assert_eq!(
+            sent["thinking"],
+            json!({"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}})
+        );
+        assert_eq!(sent["messages"], body["messages"], "messages go as they came");
+        assert!(beta(&wire).contains(upstream::CLAUDE_THINKING_BINDING_BETA), "{}", beta(&wire));
+        assert!(beta(&wire).contains(upstream::CLAUDE_EXTENDED_CACHE_TTL_BETA), "{}", beta(&wire));
+        // Native Claude Code keeps its own thinking settings.
+        let mut native = HeaderMap::new();
+        native.insert("user-agent", upstream::CC_USER_AGENT.parse().unwrap());
+        let wire = plan(&native);
+        let sent: Value = serde_json::from_slice(&wire.payload).unwrap();
+        assert!(sent.get("thinking").is_none(), "{sent}");
+        assert!(!beta(&wire).contains(upstream::CLAUDE_THINKING_BINDING_BETA));
     }
 }

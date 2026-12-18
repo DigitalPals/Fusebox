@@ -585,6 +585,9 @@ pub struct AccountState {
     pub refresh_backoff: Option<(DateTime<Utc>, u32)>,
     /// The access token (SHA-256) whose missing refresh token was already reported.
     pub no_refresh_reported: Option<[u8; 32]>,
+    /// Reading a Claude sign-in's account uuid from its profile: not again before this,
+    /// and how many reads failed in a row (`oauth::backfill_claude_account_uuid`).
+    pub account_uuid_backoff: Option<(std::time::Instant, u32)>,
     last_error: Option<AccountError>,
     pub last_used: Option<DateTime<Utc>>,
     pub counters: Counters,
@@ -627,6 +630,16 @@ impl AccountState {
         self.no_refresh_reported = None;
         self.clear_error();
         true
+    }
+
+    /// The same sign-in, now also known by its provider account id where only its email
+    /// named it: its identity moves, but nothing learned about the account is dropped.
+    /// Prepared requests still change (`identity_epoch`): they carry the id.
+    pub(crate) fn rebind_identity(&mut self, identity: String) {
+        if self.credential_identity != identity {
+            self.credential_identity = identity;
+            self.identity_epoch += 1;
+        }
     }
 
     /// A quota reading: the windows, and the attribution of whatever rose since the last one.

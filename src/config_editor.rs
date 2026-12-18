@@ -171,6 +171,7 @@ fn setting_path(doc: &Yaml, field: &str) -> (Vec<Value>, bool) {
         "oauth-excluded-models" => &["oauth", "excluded-models"],
         "debug" => &["observability", "logs", "debug"],
         "signin-with-chatgpt-identifier" => &["oauth", "providers", "codex", "signin-with-chatgpt-identifier"],
+        "claude-request-compression" => &["upstream", "claude", "upstream-request-compression"],
         _ => &[],
     };
     if field == "routing" {
@@ -560,6 +561,7 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
             | "codex-request-compression"
             | "claude-cloak"
             | "claude-subscription-fast-mode"
+            | "claude-request-compression"
             | "banked-resets"
             | "session-affinity"
             | "session-affinity-subagents"
@@ -1124,6 +1126,23 @@ mod tests {
         assert!(cfg.claude_api_key.is_empty());
         assert!(cfg.oauth_model_alias.is_empty());
         assert!(out.contains("# Empty v8 config"));
+    }
+
+    #[test]
+    fn claude_request_compression_edits_where_cliproxyapi_reads_it() {
+        // A v8 file keeps it under upstream.claude, where CLIProxyAPI reads it too.
+        let (out, cfg) = edit("config-version: 8\n", json!({"claude-request-compression": true}));
+        assert!(cfg.claude_request_compression);
+        assert!(out.contains("upstream") && out.contains("upstream-request-compression"), "{out}");
+        assert!(!out.contains("claude-request-compression"), "{out}");
+        let (_, cfg) = edit(&out, json!({"claude-request-compression": false}));
+        assert!(!cfg.claude_request_compression);
+        // A flat file keeps the flat key.
+        let (out, cfg) = edit("port: 8317\n", json!({"claude-request-compression": true}));
+        assert!(cfg.claude_request_compression);
+        assert!(out.contains("claude-request-compression: true"), "{out}");
+        let refused = apply("config-version: 8\n", json!({"claude-request-compression": "yes"}).as_object().unwrap());
+        assert!(refused.is_err_and(|e| e.to_string().contains("use a boolean")));
     }
 
     #[test]

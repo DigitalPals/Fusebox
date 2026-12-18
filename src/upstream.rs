@@ -3,7 +3,7 @@
 use axum::http::HeaderMap;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::accounts::{Account, Credential, Provider};
 use crate::config::Config;
@@ -15,8 +15,8 @@ pub const CODEX_BACKEND: &str = "https://chatgpt.com/backend-api/codex";
 pub const OPENAI_API: &str = "https://api.openai.com/v1";
 pub const GEMINI_API: &str = "https://generativelanguage.googleapis.com";
 
-pub const CC_VERSION: &str = "2.1.318";
-pub const CC_USER_AGENT: &str = "claude-cli/2.1.318 (external, cli)";
+pub const CC_VERSION: &str = "2.1.351";
+pub const CC_USER_AGENT: &str = "claude-cli/2.1.351 (external, cli)";
 const CC_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 const CC_FINGERPRINT_SALT: &str = "59cf53e54c78";
 pub const CODEX_USER_AGENT: &str = "codex-tui/0.177.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.177.1)";
@@ -483,6 +483,12 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
         body["cache_control"] = json!({"type":"ephemeral"});
     }
     let native_cc = t.passthrough && is_claude_code(t.client_headers);
+    if !native_cc && !t.count_tokens {
+        // A relayed or reshaped history must not fail the whole request on a
+        // thinking-prefix mismatch. Native Claude Code manages its own history.
+        let signed = messages_have_signed_thinking(&body["messages"]);
+        bind_preserved_thinking(&mut body, t.model, signed);
+    }
     let mut headers = inbound_headers(Provider::Claude, Some(t.cfg), t.client_headers);
 
     if !native_cc && oauth && t.cfg.claude_cloak {
@@ -494,23 +500,32 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
                 || (header_extension_allowed(Provider::Claude, name)
                     && extensions.is_some_and(|names| names.iter().any(|n| n.eq_ignore_ascii_case(name))))
         });
-        let mut cc = vec![
-            "claude-code-20250219",
-            "oauth-2025-04-20",
-            "interleaved-thinking-2025-05-14",
-            "context-management-2025-06-27",
-            "prompt-caching-scope-2026-01-05",
-        ];
-        if body["output_config"]["effort"].is_string() && !has_claude_beta_family(&headers, "effort-") {
-            cc.push("effort-2025-11-24");
+        if t.count_tokens {
+            // Token counting is not a Messages call: Claude Code sends it a minimal
+            // beta set, no billing or identity prompt and no request timeout.
+            for beta in CC_COUNT_TOKENS_BETAS {
+                ensure_claude_beta(&mut headers, beta);
+            }
+            relocate_count_tokens_system(&mut body);
+        } else {
+            let mut cc = vec![
+                "claude-code-20250219",
+                "oauth-2025-04-20",
+                "interleaved-thinking-2025-05-14",
+                "context-management-2025-06-27",
+                "prompt-caching-scope-2026-01-05",
+            ];
+            if body["output_config"]["effort"].is_string() && !has_claude_beta_family(&headers, "effort-") {
+                cc.push("effort-2025-11-24");
+            }
+            if body["output_config"]["format"].is_object() {
+                cc.push("structured-outputs-2025-12-15");
+            }
+            for beta in cc {
+                ensure_claude_beta(&mut headers, beta);
+            }
+            cloak_body(&mut body, false, t.cache_defaults);
         }
-        if body["output_config"]["format"].is_object() {
-            cc.push("structured-outputs-2025-12-15");
-        }
-        for beta in cc {
-            ensure_claude_beta(&mut headers, beta);
-        }
-        cloak_body(&mut body, t.count_tokens, t.cache_defaults);
         // The newest Claude Code release known, with the runtime headers the user's
         // own installation sends (see `clients`).
         let (user_agent, profile) = crate::clients::claude_identity();
@@ -529,11 +544,22 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
             ("x-stainless-retry-count", "0".to_string()),
             ("x-stainless-timeout", "600".to_string()),
         ] {
+            if t.count_tokens && name == "x-stainless-timeout" {
+                continue;
+            }
             set_header(&mut headers, name, value);
         }
     } else if !native_cc && body["output_config"]["effort"].is_string() && !has_claude_beta_family(&headers, "effort-")
     {
         ensure_claude_beta(&mut headers, "effort-2025-11-24");
+    }
+    if body["thinking"].get("block_binding").is_some() {
+        // Anthropic refuses `thinking.block_binding` without its beta.
+        ensure_claude_beta(&mut headers, CLAUDE_THINKING_BINDING_BETA);
+    }
+    if !t.count_tokens && claude_has_long_cache_ttl(&body) {
+        // Only a caller's own 1h breakpoint asks for it; Fusebox never lengthens caching.
+        ensure_claude_beta(&mut headers, CLAUDE_EXTENDED_CACHE_TTL_BETA);
     }
     if !headers.iter().any(|(name, _)| name == "anthropic-version") {
         headers.push(("anthropic-version".into(), "2023-06-01".into()));
@@ -552,7 +578,7 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
                 body["metadata"] = json!({});
             }
             body["metadata"]["user_id"] = json!({
-                "device_id": t.acct.device_id,
+                "device_id": claude_device_id(t, native_cc),
                 "account_uuid": account_uuid.unwrap_or_default(),
                 "session_id": session,
             })
@@ -603,6 +629,149 @@ fn claude_fast_model(model: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
         || (model.starts_with("claude-opus-4-8") && now < opus_4_8_until)
 }
 
+/// The betas Claude Code sends to `count_tokens`.
+const CC_COUNT_TOKENS_BETAS: [&str; 5] = [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "token-counting-2024-11-01",
+];
+pub(crate) const CLAUDE_THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+pub(crate) const CLAUDE_EXTENDED_CACHE_TTL_BETA: &str = "extended-cache-ttl-2025-04-11";
+
+/// The `device_id` in a Claude subscription request's `metadata.user_id`. Claude Code
+/// keeps one per machine, so native Claude Code from a machine other than the default
+/// macOS/arm64 profile gets its own stable id, derived from the account's. Generated
+/// (cloaked) requests present the default profile and keep the account's id.
+fn claude_device_id(t: &Target, native_cc: bool) -> String {
+    let base = &t.acct.device_id;
+    if !native_cc {
+        return base.clone();
+    }
+    let os = header(t.client_headers, "x-stainless-os").map_or_else(|| "macos".to_string(), |os| stainless_os(&os));
+    let arch =
+        header(t.client_headers, "x-stainless-arch").map_or_else(|| "arm64".to_string(), |arch| stainless_arch(&arch));
+    if os == "macos" && arch == "arm64" {
+        return base.clone();
+    }
+    hex::encode(Sha256::digest(format!("{base}\0{os}\0{arch}").as_bytes()))
+}
+
+fn stainless_os(os: &str) -> String {
+    let os = os.trim().to_ascii_lowercase();
+    match os.as_str() {
+        "macos" | "darwin" | "mac os" | "mac os x" | "osx" | "mac" => "macos".into(),
+        _ => os,
+    }
+}
+
+fn stainless_arch(arch: &str) -> String {
+    let arch = arch.trim().to_ascii_lowercase();
+    match arch.as_str() {
+        "arm64" | "aarch64" => "arm64".into(),
+        "x64" | "x86_64" | "amd64" => "x64".into(),
+        _ => arch,
+    }
+}
+
+/// Models whose signed thinking blocks Anthropic binds to the conversation prefix they
+/// were made under (Opus, Sonnet and Haiku 5.5, Fable 5.1 and 5.2; not Mythos 5.1).
+pub(crate) fn claude_preserved_thinking_model(model: &str) -> bool {
+    let model = model.to_ascii_lowercase().replace('.', "-");
+    let version = |family: &str| {
+        model.match_indices(family).any(|(at, _)| {
+            !model[at + family.len()..].starts_with(|c: char| c.is_ascii_digit())
+                && (at == 0 || !model[..at].ends_with(|c: char| c.is_ascii_alphanumeric()))
+        })
+    };
+    ["opus-5-5", "sonnet-5-5", "haiku-5-5", "fable-5-1", "fable-5-2"].iter().any(|family| version(family))
+}
+
+/// Haiku and Sonnet 5.5 take `block_binding` with adaptive thinking only; the others
+/// with manual (`enabled`) thinking too.
+fn thinking_accepts_block_binding(model: &str, kind: &str) -> bool {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "adaptive" => true,
+        "enabled" => {
+            let model = model.to_ascii_lowercase().replace('.', "-");
+            !model.contains("haiku-5-5") && !model.contains("sonnet-5-5")
+        }
+        _ => false,
+    }
+}
+
+/// A replayed thinking block with a signature, or a redacted one with data: history
+/// Anthropic checks against the prefix it was made under.
+pub(crate) fn messages_have_signed_thinking(messages: &Value) -> bool {
+    messages.as_array().into_iter().flatten().any(|message| {
+        message["content"].as_array().into_iter().flatten().any(|block| match block["type"].as_str() {
+            Some("thinking") => block["signature"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            Some("redacted_thinking") => block["data"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            _ => false,
+        })
+    })
+}
+
+/// The raw-JSON form of [`messages_have_signed_thinking`] for a field left unparsed. It
+/// may say yes for a structural match inside tool input, which only adds a harmless
+/// `drop_block`; it never says no for real signed thinking.
+pub(crate) fn raw_messages_may_have_signed_thinking(raw: &str) -> bool {
+    raw.contains("\"type\":\"redacted_thinking\"")
+        || raw.match_indices("\"signature\":\"").any(|(at, needle)| !raw[at + needle.len()..].starts_with('"'))
+}
+
+/// On a preserved-thinking model, a request that replays signed thinking asks Anthropic
+/// to drop blocks whose prefix no longer matches (`drop_block`) instead of refusing the
+/// whole request. An omitted `thinking` runs adaptive thinking on these models, so it is
+/// spelled out; disabled or between-tools thinking and a caller's own `block_binding`
+/// stay as they are, as does a forced tool choice. Returns whether it changed the body.
+pub(crate) fn bind_preserved_thinking(body: &mut Value, model: &str, signed: bool) -> bool {
+    if !signed || !claude_preserved_thinking_model(model) || !body.is_object() {
+        return false;
+    }
+    if matches!(body["tool_choice"]["type"].as_str(), Some("any" | "tool")) {
+        return false;
+    }
+    match body.get("thinking") {
+        None | Some(Value::Null) => body["thinking"] = json!({"type": "adaptive"}),
+        Some(thinking) => {
+            let kind = thinking["type"].as_str().unwrap_or_default();
+            if !thinking.is_object()
+                || thinking.get("block_binding").is_some()
+                || !thinking_accepts_block_binding(model, kind)
+            {
+                return false;
+            }
+        }
+    }
+    body["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
+    true
+}
+
+/// Whether the caller marked a 1h cache breakpoint anywhere Anthropic reads one: the
+/// top level, tools, system blocks, or message blocks (tool results included).
+fn claude_has_long_cache_ttl(body: &Value) -> bool {
+    fn blocks(value: &Value) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(blocks),
+            Value::Object(block) => {
+                block.get("cache_control").is_some_and(|c| c["ttl"] == "1h") || block.get("content").is_some_and(blocks)
+            }
+            _ => false,
+        }
+    }
+    body["cache_control"]["ttl"] == "1h"
+        || blocks(&body["tools"])
+        || blocks(&body["system"])
+        || body["messages"].as_array().into_iter().flatten().any(|message| blocks(&message["content"]))
+}
+
+/// The raw-JSON form of [`claude_has_long_cache_ttl`] for fields left unparsed.
+pub(crate) fn raw_has_long_cache_ttl(raw: &str) -> bool {
+    raw.contains("\"ttl\":\"1h\"")
+}
+
 /// Keep native beta formatting and unknown provider flags; append only missing requirements.
 fn has_claude_beta_family(headers: &[(String, String)], prefix: &str) -> bool {
     headers
@@ -611,7 +780,7 @@ fn has_claude_beta_family(headers: &[(String, String)], prefix: &str) -> bool {
         .any(|(_, value)| value.split(',').any(|flag| flag.trim().starts_with(prefix)))
 }
 
-fn ensure_claude_beta(headers: &mut Vec<(String, String)>, beta: &str) {
+pub(crate) fn ensure_claude_beta(headers: &mut Vec<(String, String)>, beta: &str) {
     if headers
         .iter()
         .filter(|(name, _)| name == "anthropic-beta")
@@ -639,6 +808,165 @@ fn strip_foreign_thinking(body: &mut Value) {
             });
         }
     }
+}
+
+/// The advisor `tool_use_id` a Claude content block carries, if it is advisor state:
+/// an advisor server tool call, its result, or a tool result holding a redacted one.
+pub(crate) fn advisor_block_id(block: &Value) -> Option<&str> {
+    let id = match block["type"].as_str()? {
+        "server_tool_use" if block["name"] == "advisor" => block["id"].as_str(),
+        "advisor_tool_result" | "advisor_redacted_result" => block["tool_use_id"].as_str(),
+        "tool_result" if holds_redacted_advisor(&block["content"]) => block["tool_use_id"].as_str(),
+        _ => None,
+    }?;
+    Some(id.trim()).filter(|id| !id.is_empty())
+}
+
+fn holds_redacted_advisor(content: &Value) -> bool {
+    match content {
+        Value::Object(_) => content["type"] == "advisor_redacted_result",
+        Value::Array(items) => items.iter().any(|item| item["type"] == "advisor_redacted_result"),
+        _ => false,
+    }
+}
+
+/// The raw-JSON test for advisor state in an unparsed `messages` field.
+pub(crate) fn raw_may_have_advisor_blocks(raw: &str) -> bool {
+    raw.contains("\"advisor_") || raw.contains("\"name\":\"advisor\"")
+}
+
+/// What [`strip_foreign_advisor_blocks`] did.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct AdvisorStrip {
+    /// Advisor blocks removed or emptied.
+    pub(crate) stripped: usize,
+    /// Advisor ids no account is known to own; the account that accepts the request owns them.
+    pub(crate) unknown: Vec<String>,
+}
+
+/// Advisor blocks are encrypted for the account that made them; another account
+/// refuses the request. Before a conversation goes to `account`, this removes advisor
+/// calls and results `owner` says another account made, including redacted results
+/// nested in a tool result. A message left empty goes, and the messages around it
+/// merge when they then share a role.
+pub(crate) fn strip_foreign_advisor_blocks(
+    body: &mut Value,
+    account: &str,
+    owner: impl Fn(&str) -> Option<String>,
+) -> AdvisorStrip {
+    let mut result = AdvisorStrip::default();
+    let Some(messages) = body["messages"].as_array_mut() else { return result };
+    let has_advisor = |message: &Value| match &message["content"] {
+        Value::Array(blocks) => blocks.iter().any(|block| advisor_block_id(block).is_some()),
+        content @ Value::Object(_) => advisor_block_id(content).is_some(),
+        _ => false,
+    };
+    if !messages.iter().any(has_advisor) {
+        return result;
+    }
+    let ordinary: HashSet<String> = messages
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_use")
+        .filter_map(|block| block["id"].as_str().map(|id| id.trim().to_string()))
+        .collect();
+    let mut owners: HashMap<String, Option<String>> = HashMap::new();
+    let mut foreign = |id: &str, unknown: &mut Vec<String>| {
+        let recorded = owners.entry(id.to_string()).or_insert_with(|| owner(id));
+        match recorded {
+            Some(recorded) => recorded != account,
+            None => {
+                if !unknown.iter().any(|known| known == id) {
+                    unknown.push(id.to_string());
+                }
+                false
+            }
+        }
+    };
+    let mut kept: Vec<Value> = Vec::with_capacity(messages.len());
+    // Whether a message was dropped since the last one kept.
+    let mut gap = false;
+    for mut message in messages.drain(..) {
+        let mut drop = false;
+        match message.get_mut("content") {
+            Some(Value::Array(blocks)) => {
+                let before = blocks.len();
+                blocks.retain_mut(|block| {
+                    match block["type"].as_str() {
+                        Some("server_tool_use" | "advisor_tool_result" | "advisor_redacted_result") => {
+                            let Some(id) = advisor_block_id(block).map(str::to_string) else { return true };
+                            if foreign(&id, &mut result.unknown) {
+                                result.stripped += 1;
+                                return false;
+                            }
+                        }
+                        Some("tool_result") => {
+                            let Some(id) = advisor_block_id(block).map(str::to_string) else { return true };
+                            if !foreign(&id, &mut result.unknown) {
+                                return true;
+                            }
+                            let paired = ordinary.contains(&id);
+                            match &mut block["content"] {
+                                Value::Array(items) if paired => {
+                                    let had = items.len();
+                                    items.retain(|item| item["type"] != "advisor_redacted_result");
+                                    result.stripped += had - items.len();
+                                    if items.is_empty() {
+                                        block["content"] = "".into();
+                                    }
+                                }
+                                Value::Object(_) if paired => {
+                                    block["content"] = "".into();
+                                    result.stripped += 1;
+                                }
+                                _ => {
+                                    // Its advisor call goes in this same pass: no dangling result.
+                                    result.stripped += 1;
+                                    return false;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    true
+                });
+                drop = before > 0 && blocks.is_empty();
+            }
+            Some(content @ Value::Object(_)) => {
+                if let Some(id) = advisor_block_id(content).map(str::to_string)
+                    && foreign(&id, &mut result.unknown)
+                {
+                    result.stripped += 1;
+                    drop = true;
+                }
+            }
+            _ => {}
+        }
+        if drop {
+            gap = true;
+            continue;
+        }
+        match kept.last_mut() {
+            Some(previous) if gap && previous["role"] == message["role"] => merge_content(previous, message),
+            _ => kept.push(message),
+        }
+        gap = false;
+    }
+    *messages = kept;
+    result
+}
+
+/// Appends `next`'s content to `message`'s, both as block lists.
+fn merge_content(message: &mut Value, next: Value) {
+    let blocks = |content: Value| match content {
+        Value::String(text) => vec![json!({"type": "text", "text": text})],
+        Value::Array(blocks) => blocks,
+        Value::Null => vec![],
+        other => vec![other],
+    };
+    let mut merged = blocks(message["content"].take());
+    merged.extend(blocks(next["content"].clone()));
+    message["content"] = Value::Array(merged);
 }
 
 /// JavaScript-compatible 3-char build fingerprint Claude Code puts in its billing header.
@@ -678,21 +1006,7 @@ fn cloak_body(body: &mut Value, count_tokens: bool, cache_defaults: bool) {
         Value::Array(blocks) => blocks,
         _ => vec![],
     };
-    let caller: Vec<Value> = original
-        .iter()
-        .filter_map(|block| {
-            let text = block["text"].as_str()?;
-            if text.trim().is_empty() || text == CC_IDENTITY || text.starts_with("x-anthropic-billing-header") {
-                return None;
-            }
-            let mut reminder =
-                json!({"type": "text", "text": format!("<system-reminder>\n{}\n</system-reminder>", text.trim_end())});
-            if !block["cache_control"].is_null() {
-                reminder["cache_control"] = block["cache_control"].clone();
-            }
-            Some(reminder)
-        })
-        .collect();
+    let caller = caller_reminders(&original);
 
     let (first_user, text) = first_user_text(body);
     let billing = format!(
@@ -755,6 +1069,65 @@ fn cloak_body(body: &mut Value, count_tokens: bool, cache_defaults: bool) {
         body["messages"][idx]["content"] = Value::Array(blocks);
     } else if first_user.is_none() {
         body["system"] = cloaked_system_in_original_order(&original, &body["system"], caller);
+    }
+}
+
+/// The caller's own system blocks as `<system-reminder>` text blocks: without Claude
+/// Code's identity or billing line, empty text, or non-text blocks.
+fn caller_reminders(original: &[Value]) -> Vec<Value> {
+    original
+        .iter()
+        .filter_map(|block| {
+            let text = block["text"].as_str()?;
+            if text.trim().is_empty() || text == CC_IDENTITY || text.starts_with("x-anthropic-billing-header") {
+                return None;
+            }
+            let mut reminder =
+                json!({"type": "text", "text": format!("<system-reminder>\n{}\n</system-reminder>", text.trim_end())});
+            if !block["cache_control"].is_null() {
+                reminder["cache_control"] = block["cache_control"].clone();
+            }
+            Some(reminder)
+        })
+        .collect()
+}
+
+/// A generated `count_tokens` request carries no billing or identity prompt: the
+/// caller's system text moves into the first user turn as reminders, as on Messages,
+/// and stays the system prompt when there is no user turn.
+fn relocate_count_tokens_system(body: &mut Value) {
+    let Some(object) = body.as_object_mut() else { return };
+    let original: Vec<Value> = match object.remove("system") {
+        Some(Value::String(s)) => vec![json!({"type": "text", "text": s})],
+        Some(Value::Array(blocks)) => blocks,
+        _ => vec![],
+    };
+    let caller = caller_reminders(&original);
+    if caller.is_empty() {
+        return;
+    }
+    match first_user_text(body).0 {
+        Some(idx) => {
+            let content = &mut body["messages"][idx]["content"];
+            let mut blocks = match content.take() {
+                Value::String(s) => vec![json!({ "type": "text", "text": s })],
+                Value::Array(a) => a,
+                _ => vec![],
+            };
+            let at = blocks.iter().take_while(|b| b["type"] == "tool_result").count();
+            blocks.splice(at..at, caller);
+            *content = Value::Array(blocks);
+        }
+        None => {
+            let kept: Vec<Value> = original
+                .into_iter()
+                .filter(|block| {
+                    let text = block["text"].as_str().unwrap_or_default();
+                    !text.trim().is_empty() && text != CC_IDENTITY && !text.starts_with("x-anthropic-billing-header")
+                })
+                .collect();
+            body["system"] = Value::Array(kept);
+        }
     }
 }
 
@@ -2629,7 +3002,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_generated_requests_match_2_1_318_identity() {
+    fn claude_generated_requests_match_2_1_351_identity() {
         let acct = claude_account();
         *acct.cred.write() = Credential::OAuth(crate::accounts::OAuth {
             access_token: "test".into(),
@@ -2662,12 +3035,12 @@ mod tests {
         );
         assert_eq!(
             prepared.headers.iter().find(|(name, _)| name == "user-agent").unwrap().1,
-            "claude-cli/2.1.318 (external, cli)"
+            "claude-cli/2.1.351 (external, cli)"
         );
-        // The published 2.1.318 client's algorithm uses the same salt and samples.
+        // 2.1.351 keeps 2.1.318's salt and samples; only the version in the hash moves.
         assert_eq!(
             prepared.body["system"][0]["text"],
-            "x-anthropic-billing-header: cc_version=2.1.318.195; cc_entrypoint=cli;"
+            "x-anthropic-billing-header: cc_version=2.1.351.530; cc_entrypoint=cli;"
         );
     }
 
@@ -3097,5 +3470,303 @@ mod tests {
         }
         let long = "prefix with enough text".to_string() + &"é🦀".repeat(200_000);
         assert_eq!(cc_fingerprint(&long), reference(&long));
+    }
+
+    fn claude_subscription() -> std::sync::Arc<Account> {
+        let acct = oauth_account(Provider::Claude);
+        acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        acct
+    }
+
+    fn prepare_claude(
+        acct: &Account,
+        cfg: &Config,
+        headers: &HeaderMap,
+        passthrough: bool,
+        model: &str,
+        body: Value,
+    ) -> Prepared {
+        let mut target = test_target(acct, cfg, headers);
+        target.passthrough = passthrough;
+        target.model = model;
+        prepare(&target, body)
+    }
+
+    fn device_of(prepared: &Prepared) -> String {
+        let user: Value = serde_json::from_str(prepared.body["metadata"]["user_id"].as_str().unwrap()).unwrap();
+        user["device_id"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn native_claude_code_from_another_machine_gets_its_own_stable_device_id() {
+        let acct = claude_subscription();
+        let cfg = Config::default();
+        let base = acct.device_id.clone();
+        let native = |os: Option<&str>, arch: Option<&str>| {
+            let mut pairs = vec![("user-agent", CC_USER_AGENT)];
+            pairs.extend(os.map(|os| ("x-stainless-os", os)));
+            pairs.extend(arch.map(|arch| ("x-stainless-arch", arch)));
+            let headers = request_headers(&pairs);
+            device_of(&prepare_claude(&acct, &cfg, &headers, true, "claude-sonnet-4-6", json!({"messages":[]})))
+        };
+        // The default profile and requests without one keep the account's own id.
+        assert_eq!(native(Some("MacOS"), Some("arm64")), base);
+        assert_eq!(native(Some("darwin"), Some("aarch64")), base);
+        assert_eq!(native(None, None), base);
+        // Another machine: SHA-256(base \0 os \0 arch), lowercase hex, the same every time.
+        let linux = native(Some("Linux"), Some("x64"));
+        let expected = hex::encode(Sha256::digest(format!("{base}\0linux\0x64").as_bytes()));
+        assert_eq!(linux, expected);
+        assert_eq!(linux.len(), 64);
+        assert!(linux.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(native(Some(" linux "), Some("x86_64")), linux, "spellings of one machine agree");
+        assert_ne!(native(Some("Windows"), Some("x64")), linux);
+        assert_ne!(native(Some("MacOS"), Some("x64")), base, "an Intel Mac is another machine");
+        // A generated (cloaked) request presents the default profile, whatever the caller sends.
+        let third_party = request_headers(&[("user-agent", "third-party/1.0"), ("x-stainless-os", "Linux")]);
+        let cloaked = prepare_claude(&acct, &cfg, &third_party, true, "claude-sonnet-4-6", json!({"messages":[]}));
+        assert_eq!(device_of(&cloaked), base);
+    }
+
+    #[test]
+    fn cloaked_count_tokens_carries_no_identity_prompt_timeout_or_messages_betas() {
+        let acct = claude_subscription();
+        let cfg = Config::default();
+        let headers =
+            request_headers(&[("user-agent", "third-party/1.0"), ("anthropic-beta", "caller-beta-2026-01-01")]);
+        let mut target = test_target(&acct, &cfg, &headers);
+        target.count_tokens = true;
+        let prepared = prepare(
+            &target,
+            json!({"system":"be brief","output_config":{"effort":"high","format":{"type":"json_schema"}},
+                "messages":[{"role":"user","content":"question"}]}),
+        );
+        assert!(prepared.url.contains("/v1/messages/count_tokens"));
+        let system = prepared.body.get("system");
+        assert!(system.is_none(), "no billing or identity prompt: {system:?}");
+        let text = prepared.body.to_string();
+        assert!(!text.contains("x-anthropic-billing-header") && !text.contains(CC_IDENTITY), "{text}");
+        assert_eq!(
+            prepared.body["messages"][0]["content"],
+            json!([{"type":"text","text":"<system-reminder>\nbe brief\n</system-reminder>"},{"type":"text","text":"question"}])
+        );
+        assert!(get_header(&prepared.headers, "x-stainless-timeout").is_none());
+        let betas: Vec<&str> =
+            get_header(&prepared.headers, "anthropic-beta").unwrap().split(',').map(str::trim).collect();
+        for beta in ["oauth-2025-04-20", "caller-beta-2026-01-01", "claude-code-20250219", "token-counting-2024-11-01"]
+        {
+            assert!(betas.contains(&beta), "{beta}: {betas:?}");
+        }
+        for beta in ["prompt-caching-scope-2026-01-05", "effort-2025-11-24", "structured-outputs-2025-12-15"] {
+            assert!(!betas.contains(&beta), "{beta}: {betas:?}");
+        }
+        // Messages still get the full cloak.
+        target.count_tokens = false;
+        let messages = prepare(&target, json!({"system":"be brief","messages":[{"role":"user","content":"question"}]}));
+        assert_eq!(get_header(&messages.headers, "x-stainless-timeout"), Some("600"));
+        assert!(messages.body["system"][0]["text"].as_str().unwrap().starts_with("x-anthropic-billing-header"));
+        // Without a user turn, the caller's system text stays the system prompt.
+        target.count_tokens = true;
+        let alone = prepare(&target, json!({"system":"be brief","messages":[]}));
+        assert_eq!(alone.body["system"], json!([{"type":"text","text":"be brief"}]));
+    }
+
+    fn signed_history() -> Value {
+        json!([
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"…","signature":"sig-1"},{"type":"text","text":"answer"}]},
+            {"role":"user","content":"second"}
+        ])
+    }
+
+    fn binding(prepared: &Prepared) -> (Value, bool) {
+        let beta = get_header(&prepared.headers, "anthropic-beta").unwrap_or_default();
+        (prepared.body["thinking"].clone(), beta.split(',').any(|b| b.trim() == CLAUDE_THINKING_BINDING_BETA))
+    }
+
+    #[test]
+    fn relayed_signed_thinking_on_preserved_thinking_models_drops_mismatched_blocks() {
+        let cfg = Config::default();
+        let third_party = request_headers(&[("user-agent", "third-party/1.0")]);
+        let drop_block = json!({"prefix_mismatch_behavior":"drop_block"});
+        for acct in [claude_subscription(), claude_account()] {
+            for model in
+                ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1", "claude-fable-5-2"]
+            {
+                // Omitted thinking runs adaptive on these models: spelled out, with the binding.
+                let omitted =
+                    prepare_claude(&acct, &cfg, &third_party, true, model, json!({"messages": signed_history()}));
+                assert_eq!(binding(&omitted), (json!({"type":"adaptive","block_binding":drop_block}), true), "{model}");
+                let adaptive = json!({"thinking":{"type":"adaptive"},"messages": signed_history()});
+                let adaptive = prepare_claude(&acct, &cfg, &third_party, true, model, adaptive);
+                assert_eq!(binding(&adaptive).0["block_binding"], drop_block, "{model}");
+            }
+            // Manual thinking takes it on Opus and Fable, not on Sonnet or Haiku 5.5.
+            let enabled = |model| {
+                let body = json!({"thinking":{"type":"enabled","budget_tokens":2048},"max_tokens":4096,"messages": signed_history()});
+                binding(&prepare_claude(&acct, &cfg, &third_party, true, model, body))
+            };
+            assert_eq!(enabled("claude-opus-5-5").0["block_binding"], drop_block);
+            assert!(enabled("claude-haiku-5-5").0.get("block_binding").is_none());
+            // Disabled thinking is never turned on.
+            let disabled = json!({"thinking":{"type":"disabled"},"messages": signed_history()});
+            let disabled = prepare_claude(&acct, &cfg, &third_party, true, "claude-haiku-5-5", disabled);
+            assert_eq!(binding(&disabled), (json!({"type":"disabled"}), false));
+            // A caller's own binding stays, and gets its beta.
+            let own = json!({"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"error"}},"messages": signed_history()});
+            let own = prepare_claude(&acct, &cfg, &third_party, true, "claude-opus-5-5", own);
+            assert_eq!(
+                binding(&own),
+                (json!({"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"error"}}), true)
+            );
+            // Forced tool use, unsigned history and other models: nothing added.
+            let forced = json!({"tool_choice":{"type":"any"},"messages": signed_history()});
+            assert_eq!(
+                binding(&prepare_claude(&acct, &cfg, &third_party, true, "claude-opus-5-5", forced)),
+                (Value::Null, false)
+            );
+            let unsigned = json!({"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"…","signature":""}]}]});
+            assert_eq!(
+                binding(&prepare_claude(&acct, &cfg, &third_party, true, "claude-opus-5-5", unsigned)),
+                (Value::Null, false)
+            );
+            for model in ["claude-mythos-5-1", "claude-sonnet-4-6", "claude-opus-5", "claude-fable-5-10"] {
+                let body = json!({"messages": signed_history()});
+                assert_eq!(
+                    binding(&prepare_claude(&acct, &cfg, &third_party, true, model, body)),
+                    (Value::Null, false),
+                    "{model}"
+                );
+            }
+            // Redacted thinking counts as signed.
+            let redacted =
+                json!({"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"opaque"}]}]});
+            assert_eq!(
+                binding(&prepare_claude(&acct, &cfg, &third_party, true, "claude-opus-5-5", redacted)).0["block_binding"],
+                drop_block
+            );
+        }
+        // Native Claude Code manages its own history: left as sent.
+        let native = request_headers(&[("user-agent", CC_USER_AGENT)]);
+        let acct = claude_subscription();
+        let body = json!({"messages": signed_history()});
+        assert_eq!(binding(&prepare_claude(&acct, &cfg, &native, true, "claude-opus-5-5", body)), (Value::Null, false));
+        // The raw-text test never misses signed thinking.
+        assert!(raw_messages_may_have_signed_thinking(&signed_history().to_string()));
+        assert!(raw_messages_may_have_signed_thinking(r#"[{"content":[{"type":"redacted_thinking","data":"x"}]}]"#));
+        assert!(!raw_messages_may_have_signed_thinking(r#"[{"content":[{"type":"thinking","signature":""}]}]"#));
+        assert!(!raw_messages_may_have_signed_thinking(r#"[{"content":"the \"signature\":\"x\" text"}]"#));
+    }
+
+    #[test]
+    fn extended_cache_ttl_beta_follows_a_callers_own_one_hour_breakpoint() {
+        let cfg = Config::default();
+        let long = json!({"type":"ephemeral","ttl":"1h"});
+        let has_beta = |prepared: &Prepared| {
+            get_header(&prepared.headers, "anthropic-beta")
+                .unwrap_or_default()
+                .split(',')
+                .any(|b| b.trim() == CLAUDE_EXTENDED_CACHE_TTL_BETA)
+        };
+        for (native, acct) in [(false, claude_subscription()), (false, claude_account()), (true, claude_subscription())]
+        {
+            let headers = request_headers(&[("user-agent", if native { CC_USER_AGENT } else { "third-party/1.0" })]);
+            let send = |body: Value| prepare_claude(&acct, &cfg, &headers, true, "claude-sonnet-4-6", body);
+            for body in [
+                json!({"cache_control": long, "messages":[{"role":"user","content":"q"}]}),
+                json!({"tools":[{"name":"t","input_schema":{"type":"object"},"cache_control": long}],"messages":[]}),
+                json!({"system":[{"type":"text","text":"s","cache_control": long}],"messages":[{"role":"user","content":"q"}]}),
+                json!({"messages":[{"role":"user","content":[{"type":"text","text":"q","cache_control": long}]}]}),
+                json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"r","cache_control": long}]}]}]}),
+            ] {
+                assert!(has_beta(&send(body.clone())), "native={native} {body}");
+            }
+            // Five-minute caching, the default, and a "1h" that is only tool input ask for nothing.
+            for body in [
+                json!({"messages":[{"role":"user","content":[{"type":"text","text":"q","cache_control":{"type":"ephemeral"}}]}]}),
+                json!({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"n","input":{"cache_control":{"ttl":"1h"}}}]}]}),
+            ] {
+                assert!(!has_beta(&send(body.clone())), "native={native} {body}");
+            }
+        }
+        // Token counting doesn't take it.
+        let acct = claude_subscription();
+        let headers = request_headers(&[("user-agent", "third-party/1.0")]);
+        let mut target = test_target(&acct, &cfg, &headers);
+        target.count_tokens = true;
+        assert!(!has_beta(&prepare(
+            &target,
+            json!({"cache_control": long, "messages":[{"role":"user","content":"q"}]})
+        )));
+        assert!(raw_has_long_cache_ttl(r#"[{"cache_control":{"type":"ephemeral","ttl":"1h"}}]"#));
+        assert!(!raw_has_long_cache_ttl(r#"[{"text":"\"ttl\":\"1h\""}]"#));
+    }
+
+    fn advisor_history() -> Value {
+        json!({"messages":[
+            {"role":"user","content":"plan this"},
+            {"role":"assistant","content":[
+                {"type":"server_tool_use","id":"srvtoolu_foreign","name":"advisor","input":{}},
+                {"type":"advisor_tool_result","tool_use_id":"srvtoolu_foreign","content":{"type":"advisor_redacted_result","encrypted_content":"x"}}
+            ]},
+            {"role":"user","content":"and now?"},
+            {"role":"assistant","content":[
+                {"type":"server_tool_use","id":"srvtoolu_mine","name":"advisor","input":{}},
+                {"type":"advisor_tool_result","tool_use_id":"srvtoolu_mine","content":{"type":"advisor_redacted_result","encrypted_content":"y"}},
+                {"type":"text","text":"done"},
+                {"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"ok"},{"type":"advisor_redacted_result","encrypted_content":"z"}]},
+                {"type":"tool_result","tool_use_id":"srvtoolu_other","content":{"type":"advisor_redacted_result","encrypted_content":"w"}}
+            ]}
+        ]})
+    }
+
+    #[test]
+    fn foreign_advisor_blocks_leave_a_conversation_that_moves_account() {
+        let owners: HashMap<&str, &str> = HashMap::from([
+            ("srvtoolu_foreign", "account-a"),
+            ("srvtoolu_mine", "account-b"),
+            ("toolu_1", "account-a"),
+            ("srvtoolu_other", "account-a"),
+        ]);
+        let owner = |id: &str| owners.get(id).map(|o| o.to_string());
+        let mut body = advisor_history();
+        let strip = strip_foreign_advisor_blocks(&mut body, "account-b", owner);
+        assert_eq!(strip.stripped, 4, "{body:#}");
+        assert!(strip.unknown.is_empty());
+        let messages = body["messages"].as_array().unwrap();
+        // The first assistant turn held only foreign advisor state: it goes, and the user
+        // turns around it merge.
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(
+            messages[0]["content"],
+            json!([{"type":"text","text":"plan this"},{"type":"text","text":"and now?"}])
+        );
+        // This account's own advisor call stays.
+        let own: Vec<&str> =
+            messages[1]["content"].as_array().unwrap().iter().filter_map(|b| b["type"].as_str()).collect();
+        assert_eq!(own, ["server_tool_use", "advisor_tool_result", "text", "tool_use"]);
+        // A redacted result nested in an ordinary tool result goes; the result stays for its call.
+        assert_eq!(messages[2]["content"][0]["content"], json!([{"type":"text","text":"ok"}]));
+        // One with no ordinary call goes whole.
+        assert_eq!(messages[2]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(messages.len(), 3);
+
+        // Unknown ids stay, and are reported for the account that accepts them.
+        let mut body = advisor_history();
+        let strip = strip_foreign_advisor_blocks(&mut body, "account-b", |_| None);
+        assert_eq!(strip.stripped, 0);
+        assert_eq!(body, advisor_history());
+        let mut unknown = strip.unknown.clone();
+        unknown.sort();
+        assert_eq!(unknown, ["srvtoolu_foreign", "srvtoolu_mine", "srvtoolu_other", "toolu_1"]);
+        // A conversation without advisor state is untouched and costs no lookup.
+        let mut plain = json!({"messages":[{"role":"user","content":"hi"}]});
+        let strip = strip_foreign_advisor_blocks(&mut plain, "account-b", |_| panic!("no lookup"));
+        assert_eq!(strip, AdvisorStrip::default());
+        assert!(raw_may_have_advisor_blocks(&advisor_history()["messages"].to_string()));
+        assert!(!raw_may_have_advisor_blocks(r#"[{"role":"user","content":"ask the advisor"}]"#));
     }
 }
