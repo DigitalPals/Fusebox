@@ -508,14 +508,10 @@ pub struct Parser {
     reasoning_parts: HashMap<usize, u64>,
     text_seen: HashSet<usize>,
     produced_output: bool,
-    allow_empty_incomplete: bool,
+    reject_empty_incomplete: bool,
 }
 
 impl Parser {
-    pub(crate) fn allow_empty_incomplete(&mut self) {
-        self.allow_empty_incomplete = true;
-    }
-
     pub(crate) fn append_passthrough_text_delta(&mut self, data: &str, aggregate: &mut Aggregate) -> bool {
         let Some(delta) = passthrough_text_delta(data) else { return false };
         self.text_seen.insert(delta.output_index.unwrap_or_default() as usize);
@@ -593,6 +589,10 @@ impl StreamParser for Parser {
         if non_empty {
             self.produced_output = true;
         }
+    }
+
+    fn set_reject_empty_incomplete(&mut self, reject: bool) {
+        self.reject_empty_incomplete = reject;
     }
 
     fn feed_event(&mut self, name: Option<&str>, _data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
@@ -706,7 +706,7 @@ impl StreamParser for Parser {
                 if r["status"] == "failed" {
                     out.push(failure_of(r));
                 } else if (kind == "response.incomplete" || r["status"] == "incomplete")
-                    && !self.allow_empty_incomplete
+                    && self.reject_empty_incomplete
                     && is_empty_incomplete(r, self.produced_output)
                 {
                     out.push(Event::Error { status: 502, message: EMPTY_INCOMPLETE_ERROR.into() });
@@ -736,6 +736,10 @@ impl StreamParser for Parser {
 }
 
 pub fn full_to_events(v: &Value) -> Vec<Event> {
+    full_to_events_checked(v, false)
+}
+
+pub(crate) fn full_to_events_checked(v: &Value, reject_empty_incomplete: bool) -> Vec<Event> {
     let r = if v["response"].is_object() { &v["response"] } else { v };
     let mut out =
         vec![Event::Start { id: r["id"].as_str().map(String::from), model: r["model"].as_str().map(String::from) }];
@@ -780,7 +784,7 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
     if let Some(u) = usage_of(&r["usage"]) {
         out.push(Event::Usage(u));
     }
-    if r["status"] == "incomplete" && is_empty_incomplete(r, false) {
+    if reject_empty_incomplete && r["status"] == "incomplete" && is_empty_incomplete(r, false) {
         out.push(Event::Error { status: 502, message: EMPTY_INCOMPLETE_ERROR.into() });
     } else {
         out.push(Event::Finish(finish_of(r)));
@@ -1269,9 +1273,19 @@ mod tests {
     }
 
     #[test]
-    fn empty_incomplete_becomes_502_only_when_explicitly_empty() {
+    fn empty_incomplete_becomes_502_only_when_enabled_and_explicitly_empty() {
         let empty = incomplete_event(None, json!({"input_tokens": 10, "output_tokens": 0}), json!([]));
+
+        // Disabled by default (non-Codex Responses providers such as xAI/Meta/API-key OpenAI).
+        let mut p_default = Parser::default();
+        let mut out = Vec::new();
+        p_default.feed_event(None, "", Some(&empty), &mut out);
+        assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));
+        assert!(matches!(full_to_events(&empty["response"]).last(), Some(Event::Finish(Finish::Stop))));
+
+        // Enabled (ChatGPT Codex OAuth).
         let mut p = Parser::default();
+        p.set_reject_empty_incomplete(true);
         let mut out = Vec::new();
         p.feed_event(None, "", Some(&empty), &mut out);
         assert!(matches!(out.first(), Some(Event::Usage(_))));
@@ -1280,13 +1294,13 @@ mod tests {
             Some(Event::Error { status: 502, message }) if message == EMPTY_INCOMPLETE_ERROR
         ));
 
-        let full = full_to_events(&empty["response"]);
+        let full = full_to_events_checked(&empty["response"], true);
         assert!(matches!(
             full.last(),
             Some(Event::Error { status: 502, message }) if message == EMPTY_INCOMPLETE_ERROR
         ));
 
-        // Guarded cases stay normal Finish events.
+        // Guarded cases stay normal Finish events even when enabled.
         for (label, ev, expected) in [
             (
                 "content_filter",
@@ -1317,6 +1331,7 @@ mod tests {
             ),
         ] {
             let mut p = Parser::default();
+            p.set_reject_empty_incomplete(true);
             let mut out = Vec::new();
             p.feed_event(None, "", Some(&ev), &mut out);
             assert!(matches!(out.last(), Some(Event::Finish(f)) if *f == expected), "{label}: {out:?}");
@@ -1324,6 +1339,7 @@ mod tests {
 
         // Prior output (stream delta, fast passthrough delta, output_item.done) or explicit opt-out stays Finish.
         let mut p_delta = Parser::default();
+        p_delta.set_reject_empty_incomplete(true);
         let mut out = Vec::new();
         p_delta.feed_event(
             None,
@@ -1335,12 +1351,14 @@ mod tests {
         assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));
 
         let mut p_fast = Parser::default();
+        p_fast.set_reject_empty_incomplete(true);
         let mut out = Vec::new();
         p_fast.note_fast_text_delta(0, true);
         p_fast.feed_event(None, "", Some(&empty), &mut out);
         assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));
 
         let mut p_done = Parser::default();
+        p_done.set_reject_empty_incomplete(true);
         let mut out = Vec::new();
         p_done.feed_event(
             None,
@@ -1352,7 +1370,8 @@ mod tests {
         assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));
 
         let mut p_allowed = Parser::default();
-        p_allowed.allow_empty_incomplete();
+        p_allowed.set_reject_empty_incomplete(true);
+        p_allowed.set_reject_empty_incomplete(false);
         let mut out = Vec::new();
         p_allowed.feed_event(None, "", Some(&empty), &mut out);
         assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));

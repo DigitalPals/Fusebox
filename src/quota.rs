@@ -2102,11 +2102,50 @@ mod tests {
             epoch,
         );
 
+        // Real metered feature names (including uppercase/hyphenated forms) normalize to feature scope
+        // without touching account windows or blocking chat models.
+        observe_codex_event(
+            acct,
+            &json!({
+                "type": "codex.rate_limits",
+                "metered_limit_name": "CODEX-BENGALFOX",
+                "limit_name": "GPT-5.3-Codex-Spark",
+                "rate_limits": {
+                    "primary": { "window_minutes": 300, "used_percent": 100.0, "reset_at": 4102444800i64 }
+                }
+            }),
+            epoch,
+        );
+
+        // Untimed WS account windows (missing or 0 window_minutes) must not create sticky account limits.
+        for bad in [json!({ "used_percent": 100.0 }), json!({ "window_minutes": 0, "used_percent": 100.0 })] {
+            observe_codex_event(
+                acct,
+                &json!({
+                    "type": "codex.rate_limits",
+                    "rate_limits": { "primary": bad }
+                }),
+                epoch,
+            );
+        }
+
         let st = acct.state.lock();
         assert_eq!(st.quota.five_hour_remaining("gpt-6-astra"), Some(90.0));
         assert_eq!(st.quota.weekly_remaining("gpt-6-astra"), Some(80.0));
         assert!(!st.quota.exhausted("gpt-6-astra"));
         assert!(st.quota.exhausted("gpt-5.3-codex-spark"));
+        assert!(
+            !st.quota.limits.iter().any(|l| l.id == "codex:primary_window" || l.id == "codex:secondary_window"),
+            "untimed WS account windows must not create sticky account limits"
+        );
+        let bengalfox = st
+            .quota
+            .limits
+            .iter()
+            .find(|l| l.id == "additional:codex_bengalfox:primary_window")
+            .expect("normalized feature limit");
+        assert_eq!(bengalfox.scope, Scope::Feature("codex_bengalfox".into()));
+        assert_eq!(bengalfox.used_percent, Some(100.0));
     }
 
     #[test]
@@ -2148,7 +2187,8 @@ mod tests {
             st.quota.refreshed_at.unwrap()
         };
 
-        // Interleave a WS event carrying resets_in_seconds, updated code_review, additional map, and zero credits.
+        // Interleave a WS event carrying resets_in_seconds, updated code_review, additional map
+        // (with no repeated inner metered_feature), and zero credits.
         observe_codex_event(
             acct,
             &json!({
@@ -2163,7 +2203,6 @@ mod tests {
                 "additional_rate_limits": {
                     "codex_bengalfox": {
                         "limit_name": "GPT-5.3-Codex-Spark",
-                        "metered_feature": "codex_bengalfox",
                         "rate_limits": {
                             "primary": { "window_minutes": 300, "used_percent": 75, "resets_in_seconds": 900 }
                         }

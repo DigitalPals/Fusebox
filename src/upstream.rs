@@ -965,10 +965,13 @@ pub fn codex_routing_hint(client: &HeaderMap, model: &str, service_tier: Option<
         return None;
     }
     let model = model.trim();
-    if model.is_empty() {
+    if model.is_empty() || model.contains([';', '=']) {
         return None;
     }
     let tier = service_tier.map(str::trim).filter(|t| !t.is_empty());
+    if tier.is_some_and(|t| t.contains([';', '='])) {
+        return None;
+    }
     let hint = match tier {
         Some(tier) => format!("model={model};tier={tier}"),
         None => format!("model={model}"),
@@ -2717,9 +2720,11 @@ mod tests {
         let (_, ws_tiered) = codex_ws_url(&acct, &cfg, &headers, "gpt-6-astra", Some("flex"));
         assert_eq!(get_header(&ws_tiered, "x-codex-routing-hint"), Some("model=gpt-6-astra;tier=flex"));
 
-        // Invalid header values omit the header instead of failing.
+        // Invalid header values or syntax-breaking characters omit the header instead of failing.
         assert_eq!(codex_routing_hint(&headers, "bad\nmodel", None), None);
         assert_eq!(codex_routing_hint(&headers, "   ", Some("priority")), None);
+        assert_eq!(codex_routing_hint(&headers, "gpt-6;tier=spoof", None), None);
+        assert_eq!(codex_routing_hint(&headers, "gpt-6", Some("fast;x=1")), None);
     }
 
     #[test]

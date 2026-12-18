@@ -139,6 +139,10 @@ pub trait StreamParser: Send {
     /// a verified plain text delta (e.g. marking its Responses `output_index` as seen).
     fn note_fast_text_delta(&mut self, _output_index: usize, _non_empty: bool) {}
 
+    /// Controls whether explicitly empty `response.incomplete` endings (0 output
+    /// tokens, empty output, no streamed content) are converted into a 502 error.
+    fn set_reject_empty_incomplete(&mut self, _reject: bool) {}
+
     #[cfg(test)]
     fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
         self.feed_event(ev.event.as_deref(), &ev.data, v, out);

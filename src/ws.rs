@@ -275,7 +275,7 @@ fn ws_error_headers(v: &Value) -> reqwest::header::HeaderMap {
     const MAX_VALUE_LEN: usize = 1024;
     let mut out = reqwest::header::HeaderMap::new();
     let candidates =
-        [v.get("headers"), v.get("body").and_then(|b| b.get("headers")), v.get("error").and_then(|e| e.get("headers"))];
+        [v.get("error").and_then(|e| e.get("headers")), v.get("body").and_then(|b| b.get("headers")), v.get("headers")];
     for map in candidates.into_iter().flatten().filter_map(Value::as_object) {
         for (key, value) in map {
             if out.len() >= MAX_HEADERS {
@@ -288,12 +288,12 @@ fn ws_error_headers(v: &Value) -> reqwest::header::HeaderMap {
                 continue;
             }
             let raw = match value {
-                Value::String(s) => s.trim().to_string(),
+                Value::String(s) => s.clone(),
                 Value::Number(n) => n.to_string(),
                 Value::Bool(b) => b.to_string(),
                 _ => continue,
             };
-            if raw.is_empty() || raw.len() > MAX_VALUE_LEN {
+            if raw.trim().is_empty() || raw.len() > MAX_VALUE_LEN {
                 continue;
             }
             if let Ok(val) = reqwest::header::HeaderValue::from_str(&raw) {
@@ -834,9 +834,7 @@ async fn native_turn(
     }
 
     let mut parser = responses::Parser::default();
-    if generate_false {
-        parser.allow_empty_incomplete();
-    }
+    parser.set_reject_empty_incomplete(!generate_false);
     let mut aggregate = ir::Aggregate::default();
     let mut usage = Usage::default();
     let mut evs = Vec::new();
@@ -852,7 +850,7 @@ async fn native_turn(
             next = tokio::time::timeout(if !forwarded { pre_output_deadline.map(|d|d.saturating_duration_since(tokio::time::Instant::now())).unwrap_or(Duration::from_secs(600)) } else { Duration::from_secs(600) }, up.next()) => next,
             Some(text) = next_interrupt(&mut sess.interrupts) => {
                 // The client explicitly asked to stop this response; an empty incomplete end is expected.
-                parser.allow_empty_incomplete();
+                parser.set_reject_empty_incomplete(false);
                 // The response still ends with response.completed, read as usual.
                 if let Err(failure) = upstream_write("interrupt", up.send(tungstenite::Message::Text(text.into()))).await {
                     failure.log(&sess.connection_id, "interrupt");
@@ -1028,8 +1026,11 @@ async fn native_turn(
                 return Native::Fallback("upstream_busy");
             }
         }
-        terminal = matches!(kind, "response.completed" | "response.incomplete" | "response.failed" | "error");
-        if kind == "response.incomplete"
+        terminal = matches!(
+            kind,
+            "response.completed" | "response.incomplete" | "response.done" | "response.failed" | "error"
+        );
+        if matches!(kind, "response.incomplete" | "response.completed" | "response.done")
             && let Some((status, msg)) = error.clone()
             && msg == responses::EMPTY_INCOMPLETE_ERROR
         {
@@ -1226,6 +1227,8 @@ mod tests {
     #[test]
     fn ws_error_headers_extracts_bounded_headers_from_error_frames() {
         let mut big = serde_json::Map::new();
+        big.insert("retry-after".into(), json!("5"));
+        big.insert("x-newline".into(), json!("\n5\n"));
         for i in 0..80 {
             big.insert(format!("x-extra-{i}"), json!("ok"));
         }
@@ -1250,13 +1253,24 @@ mod tests {
             }
         });
         let headers = ws_error_headers(&frame);
-        assert_eq!(headers.get("retry-after").and_then(|v| v.to_str().ok()), Some("120"));
-        assert_eq!(headers.get("x-flag").and_then(|v| v.to_str().ok()), Some("true"));
-        assert_eq!(headers.get("x-codex-primary-used-percent").and_then(|v| v.to_str().ok()), Some("75"));
+        // `error.headers` takes precedence over `body.headers` and top-level `headers` (matching Codex 0.177.1).
+        assert_eq!(headers.get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+        assert!(headers.get("x-newline").is_none(), "control chars in header values must be rejected");
         assert!(headers.get("x-empty").is_none());
         assert!(headers.get("x-too-long").is_none());
         assert!(headers.get("x-object").is_none());
         assert_eq!(headers.len(), 64);
+
+        // Smaller map verifies body + top-level fallback when error.headers does not fill the cap.
+        let layered = ws_error_headers(&json!({
+            "type": "error",
+            "headers": { "retry-after": 12, "x-flag": true },
+            "body": { "headers": { "x-codex-primary-used-percent": "75" } },
+            "error": { "headers": { "retry-after": "5" } }
+        }));
+        assert_eq!(layered.get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+        assert_eq!(layered.get("x-flag").and_then(|v| v.to_str().ok()), Some("true"));
+        assert_eq!(layered.get("x-codex-primary-used-percent").and_then(|v| v.to_str().ok()), Some("75"));
     }
 
     #[tokio::test]
@@ -1442,33 +1456,39 @@ mod tests {
         let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let conns_cb = connections.clone();
         let upstream_task = tokio::spawn(async move {
-            // Connection 1: turn 1 (generate: false) -> empty incomplete OK;
-            //               turn 2 (interrupted) -> empty incomplete OK;
-            //               turn 3 (ordinary turn) -> empty incomplete => proxy converts to 502 and closes socket.
+            // Connection 1:
+            //   turn 1 (generate: false) -> empty incomplete OK;
+            //   turn 2 (client sends in-flight response.interrupt) -> empty incomplete without reason OK;
+            //   turn 3 (ordinary turn) -> response.completed with status=incomplete + 0 tokens => 502 + socket closed.
             let (socket, _) = upstream_listener.accept().await.unwrap();
             conns_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-            for (id, reason) in [("resp_warm", None), ("resp_int", Some("interrupted")), ("resp_bad", None)] {
+            for (id, wait_interrupt, event_kind) in [
+                ("resp_warm", false, "response.incomplete"),
+                ("resp_int", true, "response.incomplete"),
+                ("resp_bad", false, "response.completed"),
+            ] {
                 let _ = ws.next().await;
                 ws.send(tungstenite::Message::Text(
                     json!({"type":"response.created","response":{"id":id,"status":"in_progress"}}).to_string().into(),
                 ))
                 .await
                 .unwrap();
-                let mut resp = json!({
+                if wait_interrupt {
+                    let msg = ws.next().await.unwrap().unwrap();
+                    let tungstenite::Message::Text(txt) = msg else { panic!("expected interrupt text") };
+                    let parsed: Value = serde_json::from_str(&txt).unwrap();
+                    assert_eq!(parsed["type"], "response.interrupt");
+                }
+                let resp = json!({
                     "id": id,
                     "status": "incomplete",
                     "output": [],
                     "usage": { "input_tokens": 2, "output_tokens": 0 }
                 });
-                if let Some(reason) = reason {
-                    resp["incomplete_details"] = json!({ "reason": reason });
-                }
-                ws.send(tungstenite::Message::Text(
-                    json!({ "type": "response.incomplete", "response": resp }).to_string().into(),
-                ))
-                .await
-                .unwrap();
+                ws.send(tungstenite::Message::Text(json!({ "type": event_kind, "response": resp }).to_string().into()))
+                    .await
+                    .unwrap();
             }
             // Connection 2 proves turn 3 discarded the upstream socket.
             let (socket2, _) = upstream_listener.accept().await.unwrap();
@@ -1557,7 +1577,7 @@ mod tests {
         assert_eq!(recv(&mut client).await["type"], "response.incomplete");
         assert_eq!(wait_recent(&app, 1).await, 200);
 
-        // Turn 2: interrupted incomplete passes through as response.incomplete (status 200).
+        // Turn 2: in-flight client response.interrupt allows an empty incomplete (even without reason) as 200.
         client
             .send(tungstenite::Message::Text(
                 json!({"type":"response.create","model":"gpt-6.1-sol","input":"stop"}).to_string().into(),
@@ -1565,6 +1585,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recv(&mut client).await["type"], "response.created");
+        client.send(tungstenite::Message::Text(json!({"type":"response.interrupt"}).to_string().into())).await.unwrap();
         assert_eq!(recv(&mut client).await["type"], "response.incomplete");
         assert_eq!(wait_recent(&app, 2).await, 200);
 

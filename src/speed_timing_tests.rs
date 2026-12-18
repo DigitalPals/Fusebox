@@ -240,7 +240,7 @@ async fn bootstrap_reports_when_held_reasoning_began() {
     .await;
     let limits = crate::stream_limits::Limits::default();
     let mut first_error = None;
-    let boot = bootstrap(body, Format::Responses, None, &limits, "gpt-6.1-sol", &mut first_error).await;
+    let boot = bootstrap(body, Format::Responses, None, &limits, "gpt-6.1-sol", &mut first_error, false).await;
     let released = tokio::time::Instant::now();
     let Boot::Ready(_, Some(at)) = boot else { panic!("held reasoning without its start") };
     assert!(released - at >= BOOT_HOLD - Duration::from_millis(50), "{:?}", released - at);
@@ -315,7 +315,7 @@ async fn a_held_codex_stream_is_timed_from_its_reasoning_item() {
     let limits = crate::stream_limits::Limits::default();
     let mut first_error = None;
     let Boot::Ready(stream, reasoning_at) =
-        bootstrap(body, Format::Responses, None, &limits, "gpt-6.1-sol", &mut first_error).await
+        bootstrap(body, Format::Responses, None, &limits, "gpt-6.1-sol", &mut first_error, false).await
     else {
         panic!("the stream should be released after the hold")
     };

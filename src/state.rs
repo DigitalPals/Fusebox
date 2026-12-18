@@ -154,7 +154,9 @@ impl App {
     }
 
     pub fn set_config(&self, cfg: Config) {
-        let reset_embedding_cache = self.cfg().embeddings != cfg.embeddings;
+        let prev = self.cfg();
+        let reset_embedding_cache = prev.embeddings != cfg.embeddings;
+        let reenable_compression = !prev.codex_request_compression && cfg.codex_request_compression;
         crate::clients::configure(&cfg.client_identities);
         self.http.set_default_proxy(&cfg.proxy_url);
         self.pool.reload(&cfg);
@@ -163,6 +165,9 @@ impl App {
         self.cfg.store(Arc::new(cfg));
         if reset_embedding_cache {
             self.embedding_cache.lock().clear();
+        }
+        if reenable_compression {
+            self.codex_compression_disabled.store(false, Ordering::Relaxed);
         }
         self.broadcast("accounts", serde_json::Value::Null);
     }
