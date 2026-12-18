@@ -42,6 +42,7 @@ session-affinity: true        # keep each coding session on one account, for pro
 session-affinity-idle-seconds: 86400 # forget assignments after a day without requests
 provider-session-idle-seconds: 1800 # fresh provider identity after 30 minutes idle; 1–86400
 codex-websockets: true        # native WebSocket relay to ChatGPT
+codex-request-compression: true # zstd-compress ChatGPT Codex OAuth HTTP `/responses` bodies
 claude-cloak: true            # present non-Claude-Code clients as Claude Code on OAuth accounts
 claude-subscription-fast-mode: false # send Claude fast mode to subscriptions only with usage credits
 banked-resets: false          # show and spend banked Claude/ChatGPT limit resets (unofficial endpoints)

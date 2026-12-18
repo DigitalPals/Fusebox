@@ -216,11 +216,7 @@ async fn decompress_codex_zstd(payload: bytes::Bytes) -> Result<bytes::Bytes, St
             .map(bytes::Bytes::from)
             .map_err(|e| e.to_string())
     };
-    if len >= 64 * 1024 {
-        tokio::task::spawn_blocking(decode).await.map_err(|e| e.to_string())?
-    } else {
-        decode()
-    }
+    if len >= 64 * 1024 { tokio::task::spawn_blocking(decode).await.map_err(|e| e.to_string())? } else { decode() }
 }
 
 fn compression_rejected(status: u16, body: &str) -> bool {
@@ -2467,7 +2463,15 @@ pub(crate) fn plan_attempt(
     };
     Ok(Plan {
         shape,
-        wire: WireRequest { url: prepared.url, headers: prepared.headers, payload, policy, names, fast, compressed: false },
+        wire: WireRequest {
+            url: prepared.url,
+            headers: prepared.headers,
+            payload,
+            policy,
+            names,
+            fast,
+            compressed: false,
+        },
         control_downgrades,
     })
 }
@@ -3357,6 +3361,7 @@ fn stream_error_frame(format: Format, status: u16, message: &str) -> Frame {
     if format == Format::Responses {
         body["type"] = "error".into();
         body["status"] = status.into();
+        body["error"]["code"] = formats::responses::error_code(status).into();
     }
     Frame::named_bytes("error", body.to_string())
 }
@@ -3393,10 +3398,14 @@ fn native_json_metadata(format: Format, bytes: &bytes::Bytes) -> Option<NativeJs
 
     let output = match format {
         Format::Responses => {
-            if !matches!(body.raw("status"), Some("\"completed\"" | "\"incomplete\"")) {
+            let status = body.raw("status");
+            if !matches!(status, Some("\"completed\"" | "\"incomplete\"")) {
                 return None;
             }
             let output = body.raw("output").filter(|output| output.starts_with('['))?;
+            if status == Some("\"incomplete\"") && output == "[]" {
+                return None;
+            }
             if output.contains("\"internal_chat_message_metadata_passthrough\"") {
                 return None;
             }
@@ -3568,6 +3577,23 @@ async fn bootstrap(
                 reasoning_at = Some(tokio::time::Instant::now());
             }
             let opens = |e: &Event| is_content(e) || matches!(e, Event::Error { .. } | Event::Finish(_));
+            if native == Format::Responses
+                && !events[..before].iter().any(opens)
+                && let Some(v) = parsed.as_ref()
+                && (v["type"] == "response.incomplete" || v["response"]["status"] == "incomplete")
+            {
+                let r = &v["response"];
+                let reason = r["incomplete_details"]["reason"].as_str();
+                let output_tokens = r["usage"]["output_tokens"].as_u64();
+                let failing_over = events[before..].iter().any(|e| matches!(e, Event::Error { status: 502, .. }));
+                tracing::warn!(
+                    model,
+                    reason,
+                    output_tokens,
+                    failing_over,
+                    "responses stream opened with content-less response.incomplete"
+                );
+            }
             if first_error.is_none()
                 && !events[..before].iter().any(opens)
                 && events[before..].iter().any(|e| matches!(e, Event::Error { .. }))
@@ -3930,8 +3956,20 @@ fn passthrough_stream(
                         );
                         continue;
                     }
+                    let mut empty_incomplete_error: Option<(u16, String)> = None;
                     for ev in events {
                         this.tracker.observe_stream_event(&ev);
+                        if this.native == Format::Responses
+                            && let Event::Error { status, message } = &ev
+                            && message == formats::responses::EMPTY_INCOMPLETE_ERROR
+                        {
+                            empty_incomplete_error = Some((*status, message.clone()));
+                        }
+                    }
+                    if let Some((status, message)) = empty_incomplete_error {
+                        this.tracker.finish_stream();
+                        this.finished = true;
+                        return Poll::Ready(Some(stream_error_frame(this.native, status, &message)));
                     }
                     let claude_stop = this.native == Format::Claude
                         && (sse.event.as_deref() == Some("message_stop")
@@ -5021,5 +5059,111 @@ mod fast_relay_tests {
         assert_eq!(app_retry.codex_compression_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         server.abort();
+    }
+
+    #[test]
+    fn stream_error_frame_uses_string_code_for_responses() {
+        let frame = stream_error_frame(Format::Responses, 502, "upstream failed");
+        assert_eq!(frame.event.as_deref(), Some("error"));
+        let parsed: Value = serde_json::from_str(frame.data_str()).unwrap();
+        assert_eq!(parsed["type"], "error");
+        assert_eq!(parsed["status"], 502);
+        assert_eq!(parsed["error"]["code"], "server_error");
+        assert_eq!(parsed["error"]["message"], "upstream failed");
+    }
+
+    #[tokio::test]
+    async fn empty_incomplete_response_fails_over_in_bootstrap_and_errors_in_passthrough_and_collect() {
+        let empty_incomplete = json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_empty",
+                "status": "incomplete",
+                "output": [],
+                "usage": { "input_tokens": 5, "output_tokens": 0 }
+            }
+        });
+        let created = json!({
+            "type": "response.created",
+            "response": { "id": "resp_empty", "status": "in_progress" }
+        });
+
+        // 1. bootstrap turns empty response.incomplete into Boot::Failed(502), while content_filter stays Ready.
+        let limits = crate::stream_limits::Limits::default();
+        let mut first_error = None;
+        let failed = bootstrap(
+            body(
+                &[vec![("response.created", created.clone()), ("response.incomplete", empty_incomplete.clone())]],
+                true,
+            ),
+            Format::Responses,
+            None,
+            &limits,
+            "gpt-6.1-sol",
+            &mut first_error,
+        )
+        .await;
+        assert!(matches!(failed, Boot::Failed { status: 502, .. }));
+
+        let filtered = json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_filter",
+                "status": "incomplete",
+                "incomplete_details": { "reason": "content_filter" },
+                "output": [],
+                "usage": { "input_tokens": 5, "output_tokens": 0 }
+            }
+        });
+        let mut first_error = None;
+        let ready = bootstrap(
+            body(&[vec![("response.created", created.clone()), ("response.incomplete", filtered)]], true),
+            Format::Responses,
+            None,
+            &limits,
+            "gpt-6.1-sol",
+            &mut first_error,
+        )
+        .await;
+        assert!(matches!(ready, Boot::Ready(..)));
+
+        // 2. PassthroughStream converts empty response.incomplete into a Responses error frame with string code.
+        let (app, tr) = tracker(Format::Responses);
+        let frames: Vec<Frame> = passthrough_stream(
+            body(
+                &[vec![("response.created", created.clone()), ("response.incomplete", empty_incomplete.clone())]],
+                true,
+            ),
+            Format::Responses,
+            tr,
+            false,
+            16 << 20,
+            false,
+        )
+        .collect()
+        .await;
+        let last: Value = serde_json::from_str(frames.last().unwrap().data_str()).unwrap();
+        assert_eq!(last["type"], "error");
+        assert_eq!(last["status"], 502);
+        assert_eq!(last["error"]["code"], "server_error");
+        assert_eq!(app.stats.recent.lock()[0].status, 502);
+
+        // 3. collect_passthrough returns Reply::Error(502, ...).
+        let (_app, tr) = tracker(Format::Responses);
+        let collected = collect_passthrough(
+            body(&[vec![("response.created", created), ("response.incomplete", empty_incomplete.clone())]], true),
+            Format::Responses,
+            tr,
+            Format::Responses,
+            16 << 20,
+        )
+        .await;
+        assert!(matches!(collected, Reply::Error(502, _)));
+
+        // 4. native_json_metadata rejects incomplete empty output so checked_full_events produces 502.
+        let raw_json = bytes::Bytes::from(empty_incomplete["response"].to_string());
+        assert!(native_json_metadata(Format::Responses, &raw_json).is_none());
+        let events = checked_full_events(Format::Responses, &empty_incomplete["response"]);
+        assert!(events.iter().any(|e| matches!(e, Event::Error { status: 502, .. })));
     }
 }

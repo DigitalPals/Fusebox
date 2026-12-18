@@ -432,7 +432,7 @@ pub(super) struct PassthroughTextDelta<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
     #[serde(borrow)]
-    delta: StrOnly<'a>,
+    pub(super) delta: StrOnly<'a>,
     pub(super) output_index: Option<u64>,
     #[serde(rename = "content_index")]
     _content_index: Option<u64>,
@@ -498,6 +498,8 @@ pub(super) fn passthrough_text_delta(data: &str) -> Option<PassthroughTextDelta<
     (delta.kind == "response.output_text.delta").then_some(delta)
 }
 
+pub(crate) const EMPTY_INCOMPLETE_ERROR: &str = "upstream returned an empty incomplete response";
+
 #[derive(Default)]
 pub struct Parser {
     started: bool,
@@ -505,13 +507,20 @@ pub struct Parser {
     custom: HashSet<usize>,
     reasoning_parts: HashMap<usize, u64>,
     text_seen: HashSet<usize>,
+    produced_output: bool,
+    allow_empty_incomplete: bool,
 }
 
 impl Parser {
+    pub(crate) fn allow_empty_incomplete(&mut self) {
+        self.allow_empty_incomplete = true;
+    }
+
     pub(crate) fn append_passthrough_text_delta(&mut self, data: &str, aggregate: &mut Aggregate) -> bool {
         let Some(delta) = passthrough_text_delta(data) else { return false };
         self.text_seen.insert(delta.output_index.unwrap_or_default() as usize);
         if !delta.delta.is_empty() {
+            self.produced_output = true;
             if !matches!(aggregate.parts.last(), Some(Part::Text(_))) {
                 aggregate.parts.push(Part::Text(String::new()));
             }
@@ -521,6 +530,28 @@ impl Parser {
         }
         true
     }
+}
+
+/// True only when an incomplete response explicitly produced zero output tokens,
+/// zero output items, and zero streamed content, excluding normal client-triggered
+/// stops (`content_filter`, `interrupted`, `cancelled`).
+pub(crate) fn is_empty_incomplete(r: &Value, produced_output: bool) -> bool {
+    if produced_output {
+        return false;
+    }
+    if r["output"].as_array().is_some_and(|items| !items.is_empty()) {
+        return false;
+    }
+    if matches!(r["incomplete_details"]["reason"].as_str(), Some("content_filter" | "interrupted" | "cancelled")) {
+        return false;
+    }
+    if r["usage"]["output_tokens"].as_u64() != Some(0) {
+        return false;
+    }
+    if r["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().is_some_and(|n| n > 0) {
+        return false;
+    }
+    true
 }
 
 pub fn usage_of(u: &Value) -> Option<Usage> {
@@ -557,8 +588,11 @@ fn failure_of(response: &Value) -> Event {
 }
 
 impl StreamParser for Parser {
-    fn note_fast_text_delta(&mut self, output_index: usize) {
+    fn note_fast_text_delta(&mut self, output_index: usize, non_empty: bool) {
         self.text_seen.insert(output_index);
+        if non_empty {
+            self.produced_output = true;
+        }
     }
 
     fn feed_event(&mut self, name: Option<&str>, _data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
@@ -576,6 +610,14 @@ impl StreamParser for Parser {
             }
             "response.output_item.added" => {
                 let item = &v["item"];
+                if item["content"].as_array().is_some_and(|a| !a.is_empty())
+                    || item["summary"].as_array().is_some_and(|a| !a.is_empty())
+                    || item["encrypted_content"].as_str().is_some_and(|s| !s.is_empty())
+                    || item["arguments"].as_str().is_some_and(|s| !s.is_empty())
+                    || item["input"].as_str().is_some_and(|s| !s.is_empty())
+                {
+                    self.produced_output = true;
+                }
                 match item["type"].as_str() {
                     Some("reasoning") => out.push(Event::ReasoningStart),
                     Some("function_call") | Some("custom_tool_call") => {
@@ -598,7 +640,13 @@ impl StreamParser for Parser {
             "response.output_text.delta" => {
                 self.text_seen.insert(idx);
                 if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
+                    self.produced_output = true;
                     out.push(Event::Text(d.to_string()));
+                }
+            }
+            "response.refusal.delta" | "response.custom_tool_call_input.delta" => {
+                if v["delta"].as_str().is_some_and(|d| !d.is_empty()) {
+                    self.produced_output = true;
                 }
             }
             "response.reasoning_summary_part.added" => {
@@ -610,16 +658,19 @@ impl StreamParser for Parser {
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
+                    self.produced_output = true;
                     out.push(Event::Reasoning(d.to_string()));
                 }
             }
             "response.function_call_arguments.delta" => {
                 if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
+                    self.produced_output = true;
                     self.had_args.insert(idx);
                     out.push(Event::ToolArgs { key: idx, delta: d.to_string() });
                 }
             }
             "response.output_item.done" => {
+                self.produced_output = true;
                 let item = &v["item"];
                 match item["type"].as_str() {
                     Some("reasoning") => {
@@ -654,6 +705,11 @@ impl StreamParser for Parser {
                 }
                 if r["status"] == "failed" {
                     out.push(failure_of(r));
+                } else if (kind == "response.incomplete" || r["status"] == "incomplete")
+                    && !self.allow_empty_incomplete
+                    && is_empty_incomplete(r, self.produced_output)
+                {
+                    out.push(Event::Error { status: 502, message: EMPTY_INCOMPLETE_ERROR.into() });
                 } else {
                     out.push(Event::Finish(finish_of(r)));
                 }
@@ -724,7 +780,11 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
     if let Some(u) = usage_of(&r["usage"]) {
         out.push(Event::Usage(u));
     }
-    out.push(Event::Finish(finish_of(r)));
+    if r["status"] == "incomplete" && is_empty_incomplete(r, false) {
+        out.push(Event::Error { status: 502, message: EMPTY_INCOMPLETE_ERROR.into() });
+    } else {
+        out.push(Event::Finish(finish_of(r)));
+    }
     out
 }
 
@@ -1189,4 +1249,112 @@ pub fn render_full(agg: &Aggregate, model: &str, req: &Request) -> Value {
     r.close(None);
     let output = std::mem::take(&mut r.output);
     r.terminal_response(&agg.usage, agg.finish, output).1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn incomplete_event(reason: Option<&str>, usage: Value, output: Value) -> Value {
+        let mut resp = json!({
+            "id": "resp_inc",
+            "status": "incomplete",
+            "output": output,
+            "usage": usage,
+        });
+        if let Some(reason) = reason {
+            resp["incomplete_details"] = json!({ "reason": reason });
+        }
+        json!({ "type": "response.incomplete", "response": resp })
+    }
+
+    #[test]
+    fn empty_incomplete_becomes_502_only_when_explicitly_empty() {
+        let empty = incomplete_event(None, json!({"input_tokens": 10, "output_tokens": 0}), json!([]));
+        let mut p = Parser::default();
+        let mut out = Vec::new();
+        p.feed_event(None, "", Some(&empty), &mut out);
+        assert!(matches!(out.first(), Some(Event::Usage(_))));
+        assert!(matches!(
+            out.last(),
+            Some(Event::Error { status: 502, message }) if message == EMPTY_INCOMPLETE_ERROR
+        ));
+
+        let full = full_to_events(&empty["response"]);
+        assert!(matches!(
+            full.last(),
+            Some(Event::Error { status: 502, message }) if message == EMPTY_INCOMPLETE_ERROR
+        ));
+
+        // Guarded cases stay normal Finish events.
+        for (label, ev, expected) in [
+            (
+                "content_filter",
+                incomplete_event(Some("content_filter"), json!({"output_tokens": 0}), json!([])),
+                Finish::Filter,
+            ),
+            (
+                "interrupted",
+                incomplete_event(Some("interrupted"), json!({"output_tokens": 0}), json!([])),
+                Finish::Stop,
+            ),
+            ("cancelled", incomplete_event(Some("cancelled"), json!({"output_tokens": 0}), json!([])), Finish::Stop),
+            ("missing_usage", incomplete_event(None, Value::Null, json!([])), Finish::Stop),
+            ("nonzero_tokens", incomplete_event(None, json!({"output_tokens": 5}), json!([])), Finish::Stop),
+            (
+                "nonzero_reasoning",
+                incomplete_event(
+                    None,
+                    json!({"output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 3}}),
+                    json!([]),
+                ),
+                Finish::Stop,
+            ),
+            (
+                "nonempty_output",
+                incomplete_event(None, json!({"output_tokens": 0}), json!([{"type": "message", "content": []}])),
+                Finish::Stop,
+            ),
+        ] {
+            let mut p = Parser::default();
+            let mut out = Vec::new();
+            p.feed_event(None, "", Some(&ev), &mut out);
+            assert!(matches!(out.last(), Some(Event::Finish(f)) if *f == expected), "{label}: {out:?}");
+        }
+
+        // Prior output (stream delta, fast passthrough delta, output_item.done) or explicit opt-out stays Finish.
+        let mut p_delta = Parser::default();
+        let mut out = Vec::new();
+        p_delta.feed_event(
+            None,
+            "",
+            Some(&json!({"type":"response.output_text.delta","output_index":0,"delta":"hi"})),
+            &mut out,
+        );
+        p_delta.feed_event(None, "", Some(&empty), &mut out);
+        assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));
+
+        let mut p_fast = Parser::default();
+        let mut out = Vec::new();
+        p_fast.note_fast_text_delta(0, true);
+        p_fast.feed_event(None, "", Some(&empty), &mut out);
+        assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));
+
+        let mut p_done = Parser::default();
+        let mut out = Vec::new();
+        p_done.feed_event(
+            None,
+            "",
+            Some(&json!({"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call"}})),
+            &mut out,
+        );
+        p_done.feed_event(None, "", Some(&empty), &mut out);
+        assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));
+
+        let mut p_allowed = Parser::default();
+        p_allowed.allow_empty_incomplete();
+        let mut out = Vec::new();
+        p_allowed.feed_event(None, "", Some(&empty), &mut out);
+        assert!(matches!(out.last(), Some(Event::Finish(Finish::Stop))));
+    }
 }

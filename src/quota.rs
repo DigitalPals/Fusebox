@@ -2186,10 +2186,7 @@ mod tests {
                 st.quota.limits.iter().any(|l| l.id == "individual_spending"),
                 "partial WS update must keep limits learned from /wham/usage"
             );
-            assert_eq!(
-                st.quota.limits.iter().filter(|l| l.id == "code_review:primary_window").count(),
-                1
-            );
+            assert_eq!(st.quota.limits.iter().filter(|l| l.id == "code_review:primary_window").count(), 1);
             assert_eq!(
                 st.quota.limits.iter().find(|l| l.id == "code_review:primary_window").unwrap().used_percent,
                 Some(60.0)

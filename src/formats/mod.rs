@@ -137,7 +137,7 @@ pub trait StreamParser: Send {
 
     /// Keeps parser state synchronized when native passthrough skips DOM parsing of
     /// a verified plain text delta (e.g. marking its Responses `output_index` as seen).
-    fn note_fast_text_delta(&mut self, _output_index: usize) {}
+    fn note_fast_text_delta(&mut self, _output_index: usize, _non_empty: bool) {}
 
     #[cfg(test)]
     fn feed_value(&mut self, ev: &SseEvent, v: Option<&Value>, out: &mut Vec<Event>) {
@@ -556,7 +556,7 @@ pub fn observe_fast_passthrough_text_delta(
     match format {
         Format::Responses if sse_event.is_none_or(|name| name == "response.output_text.delta") => {
             let Some(delta) = responses::passthrough_text_delta(data) else { return false };
-            parser.note_fast_text_delta(delta.output_index.unwrap_or_default() as usize);
+            parser.note_fast_text_delta(delta.output_index.unwrap_or_default() as usize, !delta.delta.is_empty());
             true
         }
         Format::Claude if sse_event.is_none_or(|name| name == "content_block_delta") => {

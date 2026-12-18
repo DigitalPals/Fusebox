@@ -65,10 +65,9 @@ fn rate(v: &Value, id: &str, name: &str, scope: Scope, out: &mut Reading) {
     let account = scope == Scope::Account;
     let mut exhausted_resets = Vec::new();
     let mut exhausted = false;
-    for (snake, camel, short) in [
-        ("primary_window", "primaryWindow", "primary"),
-        ("secondary_window", "secondaryWindow", "secondary"),
-    ] {
+    for (snake, camel, short) in
+        [("primary_window", "primaryWindow", "primary"), ("secondary_window", "secondaryWindow", "secondary")]
+    {
         let w = v.get(snake).or_else(|| v.get(camel)).or_else(|| v.get(short)).unwrap_or(&Value::Null);
         if !w.is_object() {
             continue;
@@ -132,15 +131,10 @@ pub(super) fn codex_no_five_hour(v: &Value) -> bool {
 }
 
 fn codex_rate_object(v: &Value) -> Option<&Value> {
-    [
-        v.get("rate_limit"),
-        v.get("rateLimit"),
-        v.get("rate_limits"),
-        v.get("rateLimits"),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|candidate| candidate.is_object())
+    [v.get("rate_limit"), v.get("rateLimit"), v.get("rate_limits"), v.get("rateLimits")]
+        .into_iter()
+        .flatten()
+        .find(|candidate| candidate.is_object())
 }
 
 fn codex_model_candidate(candidate: &str) -> bool {
@@ -224,9 +218,8 @@ pub(super) fn codex_event(v: &Value) -> Reading {
         .or_else(|| text(field(v, "limit_name", "limitName")))
         .or_else(|| text(field(rl, "metered_limit_name", "meteredLimitName")))
         .or_else(|| text(field(rl, "limit_name", "limitName")));
-    let is_account = metered_name
-        .as_deref()
-        .is_none_or(|name| name.trim().to_ascii_lowercase().replace('-', "_") == "codex");
+    let is_account =
+        metered_name.as_deref().is_none_or(|name| name.trim().to_ascii_lowercase().replace('-', "_") == "codex");
     if is_account {
         rate(rl, "codex", "Account allowance", Scope::Account, &mut out);
     } else {

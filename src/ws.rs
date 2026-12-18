@@ -274,11 +274,8 @@ fn ws_error_headers(v: &Value) -> reqwest::header::HeaderMap {
     const MAX_HEADERS: usize = 64;
     const MAX_VALUE_LEN: usize = 1024;
     let mut out = reqwest::header::HeaderMap::new();
-    let candidates = [
-        v.get("headers"),
-        v.get("body").and_then(|b| b.get("headers")),
-        v.get("error").and_then(|e| e.get("headers")),
-    ];
+    let candidates =
+        [v.get("headers"), v.get("body").and_then(|b| b.get("headers")), v.get("error").and_then(|e| e.get("headers"))];
     for map in candidates.into_iter().flatten().filter_map(Value::as_object) {
         for (key, value) in map {
             if out.len() >= MAX_HEADERS {
@@ -804,6 +801,7 @@ async fn native_turn(
         cache_scope,
         None,
     ));
+    let generate_false = payload.get("generate") == Some(&Value::Bool(false));
     let payload = payload.to_string();
     let pre_output_deadline = (cfg.stream_limits.pre_output_timeout_seconds > 0)
         .then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.stream_limits.pre_output_timeout_seconds));
@@ -836,6 +834,9 @@ async fn native_turn(
     }
 
     let mut parser = responses::Parser::default();
+    if generate_false {
+        parser.allow_empty_incomplete();
+    }
     let mut aggregate = ir::Aggregate::default();
     let mut usage = Usage::default();
     let mut evs = Vec::new();
@@ -850,6 +851,8 @@ async fn native_turn(
         let next = tokio::select! {
             next = tokio::time::timeout(if !forwarded { pre_output_deadline.map(|d|d.saturating_duration_since(tokio::time::Instant::now())).unwrap_or(Duration::from_secs(600)) } else { Duration::from_secs(600) }, up.next()) => next,
             Some(text) = next_interrupt(&mut sess.interrupts) => {
+                // The client explicitly asked to stop this response; an empty incomplete end is expected.
+                parser.allow_empty_incomplete();
                 // The response still ends with response.completed, read as usual.
                 if let Err(failure) = upstream_write("interrupt", up.send(tungstenite::Message::Text(text.into()))).await {
                     failure.log(&sess.connection_id, "interrupt");
@@ -1026,6 +1029,21 @@ async fn native_turn(
             }
         }
         terminal = matches!(kind, "response.completed" | "response.incomplete" | "response.failed" | "error");
+        if kind == "response.incomplete"
+            && let Some((status, msg)) = error.clone()
+            && msg == responses::EMPTY_INCOMPLETE_ERROR
+        {
+            sess.discard_upstream();
+            close_upstream(&mut up, &sess.connection_id, "empty_incomplete").await;
+            let body =
+                json!({ "error": { "message": msg, "type": "server_error", "code": responses::error_code(status) } });
+            if send(tx, error_event(status, &body)).await.is_err() {
+                tracker.finish(499, &usage, Some("client disconnected".into()));
+                return Native::Gone;
+            }
+            tracker.finish(status, &usage, Some(msg));
+            return Native::Done;
+        }
         if matches!(kind, "response.completed" | "response.incomplete")
             && let Some(response) = v.get_mut("response")
         {
@@ -1339,8 +1357,7 @@ mod tests {
             let (socket, _) = upstream_listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_hdr_async(
                 socket,
-                move |req: &tungstenite::handshake::server::Request,
-                      resp: tungstenite::handshake::server::Response| {
+                move |req: &tungstenite::handshake::server::Request, resp: tungstenite::handshake::server::Response| {
                     *seen_hint_cb.lock() =
                         req.headers().get("x-codex-routing-hint").and_then(|v| v.to_str().ok()).map(String::from);
                     Ok(resp)
@@ -1397,10 +1414,8 @@ mod tests {
 
         let (mut client, _) =
             tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/v1/responses")).await.unwrap();
-        for (model, tier, expected_id) in [
-            ("gpt-6.1-sol", Some("priority"), "resp_1"),
-            ("gpt-6-astra", None, "resp_2"),
-        ] {
+        for (model, tier, expected_id) in [("gpt-6.1-sol", Some("priority"), "resp_1"), ("gpt-6-astra", None, "resp_2")]
+        {
             let mut turn = json!({ "type": "response.create", "model": model, "input": "hi" });
             if let Some(tier) = tier {
                 turn["service_tier"] = tier.into();
@@ -1414,6 +1429,165 @@ mod tests {
         }
 
         assert_eq!(seen_hint.lock().as_deref(), Some("model=gpt-6.1-sol;tier=priority"));
+        proxy_task.abort();
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_ws_empty_incomplete_emits_502_while_generate_false_and_interrupted_pass_through() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conns_cb = connections.clone();
+        let upstream_task = tokio::spawn(async move {
+            // Connection 1: turn 1 (generate: false) -> empty incomplete OK;
+            //               turn 2 (interrupted) -> empty incomplete OK;
+            //               turn 3 (ordinary turn) -> empty incomplete => proxy converts to 502 and closes socket.
+            let (socket, _) = upstream_listener.accept().await.unwrap();
+            conns_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            for (id, reason) in [("resp_warm", None), ("resp_int", Some("interrupted")), ("resp_bad", None)] {
+                let _ = ws.next().await;
+                ws.send(tungstenite::Message::Text(
+                    json!({"type":"response.created","response":{"id":id,"status":"in_progress"}}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                let mut resp = json!({
+                    "id": id,
+                    "status": "incomplete",
+                    "output": [],
+                    "usage": { "input_tokens": 2, "output_tokens": 0 }
+                });
+                if let Some(reason) = reason {
+                    resp["incomplete_details"] = json!({ "reason": reason });
+                }
+                ws.send(tungstenite::Message::Text(
+                    json!({ "type": "response.incomplete", "response": resp }).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+            // Connection 2 proves turn 3 discarded the upstream socket.
+            let (socket2, _) = upstream_listener.accept().await.unwrap();
+            conns_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut ws2 = tokio_tungstenite::accept_async(socket2).await.unwrap();
+            let _ = ws2.next().await;
+            ws2.send(tungstenite::Message::Text(
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_ok", "status": "completed", "output": [], "usage": { "input_tokens": 1, "output_tokens": 1 } }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry {
+                api_key: "loopback-only".into(),
+                base_url: Some(upstream_base.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        {
+            let acct = &app.pool.all()[0];
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-only".into(),
+                base_url: Some(upstream_base),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = app.clone();
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                crate::server::router(proxy_app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/v1/responses")).await.unwrap();
+        async fn recv(client: &mut Upstream) -> Value {
+            let frame = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap().unwrap();
+            let tungstenite::Message::Text(text) = frame else { panic!("expected text") };
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+
+        async fn wait_recent(app: &App, expected_len: usize) -> u16 {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let recent = app.stats.recent.lock();
+                    if recent.len() >= expected_len {
+                        return recent.back().unwrap().status;
+                    }
+                    drop(recent);
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("expected request log entry")
+        }
+
+        // Turn 1: generate=false warmup passes through as response.incomplete (status 200).
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"warm","generate":false})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.created");
+        assert_eq!(recv(&mut client).await["type"], "response.incomplete");
+        assert_eq!(wait_recent(&app, 1).await, 200);
+
+        // Turn 2: interrupted incomplete passes through as response.incomplete (status 200).
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"stop"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.created");
+        assert_eq!(recv(&mut client).await["type"], "response.incomplete");
+        assert_eq!(wait_recent(&app, 2).await, 200);
+
+        // Turn 3: empty incomplete without output becomes 502 error frame with string code, discards socket.
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"hi"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.created");
+        let err = recv(&mut client).await;
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["status"], 502);
+        assert_eq!(err["error"]["code"], "server_error");
+        assert_eq!(wait_recent(&app, 3).await, 502);
+
+        // Turn 4 opens a fresh upstream connection, proving turn 3 discarded the broken socket.
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"retry"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.completed");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::Relaxed), 2);
+
         proxy_task.abort();
         upstream_task.await.unwrap();
     }
