@@ -184,14 +184,40 @@ pub fn jwt_claims(token: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+fn is_claude_restricted_error_uri(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !parsed.scheme().eq_ignore_ascii_case("https")
+        || !parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("claude.ai"))
+    {
+        return false;
+    }
+    if let Some(port) = parsed.port()
+        && port != 443
+    {
+        return false;
+    }
+    let path = parsed.path().to_ascii_lowercase();
+    path == "/restricted" || path.starts_with("/restricted/")
+}
+
 /// Only known OAuth protocol codes may enter logs, account status or errors.
 /// Provider descriptions and arbitrary "error" strings can contain credentials.
 pub(crate) fn error_classification(value: &Value) -> Option<&'static str> {
     let code = value["error"].as_str().or_else(|| value["error"]["code"].as_str())?;
+    if code.eq_ignore_ascii_case("invalid_grant") {
+        let desc_on_hold =
+            value["error_description"].as_str().is_some_and(|d| d.trim().eq_ignore_ascii_case("account_on_hold"));
+        let uri_restricted = value["error_uri"].as_str().is_some_and(is_claude_restricted_error_uri);
+        if desc_on_hold || uri_restricted {
+            return Some("account_on_hold");
+        }
+        return Some("invalid_grant");
+    }
     Some(match code {
         "invalid_request" => "invalid_request",
         "invalid_client" => "invalid_client",
-        "invalid_grant" => "invalid_grant",
         "unauthorized_client" => "unauthorized_client",
         "unsupported_grant_type" => "unsupported_grant_type",
         "invalid_scope" => "invalid_scope",
@@ -995,7 +1021,7 @@ fn refresh_gate(acct: &Account, force: bool) -> Option<Result<()>> {
         if serving && !out {
             return Some(Ok(()));
         }
-        let message = format!("{}; sign in again", hold.reason);
+        let message = hold.gate_message();
         if out {
             drop(cred);
             st.report_held_out();
@@ -1043,6 +1069,7 @@ fn final_refresh_answer(provider: Provider, failure: &OAuthResponseFailure) -> b
         Some(code) => matches!(
             code,
             "invalid_grant"
+                | "account_on_hold"
                 | "refresh_token_expired"
                 | "refresh_token_reused"
                 | "refresh_token_invalidated"
@@ -1086,8 +1113,26 @@ async fn refresh_and_report(
                 old = disk;
                 continue;
             }
-            tracing::warn!(account = %acct.label, "token refresh failed for good: {failure}; it won't be retried until a sign-in");
-            let mut hold = crate::accounts::RefreshHold::new(&old.refresh_token, failure.to_string());
+            let claude_on_hold = acct.provider == Provider::Claude
+                && failure.status == reqwest::StatusCode::BAD_REQUEST
+                && failure.classification == Some("account_on_hold");
+            let mut hold = if claude_on_hold {
+                tracing::warn!(
+                    account = %acct.label,
+                    "Claude account is on hold or restricted: {failure}; holding out of rotation until cleared and signed in again"
+                );
+                crate::accounts::RefreshHold::new_account_on_hold(
+                    &old.refresh_token,
+                    &old.access_token,
+                    failure.to_string(),
+                )
+            } else {
+                tracing::warn!(
+                    account = %acct.label,
+                    "token refresh failed for good: {failure}; it won't be retried until a sign-in"
+                );
+                crate::accounts::RefreshHold::new(&old.refresh_token, failure.to_string())
+            };
             let mut st = acct.state.lock();
             st.set_error(hold.error_text());
             hold.error_id = st.last_error_id(Utc::now()).map(String::from);
@@ -3002,5 +3047,148 @@ mod tests {
         assert!(acct.refuse_access_for(Some("tok-new")));
         assert!(acct.held_out(), "matching 401 holds out the account");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_account_on_hold_classifies_holds_immediately_persists_and_redacts_uri() {
+        // 1. Classification allowlist and exact matching.
+        assert_eq!(
+            error_classification(&json!({"error":"invalid_grant","error_description":"account_on_hold"})),
+            Some("account_on_hold")
+        );
+        assert_eq!(
+            error_classification(&json!({"error":"invalid_grant","error_description":" ACCOUNT_ON_HOLD "})),
+            Some("account_on_hold")
+        );
+        assert_eq!(
+            error_classification(&json!({
+                "error": "invalid_grant",
+                "error_uri": "https://claude.ai/restricted?ref=SECRET_REF_TOKEN"
+            })),
+            Some("account_on_hold")
+        );
+        assert_eq!(
+            error_classification(&json!({
+                "error": "invalid_grant",
+                "error_uri": "https://claude.ai:443/restricted/appeal?ref=abc"
+            })),
+            Some("account_on_hold")
+        );
+        // Must not match loose descriptions, non-invalid_grant errors, or forged/non-HTTPS URIs.
+        for plain_grant in [
+            json!({"error":"invalid_grant","error_description":"account_on_hold extra"}),
+            json!({"error":"invalid_grant","error_uri":"http://claude.ai/restricted"}),
+            json!({"error":"invalid_grant","error_uri":"https://evil.claude.ai/restricted"}),
+            json!({"error":"invalid_grant","error_uri":"https://claude.ai.evil.com/restricted"}),
+            json!({"error":"invalid_grant","error_uri":"https://claude.ai:8443/restricted"}),
+            json!({"error":"invalid_grant","error_uri":"https://claude.ai/restricted-other"}),
+            json!({"error":"invalid_grant","error_uri":"https://claude.ai/login"}),
+        ] {
+            assert_eq!(error_classification(&plain_grant), Some("invalid_grant"), "{plain_grant}");
+        }
+        assert_eq!(
+            error_classification(&json!({"error":"invalid_request","error_description":"account_on_hold"})),
+            Some("invalid_request")
+        );
+
+        // 2. Live Claude refresh returning 400 invalid_grant + account_on_hold holds out immediately
+        //    even while the access token still has time remaining, never leaks error_uri, and persists across restart.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/v1/oauth/token", listener.local_addr().unwrap());
+        let router = axum::Router::new().route(
+            "/v1/oauth/token",
+            axum::routing::post({
+                let calls = calls.clone();
+                move |_body: String| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    async move {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(json!({
+                                "error": "invalid_grant",
+                                "error_description": "account_on_hold",
+                                "error_uri": "https://claude.ai/restricted?ref=SECRET_REF_999"
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let directory = Directory::new();
+        let cred_path = directory.0.join("claude-held.json");
+        let write_cred = |refresh: &str| {
+            std::fs::write(
+                &cred_path,
+                json!({
+                    "type": "claude",
+                    "email": "held@example.com",
+                    "access_token": "FAKE_CLAUDE_ACCESS",
+                    "refresh_token": refresh,
+                    "expired": (Utc::now() + chrono::Duration::minutes(3)).to_rfc3339(),
+                    "token_endpoint": token_url,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_cred("FAKE_CLAUDE_REFRESH_1");
+        let cfg =
+            Config { auth_dir: directory.0.to_string_lossy().into(), proxy_url: "direct".into(), ..Default::default() };
+        let app = App::new(cfg.clone(), directory.0.join("config.yaml"));
+        let acct = app.pool.all().pop().unwrap();
+
+        // Proactive refresh within 5-minute margin (access token still has 3 min left) must immediately hold out.
+        let err = ensure_fresh(&app, &acct, chrono::Duration::minutes(5), false).await.unwrap_err();
+        assert!(err.to_string().contains("account_on_hold"), "{err:#}");
+        assert!(!err.to_string().contains("sign in again"), "{err:#}");
+        assert!(!err.to_string().contains("SECRET_REF_999"), "{err:#}");
+        assert!(!err.to_string().contains("restricted"), "{err:#}");
+        assert!(acct.held_out(), "account_on_hold must immediately take Claude out of rotation");
+        assert!(matches!(app.pool.pick("claude-opus-5-5", &[], &cfg, None, None, &Default::default()), Pick::None));
+
+        let last_err = acct.state.lock().last_error(Utc::now()).unwrap().to_string();
+        assert!(last_err.contains("account_on_hold"), "{last_err}");
+        assert!(!last_err.contains("SECRET_REF_999") && !last_err.contains("restricted"), "{last_err}");
+        assert!(!crate::push::signin_error(&last_err), "must not mislabel as expired sign-in: {last_err}");
+        assert!(refresh_failure(&last_err), "must clear on fresh sign-in: {last_err}");
+
+        // Repeated ensure_fresh does not hit token endpoint again.
+        assert!(ensure_fresh(&app, &acct, chrono::Duration::minutes(5), false).await.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Cooldowns state round-trip keeps the account immediately held out across restarts.
+        let saved = app.pool.cooldowns();
+        let app2 = App::new(cfg.clone(), directory.0.join("config.yaml"));
+        app2.pool.restore_cooldowns(&saved);
+        let acct2 = app2.pool.all().pop().unwrap();
+        assert!(acct2.held_out(), "persisted account_on_hold must stay held out after restart");
+        let restored_err = acct2.state.lock().last_error(Utc::now()).unwrap().to_string();
+        assert!(restored_err.contains("account_on_hold") && !crate::push::signin_error(&restored_err));
+
+        // A new refresh token lifts the hold cleanly on restart/reload.
+        write_cred("FAKE_CLAUDE_REFRESH_2");
+        let app3 = App::new(cfg, directory.0.join("config.yaml"));
+        app3.pool.restore_cooldowns(&saved);
+        let acct3 = app3.pool.all().pop().unwrap();
+        assert!(!acct3.held_out(), "a new refresh token must lift the persisted hold");
+
+        // Non-Claude providers do not create a Claude `account_on_hold` immediate hold.
+        let xai_dir = Directory::new();
+        let xai_ep = TokenEndpoint::new(vec![(
+            "FAKE_XAI_HOLD",
+            400,
+            json!({"error":"invalid_grant","error_description":"account_on_hold"}),
+        )])
+        .await;
+        let xai_app = signed_in(&xai_dir, &xai_ep, "FAKE_XAI_HOLD", chrono::Duration::minutes(3));
+        let xai_acct = xai_app.pool.all().pop().unwrap();
+        ensure_fresh(&xai_app, &xai_acct, chrono::Duration::minutes(5), false).await.unwrap();
+        assert!(!xai_acct.held_out(), "non-Claude still serves until access token expires");
+        assert!(!xai_acct.state.lock().refresh_hold.as_ref().unwrap().account_on_hold);
+
+        server.abort();
     }
 }

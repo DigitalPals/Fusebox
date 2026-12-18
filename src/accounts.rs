@@ -448,6 +448,9 @@ pub struct RefreshHold {
     refresh: [u8; 32],
     /// SHA-256 of an access token the provider refused too, which ends serving early.
     access_refused: Option<[u8; 32]>,
+    /// Anthropic Trust & Safety account hold / restriction: hold out of rotation at once
+    /// without waiting for the access token to expire, and avoid misleading "sign in again" wording.
+    pub account_on_hold: bool,
     /// The token endpoint's answer, as safe to show as `OAuthResponseFailure`'s text.
     pub reason: String,
     /// The account error that says to sign in again; lifting the hold clears only that one.
@@ -463,7 +466,25 @@ pub(crate) fn token_digest(token: &str) -> [u8; 32] {
 
 impl RefreshHold {
     pub fn new(refresh_token: &str, reason: String) -> Self {
-        Self { refresh: token_digest(refresh_token), access_refused: None, reason, error_id: None, out_reported: false }
+        Self {
+            refresh: token_digest(refresh_token),
+            access_refused: None,
+            account_on_hold: false,
+            reason,
+            error_id: None,
+            out_reported: false,
+        }
+    }
+
+    pub fn new_account_on_hold(refresh_token: &str, access_token: &str, reason: String) -> Self {
+        Self {
+            refresh: token_digest(refresh_token),
+            access_refused: (!access_token.is_empty()).then(|| token_digest(access_token)),
+            account_on_hold: true,
+            reason,
+            error_id: None,
+            out_reported: true,
+        }
     }
 
     /// The hold is for this credential's refresh token; any other token lifts it.
@@ -471,17 +492,31 @@ impl RefreshHold {
         self.refresh == token_digest(&o.refresh_token)
     }
 
-    /// The access token can't serve either: missing, expired or refused.
+    /// The access token can't serve either: restricted account hold, missing, expired or refused.
     pub fn out(&self, o: &OAuth, now: DateTime<Utc>) -> bool {
-        o.access_token.is_empty()
+        self.account_on_hold
+            || o.access_token.is_empty()
             || o.expires_at.is_some_and(|t| t <= now)
             || self.access_refused == Some(token_digest(&o.access_token))
     }
 
     /// The account error. "sign in again" is what the dashboard, notifications and the
-    /// app read as an expired sign-in.
+    /// app read as an expired sign-in; `account_on_hold` keeps a distinct restriction message.
     pub fn error_text(&self) -> String {
-        format!("refresh failed: {}; sign in again", self.reason)
+        if self.account_on_hold {
+            format!("refresh failed: Claude account is on hold ({}); check claude.ai", self.reason)
+        } else {
+            format!("refresh failed: {}; sign in again", self.reason)
+        }
+    }
+
+    /// The error returned by `refresh_gate` when the account is out of rotation.
+    pub fn gate_message(&self) -> String {
+        if self.account_on_hold {
+            format!("Claude account is on hold ({}); check claude.ai", self.reason)
+        } else {
+            format!("{}; sign in again", self.reason)
+        }
     }
 
     /// What `.cooldowns.state` keeps of it: digests, never tokens.
@@ -489,6 +524,7 @@ impl RefreshHold {
         SavedHold {
             refresh: hex::encode(self.refresh),
             access_refused: self.access_refused.map(hex::encode),
+            account_on_hold: self.account_on_hold,
             reason: self.reason.clone(),
         }
     }
@@ -500,9 +536,10 @@ impl RefreshHold {
         (refresh == token_digest(&o.refresh_token)).then(|| Self {
             refresh,
             access_refused: saved.access_refused.as_deref().and_then(digest),
+            account_on_hold: saved.account_on_hold,
             reason: saved.reason.clone(),
             error_id: None,
-            out_reported: false,
+            out_reported: saved.account_on_hold,
         })
     }
 }
@@ -515,6 +552,8 @@ struct SavedHold {
     refresh: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     access_refused: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    account_on_hold: bool,
     reason: String,
 }
 

@@ -183,9 +183,10 @@ impl AccountView {
             subscription: self.subscription,
             disabled: self.disabled,
             windows: &self.windows,
-            signed_in: !self.signin_error() && self.google_hold.is_none(),
+            signed_in: !self.signin_error() && !self.account_on_hold() && self.google_hold.is_none(),
             no_five_hour: self.no_five_hour,
             paused: matches!(self.pauses.get("*"), Some((_, "quota" | "rate_limit" | "credit")))
+                || self.account_on_hold()
                 || self.google_hold.is_some(),
         }
     }
@@ -199,11 +200,16 @@ impl AccountView {
         !self.api_key && self.last_error.as_deref().is_some_and(signin_error)
     }
 
-    /// Can't take any request now: paused whole for a limit, its sign-in expired, or
-    /// Google holds it out.
+    fn account_on_hold(&self) -> bool {
+        !self.api_key && self.last_error.as_deref().is_some_and(account_on_hold)
+    }
+
+    /// Can't take any request now: paused whole for a limit, its sign-in expired,
+    /// Anthropic put it on hold, or Google holds it out.
     fn unavailable(&self) -> bool {
         matches!(self.pauses.get("*"), Some((_, "quota" | "rate_limit" | "credit")))
             || self.signin_error()
+            || self.account_on_hold()
             || self.google_hold.is_some()
     }
 
@@ -226,6 +232,10 @@ pub fn early_run_out(w: &Window, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let per_second = w.used / elapsed;
     let out = now + chrono::Duration::seconds(((100.0 - w.used) / per_second) as i64);
     (out < resets).then_some(out)
+}
+
+pub fn account_on_hold(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("account_on_hold")
 }
 
 pub fn signin_error(text: &str) -> bool {
@@ -842,6 +852,36 @@ mod tests {
         let f = faults(&[verify, google("c")], now);
         assert_eq!(f.iter().find(|f| f.key == "hold:b").unwrap().summary, "Google asks to verify this account");
         assert!(!keys(&f).contains(&"provider:antigravity"), "another account still serves");
+    }
+
+    #[test]
+    fn claude_account_on_hold_is_account_error_not_signin_expired_and_counts_unavailable() {
+        let now = Utc::now();
+        let hold = crate::accounts::RefreshHold::new_account_on_hold(
+            "ref-1",
+            "acc-1",
+            "OAuth endpoint returned HTTP 400 (account_on_hold)".into(),
+        );
+        let text = hold.error_text();
+        assert!(!signin_error(&text), "must not mislabel account_on_hold as expired sign-in: {text}");
+        assert!(account_on_hold(&text), "must be recognized as account_on_hold: {text}");
+        assert!(crate::oauth::refresh_failure(&text), "must clear on fresh sign-in: {text}");
+
+        let mut claude = AccountView {
+            provider_name: "Claude".into(),
+            group_name: "Claude".into(),
+            last_error: Some(text),
+            ..acct("a", "claude")
+        };
+        let f = faults(&[claude.clone()], now);
+        let err = f.iter().find(|f| f.key == "error:a").expect("expected Account error fault");
+        assert_eq!(err.summary, "Account error");
+        assert!(!keys(&f).contains(&"signin:a"));
+        assert!(keys(&f).contains(&"provider:claude"), "sole held Claude account makes pool unavailable");
+        let m = claude.member();
+        assert!(m.paused && !m.signed_in);
+        claude.last_error = None;
+        assert!(!claude.unavailable());
     }
 
     /// A Claude subscription with these windows.
