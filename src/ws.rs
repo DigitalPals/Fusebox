@@ -1373,13 +1373,14 @@ async fn native_turn(
                 return Native::Fallback(reason);
             }
         }
+        let is_error_frame = kind == "error";
         if error.is_none()
             && matches!(kind, "response.completed" | "response.incomplete")
             && let Some(response) = v.get_mut("response")
         {
             capture(app, headers, sess, response, full, &aggregate);
         }
-        let out_frame = if kind == "error"
+        let out_frame = if is_error_frame
             && v.get("error").and_then(|e| e.get("code")).is_some_and(|c| !c.is_string() && !c.is_null())
         {
             if let Some(code_val) = v.get_mut("error").and_then(|e| e.get_mut("code")) {

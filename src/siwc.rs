@@ -899,7 +899,7 @@ pub async fn ensure_fresh_for_token(
         bail!("account identity changed; reload accounts");
     }
     let rejected_digest = rejected_token.filter(|t| !t.is_empty()).map(crate::accounts::token_digest);
-    let rotated = |t: &Grant| {
+    let rotated = |t: &Token| {
         rejected_digest
             .is_some_and(|d| !t.access_token.is_empty() && crate::accounts::token_digest(&t.access_token) != d)
     };

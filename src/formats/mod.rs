@@ -1395,6 +1395,7 @@ mod tests {
 
     #[test]
     fn allowed_tools_and_gemini_allowlists_never_widen_permitted_tools() {
+        use crate::ir::ToolChoice;
         let responses_req = json!({
             "model": "gpt-6-astra",
             "input": [{"role": "user", "content": "hi"}],

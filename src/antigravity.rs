@@ -1317,7 +1317,7 @@ pub(crate) mod tests {
             "toolConfig": {"functionCallingConfig": {"mode": "NONE", "allowedFunctionNames": ["shell"]}}
         });
         for model in ["claude-sonnet-4-6", "claude-opus-5-5"] {
-            let wrapped = wrap(body.clone(), model, Some("proj"), None);
+            let wrapped = envelope(body.clone(), model, Some("proj"));
             let fcc = &wrapped["request"]["toolConfig"]["functionCallingConfig"];
             assert_eq!(fcc["mode"], "NONE", "{model}");
             assert!(fcc.get("allowedFunctionNames").is_none(), "{model}");

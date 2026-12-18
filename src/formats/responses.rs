@@ -674,11 +674,9 @@ fn parse_error_event(envelope: &Value, default_message: &str) -> Event {
     let e = if raw_err.is_object() { raw_err } else { envelope };
     let code = e["code"].as_str().unwrap_or_default().trim();
     let err_type = e["type"].as_str().unwrap_or_default().trim();
-    let status =
-        parse_http_status(&envelope["status"]).or_else(|| parse_http_status(&e["status"])).unwrap_or_else(|| {
-            let from_code = status_of_code(code);
-            if from_code != 500 { from_code } else { status_of_code(err_type) }
-        });
+    let status = parse_http_status(&envelope["status"])
+        .or_else(|| parse_http_status(&e["status"]))
+        .unwrap_or_else(|| if !code.is_empty() { status_of_code(code) } else { status_of_code(err_type) });
     let message = e["message"]
         .as_str()
         .map(str::trim)
@@ -1561,6 +1559,17 @@ mod tests {
         out.clear();
         p.feed_event(None, "", Some(&json!({"type": "error", "error": "plain failure"})), &mut out);
         assert!(matches!(out.last(), Some(Event::Error { status: 500, message }) if message == "plain failure"));
+
+        // Explicit unknown/auth_unavailable code keeps its own 500 classification even when
+        // paired with type=invalid_request_error (matches diagnostic & failover behavior).
+        out.clear();
+        p.feed_event(
+            None,
+            "",
+            Some(&json!({"type": "response.failed", "response": {"error": {"code": "auth_unavailable", "type": "invalid_request_error", "message": "expired"}}})),
+            &mut out,
+        );
+        assert!(matches!(out.last(), Some(Event::Error { status: 500, message }) if message == "expired"));
 
         // Cloudflare 1010 and Devin policy refusals emit unauthorized_client on Responses streams.
         assert_eq!(error_code_for(403, "error code: 1010"), "unauthorized_client");

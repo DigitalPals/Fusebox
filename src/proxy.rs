@@ -7628,7 +7628,7 @@ mod fast_relay_tests {
             }
             for acct in app.pool.all() {
                 assert!(acct.cooling_until("gpt-6-astra").is_none(), "{case} must not cool account");
-                assert!(acct.state.lock().last_error.is_none(), "{case} must not mark account error");
+                assert!(acct.state.lock().last_error(Utc::now()).is_none(), "{case} must not mark account error");
             }
         }
 
@@ -7647,7 +7647,7 @@ mod fast_relay_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "policy SSE must not fail over");
         for acct in app.pool.all() {
             assert!(acct.cooling_until("gpt-6-astra").is_none());
-            assert!(acct.state.lock().last_error.is_none());
+            assert!(acct.state.lock().last_error(Utc::now()).is_none());
         }
 
         // Oversized error bodies are truncated to MAX_ERROR_BODY_BYTES.
