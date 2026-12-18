@@ -385,6 +385,24 @@ struct AccountDetail: View {
                 Hairline()
                 KeyValueRow(key: "Plan", value: "\(account.providerName) \(plan)")
             }
+            // The provider's own plan or billing page, in Safari (the user signs in there).
+            if let manage = account.manageLink {
+                Hairline()
+                HStack(alignment: .firstTextBaseline, spacing: 16) {
+                    Text(manage.label).font(Typeface.row).foregroundStyle(Palette.fg3)
+                    Spacer(minLength: 8)
+                    Link(destination: manage.url) {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text(manage.text).font(Typeface.row).lineLimit(1)
+                            Image(systemName: "arrow.up.right").font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(Palette.fg)
+                    }
+                    .accessibilityIdentifier("manage-link")
+                    .accessibilityHint("Opens in Safari")
+                }
+                .padding(.vertical, 10)
+            }
             if let renewal = account.renewalRow() {
                 Hairline()
                 KeyValueRow(key: renewal.key, value: renewal.value)
