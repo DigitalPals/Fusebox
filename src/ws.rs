@@ -404,6 +404,8 @@ pub async fn handle(app: Arc<App>, headers: HeaderMap, auth: crate::server::Clie
         if let Some(o) = body.as_object_mut() {
             o.remove("type");
         }
+        // Drain stale interrupts before this turn starts accepting its own.
+        while let Some(Ok(_)) = sess.interrupts.as_mut().map(|rx| rx.try_recv()) {}
         // Continue reading the client during setup, upload, generation and writes.
         // Dropping this future cancels the HTTP body or native socket immediately.
         let downstream = crate::diagnostics::Downstream::default();
@@ -534,33 +536,36 @@ async fn turn(
             crate::server::address_used(app, client, source);
         }
     }
+    let mut recovery = proxy::Recovery::default();
     if cfg.codex_websockets {
-        match native_turn(app, headers, sess, &mut body, full.as_ref(), tx).await {
-            Native::Done => {
-                app.stats.performance.lock().websocket("native");
-                sess.pending_selection = None;
-                if crate::affinity::ends_session(headers) {
-                    app.sessions.end(sess.key.as_deref().unwrap());
-                    app.sessions.save_async().await;
+        loop {
+            let result = native_turn(app, headers, sess, &mut body, full.as_ref(), tx, &mut recovery).await;
+            if matches!(result, Native::Retry | Native::Fallback(_)) && body.is_null() {
+                body = serde_json::from_str(client_text).expect("validated response.create message");
+                body.as_object_mut().expect("response.create object").remove("type");
+            }
+            match result {
+                Native::Retry => continue,
+                Native::Done => {
+                    app.stats.performance.lock().websocket("native");
+                    sess.pending_selection = None;
+                    if crate::affinity::ends_session(headers) {
+                        app.sessions.end(sess.key.as_deref().unwrap());
+                        app.sessions.save_async().await;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            Native::Gone => {
-                sess.pending_selection = None;
-                return Err(ClientGone);
-            }
-            Native::Fallback(reason) => {
-                app.stats.performance.lock().websocket(reason);
-                // Native submission consumes the parsed body. Rebuild it from the
-                // original client frame only if the submitted turn falls back.
-                if body.is_null() {
-                    body = serde_json::from_str(client_text).expect("validated response.create message");
-                    body.as_object_mut().expect("response.create object").remove("type");
+                Native::Gone => {
+                    sess.pending_selection = None;
+                    return Err(ClientGone);
+                }
+                Native::Fallback(reason) => {
+                    app.stats.performance.lock().websocket(reason);
+                    break;
                 }
             }
         }
     }
-
     if prev.is_some() {
         if full.is_none() {
             let err = json!({ "error": {
@@ -586,7 +591,7 @@ async fn turn(
         routing_selection: sess.pending_selection.take(),
         pinned_account: None,
     };
-    match proxy::execute(app.clone(), call).await {
+    match proxy::execute_with_recovery(app.clone(), call, recovery).await {
         Reply::Stream { mut frames, .. } => {
             while let Some(f) = frames.next().await {
                 send(tx, Utf8Bytes::try_from(f.data).expect("frame contains UTF-8")).await?;
@@ -622,6 +627,7 @@ fn capture(
 }
 
 enum Native {
+    Retry,
     Done,
     Gone,
     Fallback(&'static str),
@@ -657,6 +663,69 @@ async fn connect(
     Ok(ws)
 }
 
+/// A server-side tool may already be running when its item is announced.
+/// Only known, empty, model-produced items can safely precede a replay.
+fn bufferable(v: &Value, text: &str) -> bool {
+    use responses::{empty_part, empty_parts, empty_text};
+    match v["type"].as_str() {
+        Some("response.created" | "response.in_progress") => {
+            let response = &v["response"];
+            !matches!(response["status"].as_str(), Some("completed" | "failed" | "incomplete"))
+                && (response["output"].is_null() || response["output"].as_array().is_some_and(Vec::is_empty))
+        }
+        Some("response.metadata" | "codex.response.metadata" | "codex.rate_limits" | "keepalive") => true,
+        Some("response.content_part.added" | "response.reasoning_summary_part.added") => empty_part(&v["part"]),
+        Some("response.output_item.added") => {
+            let item = &v["item"];
+            match item["type"].as_str() {
+                Some("message") => empty_parts(&item["content"]),
+                Some("reasoning") => {
+                    empty_text(&item["encrypted_content"])
+                        && empty_parts(&item["summary"])
+                        && empty_parts(&item["content"])
+                }
+                Some("function_call") => empty_text(&item["arguments"]),
+                Some("custom_tool_call") => empty_text(&item["input"]),
+                _ => false,
+            }
+        }
+        _ => text.trim().is_empty(),
+    }
+}
+
+#[derive(Default)]
+struct Handshake {
+    frames: Vec<Utf8Bytes>,
+    bytes: usize,
+    committed: bool,
+}
+
+impl Handshake {
+    const MAX_FRAMES: usize = 48;
+    const MAX_BYTES: usize = 1024 * 1024;
+
+    async fn flush(&mut self, tx: &mut ClientTx) -> Result<(), ClientGone> {
+        self.committed = true;
+        for frame in self.frames.drain(..) {
+            send(tx, frame).await?;
+        }
+        Ok(())
+    }
+
+    async fn forward(&mut self, tx: &mut ClientTx, text: Utf8Bytes, hold: bool) -> Result<(), ClientGone> {
+        // Send the frame crossing either bound directly, without retaining it.
+        if !self.committed {
+            if hold && self.frames.len() + 1 < Self::MAX_FRAMES && self.bytes + text.len() < Self::MAX_BYTES {
+                self.bytes += text.len();
+                self.frames.push(text);
+                return Ok(());
+            }
+            self.flush(tx).await?;
+        }
+        send(tx, text).await
+    }
+}
+
 async fn native_turn(
     app: &Arc<App>,
     headers: &HeaderMap,
@@ -664,6 +733,7 @@ async fn native_turn(
     body: &mut Value,
     full: Option<&crate::affinity::History>,
     tx: &mut ClientTx,
+    recovery: &mut proxy::Recovery,
 ) -> Native {
     let cfg = app.cfg();
     if let Err(message) = crate::upstream::residency_requirement(headers) {
@@ -700,24 +770,31 @@ async fn native_turn(
     let parent = (cfg.session_affinity && cfg.session_affinity_subagents)
         .then(|| crate::affinity::parent_session(headers, body))
         .flatten();
-    let selected = match app.sessions.pick_session_with_context(
-        &app.pool,
-        &cfg,
-        &model,
-        sess.key.as_deref(),
-        false,
-        &[],
-        only.as_ref(),
-        latency_context.as_ref(),
-        parent.as_ref(),
-    ) {
-        Ok(pair) => pair,
-        Err((status, message)) => {
-            let result = send(tx, error_event(status, &json!({"error":{"message":message}}))).await;
-            return if result.is_ok() { Native::Done } else { Native::Gone };
-        }
+    // A corrective retry stays on the account that refused the turn, even
+    // when session affinity is disabled or this account is a temporary detour.
+    let selected = if let Some(selected) = sess.pending_selection.take() {
+        selected
+    } else {
+        let selected = match app.sessions.pick_session_with_context(
+            &app.pool,
+            &cfg,
+            &model,
+            sess.key.as_deref(),
+            false,
+            &[],
+            only.as_ref(),
+            latency_context.as_ref(),
+            parent.as_ref(),
+        ) {
+            Ok(pair) => pair,
+            Err((status, message)) => {
+                let result = send(tx, error_event(status, &json!({"error":{"message":message}}))).await;
+                return if result.is_ok() { Native::Done } else { Native::Gone };
+            }
+        };
+        app.sessions.persist_selection(&selected).await;
+        selected
     };
-    app.sessions.persist_selection(&selected).await;
     sess.pending_selection = Some(selected.clone());
     let acct = selected.account.clone();
     let upstream_model = selected.model.clone();
@@ -809,6 +886,9 @@ async fn native_turn(
     }
     crate::upstream::codex_effort(&mut payload, &upstream_model);
     payload["type"] = "response.create".into();
+    if recovery.search_retried {
+        crate::upstream::repair_search_replay(&mut payload);
+    }
     crate::upstream::order_codex_body(&mut payload);
 
     let quota_epoch = acct.quota_epoch();
@@ -829,15 +909,15 @@ async fn native_turn(
         None,
     ));
     let generate_false = payload.get("generate") == Some(&Value::Bool(false));
-    let payload = payload.to_string();
+    let wire = payload.to_string();
     let pre_output_deadline = (cfg.stream_limits.pre_output_timeout_seconds > 0)
         .then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.stream_limits.pre_output_timeout_seconds));
     let deadline = pre_output_deadline.map_or_else(
-        || send_deadline(payload.len()),
-        |d| d.saturating_duration_since(tokio::time::Instant::now()).min(send_deadline(payload.len())),
+        || send_deadline(wire.len()),
+        |d| d.saturating_duration_since(tokio::time::Instant::now()).min(send_deadline(wire.len())),
     );
     if let Err(failure) =
-        upstream_write_within(deadline, "send", up.send(tungstenite::Message::Text(payload.into()))).await
+        upstream_write_within(deadline, "send", up.send(tungstenite::Message::Text(wire.into()))).await
     {
         failure.log(&sess.connection_id, "send_fallback");
         tracker.diagnostic_failure(failure.diagnostic.clone());
@@ -866,16 +946,31 @@ async fn native_turn(
     let mut usage = Usage::default();
     let mut evs = Vec::new();
     let mut error: Option<(u16, String)> = None;
-    let mut forwarded = false;
+    let mut handshake = Handshake::default();
+    let release_at = pre_output_deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(20));
     let mut saw_first_token = false;
     let mut terminal = false;
     let drop_private = !proxy::reads_private_events(headers);
-    // An interrupt meant for an earlier response must not stop this one.
-    while let Some(Ok(_)) = sess.interrupts.as_mut().map(|rx| rx.try_recv()) {}
     loop {
+        let read_timeout = pre_output_deadline
+            .filter(|_| !handshake.committed)
+            .map_or(Duration::from_secs(600), |d| d.saturating_duration_since(tokio::time::Instant::now()));
         let next = tokio::select! {
-            next = tokio::time::timeout(if !forwarded { pre_output_deadline.map(|d|d.saturating_duration_since(tokio::time::Instant::now())).unwrap_or(Duration::from_secs(600)) } else { Duration::from_secs(600) }, up.next()) => next,
+            biased;
+            _ = tokio::time::sleep_until(release_at), if !handshake.committed && !handshake.frames.is_empty() => {
+                if handshake.flush(tx).await.is_err() {
+                    sess.discard_upstream();
+                    tracker.finish(499, &usage, Some("client disconnected".into()));
+                    return Native::Gone;
+                }
+                continue;
+            }
             Some(text) = next_interrupt(&mut sess.interrupts) => {
+                if handshake.flush(tx).await.is_err() {
+                    sess.discard_upstream();
+                    tracker.finish(499, &usage, Some("client disconnected".into()));
+                    return Native::Gone;
+                }
                 // The client explicitly asked to stop this response; an empty incomplete end is expected.
                 parser.set_reject_empty_incomplete(false);
                 // The response still ends with response.completed, read as usual.
@@ -884,6 +979,7 @@ async fn native_turn(
                 }
                 continue;
             }
+            next = tokio::time::timeout(read_timeout, up.next()) => next,
         };
         let text: Utf8Bytes = match next {
             Ok(Some(Ok(tungstenite::Message::Text(t)))) => {
@@ -946,8 +1042,7 @@ async fn native_turn(
         }
         // The shared text-delta validator also returns the text and output
         // index, which the parser needs to rebuild local history.
-        if saw_first_token && parser.append_passthrough_text_delta(&text, &mut aggregate) {
-            forwarded = true;
+        if handshake.committed && saw_first_token && parser.append_passthrough_text_delta(&text, &mut aggregate) {
             if send(tx, text).await.is_err() {
                 sess.discard_upstream();
                 tracker.finish(499, &usage, Some("client disconnected".into()));
@@ -976,109 +1071,126 @@ async fn native_turn(
                 _ => {}
             }
         }
-        // Read by the observers above, but not sent to a client that isn't Codex; it
-        // reached no client, so the turn still counts as having forwarded nothing.
+        let hold = !handshake.committed && bufferable(&v, &text);
         if private {
             proxy::count_private_dropped(proxy::client_app(headers));
-            tracing::debug!(
-                connection_id = sess.connection_id,
-                client_app = proxy::client_app(headers),
-                event = kind,
-                "left out a private Responses event this client does not read"
-            );
+            // Unknown private events can also indicate work has started.
+            if !hold && !handshake.committed && handshake.flush(tx).await.is_err() {
+                sess.discard_upstream();
+                tracker.finish(499, &usage, Some("client disconnected".into()));
+                return Native::Gone;
+            }
             continue;
-        }
-        if matches!(kind, "error" | "response.failed")
-            && let Some((status, msg)) = error.clone()
-        {
-            if proxy::quota_exhausted(&acct, &model, status, &text) {
-                proxy::mark_quota_exhausted(&acct, &model, &err_headers, &text);
-                app.broadcast("accounts", Value::Null);
-                if !forwarded {
-                    sess.discard_upstream();
-                    close_upstream(&mut up, &sess.connection_id, "quota_rejected").await;
-                    tracker.finish_fallback(status, &usage, Some(msg));
-                    return Native::Fallback("upstream_failed");
-                }
-            } else if !forwarded && matches!(status, 401 | 403) {
-                // HTTP fallback refreshes credentials on the same assigned account.
-                sess.discard_upstream();
-                close_upstream(&mut up, &sess.connection_id, "auth_rejected").await;
-                tracker.cancel();
-                return Native::Fallback("upstream_closed");
-            } else if proxy::protection_refused(Provider::Codex, status, &msg) {
-                // The request itself is refused: the client sees it, the account is fine,
-                // and a turn the client saw is never replayed.
-                tracker.diagnostic_failure(crate::diagnostics::Failure::classified("response_protection_unavailable"));
-            } else if proxy::at_capacity(status, &text) {
-                // OpenAI is short of servers: shown, but other sessions keep the account.
-                acct.state
-                    .lock()
-                    .set_temporary_error(format!("429: {msg}"), chrono::Utc::now() + chrono::Duration::seconds(30));
-                app.broadcast("accounts", Value::Null);
-            } else if status == 429 {
-                // A plain rate limit: step aside briefly. Sessions detour meanwhile.
-                let until = proxy::reset_after(&err_headers, &text)
-                    .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::seconds(60));
-                acct.rate_limit(&model, until, &format!("429: {msg}"));
-                app.broadcast("accounts", Value::Null);
-            } else if matches!(status, 401 | 403) {
-                if status == 401 {
-                    proxy::log_codex_401(&acct, sess.upstream_token.as_deref(), tracker.request_id());
-                }
-                // An error after response.created also invalidates this socket.
-                // Refresh the same subscription before the client's next turn. As over
-                // HTTP, a 401 whose refresh token was refused for good puts the account
-                // out until a sign-in, which a cooldown would only hide.
-                if let Err(e) = crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), true).await
-                    && (status != 401 || !acct.refuse_access())
-                {
-                    acct.cool(
-                        None,
-                        chrono::Utc::now() + chrono::Duration::seconds(60),
-                        &format!("token refresh failed: {e}"),
-                    );
-                }
-            }
-            // A rate limit or capacity shortage as the first frame ran nothing and reached no
-            // client: HTTP serves the turn, with its own retries and failover. Never a 5xx,
-            // or anything after output, which the client has already seen. A plain rate limit
-            // just paused this account, so HTTP helps only if another account can serve;
-            // otherwise the provider's own refusal, and any wait it names, reaches the client.
-            let elsewhere = || app.pool.another_can_serve(&model, &acct.id, only.as_ref());
-            if !forwarded && status == 429 && (proxy::at_capacity(status, &text) || elsewhere()) {
-                sess.discard_upstream();
-                close_upstream(&mut up, &sess.connection_id, "busy_rejected").await;
-                tracker.finish_fallback(status, &usage, Some(msg));
-                return Native::Fallback("upstream_busy");
-            }
         }
         terminal = matches!(
             kind,
             "response.completed" | "response.incomplete" | "response.done" | "response.failed" | "error"
         );
-        if matches!(kind, "response.incomplete" | "response.completed" | "response.done")
-            && let Some((status, msg)) = error.clone()
-            && msg == responses::EMPTY_INCOMPLETE_ERROR
-        {
-            sess.discard_upstream();
-            close_upstream(&mut up, &sess.connection_id, "empty_incomplete").await;
-            let body =
-                json!({ "error": { "message": msg, "type": "server_error", "code": responses::error_code(status) } });
-            if send(tx, error_event(status, &body)).await.is_err() {
-                tracker.finish(499, &usage, Some("client disconnected".into()));
-                return Native::Gone;
+        let elsewhere = || app.pool.another_can_serve(&model, &acct.id, only.as_ref());
+        if terminal && let Some((status, msg)) = error.clone() {
+            let detail = if v["response"]["error"].is_object() {
+                &v["response"]["error"]
+            } else if v["error"].is_object() {
+                &v["error"]
+            } else {
+                &v
+            };
+            let code = detail["code"].as_str().or(detail["type"].as_str()).unwrap_or_default();
+            let status = if code == "auth_unavailable" { 401 } else { status };
+            let uncommitted = !handshake.committed;
+            let mut fallback = None;
+            if msg == responses::EMPTY_INCOMPLETE_ERROR && status == 502 {
+                sess.discard_upstream();
+                close_upstream(&mut up, &sess.connection_id, "empty_incomplete").await;
+                if uncommitted && elsewhere() {
+                    recovery.skip = Some(acct.id.clone());
+                    tracker.finish_fallback(status, &usage, Some(msg));
+                    return Native::Fallback("upstream_failed");
+                }
+                let body = json!({"error":{"message":msg,"type":"server_error","code":responses::error_code(status)}});
+                if handshake.forward(tx, error_event(status, &body).into(), false).await.is_err() {
+                    tracker.finish(499, &usage, Some("client disconnected".into()));
+                    return Native::Gone;
+                }
+                tracker.finish(status, &usage, Some(msg));
+                return Native::Done;
+            } else if matches!(status, 402 | 429) && proxy::quota_exhausted(&acct, &model, status, &text) {
+                proxy::mark_quota_exhausted(&acct, &model, &err_headers, &text);
+                app.broadcast("accounts", Value::Null);
+                fallback = Some("upstream_failed");
+            } else if status == 401 || (!uncommitted && status == 403) {
+                if status == 401 {
+                    proxy::log_codex_401(&acct, sess.upstream_token.as_deref(), tracker.request_id());
+                }
+                if recovery.refreshed.is_none() {
+                    recovery.refreshed = Some(acct.id.clone());
+                    let newer = matches!(&*acct.cred.read(), crate::accounts::Credential::OAuth(o)
+                        if Some(o.access_token.as_str()) != sess.upstream_token.as_deref());
+                    if newer || crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), true).await.is_ok()
+                    {
+                        if uncommitted {
+                            sess.discard_upstream();
+                            close_upstream(&mut up, &sess.connection_id, "auth_rejected").await;
+                            tracker.cancel();
+                            return Native::Retry;
+                        }
+                    } else if status != 401 || !acct.refuse_access() {
+                        acct.cool(None, chrono::Utc::now() + chrono::Duration::seconds(60), "token refresh failed");
+                    }
+                } else {
+                    acct.cool(None, chrono::Utc::now() + chrono::Duration::seconds(60), "refreshed token refused");
+                }
+                error = Some((status, msg.clone()));
+                if uncommitted && elsewhere() {
+                    recovery.skip = Some(acct.id.clone());
+                    fallback = Some("upstream_closed");
+                }
+            } else if proxy::protection_refused(Provider::Codex, status, &msg) {
+                if uncommitted
+                    && status == 502
+                    && !recovery.search_retried
+                    && crate::upstream::can_repair_search_replay(&payload)
+                {
+                    recovery.search_retried = true;
+                    sess.upstream = Some((acct, up));
+                    tracker.cancel();
+                    return Native::Retry;
+                }
+                tracker.diagnostic_failure(crate::diagnostics::Failure::classified("response_protection_unavailable"));
+            } else if proxy::at_capacity(status, &text)
+                || (status >= 500 && code == "server_is_overloaded" && !handshake.frames.is_empty())
+            {
+                // A bare 5xx is ambiguous. A specific overload rejection during
+                // the handshake, before any work, can safely move to HTTP.
+                acct.state.lock().set_temporary_error(
+                    format!("{status}: {msg}"),
+                    chrono::Utc::now() + chrono::Duration::seconds(30),
+                );
+                app.broadcast("accounts", Value::Null);
+                fallback = Some("upstream_busy");
+            } else if status == 429 {
+                let until = proxy::reset_after(&err_headers, &text)
+                    .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::seconds(60));
+                acct.rate_limit(&model, until, &format!("429: {msg}"));
+                app.broadcast("accounts", Value::Null);
+                if elsewhere() {
+                    fallback = Some("upstream_busy");
+                }
             }
-            tracker.finish(status, &usage, Some(msg));
-            return Native::Done;
+            if uncommitted && let Some(reason) = fallback {
+                sess.discard_upstream();
+                close_upstream(&mut up, &sess.connection_id, reason).await;
+                tracker.finish_fallback(status, &usage, Some(msg));
+                return Native::Fallback(reason);
+            }
         }
-        if matches!(kind, "response.completed" | "response.incomplete")
+        if error.is_none()
+            && matches!(kind, "response.completed" | "response.incomplete")
             && let Some(response) = v.get_mut("response")
         {
             capture(app, headers, sess, response, full, &aggregate);
         }
-        forwarded = true;
-        if send(tx, text).await.is_err() {
+        if handshake.forward(tx, text, hold).await.is_err() {
             sess.discard_upstream();
             tracker.finish(499, &usage, Some("client disconnected".into()));
             return Native::Gone;
@@ -1096,7 +1208,7 @@ async fn native_turn(
         // The upstream socket died mid-turn: tell the client and reconnect next turn.
         let (status, msg) = error.clone().unwrap_or((502, "codex websocket closed".into()));
         let body = json!({ "error": { "message": msg, "type": "upstream_error" } });
-        if send(tx, error_event(status, &body)).await.is_err() {
+        if handshake.forward(tx, error_event(status, &body).into(), false).await.is_err() {
             tracker.finish(status, &usage, Some(msg));
             return Native::Gone;
         }
@@ -1535,6 +1647,8 @@ mod tests {
         });
 
         let cfg = crate::config::Config {
+            // The client waits for the handshake before interrupting turn 2.
+            stream_limits: crate::stream_limits::Limits { pre_output_timeout_seconds: 1, ..Default::default() },
             auth_dir: "/nonexistent".into(),
             codex_api_key: vec![crate::config::KeyEntry {
                 api_key: "loopback-only".into(),

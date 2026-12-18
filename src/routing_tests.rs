@@ -287,6 +287,16 @@ async fn mock_ws(State(mock): State<Arc<Mock>>, headers: HeaderMap, upgrade: Web
             };
             let body: Value = serde_json::from_str(&text).unwrap();
             mock.calls.lock().push((account.clone(), body.clone(), "ws"));
+            if account == "a" && mock.mode.load(Ordering::Relaxed) == 6 {
+                for event in [
+                    json!({"type":"response.created","response":{"id":"stale"}}),
+                    json!({"type":"response.in_progress","response":{"id":"stale"}}),
+                    json!({"type":"error","status":401,"error":{"code":"invalid_api_key"}}),
+                ] {
+                    if tx.send(Message::Text(event.to_string().into())).await.is_err() { return; }
+                }
+                continue;
+            }
             if account == "a" && mock.mode.load(Ordering::Relaxed) == 1 {
                 let error = json!({"type":"error", "status":429, "error":{"code":"usage_limit_reached", "message":"mock error", "resets_in_seconds":3600}});
                 if tx.send(Message::Text(error.to_string().into())).await.is_err() { break; }
@@ -1692,6 +1702,44 @@ async fn kimi_and_meta_sit_out_codex_compaction() {
 }
 
 #[tokio::test]
+async fn codex_search_replay_retries_only_the_refused_body_once_on_the_same_account() {
+    for stream in [false, true] {
+        let fixture = Fixture::new(Routing::RoundRobin, false).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let handler = move |headers: HeaderMap, Json(body): Json<Value>| {
+            let repaired = body["tools"][1]["type"] == "web_search";
+            seen.lock().push((account(&headers), body));
+            async move {
+                if !stream && repaired {
+                    return Json(json!({"id":"repaired","status":"completed","output":[]})).into_response();
+                }
+                let error =
+                    json!({"type":"error","status":502,"error":{"message":"Response protection is unavailable"}});
+                if stream {
+                    ([("content-type", "text/event-stream")], format!("data: {error}\n\n")).into_response()
+                } else {
+                    (StatusCode::BAD_GATEWAY, Json(error)).into_response()
+                }
+            }
+        };
+        let provider = serve(axum::Router::new().route("/v1/responses", post(handler))).await;
+        codex_keys_at(&fixture, &provider, 2);
+        let body = json!({"model":"gpt-6.1-sol","stream":stream,"input":[{"type":"web_search_call"}],
+            "tools":[{"type":"function","name":"other","parameters":{"type":"object"}}]});
+        let (status, _, _) = ask(&fixture, None, body.clone()).await;
+        assert_eq!(status, if stream { 502 } else { 200 });
+        let calls = calls.lock();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].0, calls[1].0);
+        assert_eq!(calls[0].1["tools"], body["tools"]);
+        let mut expected = calls[0].1.clone();
+        expected["tools"].as_array_mut().unwrap().push(json!({"type":"web_search"}));
+        assert_eq!(calls[1].1, expected);
+    }
+}
+
+#[tokio::test]
 async fn codex_response_protection_refusals_are_answered_at_once() {
     let fixture = Fixture::new(Routing::FillFirst, false).await;
     let (provider, calls) = scripted(|_| {
@@ -2061,6 +2109,34 @@ async fn native_websocket_reconnects_for_a_new_account_but_keeps_token_refreshes
     assert!(calls.iter().all(|(_, _, transport)| *transport == "ws"));
     assert!(calls[2].1.get("previous_response_id").is_none(), "the new account must receive local history");
     assert!(calls[2].1["input"].as_array().unwrap().len() > 1);
+}
+
+#[tokio::test]
+async fn native_ws_401_retries_a_rotated_token_on_the_same_account_with_full_history() {
+    let fixture = Fixture::new(Routing::RoundRobin, true).await;
+    let mut socket = fixture.socket("token-rotation").await;
+    let first = turn(&mut socket, prompt()).await;
+    client_ping(&mut socket).await;
+    let account = fixture.app.pool.get("file:a.json").unwrap();
+    if let crate::accounts::Credential::OAuth(o) = &mut *account.cred.write() {
+        o.access_token = "rotated".into();
+    }
+    fixture.mock.mode.store(6, Ordering::Relaxed);
+    let next =
+        json!({"type":"response.create","model":"gpt-6.1-sol","previous_response_id":first["id"],"input":"next"});
+    socket.send(tungstenite::Message::Text(next.to_string().into())).await.unwrap();
+    let created = ws_event(&mut socket).await;
+    assert_eq!(created["type"], "response.created");
+    assert_ne!(created["response"]["id"], "stale");
+    assert_eq!(ws_event(&mut socket).await["delta"], "rotated");
+    assert_eq!(ws_event(&mut socket).await["type"], "response.completed");
+    let calls = fixture.mock.calls.lock();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1].0, "a");
+    assert_eq!(calls[2].0, "rotated");
+    assert_eq!(calls[2].2, "ws");
+    assert!(calls[2].1["previous_response_id"].is_null());
+    assert_eq!(calls[2].1["input"].as_array().unwrap().len(), 3);
 }
 
 #[tokio::test]

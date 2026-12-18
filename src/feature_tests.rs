@@ -512,7 +512,7 @@ async fn codex_gateway_models_endpoint_serves_codex_catalog_without_breaking_ope
             "minimal_client_version": "0.175.0",
             "supported_reasoning_levels": [
                 {"effort": "low", "description": "Fast"},
-                {"effort": "high", "description": "Deep"}
+                {"effort": "high", "description": "Deep"}, {"effort":"persistent"}
             ],
             "model_messages": {"instructions_template": "You are Codex."}
         })),
@@ -533,9 +533,11 @@ async fn codex_gateway_models_endpoint_serves_codex_catalog_without_breaking_ope
             "visibility": "list",
             "context_window": 500_000,
             "input_modalities": ["text", "image"],
-            "minimal_client_version": "0.166.0",
-            "supported_reasoning_levels": [{"effort": "medium", "description": "Balanced"}],
-            "model_messages": {"instructions_template": "You are Codex."}
+            "minimal_client_version": "0.140.0",
+            "supported_reasoning_levels": [{"effort":"medium"}, {"effort":"max"}, {"effort":"ultra"}, {"effort":"persistent"}],
+            "default_reasoning_level": "persistent",
+            "model_messages": {"instructions_template":"You are Codex.", "persistent_instructions":"Continue",
+                "persistent_turn_budget":{"budget_seconds":60}}
         })),
         ..Default::default()
     };
@@ -577,6 +579,41 @@ async fn codex_gateway_models_endpoint_serves_codex_catalog_without_breaking_ope
     assert_eq!(models[0]["context_window"], 272_000);
     assert_eq!(models[0]["model_messages"]["instructions_template"], "You are Codex.");
     assert_eq!(models[1]["slug"], "gpt-6.2-sol");
+
+    assert_eq!(
+        models[0]["supported_reasoning_levels"].as_array().unwrap().len(),
+        2,
+        "Persistent needs instructions and a turn budget"
+    );
+    for path in ["/v1/models", "/backend-api/codex/models"] {
+        for (version, expected, default) in [
+            ("0.143.0", vec!["medium"], "medium"),
+            ("0.144.0", vec!["medium", "max", "ultra"], "medium"),
+            ("0.176.0", vec!["medium", "max", "ultra"], "medium"),
+            ("0.177.0", vec!["medium", "max", "ultra", "persistent"], "persistent"),
+        ] {
+            let catalog: Value = http
+                .get(format!("{}{path}?model=gpt-6.2-sol&client_version={version}", s.proxy.url))
+                .bearer_auth("all-key")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let sol = &catalog["models"][0];
+            let levels: Vec<_> = sol["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["effort"].as_str().unwrap())
+                .collect();
+            assert_eq!(levels, expected, "{path} {version}");
+            assert_eq!(sol["default_reasoning_level"], default);
+        }
+    }
 
     // 3. Older client_version filters out models requiring a newer client.
     let older: Value = http

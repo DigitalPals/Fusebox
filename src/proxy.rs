@@ -136,6 +136,7 @@ impl Reply {
 type PreparationKey = (String, String, Format, String, bool);
 type PreparationCache = Option<(PreparationKey, Arc<WireRequest>)>;
 
+#[derive(Clone)]
 pub(crate) struct WireRequest {
     pub(crate) url: String,
     pub(crate) headers: Vec<(String, String)>,
@@ -933,6 +934,8 @@ pub fn quota_exhausted(acct: &Account, model: &str, status: u16, body: &str) -> 
         "reached your usage limit",
         "weekly limit",
         "weekly usage",
+        "credit_balance_exhausted",
+        "subscription_sharing_usage_limit_exceeded",
         "credit balance is too low",
         "credits exhausted",
         "quota has been exhausted",
@@ -1123,14 +1126,36 @@ fn credit_exhausted(acct: &Account, status: u16, message: &str) -> bool {
         && message.trim_start().to_ascii_lowercase().starts_with("your credit balance is too low")
 }
 
-/// ChatGPT answers 502 "response protection is unavailable" to a request it won't run
-/// as sent (one replaying web search results without the web search tool). Another try
-/// or another account gets the same answer, and the account is fine. Inside a stream the
-/// same refusal can come with another server-error status.
+/// ChatGPT refuses this payload as sent. Only a 502 with undeclared search
+/// history permits a corrected retry. Other refusals leave the account alone.
 pub(crate) fn protection_refused(provider: Provider, status: u16, message: &str) -> bool {
     provider == Provider::Codex
         && (500..600).contains(&status)
         && message.to_ascii_lowercase().contains("response protection is unavailable")
+}
+
+/// Inspect the actual wire body only on rejection. This also covers lazy
+/// passthrough input and avoids changing the original for any other account.
+async fn search_replay(prepared: &WireRequest, status: u16, budget: &mut RetryBudget) -> Option<Arc<WireRequest>> {
+    if status != 502 || budget.recovery.search_retried || !budget.available() {
+        return None;
+    }
+    let bytes = if prepared.compressed {
+        decompress_codex_zstd(prepared.payload.clone()).await.ok()?
+    } else {
+        prepared.payload.clone()
+    };
+    let mut body: Value = serde_json::from_slice(&bytes).ok()?;
+    if !upstream::repair_search_replay(&mut body) {
+        return None;
+    }
+    let mut retry = prepared.clone();
+    retry.payload = serde_json::to_vec(&body).ok()?.into();
+    if retry.compressed {
+        retry.payload = compress_codex_zstd(retry.payload).await.ok()?;
+    }
+    budget.recovery.search_retried = true;
+    Some(Arc::new(retry))
 }
 
 /// What keeps every account for a model away, judged by the one back first.
@@ -1572,7 +1597,19 @@ fn quota_question(app: &App, call: &Call) -> Option<Reply> {
     Some(Reply::Error(status, body))
 }
 
-pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
+pub async fn execute(app: Arc<App>, call: Call) -> Reply {
+    execute_with_recovery(app, call, Default::default()).await
+}
+
+/// A native WebSocket and its HTTP fallback share one turn's retry limits.
+#[derive(Default)]
+pub(crate) struct Recovery {
+    pub(crate) skip: Option<String>,
+    pub(crate) refreshed: Option<String>,
+    pub(crate) search_retried: bool,
+}
+
+pub(crate) async fn execute_with_recovery(app: Arc<App>, mut call: Call, recovery: Recovery) -> Reply {
     let cfg = app.cfg();
     if let Err(message) = upstream::residency_requirement(&call.headers) {
         return error_reply(call.format, 400, &message);
@@ -1662,7 +1699,7 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
             .unwrap_or_default()
     });
     let (cutoff, format) = (app.cutoff.clone(), call.format);
-    let reply = match execute_models(app.clone(), call).await {
+    let reply = match execute_models(app.clone(), call, recovery).await {
         Reply::Stream { frames, account } if lease.is_some() => {
             struct LeaseStream<L> {
                 frames: FrameStream,
@@ -1997,6 +2034,7 @@ fn group_moves_on(reply: &Reply) -> bool {
 }
 
 struct RetryBudget {
+    recovery: Recovery,
     started: Instant,
     remaining_accounts: usize,
     remaining_attempts: usize,
@@ -2012,6 +2050,7 @@ impl RetryBudget {
     fn new(attempts: u32) -> Self {
         Self {
             started: Instant::now(),
+            recovery: Recovery::default(),
             remaining_accounts: (attempts as usize).clamp(1, MAX_ACCOUNTS),
             remaining_attempts: MAX_ACCOUNTS,
             selected: Default::default(),
@@ -2090,9 +2129,11 @@ pub fn group_order_for_tests(group: &crate::config::ModelGroup, session: Option<
 }
 
 /// Runs a call, or for a model group, each of its models until one answers.
-async fn execute_models(app: Arc<App>, mut call: Call) -> Reply {
+async fn execute_models(app: Arc<App>, mut call: Call, mut recovery: Recovery) -> Reply {
     let cfg = app.cfg();
     let mut budget = RetryBudget::new(cfg.request_retry);
+    budget.skipped.extend(recovery.skip.take());
+    budget.recovery = recovery;
     let raw = call.requested_model();
     let (base, _) = ir::split_model_suffix(&raw);
     let Some(group) = cfg.model_groups.get(&base) else { return execute_inner(app, call, &mut budget).await };
@@ -2539,6 +2580,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     });
 
     let mut preparation_cache: PreparationCache = None;
+    let mut corrected_replay: PreparationCache = None;
     let mut memo = PlanMemo::default();
     let mut tried: Vec<String> = Vec::new();
     let residency_excluded =
@@ -2549,7 +2591,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 return error_reply(call.format, 400, &message);
             }
         };
-    let mut refreshed: Vec<String> = Vec::new();
+    let mut refreshed: Vec<String> = budget.recovery.refreshed.iter().cloned().collect();
     let mut last_error: Option<(u16, Value)> = None;
     let mut retry_same: Option<String> = None;
     let mut uncompressed_fallback = false;
@@ -2605,6 +2647,12 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 previous_account: None,
             })
         });
+        // A search correction is scoped to the refusing account. If it
+        // disappeared or paused in the meantime, return its original refusal.
+        if corrected_replay.is_some() && retry.is_none() {
+            budget.terminal = true;
+            break;
+        }
         // A generated id only threads previous_response_id continuations; it must not
         // create an assignment for every request that arrives without a session.
         let picked = if let Some(retry) = retry {
@@ -2800,7 +2848,13 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         // Antigravity and Devin stamp each prepared request with fresh request and
         // session ids, so a retry must prepare again rather than resend them.
         let memoizable = !matches!(provider, Provider::Antigravity | Provider::Devin);
-        let prepared = if let Some((_, cached)) =
+        let prepared = if let Some((key, retry)) = corrected_replay.take() {
+            if key != preparation_key {
+                budget.terminal = true;
+                break;
+            }
+            retry
+        } else if let Some((_, cached)) =
             preparation_cache.as_ref().filter(|(key, _)| memoizable && key == &preparation_key)
         {
             cached.clone()
@@ -3013,6 +3067,13 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             }
             // The request itself is refused: answered at once, and the account is fine.
             if protection_refused(provider, status, &msg) {
+                if let Some(retry) = search_replay(&prepared, status, budget).await {
+                    preparation_cache = None;
+                    corrected_replay = Some((preparation_key, retry));
+                    retry_same = Some(acct.id.clone());
+                    last_error = Some((status, client_body));
+                    continue;
+                }
                 let failure = crate::diagnostics::Failure::classified("response_protection_unavailable");
                 tracker.diagnostic_failure(failure.clone());
                 tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
@@ -3245,6 +3306,13 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     }
                     // As over plain HTTP: the request itself is refused, the account is fine.
                     if protection_refused(provider, status, &message) {
+                        if let Some(retry) = search_replay(&prepared, status, budget).await {
+                            preparation_cache = None;
+                            corrected_replay = Some((preparation_key, retry));
+                            retry_same = Some(acct.id.clone());
+                            last_error = Some((status, formats::error_body(call.format, status, &message)));
+                            continue;
+                        }
                         let failure = crate::diagnostics::Failure::classified("response_protection_unavailable");
                         tracker.diagnostic_failure(failure.clone());
                         tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
@@ -4784,7 +4852,13 @@ mod tests {
         for code in ["rate_limit_exceeded", "RESOURCE_EXHAUSTED", "context_length_exceeded", "invalid_api_key"] {
             assert!(!quota_exhausted(&account, "gpt-6.1-sol", 429, &json!({"error":{"code":code}}).to_string()));
         }
-        for code in ["usage_limit_reached", "insufficient_quota", "QUOTA_EXHAUSTED"] {
+        for code in [
+            "usage_limit_reached",
+            "insufficient_quota",
+            "QUOTA_EXHAUSTED",
+            "credit_balance_exhausted",
+            "subscription_sharing_usage_limit_exceeded",
+        ] {
             assert!(quota_exhausted(&account, "gpt-6.1-sol", 429, &json!({"error":{"code":code}}).to_string()));
         }
         assert!(!quota_exhausted(&account, "gpt-6.1-sol", 400, "context length exceeded"));

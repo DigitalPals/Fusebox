@@ -991,7 +991,149 @@ pub fn codex_effort(body: &mut Value, model: &str) {
     }
 }
 
+/// Only used after Codex explicitly refused replaying search history. Responses
+/// Lite carries its own tool declarations in the input and must stay unchanged.
+pub(crate) fn can_repair_search_replay(body: &Value) -> bool {
+    let Some(input) = body["input"].as_array() else { return false };
+    let declared = |tool: &Value| {
+        matches!(tool["type"].as_str(), Some("web_search" | "web_search_preview" | "web_search_preview_2025_03_11"))
+    };
+    body.get("additional_tools").is_none()
+        && !input.iter().any(|item| item["type"] == "additional_tools")
+        && input.iter().any(|item| item["type"] == "web_search_call")
+        && (body["tools"].is_null() || body["tools"].as_array().is_some_and(|tools| !tools.iter().any(declared)))
+}
+
+pub(crate) fn repair_search_replay(body: &mut Value) -> bool {
+    if !can_repair_search_replay(body) {
+        return false;
+    }
+    if body["tools"].is_null() {
+        body["tools"] = json!([]);
+    }
+    let tools = body["tools"].as_array_mut().expect("checked search replay tool list");
+    tools.push(json!({"type":"web_search"}));
+    true
+}
+
+fn codex_const_enum(branches: &[Value]) -> Option<Value> {
+    if branches.len() < 8 {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut values = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let value = branch.get("const")?;
+        if value.is_array()
+            || value.is_object()
+            || branch.as_object()?.keys().any(|k| !matches!(k.as_str(), "const" | "title" | "description"))
+        {
+            return None;
+        }
+        // Duplicate alternatives change the meaning of oneOf. Compare 1 and 1.0 alike.
+        let key = value.as_f64().map_or_else(|| value.clone(), |n| json!(n));
+        if !seen.insert(key) {
+            return None;
+        }
+        values.push(value.clone());
+    }
+    Some(Value::Array(values))
+}
+
+fn sanitize_codex_schema(schema: &mut Value) {
+    if let Some(list) = schema.as_array_mut() {
+        list.iter_mut().for_each(sanitize_codex_schema);
+        return;
+    }
+    let Some(obj) = schema.as_object_mut() else { return };
+    obj.remove("uniqueItems");
+    let unsupported = |s: &str| {
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' && matches!(chars.next(), Some('p' | 'P')) && chars.peek() == Some(&'{') {
+                return true;
+            }
+        }
+        false
+    };
+    if obj.get("pattern").and_then(Value::as_str).is_some_and(unsupported) {
+        obj.remove("pattern");
+    }
+    for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+        if let Some(n) = obj.get(key)
+            && n.as_i64().is_none()
+            && n.as_f64().is_some_and(|v| v.abs() >= i64::MAX as f64)
+        {
+            obj.remove(key);
+        }
+    }
+    if !obj.contains_key("enum") && obj.contains_key("oneOf") != obj.contains_key("anyOf") {
+        let key = if obj.contains_key("oneOf") { "oneOf" } else { "anyOf" };
+        if let Some(values) = obj[key].as_array().and_then(|branches| codex_const_enum(branches)) {
+            obj.remove(key);
+            obj.insert("enum".into(), values);
+        }
+    }
+    // Visit schema positions only. Property names and literal defaults may themselves be keywords.
+    for (key, value) in obj {
+        match key.as_str() {
+            "properties" | "patternProperties" | "definitions" | "$defs" | "dependentSchemas" | "dependencies" => {
+                if let Some(map) = value.as_object_mut() {
+                    if key == "patternProperties" {
+                        map.retain(|name, _| !unsupported(name));
+                    }
+                    map.values_mut().for_each(sanitize_codex_schema);
+                }
+            }
+            "items"
+            | "prefixItems"
+            | "additionalItems"
+            | "additionalProperties"
+            | "propertyNames"
+            | "contains"
+            | "unevaluatedItems"
+            | "unevaluatedProperties"
+            | "oneOf"
+            | "allOf"
+            | "anyOf"
+            | "not"
+            | "if"
+            | "then"
+            | "else" => sanitize_codex_schema(value),
+            _ => {}
+        }
+    }
+}
+
+fn sanitize_translated_codex(body: &mut Value) {
+    for tool in body.get_mut("tools").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(schema) = tool.get_mut("parameters") {
+            sanitize_codex_schema(schema);
+        }
+    }
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else { return };
+    // A changed id cannot authenticate encrypted reasoning. Ordinary references
+    // and both halves of a tool call use the same deterministic shortening.
+    items.retain(|item| {
+        !(item["type"] == "reasoning"
+            && item["encrypted_content"].as_str().is_some_and(|s| !s.is_empty())
+            && item["id"].as_str().is_some_and(|s| s.chars().count() > 64))
+    });
+    for item in items {
+        for field in ["id", "call_id"] {
+            if let Some(id) = item[field].as_str().filter(|s| s.chars().count() > 64) {
+                let prefix: String =
+                    id.chars().take(47).map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+                item[field] = format!("{prefix}_{}", hex::encode(&Sha256::digest(id)[..8])).into();
+            }
+        }
+    }
+}
+
 fn codex(t: &Target, mut body: Value, (token, base, oauth, account_id): Credentials) -> Prepared {
+    if !t.passthrough {
+        sanitize_translated_codex(&mut body);
+    }
     codex_effort(&mut body, t.model);
     let base = base.unwrap_or_else(|| if oauth { CODEX_BACKEND.into() } else { OPENAI_API.into() });
     if oauth {
@@ -1876,6 +2018,67 @@ mod tests {
         for provider in [Provider::Claude, Provider::Codex] {
             assert!(!custom_header_allowed(provider, true, "cf-access-client-secret"));
             assert!(custom_header_allowed(provider, false, "cf-access-client-secret"));
+        }
+    }
+
+    #[test]
+    fn codex_repairs_only_translated_schema_and_ids() {
+        let acct = oauth_account(Provider::Codex);
+        let cfg = Config::default();
+        let headers = HeaderMap::new();
+        let mut target = test_target(&acct, &cfg, &headers);
+        let branches: Vec<_> = (0..8).map(|i| json!({"const":i,"title":"option"})).collect();
+        let id = format!("call_{}", "a".repeat(90));
+        let body = json!({"input":[
+            {"type":"function_call","call_id":id,"name":"run","arguments":"{}"},
+            {"type":"function_call_output","call_id":id,"output":"ok"},
+            {"type":"item_reference","id":id},
+            {"type":"function_call","call_id":"short"}
+        ],"tools":[{"type":"function","name":"run","parameters":{
+            "type":"object","properties":{
+                "choice":{"oneOf":branches},
+                "uniqueItems":{"type":"array","uniqueItems":true,"items":{"anyOf":branches}},
+                "text":{"pattern":r"^\p{L}+$"},"other":{"pattern":"^[a-z]+$"},"escaped":{"pattern":r"\\p{L}"},
+                "num":{"maximum":u64::MAX,"minimum":i64::MIN,"exclusiveMinimum":-1e30},
+                "literal":{"default":{"uniqueItems":true}},
+                "small":{"oneOf":&branches[..7]}
+            }
+        }}],"reasoning":{"effort":"disabled"}});
+        let native = prepare(&target, body.clone()).body;
+        for key in ["input", "tools", "reasoning"] {
+            assert_eq!(native[key], body[key]);
+        }
+        target.passthrough = false;
+        let clean = prepare(&target, body).body;
+        let items = &clean["input"];
+        assert_eq!(items[0]["call_id"].as_str().unwrap().len(), 64);
+        assert_eq!(items[0]["call_id"], items[1]["call_id"]);
+        assert_eq!(items[2]["id"], items[0]["call_id"]);
+        assert_eq!(items[3]["call_id"], "short");
+        let props = &clean["tools"][0]["parameters"]["properties"];
+        assert_eq!(props["choice"], json!({"enum":[0,1,2,3,4,5,6,7]}));
+        assert_eq!(props["uniqueItems"]["items"], props["choice"]);
+        assert!(props["uniqueItems"].get("uniqueItems").is_none());
+        assert_eq!(props["text"], json!({}));
+        assert_eq!(props["other"]["pattern"], "^[a-z]+$");
+        assert_eq!(props["escaped"]["pattern"], r"\\p{L}");
+        assert_eq!(props["num"], json!({"minimum":i64::MIN}));
+        assert_eq!(props["literal"]["default"]["uniqueItems"], true);
+        assert!(props["small"]["oneOf"].is_array());
+    }
+
+    #[test]
+    fn search_replay_requires_undeclared_standard_search_history() {
+        let search = json!({"type":"web_search_call"});
+        for mut body in [
+            json!({"input":"web_search_call"}),
+            json!({"input":[search],"tools":[{"type":"web_search"}]}),
+            json!({"input":[search,{"type":"additional_tools","tools":[]}]}),
+            json!({"input":[search],"additional_tools":[]}),
+        ] {
+            let before = body.clone();
+            assert!(!repair_search_replay(&mut body));
+            assert_eq!(body, before);
         }
     }
 

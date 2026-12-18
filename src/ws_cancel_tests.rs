@@ -110,6 +110,7 @@ async fn downstream_disconnect_cancels_silent_native_generation() {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let disconnected = Arc::new(Notify::new());
         let observed = disconnected.clone();
+        let (sent, created_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
@@ -124,6 +125,7 @@ async fn downstream_disconnect_cancels_silent_native_generation() {
                 ))
                 .await
                 .unwrap();
+            sent.send(()).unwrap();
             loop {
                 match socket.next().await {
                     Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_)) | None => break,
@@ -137,7 +139,7 @@ async fn downstream_disconnect_cancels_silent_native_generation() {
         let proxy = serve(crate::server::router(app.clone())).await;
         let mut socket = client(&proxy).await;
         create(&mut socket, true, "first").await;
-        until_event(&mut socket, "response.created").await;
+        tokio::time::timeout(Duration::from_secs(3), created_rx).await.unwrap().unwrap();
         if graceful {
             socket.close(None).await.unwrap();
         }
@@ -202,12 +204,14 @@ async fn turns_open_when_the_drain_runs_out_are_ended_and_recorded() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let released = Arc::new(Notify::new());
     let observed = released.clone();
+    let (sent, created_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
         socket.next().await.unwrap().unwrap();
         let created = json!({"type":"response.created", "response":{"id":"native-open","status":"in_progress"}});
         socket.send(tungstenite::Message::Text(created.to_string().into())).await.unwrap();
+        sent.send(()).unwrap();
         loop {
             match socket.next().await {
                 Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_)) | None => break,
@@ -221,7 +225,7 @@ async fn turns_open_when_the_drain_runs_out_are_ended_and_recorded() {
     let proxy = serve(crate::server::router(app.clone())).await;
     let mut socket = client(&proxy).await;
     create(&mut socket, true, "first").await;
-    until_event(&mut socket, "response.created").await;
+    tokio::time::timeout(Duration::from_secs(3), created_rx).await.unwrap().unwrap();
     app.cutoff.cancel();
     stopped(&app, 0, 0).await;
     tokio::time::timeout(Duration::from_secs(2), released.notified())
@@ -370,6 +374,7 @@ async fn codex_interrupts_reach_the_running_native_response() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (seen_tx, mut seen) = mpsc::unbounded_channel::<Value>();
+    let (sent, created_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
@@ -382,6 +387,7 @@ async fn codex_interrupts_reach_the_running_native_response() {
             ))
             .await
             .unwrap();
+        sent.send(()).unwrap();
         // The response only ends once the interrupt arrives.
         let tungstenite::Message::Text(text) = socket.next().await.unwrap().unwrap() else { panic!() };
         seen_tx.send(serde_json::from_str(&text).unwrap()).unwrap();
@@ -403,10 +409,13 @@ async fn codex_interrupts_reach_the_running_native_response() {
     let proxy = serve(crate::server::router(app.clone())).await;
     let mut socket = client(&proxy).await;
     create(&mut socket, true, "long answer").await;
-    until_event(&mut socket, "response.created").await;
+    tokio::time::timeout(Duration::from_secs(3), created_rx).await.unwrap().unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(50), socket.next()).await.is_err());
     let interrupt = json!({"type":"response.interrupt","response_id":"resp-int","mode":"discard_partial_items"});
     socket.send(tungstenite::Message::Text(interrupt.to_string().into())).await.unwrap();
-    until_event(&mut socket, "response.completed").await;
+    let events = turn_events(&mut socket).await;
+    assert_eq!(events[0]["type"], "response.created");
+    assert_eq!(events[1]["type"], "response.completed");
     assert_eq!(seen.recv().await.unwrap(), interrupt);
     // A late interrupt, after the response ended, is dropped rather than answered with an error.
     socket.send(tungstenite::Message::Text(interrupt.to_string().into())).await.unwrap();
@@ -455,6 +464,7 @@ fn codex_reads(event: &Value) -> &str {
 struct Turns {
     /// Accounts whose socket received a turn, in order.
     websocket: parking_lot::Mutex<Vec<String>>,
+    bodies: parking_lot::Mutex<Vec<Value>>,
     /// Accounts that served a turn over HTTP.
     http: parking_lot::Mutex<Vec<String>>,
 }
@@ -475,9 +485,8 @@ async fn codex_upstream(frames: Vec<Value>) -> (Server, Arc<Turns>) {
             async move {
                 upgrade.on_upgrade(move |mut socket| async move {
                     while let Some(Ok(message)) = socket.next().await {
-                        if !matches!(message, axum::extract::ws::Message::Text(_)) {
-                            continue;
-                        }
+                        let axum::extract::ws::Message::Text(text) = message else { continue };
+                        turns.bodies.lock().push(serde_json::from_str(&text).unwrap());
                         turns.websocket.lock().push(bearer(&headers));
                         for frame in &frames {
                             let text = axum::extract::ws::Message::Text(frame.to_string().into());
@@ -548,7 +557,20 @@ async fn a_busy_first_frame_falls_back_to_http_but_never_after_output_or_on_a_5x
         // A frame only Fusebox read reached no client: still nothing forwarded.
         ("capacity after a private frame", vec![rate_limits, capacity.clone()], true),
         ("capacity after output", vec![created.clone(), delta.clone(), capacity.clone()], false),
-        ("rate limit after created", vec![created.clone(), rate_limit], false),
+        ("rate limit after created", vec![created.clone(), rate_limit.clone()], true),
+        ("rate limit after output", vec![created.clone(), delta, rate_limit], false),
+        (
+            "capacity after search",
+            vec![
+                created.clone(),
+                json!({"type":"response.output_item.added",
+            "item":{"type":"web_search_call","status":"in_progress"}}),
+                capacity.clone(),
+            ],
+            false,
+        ),
+        ("capacity after unknown", vec![created.clone(), json!({"type":"response.future"}), capacity], false),
+        ("bad request", vec![created, json!({"type":"error","status":400,"error":{"message":"bad input"}})], false),
         ("5xx response.failed first", vec![overloaded], false),
         ("5xx error first", vec![server_error], false),
     ] {
@@ -578,6 +600,122 @@ async fn a_busy_first_frame_falls_back_to_http_but_never_after_output_or_on_a_5x
         let rate_limited = account.cooling_until("gpt-6.1-sol").is_some();
         assert_eq!(rate_limited, name.starts_with("rate limit"), "{name}: only a plain rate limit pauses the model");
     }
+}
+
+#[tokio::test]
+async fn handshake_rejections_do_not_leak_the_failed_turn() {
+    for refusal in [
+        json!({"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}),
+        json!({"type":"error","status":503,"error":{"code":"server_is_overloaded"}}),
+        json!({"type":"error","error":{"code":"turn_rate_limit_exceeded"}}),
+        json!({"type":"error","error":{"code":"usage_limit_reached"}}),
+        json!({"type":"error","error":{"code":"credit_balance_exhausted"}}),
+        json!({"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded"}}),
+        json!({"type":"error","status":401,"error":{"code":"invalid_api_key"}}),
+        json!({"type":"error","status":503,"error":{"code":"auth_unavailable"}}),
+        json!({"type":"response.incomplete","response":{"status":"incomplete","output":[],"usage":{"output_tokens":0}}}),
+    ] {
+        let frames = vec![
+            json!({"type":"response.created","response":{"id":"rejected"}}),
+            json!({"type":"response.in_progress","response":{"id":"rejected"}}),
+            json!({"type":"response.metadata"}),
+            json!({"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":10.0,"window_minutes":300}}}),
+            json!({"type":"response.output_item.added","item":{"type":"message","content":[{"type":"output_text","text":""}]}}),
+            json!({"type":"response.output_item.added","item":{"type":"function_call","arguments":""}}),
+            json!({"type":"response.content_part.added","part":{"type":"output_text","text":""}}),
+            refusal.clone(),
+        ];
+        let (upstream, turns) = codex_upstream(frames).await;
+        let app = codex_app(&upstream.url);
+        let proxy = serve(crate::server::router(app.clone())).await;
+        let mut socket = client_with(&proxy, &[("originator", "codex_cli_rs")]).await;
+        create(&mut socket, true, "question").await;
+        let events = turn_events(&mut socket).await;
+        assert_eq!(events.len(), 3, "{refusal}: {events:?}");
+        assert_eq!(events[0]["response"]["id"], "resp-http", "{refusal}");
+        assert_eq!(events[2]["type"], "response.completed");
+        let ws = turns.websocket.lock();
+        let http = turns.http.lock();
+        assert_eq!((ws.len(), http.len()), (1, 1));
+        if !matches!(
+            refusal["error"]["code"].as_str().or(refusal["response"]["error"]["code"].as_str()),
+            Some("server_is_overloaded" | "turn_rate_limit_exceeded")
+        ) {
+            assert_ne!(ws[0], http[0], "{refusal}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_search_replay_is_repaired_once_before_commit() {
+    let created = json!({"type":"response.created","response":{"id":"search"}});
+    let refusal = json!({"type":"error","status":502,"error":{"message":"Response protection is unavailable"}});
+    let (upstream, turns) = codex_upstream(vec![created.clone(), refusal.clone()]).await;
+    let proxy = serve(crate::server::router(codex_app(&upstream.url))).await;
+    let mut socket = client(&proxy).await;
+    let request = json!({"type":"response.create","model":"gpt-6.1-sol","input":[{"type":"web_search_call"}]});
+    socket.send(tungstenite::Message::Text(request.to_string().into())).await.unwrap();
+    assert_eq!(turn_events(&mut socket).await, [created, refusal]);
+    let calls = turns.websocket.lock();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    let bodies = turns.bodies.lock();
+    assert!(bodies[0].get("tools").is_none());
+    assert_eq!(bodies[1]["tools"], json!([{"type":"web_search"}]));
+    assert!(turns.http.lock().is_empty());
+}
+
+#[tokio::test]
+async fn native_ws_warmup_flushes_created_and_completed_together() {
+    let frames = vec![
+        json!({"type":"response.created","response":{"id":"warm"}}),
+        json!({"type":"response.completed","response":{"id":"warm","status":"completed","output":[]}}),
+    ];
+    let (upstream, turns) = codex_upstream(frames.clone()).await;
+    let proxy = serve(crate::server::router(codex_app(&upstream.url))).await;
+    let mut socket = client(&proxy).await;
+    let request = json!({"type":"response.create","model":"gpt-6.1-sol","input":[],"generate":false});
+    socket.send(tungstenite::Message::Text(request.to_string().into())).await.unwrap();
+    assert_eq!(turn_events(&mut socket).await, frames);
+    assert_eq!(turns.bodies.lock()[0]["generate"], false);
+    assert!(turns.http.lock().is_empty());
+}
+
+#[tokio::test]
+async fn handshake_limits_commit_before_a_late_refusal() {
+    for mut frames in [
+        vec![json!({"type":"keepalive"}); 48],
+        vec![json!({"type":"response.created","padding":"x".repeat(1024 * 1024)})],
+    ] {
+        frames.push(json!({"type":"error","status":429,"error":{"code":"turn_rate_limit_exceeded"}}));
+        let (upstream, turns) = codex_upstream(frames.clone()).await;
+        let proxy = serve(crate::server::router(codex_app(&upstream.url))).await;
+        let mut socket = client(&proxy).await;
+        create(&mut socket, true, "question").await;
+        assert_eq!(turn_events(&mut socket).await, frames);
+        assert!(turns.http.lock().is_empty());
+    }
+}
+
+#[test]
+fn only_known_empty_announcements_can_be_replayed() {
+    for item in [
+        json!({"type":"function_call","arguments":"{"}),
+        json!({"type":"custom_tool_call","input":"a"}),
+        json!({"type":"reasoning","encrypted_content":"a"}),
+        json!({"type":"message","content":[{"type":"output_audio"}]}),
+        json!({"type":"message","content":[{"type":"output_text","text":"a"}]}),
+        json!({"type":"web_search_call"}),
+    ] {
+        assert!(!bufferable(&json!({"type":"response.output_item.added","item":item}), "event"));
+    }
+    for kind in ["response.reasoning_text.delta", "response.function_call_arguments.delta", "unknown"] {
+        assert!(!bufferable(&json!({"type":kind}), "event"));
+    }
+    assert!(bufferable(
+        &json!({"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}),
+        "event"
+    ));
 }
 
 #[tokio::test]
@@ -729,7 +867,8 @@ fn error_events_carry_a_wait_in_their_headers() {
 async fn a_refused_token_after_output_puts_a_held_account_out_rather_than_cooling_it() {
     let created = json!({"type":"response.created","response":{"id":"resp-ws","status":"in_progress"}});
     let refused = json!({"type":"error","status":401,"error":{"code":"invalid_api_key","message":"token revoked"}});
-    let (upstream, _turns) = codex_upstream(vec![created, refused]).await;
+    let (upstream, _turns) =
+        codex_upstream(vec![created, json!({"type":"response.output_text.delta","delta":"partial"}), refused]).await;
     let app = codex_app(&upstream.url);
     for account in app.pool.all() {
         account.state.lock().refresh_hold = Some(crate::accounts::RefreshHold::new("", "invalid_grant".into()));
