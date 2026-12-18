@@ -1178,26 +1178,7 @@ impl Account {
 
     /// `forced`: the client named this provider explicitly, so any model of its family goes.
     pub fn resolve_with(&self, model: &str, forced: bool) -> Option<String> {
-        if let Some(m) = self.resolve_inner(model, forced) {
-            return (!self.excludes(&m) && !self.is_unoffered(&m)).then_some(m);
-        }
-        // Devin lists hyphenated IDs (`gpt-5-5`, `kimi-k3-1-pro`, `muse-wonder-1-0`) while
-        // first-party vendors use dotted spellings (`gpt-5.5`, `kimi-k3.1-pro`, `muse-wonder-1.0`).
-        // Resolve equivalent dotted vendor spellings on Devin so overflow keeps working after
-        // `extra-models` pruning removes redundant dotted entries.
-        if !forced
-            && self.provider == Provider::Devin
-            && self.models.is_empty()
-            && !self.excludes(model)
-            && !self.is_unoffered(model)
-        {
-            let lower = model.to_ascii_lowercase();
-            let h = hyphen_versions(&lower);
-            if h != lower {
-                return self.resolve_inner(&h, false).filter(|m| !self.excludes(m) && !self.is_unoffered(m));
-            }
-        }
-        None
+        self.resolve_inner(model, forced).filter(|m| !self.excludes(m) && !self.is_unoffered(m))
     }
 
     fn is_unoffered(&self, upstream: &str) -> bool {
@@ -2759,10 +2740,20 @@ impl Pool {
         }
         // Check first-party vendor hyphenated listings (`claude-opus-4.6` -> `claude-opus-4-6`),
         // and any forced provider's own listings (`devin/gpt-5.5` -> `gpt-5-5`), before family/forced
-        // wildcard matching — without letting aggregators steal dotted names on automatic routing.
+        // wildcard matching — without letting aggregators steal dotted names on automatic routing
+        // or bypassing exclusions/non-fork aliases on the original spelling.
+        let allows_spelling = |a: &Arc<Account>, orig: &str| {
+            !a.excludes(orig)
+                && !a.is_unoffered(orig)
+                && !a.aliases.iter().any(|al| al.name.eq_ignore_ascii_case(orig) && !al.fork)
+        };
         for b in &bases {
             let h = hyphen_versions(b);
-            if h != *b && usable.iter().any(|a| (forced || !is_aggregator(a)) && a.lists(&h)) {
+            if h != *b
+                && usable.iter().any(|a| {
+                    (forced || !is_aggregator(a)) && a.lists(&h) && allows_spelling(a, model) && allows_spelling(a, b)
+                })
+            {
                 return h;
             }
         }
@@ -2778,11 +2769,11 @@ impl Pool {
             return c.clone();
         }
         // Reverse canonicalization (`gpt-5.5` -> `gpt-5-5`, `claude-opus-4.6-1m` -> `claude-opus-4-6-1m`)
-        // against listed models (including Devin), so Devin-only pools serve dotted spellings
-        // after `extra-models` pruning without stealing dotted models from first-party vendors.
+        // against listed models (including Devin) while respecting exclusions and non-fork aliases
+        // on the original spelling.
         for b in &bases {
             let h = hyphen_versions(b);
-            if h != *b && known(&h) {
+            if h != *b && usable.iter().any(|a| a.lists(&h) && allows_spelling(a, model) && allows_spelling(a, b)) {
                 return h;
             }
         }
@@ -2799,8 +2790,13 @@ impl Pool {
     /// True when this release or a provider's own model list already has `model`,
     /// so an `extra-models` entry for it is no longer needed.
     pub fn knows(&self, provider: Provider, model: &str) -> bool {
-        let same =
-            |m: &str| m.eq_ignore_ascii_case(model) || dot_versions(m).eq_ignore_ascii_case(&dot_versions(model));
+        // Aggregators (Devin, Antigravity) serve only exact catalog names — never a family
+        // wildcard — so a hyphenated Devin builtin (`gpt-5-5`) must not prune an explicit
+        // dotted `extra-models` entry (`gpt-5.5`) used for vendor overflow or dotted clients.
+        let exact_only = matches!(provider, Provider::Devin | Provider::Antigravity);
+        let same = |m: &str| {
+            m.eq_ignore_ascii_case(model) || (!exact_only && dot_versions(m).eq_ignore_ascii_case(&dot_versions(model)))
+        };
         let builtin = provider.builtin_models().iter().any(|m| same(m));
         let accounts = self.accounts.read();
         let mut mine = accounts.iter().filter(|a| a.provider == provider).peekable();
@@ -4367,7 +4363,9 @@ oauth-model-alias:
         assert!(claude_pool.all()[0].resolve("claude-opus-4.6-1m").is_none());
         assert_eq!(claude_pool.canonical("claude-opus-4.6", None), "claude-opus-4-6");
 
-        // 4. Devin-only pool: dotted spellings reverse-canonicalize after `extra-models` pruning.
+        // 4. Devin-only pool: dotted spellings reverse-canonicalize unless excluded or hidden by
+        //    a non-fork alias, and `knows(Devin, ...)` matches exact catalog names so explicit
+        //    dotted `extra-models` entries are never pruned away.
         let dir = std::env::temp_dir().join(format!("fusebox-devin-canon-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -4378,18 +4376,36 @@ oauth-model-alias:
         let devin_cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
         let devin_pool = Pool::default();
         devin_pool.reload(&devin_cfg);
-        assert!(devin_pool.knows(Provider::Devin, "gpt-5.5"));
-        assert!(devin_pool.knows(Provider::Devin, "kimi-k3.1-pro"));
+        assert!(devin_pool.knows(Provider::Devin, "gpt-5-5"));
+        assert!(devin_pool.knows(Provider::Devin, "kimi-k3-1-pro"));
+        assert!(!devin_pool.knows(Provider::Devin, "gpt-5.5"));
+        assert!(!devin_pool.knows(Provider::Devin, "kimi-k3.1-pro"));
         assert_eq!(devin_pool.canonical("gpt-5.5", None), "gpt-5-5");
         assert_eq!(devin_pool.canonical("gpt-6.3-astra", None), "gpt-6-3-astra");
         assert_eq!(devin_pool.canonical("kimi-k3.1-pro", None), "kimi-k3-1-pro");
         assert_eq!(devin_pool.canonical("muse-wonder-1.0", None), "muse-wonder-1-0");
 
+        // Excluding or non-fork-aliasing a dotted spelling on Devin is respected by canonical().
+        let mut excluded_cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        excluded_cfg.oauth_excluded_models.insert("devin".into(), vec!["gpt-5.5".into()]);
+        excluded_cfg.oauth_model_alias.insert(
+            "devin".into(),
+            vec![crate::config::OAuthAlias { name: "kimi-k3.1-pro".into(), alias: "private-kimi".into(), fork: false }],
+        );
+        let excluded_pool = Pool::default();
+        excluded_pool.reload(&excluded_cfg);
+        assert_eq!(excluded_pool.canonical("gpt-5.5", None), "gpt-5.5");
+        assert!(excluded_pool.all()[0].resolve("gpt-5.5").is_none());
+        assert_eq!(excluded_pool.canonical("kimi-k3.1-pro", None), "kimi-k3.1-pro");
+        assert!(excluded_pool.all()[0].resolve("kimi-k3.1-pro").is_none());
+
         // 5. Codex + Claude + Gemini + Devin pool:
         //    - dotted `gpt-5.4` routes to Codex; `models/gemini-3.5-flash` routes to Gemini.
         //    - dotted `claude-opus-4.6-1m` stays off Anthropic and resolves to Devin's `claude-opus-4-6-1m`.
         //    - explicit `devin/gpt-5.5` resolves to Devin's `gpt-5-5`.
-        //    - when Codex is cooling down on `gpt-5.5`, Devin takes overflow with `gpt-5-5`.
+        //    - without `extra-models`, Devin never shadows Codex's dotted models.
+        //    - with `extra-models: {devin: [gpt-5.5]}`, pruning keeps it and Devin takes overflow
+        //      when Codex cools down.
         let both_cfg = Config {
             auth_dir: dir.to_string_lossy().into(),
             codex_api_key: vec![KeyEntry { api_key: "k-codex".into(), ..Default::default() }],
@@ -4399,23 +4415,33 @@ oauth-model-alias:
         };
         let both_pool = Pool::default();
         both_pool.reload(&both_cfg);
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(both_pool.canonical("gpt-5.4", None), "gpt-5.4");
         assert_eq!(both_pool.canonical("models/gemini-3.5-flash", None), "gemini-3.5-flash");
         assert_eq!(both_pool.canonical("claude-opus-4.6-1m", None), "claude-opus-4-6-1m");
         assert_eq!(both_pool.canonical("gpt-5.5", Some(&Only::Provider(Provider::Devin))), "gpt-5-5");
+        let devin_acct = both_pool.all().into_iter().find(|a| a.provider == Provider::Devin).unwrap();
+        assert!(devin_acct.resolve("gpt-5.5").is_none());
+        assert!(devin_acct.resolve("gpt-6.3-astra").is_none());
 
-        let Pick::Ok(first, first_model) = both_pool.pick("gpt-5.5", &[], &both_cfg, None, None, &HashMap::new())
+        let mut overflow_cfg = both_cfg;
+        overflow_cfg.extra_models.insert("devin".into(), vec!["gpt-5.5".into()]);
+        let overflow_pool = Pool::default();
+        overflow_pool.reload(&overflow_cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!overflow_pool.knows(Provider::Devin, "gpt-5.5"));
+        let Pick::Ok(first, first_model) =
+            overflow_pool.pick("gpt-5.5", &[], &overflow_cfg, None, None, &HashMap::new())
         else {
             panic!("expected Codex for gpt-5.5");
         };
         assert_eq!((first.provider, first_model.as_str()), (Provider::Codex, "gpt-5.5"));
         first.cool(Some("gpt-5.5"), Utc::now() + chrono::Duration::minutes(5), "429");
-        let Pick::Ok(fallback, fallback_model) = both_pool.pick("gpt-5.5", &[], &both_cfg, None, None, &HashMap::new())
+        let Pick::Ok(fallback, fallback_model) =
+            overflow_pool.pick("gpt-5.5", &[], &overflow_cfg, None, None, &HashMap::new())
         else {
             panic!("expected Devin overflow when Codex is cooling down");
         };
-        assert_eq!((fallback.provider, fallback_model.as_str()), (Provider::Devin, "gpt-5-5"));
+        assert_eq!((fallback.provider, fallback_model.as_str()), (Provider::Devin, "gpt-5.5"));
     }
 
     #[test]

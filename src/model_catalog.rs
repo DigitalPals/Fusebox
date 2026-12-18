@@ -452,4 +452,45 @@ mod tests {
         ];
         assert_eq!(shared_codex_template(&routes), None);
     }
+
+    #[test]
+    fn codex_and_devin_pool_preserves_codex_templates_and_capabilities_for_dotted_models() {
+        let dir = std::env::temp_dir().join(format!("fusebox-catalog-codex-devin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("codex-a.json"),
+            r#"{"type":"codex","access_token":"tok","email":"c@example.invalid","account_id":"acct-1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("devin-a.json"),
+            r#"{"type":"devin","session_token":"tok","email":"d@example.invalid"}"#,
+        )
+        .unwrap();
+        let cfg = crate::config::Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let app = App::new(cfg, dir.join("config.yaml"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let codex_acct = app.pool.all().into_iter().find(|a| a.provider == Provider::Codex).unwrap();
+        let make_entry = |slug: &str| Listed {
+            id: slug.into(),
+            capabilities: codex(&json!({"context_window": 1_050_000, "input_modalities": ["text", "image"]})),
+            codex: Some(json!({"slug": slug, "context_window": 1_050_000})),
+            ..Default::default()
+        };
+        app.models
+            .record_versioned(
+                &codex_acct,
+                chrono::Utc::now(),
+                Ok((vec![make_entry("gpt-6.3-astra"), make_entry("gpt-5.5")], None, Some("0.177.1".into()))),
+            )
+            .unwrap();
+
+        let snap = CatalogSnapshot::new(&app);
+        for slug in ["gpt-6.3-astra", "gpt-5.5"] {
+            assert!(codex_template(&app, slug).is_some(), "{slug}: codex_template must survive Devin in pool");
+            assert!(snap.codex_template(&app, slug).is_some(), "{slug}: snapshot codex_template must survive");
+            assert_eq!(capabilities(&app, slug).context_window, Some(1_050_000), "{slug}: caps must not be wiped");
+        }
+    }
 }
