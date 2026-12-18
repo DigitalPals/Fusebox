@@ -762,13 +762,13 @@ fn paused_until(acct: &Account, model: &str, exclude: &[String]) -> Option<chron
     (!exclude.contains(&acct.id)).then(|| acct.cooling_until(model)).flatten()
 }
 
-/// Why a session kept on its account (`never`) can't be served by it now.
-fn kept_away(acct: &Account, model: &str, status: u16, why: &str) -> (u16, String) {
+/// Why a session kept on its account (`never`) can't be served by it now. Clients read
+/// it, so it never names the account: a label is often its owner's email.
+fn kept_away(model: &str, status: u16, why: &str) -> (u16, String) {
     (
         status,
         format!(
-            "this session's account {} {why}, and session-affinity-rebind-on: never keeps the session on it ({model})",
-            acct.label
+            "this session's account {why}, and session-affinity-rebind-on: never keeps the session on it ({model})"
         ),
     )
 }
@@ -784,7 +784,7 @@ fn pinned_wait(acct: &Account, model: &str, exclude: &[String]) -> (u16, String)
                 (until - Utc::now()).num_seconds().max(1)
             ),
         ),
-        None => kept_away(acct, model, 503, "can't take this request now"),
+        None => kept_away(model, 503, "can't take this request now"),
     }
 }
 
@@ -897,9 +897,11 @@ impl Sessions {
         exclude: &[String],
         only: Option<&Only>,
     ) -> Result<Selected, (u16, String)> {
-        self.pick_session_with_context(pool, cfg, model, session, inferred, exclude, only, None, None)
+        self.pick_session_with_context(pool, cfg, model, session, inferred, exclude, only, None, None, true)
     }
 
+    /// `codex_client`: the caller is a native Codex client, which decides which of a Sign in
+    /// with ChatGPT account's holds keep it away ([`Account::held_out_for`]).
     #[allow(clippy::too_many_arguments)]
     pub fn pick_session_with_context(
         &self,
@@ -912,9 +914,11 @@ impl Sessions {
         only: Option<&Only>,
         context: Option<&crate::latency::Context>,
         parent: Option<&ParentSession>,
+        codex_client: bool,
     ) -> Result<Selected, (u16, String)> {
         let Some(session) = session.filter(|_| cfg.session_affinity) else {
-            let (account, model) = selection(self.pick_unbound(pool, cfg, model, exclude, None, only), model)?;
+            let (account, model) =
+                selection(self.pick_unbound(pool, cfg, model, exclude, None, only, codex_client), model)?;
             return Ok(Selected {
                 account,
                 model,
@@ -945,15 +949,15 @@ impl Sessions {
             match (&assigned, upstream) {
                 (None, _) => moving = Some("account_removed"),
                 // Waiting for a sign-in is out of rotation the way disabled is.
-                (Some(acct), _) if acct.state.lock().disabled || acct.held_out() => {
+                (Some(acct), _) if acct.state.lock().disabled || acct.held_out_for(codex_client) => {
                     if never {
-                        return Err(kept_away(acct, model, 503, "is switched off or waiting for a sign-in"));
+                        return Err(kept_away(model, 503, "is switched off or waiting for a sign-in"));
                     }
                     moving = Some("account_disabled")
                 }
-                (Some(acct), None) => {
+                (Some(_), None) => {
                     if never {
-                        return Err(kept_away(acct, model, 404, "doesn't serve this model"));
+                        return Err(kept_away(model, 404, "doesn't serve this model"));
                     }
                     moving = Some("model_unavailable")
                 }
@@ -991,7 +995,8 @@ impl Sessions {
                         // A rate limit or failed attempt is temporary: serve this request from
                         // another account but keep the assignment, so the session comes back
                         // (and finds its prompt cache) once its subscription recovers.
-                        let pick = pool.pick(model, &excluded, cfg, None, only, &registry.account_load(cfg));
+                        let load = registry.account_load(cfg);
+                        let pick = pool.pick_for_caller(model, &excluded, cfg, None, only, &load, None, codex_client);
                         let (account, model) = selection(or_paused(pick, paused_here), model)?;
                         return Ok(Selected {
                             account,
@@ -1023,8 +1028,9 @@ impl Sessions {
                 }
                 // Every assignment is in use: route this request on its own rather than fail it.
                 None => {
-                    let (account, model) =
-                        selection(pool.pick(model, exclude, cfg, None, only, &registry.account_load(cfg)), model)?;
+                    let load = registry.account_load(cfg);
+                    let pick = pool.pick_for_caller(model, exclude, cfg, None, only, &load, None, codex_client);
+                    let (account, model) = selection(pick, model)?;
                     return Ok(Selected {
                         account,
                         model,
@@ -1036,13 +1042,13 @@ impl Sessions {
             }
         }
         // A new subagent starts where its parent is, for the parent's prompt cache.
-        let inherited = parent
-            .filter(|_| moving.is_none() && cfg.session_affinity_subagents)
-            .and_then(|parent| Self::parent_account(&mut registry, pool, cfg, model, only, &excluded, session, parent));
+        let inherited = parent.filter(|_| moving.is_none() && cfg.session_affinity_subagents).and_then(|parent| {
+            Self::parent_account(&mut registry, pool, cfg, model, only, &excluded, session, parent, codex_client)
+        });
         let (acct, upstream) = match inherited.clone() {
             Some(found) => found,
             None => {
-                let pick = pool.pick_with_context(
+                let pick = pool.pick_for_caller(
                     model,
                     &excluded,
                     cfg,
@@ -1050,6 +1056,7 @@ impl Sessions {
                     only,
                     &registry.account_load(cfg),
                     context.filter(|_| moving.is_none() && exclude.is_empty()),
+                    codex_client,
                 );
                 selection(or_paused(pick, paused), model)?
             }
@@ -1104,6 +1111,7 @@ impl Sessions {
         excluded: &[String],
         session: &str,
         parent: &ParentSession,
+        codex_client: bool,
     ) -> Option<(Arc<Account>, String)> {
         // A Guardian review sent under its parent's own session id follows that session.
         let parent_key = parent.key.as_deref().or(parent.guardian.then_some(session))?;
@@ -1115,7 +1123,7 @@ impl Sessions {
             let acct = pool.get(&binding.account)?;
             if excluded.contains(&acct.id)
                 || acct.state.lock().disabled
-                || acct.held_out()
+                || acct.held_out_for(codex_client)
                 || acct.cooling_until(model).is_some()
                 || acct.at_capacity(cfg)
             {
@@ -1178,6 +1186,7 @@ impl Sessions {
     }
 
     /// Retries and requests without affinity still respect the reserve and current load.
+    #[allow(clippy::too_many_arguments)]
     pub fn pick_unbound(
         &self,
         pool: &Pool,
@@ -1186,10 +1195,11 @@ impl Sessions {
         exclude: &[String],
         pinned: Option<&str>,
         only: Option<&Only>,
+        codex_client: bool,
     ) -> Pick {
         // Only smart quota balancing weighs session load; other strategies skip the registry.
         let load = if weighs_session_load(cfg) { self.registry.lock().account_load(cfg) } else { HashMap::new() };
-        pool.pick(model, exclude, cfg, pinned, only, &load)
+        pool.pick_for_caller(model, exclude, cfg, pinned, only, &load, None, codex_client)
     }
 
     fn cutoff(idle: u64) -> i64 {
@@ -2375,7 +2385,7 @@ mod tests {
         session: &str,
         parent: Option<&ParentSession>,
     ) -> Result<Selected, (u16, String)> {
-        sessions.pick_session_with_context(pool, cfg, model, Some(session), false, &[], None, None, parent)
+        sessions.pick_session_with_context(pool, cfg, model, Some(session), false, &[], None, None, parent, true)
     }
 
     #[test]
@@ -2523,6 +2533,35 @@ mod tests {
         assert_eq!(link, ParentSession { key: None, guardian: true });
         let picked = pick_child(&sessions, &pool, &cfg, "beta", &root, Some(&link)).unwrap();
         assert_eq!((picked.account.id.as_str(), picked.reason), (parent.account.id.as_str(), "parent_session"));
+    }
+
+    /// A refusal for a session kept on its account reaches the client: it never names the
+    /// account, whose label is often its owner's email.
+    #[test]
+    fn a_kept_sessions_refusal_never_names_its_account() {
+        let model = "gpt-6.1-sol";
+        let mut never = Config { session_affinity_rebind_on: RebindOn::Never, ..config(Routing::RoundRobin) };
+        for (key, label) in never.codex_api_key.iter_mut().zip(["alice@example.com", "bob@example.com"]) {
+            key.label = Some(label.into());
+        }
+        let pool = Pool::default();
+        pool.reload(&never);
+        let sessions = Sessions::memory();
+        let pick = || sessions.pick_with_reason(&pool, &never, model, Some("task"), &[], None);
+        let a = pick().unwrap().account;
+        assert!(a.label.ends_with("@example.com"));
+        let mut refusals = Vec::new();
+        a.cool(None, Utc::now() + Duration::seconds(60), "temporary");
+        refusals.push(pick().err().expect("rate limited"));
+        a.state.lock().cooldowns.clear();
+        a.exhaust(model, Utc::now() + Duration::hours(1), "spent");
+        refusals.push(pick().err().expect("spent"));
+        a.state.lock().quota_cooldowns.clear();
+        a.state.lock().disabled = true;
+        refusals.push(pick().err().expect("switched off"));
+        for (status, message) in refusals {
+            assert!(!message.contains("@example.com"), "{status}: {message}");
+        }
     }
 
     #[test]

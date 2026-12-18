@@ -63,6 +63,9 @@ pub struct App {
     /// Where tests send Sign in with ChatGPT's token requests.
     #[cfg(test)]
     pub siwc_token_test_url: Mutex<Option<String>>,
+    /// How long a test's refreshes wait for a credential file lock another holder keeps.
+    #[cfg(test)]
+    pub credential_lock_test_wait: Mutex<Option<std::time::Duration>>,
     pub started: DateTime<Utc>,
     pub live: broadcast::Sender<String>,
     /// Hash of the last model list dashboards were told about.
@@ -357,6 +360,8 @@ impl App {
             claude_profile_test_url: Mutex::new(None),
             #[cfg(test)]
             siwc_token_test_url: Mutex::new(None),
+            #[cfg(test)]
+            credential_lock_test_wait: Mutex::new(None),
             started: Utc::now(),
             live,
             models_fingerprint: Default::default(),

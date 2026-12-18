@@ -338,6 +338,7 @@ async fn non_codex_callers_never_get_the_outer_token_without_a_usable_grant() {
     let (status, body) = f.ask(&[], hello()).await;
     assert_eq!(status, 401, "{body}");
     assert!(body.to_string().contains("no grant is bound"), "{body}");
+    assert!(!body.to_string().contains("a@example.com"), "a client error never names the account: {body}");
     let sent = f.mock.tokens();
     assert!(sent.is_empty(), "nothing was sent: {sent:?}");
     // Codex itself keeps the outer ChatGPT sign-in.
@@ -421,14 +422,25 @@ async fn non_codex_http_requests_go_on_the_grant_to_the_public_api() {
         assert_eq!(header(&http[2].1, "content-encoding"), Some("zstd"));
     }
 
-    // Compaction stays on the outer sign-in, whoever asks.
-    let response = reqwest::Client::new()
-        .post(format!("{}/v1/responses/compact", f.proxy.url))
-        .bearer_auth("client-one")
-        .json(&json!({"model":MODEL,"input":"history"}))
-        .send()
-        .await
-        .unwrap();
+    // Compaction has no route on the grant: a Codex client keeps the outer sign-in, and
+    // anyone else never gets it. With no other account, that is a 400, never the outer token.
+    let compact = |headers: &'static [(&'static str, &'static str)]| {
+        let mut request = reqwest::Client::new()
+            .post(format!("{}/v1/responses/compact", f.proxy.url))
+            .bearer_auth("client-one")
+            .json(&json!({"model":MODEL,"input":"history"}));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.send()
+    };
+    let calls = f.mock.http.lock().len();
+    let refused = compact(&[]).await.unwrap();
+    assert_eq!(refused.status(), 400);
+    let refused: Value = refused.json().await.unwrap();
+    assert!(refused.to_string().contains("Sign in with ChatGPT"), "{refused}");
+    assert_eq!(f.mock.http.lock().len(), calls, "nothing went upstream on the outer sign-in");
+    let response = compact(&CODEX).await.unwrap();
     assert_eq!(response.status(), 200);
     let http = f.mock.http.lock();
     let (path, headers, _) = http.last().unwrap();
@@ -571,7 +583,8 @@ async fn binding_patches_only_the_grant_under_the_file_lock() {
     grant.insert("access_token".into(), "siwc-bound".into());
     grant.insert("client_id".into(), "issued-client".into());
     let (app, acct) = (f.app.clone(), a.clone());
-    let binding = tokio::spawn(async move { crate::siwc::bind(&app, &acct, grant).await });
+    let origin = crate::siwc::Origin::of(&a);
+    let binding = tokio::spawn(async move { crate::siwc::bind(&app, &acct, grant, &origin).await });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(!binding.is_finished(), "binding waits for the file lock");
     let mut rotated = f.file("a.json");
@@ -666,4 +679,245 @@ async fn inspect_shows_the_grant_route_without_sending_or_renewing() {
         f.api(reqwest::Method::POST, "/inspect", Some(json!({"body": hello(), "headers": HashMap::from(CODEX)}))).await;
     assert!(codex["request"]["headers"].as_array().unwrap().iter().any(|h| h[0] == "chatgpt-account-id"), "{codex}");
     assert!(f.mock.http.lock().is_empty() && f.mock.forms.lock().is_empty(), "nothing was sent or renewed");
+}
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The event that ends a turn: `response.completed`, `response.failed` or `error`.
+async fn outcome(socket: &mut Socket, mut body: Value) -> Value {
+    body["type"] = "response.create".into();
+    socket.send(tungstenite::Message::Text(body.to_string().into())).await.unwrap();
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+            .await
+            .expect("no websocket event")
+            .expect("websocket closed")
+            .unwrap();
+        let tungstenite::Message::Text(text) = frame else { continue };
+        let event: Value = serde_json::from_str(&text).unwrap();
+        if matches!(event["type"].as_str(), Some("response.completed" | "response.failed" | "error")) {
+            return event;
+        }
+    }
+}
+
+const RESIDENCY: (&str, &str) = ("x-openai-internal-codex-residency", "us");
+
+fn ws_hello() -> Value {
+    json!({"model":MODEL,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]})
+}
+
+/// The public API a grant goes to takes no Codex residency: a non-Codex caller that asks
+/// for one gets another account's outer sign-in, or a 400, never the grant without the
+/// residency or the outer token of an account with Sign in with ChatGPT on.
+#[tokio::test]
+async fn a_codex_residency_never_goes_on_a_grant_or_its_accounts_outer_token() {
+    // Another Codex sign-in keeps the residency.
+    let f = Fixture::new(true, Some(grant("siwc-access", far())), true).await;
+    let (status, body) = f.ask(&[RESIDENCY], hello()).await;
+    assert_eq!((status, answer(&body)), (200, "outer-b"), "{body}");
+    {
+        let http = f.mock.http.lock();
+        assert_eq!(http.len(), 1);
+        assert_eq!(header(&http[0].1, RESIDENCY.0), Some("us"));
+    }
+    let mut socket = f.socket(&[RESIDENCY]).await;
+    let event = outcome(&mut socket, ws_hello()).await;
+    assert_eq!(answer(&event["response"]), "outer-b", "{event}");
+    assert!(f.mock.tokens().iter().all(|t| t == "outer-b"), "{:?}", f.mock.tokens());
+    for handshake in f.mock.handshakes.lock().iter() {
+        assert_eq!(bearer(handshake), "outer-b");
+    }
+
+    // None left: a 400, and nothing upstream.
+    let f = Fixture::new(true, Some(grant("siwc-access", far())), false).await;
+    let (status, body) = f.ask(&[RESIDENCY], hello()).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("residency"), "{body}");
+    let mut socket = f.socket(&[RESIDENCY]).await;
+    let event = outcome(&mut socket, ws_hello()).await;
+    assert_eq!((event["type"].as_str(), event["status"].as_u64()), (Some("error"), Some(400)), "{event}");
+    assert!(f.mock.http.lock().is_empty() && f.mock.handshakes.lock().is_empty(), "nothing went upstream");
+
+    // A Codex client keeps the outer sign-in, and with it the residency.
+    let headers = [CODEX[0], CODEX[1], RESIDENCY];
+    let (status, body) = f.ask(&headers, hello()).await;
+    assert_eq!((status, answer(&body)), (200, "outer-a"), "{body}");
+}
+
+/// The outer sign-in's refresh hold and the grant are independent: a non-Codex caller
+/// still goes on a healthy grant when the outer sign-in is out, and a Codex client still
+/// gets the outer sign-in when the grant is out.
+#[tokio::test]
+async fn the_outer_hold_and_the_grant_never_keep_each_other_out() {
+    let f = Fixture::new(true, Some(grant("siwc-access", far())), true).await;
+    let a = f.a();
+    a.state.lock().refresh_hold = Some(crate::accounts::RefreshHold::new("outer-refresh-a", "invalid_grant".into()));
+    assert!(a.refuse_access() && a.held_out(), "the outer sign-in is out until a sign-in");
+    assert!(!a.held_out_for(false) && a.held_out_for(true));
+    let (status, body) = f.ask(&[], hello()).await;
+    assert_eq!((status, answer(&body)), (200, "siwc-access"), "{body}");
+    let mut socket = f.socket(&[]).await;
+    assert_eq!(answer(&turn(&mut socket, ws_hello()).await), "siwc-access");
+    // A Codex client can't use the held outer sign-in: it goes to the other account.
+    let (status, body) = f.ask(&CODEX, hello()).await;
+    assert_eq!((status, answer(&body)), (200, "outer-b"), "{body}");
+    assert!(!f.mock.tokens().contains(&"outer-a".to_string()));
+
+    // The other way round: a refused grant leaves the outer sign-in to Codex clients, and
+    // sends a non-Codex caller to the other account, never onto `a`'s outer token.
+    let f = Fixture::new(true, Some(grant("siwc-access", far())), true).await;
+    let a = f.a();
+    crate::siwc::pause(&a, r#"{"error":{"code":"subscription_sharing_disabled","message":"no"}}"#);
+    assert!(a.held_out_for(false) || crate::siwc::unready(&a).is_some());
+    assert!(!a.held_out_for(true));
+    let (status, body) = f.ask(&CODEX, hello()).await;
+    assert_eq!((status, answer(&body)), (200, "outer-a"), "{body}");
+    let (status, body) = f.ask(&[], hello()).await;
+    assert_eq!((status, answer(&body)), (200, "outer-b"), "{body}");
+    let mut socket = f.socket(&[]).await;
+    assert_eq!(answer(&turn(&mut socket, ws_hello()).await), "outer-b");
+    let tokens = f.mock.tokens();
+    assert_eq!(tokens.iter().filter(|t| *t == "outer-a").count(), 1, "only the Codex client used it: {tokens:?}");
+    assert!(!tokens.iter().any(|t| t.starts_with("siwc")), "{tokens:?}");
+}
+
+/// A socket opened on one grant is never reused once the grant changed: a new grant
+/// opens a new socket on it, and a grant that stopped serving takes no more turns there.
+#[tokio::test]
+async fn a_grant_change_or_refusal_ends_the_reuse_of_its_upstream_socket() {
+    let f = Fixture::new(true, Some(grant("siwc-access", far())), false).await;
+    let a = f.a();
+    let mut socket = f.socket(&[]).await;
+    assert_eq!(answer(&turn(&mut socket, ws_hello()).await), "siwc-access");
+    assert_eq!(answer(&turn(&mut socket, ws_hello()).await), "siwc-access");
+    assert_eq!(f.mock.handshakes.lock().len(), 1, "an unchanged grant reuses its socket");
+
+    let mut bound = serde_json::Map::new();
+    bound.insert("access_token".into(), "siwc-bound".into());
+    bound.insert("refresh_token".into(), "siwc-bound-refresh".into());
+    bound.insert("client_id".into(), "issued-client".into());
+    crate::siwc::bind(&f.app, &a, bound, &crate::siwc::Origin::of(&a)).await.unwrap();
+    assert_eq!(answer(&turn(&mut socket, ws_hello()).await), "siwc-bound");
+    {
+        let handshakes = f.mock.handshakes.lock();
+        assert_eq!(handshakes.len(), 2, "a new grant opens a new socket");
+        assert_eq!(bearer(&handshakes[1]), "siwc-bound");
+    }
+
+    // Refused since the socket opened: the next turn never reaches the old socket.
+    crate::siwc::pause(&a, r#"{"error":{"code":"subscription_sharing_disabled","message":"no"}}"#);
+    let frames = f.mock.frames.lock().len();
+    let event = outcome(&mut socket, ws_hello()).await;
+    assert_eq!(event["type"], "error", "{event}");
+    assert_eq!(f.mock.frames.lock().len(), frames, "no turn went on the refused grant");
+    assert_eq!(f.mock.handshakes.lock().len(), 2);
+}
+
+/// A warmup (`generate: false`) that can't use a native socket is refused, never run
+/// over HTTP, where it could only be inference.
+#[tokio::test]
+async fn a_warmup_that_cannot_use_the_socket_never_becomes_an_http_turn() {
+    // The switch is on but nothing is bound: the grant can't serve the socket.
+    let f = Fixture::new(true, None, false).await;
+    let mut socket = f.socket(&[]).await;
+    let mut warmup = ws_hello();
+    warmup["generate"] = false.into();
+    let event = outcome(&mut socket, warmup).await;
+    assert_eq!(event["type"], "error", "{event}");
+    assert_eq!(event["error"]["code"], "websocket_warmup_unavailable", "{event}");
+    assert!(f.mock.http.lock().is_empty(), "no HTTP inference call");
+    assert!(f.mock.handshakes.lock().is_empty());
+}
+
+/// A bind or a pending save started for one sign-in never writes into the file once
+/// another sign-in took it, in memory or on disk.
+#[tokio::test]
+async fn a_grant_for_a_replaced_sign_in_is_written_nowhere() {
+    let f = Fixture::new(false, None, false).await;
+    let a = f.a();
+    let origin = crate::siwc::Origin::of(&a);
+    let mut other = f.file("a.json");
+    other["account_id"] = "acct-other".into();
+    other["email"] = "other@example.com".into();
+    other["access_token"] = "outer-other".into();
+    other["refresh_token"] = "outer-refresh-other".into();
+    std::fs::write(f.directory.join("a.json"), other.to_string()).unwrap();
+    f.app.reload_accounts();
+    assert!(!origin.holds(&a) && !origin.holds(&f.a()));
+
+    let mut grant = serde_json::Map::new();
+    grant.insert("access_token".into(), "siwc-bound".into());
+    grant.insert("client_id".into(), "issued-client".into());
+    for acct in [a.clone(), f.a()] {
+        let refused = crate::siwc::bind(&f.app, &acct, grant.clone(), &origin).await;
+        assert!(refused.is_err(), "a bind for the replaced sign-in was written");
+        assert!(crate::siwc::token_of(&acct).is_none());
+    }
+    // A renewed grant left pending for the old sign-in is dropped, not written.
+    let fresh = f.a();
+    fresh.state.lock().siwc.pending_save = Some(crate::siwc::PendingSave::new(grant.clone(), origin.clone()));
+    assert!(crate::siwc::retry_pending_save(&fresh).await.is_err());
+    assert!(fresh.state.lock().siwc.pending_save.is_none());
+    let disk = f.file("a.json");
+    assert_eq!(disk["account_id"], "acct-other");
+    assert!(disk.get("siwc").is_none() && disk["use_siwc"] != true, "{disk}");
+
+    // One for the account it is is written, and stops being pending.
+    let current = crate::siwc::Origin::of(&fresh);
+    fresh.state.lock().siwc.pending_save = Some(crate::siwc::PendingSave::new(grant, current));
+    crate::siwc::retry_pending_save(&fresh).await.unwrap();
+    assert!(fresh.state.lock().siwc.pending_save.is_none());
+    assert_eq!(f.file("a.json")["siwc"]["access_token"], "siwc-bound");
+}
+
+/// After a refusal (a forced renewal), the file's copy counts as renewed only with a new
+/// access token: one with just another refresh token still holds the refused token.
+#[tokio::test]
+async fn a_forced_renewal_never_takes_the_files_copy_of_the_refused_token_as_fresh() {
+    let f = Fixture::new(true, Some(grant("siwc-access", far())), false).await;
+    let a = f.a();
+    let mut disk = f.file("a.json");
+    disk["siwc"]["refresh_token"] = "siwc-refresh-other".into();
+    std::fs::write(f.directory.join("a.json"), disk.to_string()).unwrap();
+    crate::siwc::ensure_fresh(&f.app, &a, crate::siwc::refresh_lead(), true).await.unwrap();
+    let forms = f.mock.forms.lock().clone();
+    assert_eq!(forms.len(), 1, "the refused token was renewed");
+    assert_eq!(forms[0]["refresh_token"], "siwc-refresh-other", "with the file's newer refresh token");
+    assert_eq!(crate::siwc::token_of(&a).unwrap().access_token, "siwc-renewed");
+}
+
+/// Another process holding the credential file past the wait may be renewing the same
+/// grant: the renewal fails closed and its refresh token is never sent.
+#[tokio::test]
+async fn a_busy_credential_lock_fails_the_grant_renewal_without_sending_it() {
+    let f = Fixture::new(true, Some(grant("siwc-access", far())), false).await;
+    let a = f.a();
+    *f.app.credential_lock_test_wait.lock() = Some(std::time::Duration::from_millis(100));
+    let _other = crate::oauth::lock_credential_file(&f.directory.join("a.json"), std::time::Duration::ZERO)
+        .await
+        .unwrap()
+        .expect("the other process holds the lock");
+    let error = crate::siwc::ensure_fresh(&f.app, &a, crate::siwc::refresh_lead(), true).await.unwrap_err();
+    assert!(crate::oauth::lock_busy(&error), "{error:#}");
+    assert!(f.mock.forms.lock().is_empty(), "the refresh token was never sent");
+    assert!(a.state.lock().siwc.hold.is_none(), "a busy lock is no refusal");
+}
+
+/// OpenAI's refusal text may name the account: the state (which the dashboard shows and
+/// errors repeat) keeps only its kind.
+#[tokio::test]
+async fn a_refusal_is_kept_as_its_kind_never_as_the_upstream_text() {
+    let f = Fixture::new(true, Some(grant("siwc-access", far())), false).await;
+    let a = f.a();
+    crate::siwc::pause(
+        &a,
+        r#"{"error":{"code":"subscription_sharing_disabled","message":"a@example.com can't share this subscription"}}"#,
+    );
+    let error = a.state.lock().siwc.error.clone().unwrap();
+    assert!(error.contains("subscription_sharing_disabled") && error.contains("403"), "{error}");
+    assert!(!error.contains("a@example.com"), "{error}");
+    let (status, body) = f.ask(&[], hello()).await;
+    assert_ne!(status, 200, "{body}");
+    assert!(!body.to_string().contains("a@example.com"), "{body}");
 }

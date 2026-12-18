@@ -577,6 +577,10 @@ pub struct AccountState {
     /// Sign in with ChatGPT's own renewal state, kept apart from `refresh_hold` so either
     /// grant's trouble leaves the other serving (see [`crate::siwc`]).
     pub siwc: crate::siwc::State,
+    /// Rises whenever the Sign in with ChatGPT grant or its switch changes in memory (a
+    /// renewal, bind, unbind, switch or reload), and never falls: an upstream socket
+    /// opened on an older grant is not reused.
+    pub siwc_generation: u64,
     /// Google holds this Antigravity account out (suspended, or to be verified).
     pub google_hold: Option<crate::antigravity::Hold>,
     /// A watch-only account's latest reading from its collector (see [`crate::watch`]).
@@ -624,6 +628,7 @@ impl AccountState {
         self.strikes = 0;
         self.refresh_hold = None;
         self.siwc = Default::default();
+        self.siwc_generation += 1;
         self.google_hold = None;
         self.watch = None;
         self.refresh_backoff = None;
@@ -1420,6 +1425,17 @@ impl Account {
         self.state.lock().end_google_hold();
     }
 
+    /// [`Self::held_out`] for one caller. A non-Codex caller on a Codex sign-in with Sign in
+    /// with ChatGPT on is served by the grant, never by the outer ChatGPT sign-in, so the
+    /// outer sign-in's refresh hold doesn't keep it away while the grant can serve. Google's
+    /// hold still does; a native Codex client is held out exactly as before.
+    pub fn held_out_for(&self, codex_client: bool) -> bool {
+        if !codex_client && crate::siwc::account_enabled(self) && crate::siwc::unready(self).is_none() {
+            return self.state.lock().google_hold.is_some();
+        }
+        self.held_out()
+    }
+
     /// Out of rotation until its owner acts: its refresh token was refused for good and its
     /// access token can't serve any more (see [`RefreshHold`]), or Google holds it out.
     pub fn held_out(&self) -> bool {
@@ -2150,14 +2166,20 @@ impl Pool {
     /// Resolve a pinned account without replacing it with a different provider.
     /// Whether an account other than `except` could take `model` now: switched on, not
     /// held out for a sign-in, and not paused for it.
+    #[cfg(test)]
     pub fn another_can_serve(&self, model: &str, except: &str, only: Option<&Only>) -> bool {
+        self.another_can_serve_for(model, except, only, true)
+    }
+
+    /// [`Self::another_can_serve`] for one caller (see [`Account::held_out_for`]).
+    pub fn another_can_serve_for(&self, model: &str, except: &str, only: Option<&Only>, codex_client: bool) -> bool {
         self.all().iter().any(|a| {
             if a.id == except {
                 return false;
             }
             let disabled = a.state.lock().disabled;
             !disabled
-                && !a.held_out()
+                && !a.held_out_for(codex_client)
                 && self.resolve_account(a, model, only).is_some()
                 && a.cooling_until(model).is_none()
         })
@@ -2262,7 +2284,12 @@ impl Pool {
                     if let Credential::OAuth(o) = &mut s.cred {
                         crate::siwc::carry(&cred, o, false, siwc_pending);
                     }
+                    let siwc_changed = crate::siwc::differs(&cred, &s.cred);
                     *cred = s.cred.clone();
+                    drop(cred);
+                    if siwc_changed {
+                        prev.state.lock().siwc_generation += 1;
+                    }
                 }
                 if identity_changed {
                     prev.state.lock().update_identity(identity);
@@ -2526,6 +2553,7 @@ impl Pool {
         (None, model.to_string())
     }
 
+    #[cfg(test)]
     pub fn pick(
         &self,
         model: &str,
@@ -2538,6 +2566,7 @@ impl Pool {
         self.pick_with_context(model, exclude, cfg, pinned, only, session_load, None)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn pick_with_context(
         &self,
@@ -2549,6 +2578,24 @@ impl Pool {
         session_load: &HashMap<String, usize>,
         context: Option<&crate::latency::Context>,
     ) -> Pick {
+        self.pick_for_caller(model, exclude, cfg, pinned, only, session_load, context, true)
+    }
+
+    /// [`Self::pick_with_context`] for one caller: whether it is a native Codex client
+    /// decides which of a Sign in with ChatGPT account's holds keep it away
+    /// (see [`Account::held_out_for`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_for_caller(
+        &self,
+        model: &str,
+        exclude: &[String],
+        cfg: &Config,
+        pinned: Option<&str>,
+        only: Option<&Only>,
+        session_load: &HashMap<String, usize>,
+        context: Option<&crate::latency::Context>,
+        codex_client: bool,
+    ) -> Pick {
         let force = self.force_prefix.load(std::sync::atomic::Ordering::Relaxed);
         let accounts = self.accounts.read();
         let mut candidates: Vec<(&Arc<Account>, String)> = Vec::new();
@@ -2559,7 +2606,7 @@ impl Pool {
                 Some(Only::Prefix(x)) => a.prefix.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(x)),
                 None => !(force && a.prefix.is_some()),
             };
-            if !allowed || exclude.contains(&a.id) || a.state.lock().disabled || a.held_out() {
+            if !allowed || exclude.contains(&a.id) || a.state.lock().disabled || a.held_out_for(codex_client) {
                 continue;
             }
             let forced = matches!(only, Some(Only::Provider(_)));

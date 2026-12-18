@@ -1559,12 +1559,22 @@ enum Dry {
 }
 
 /// None when an account for `model` is free: the request used up its own choices.
-fn dry_pool(app: &App, model: &str, only: Option<&crate::accounts::Only>, exclude: &[String]) -> Option<Dry> {
+fn dry_pool(
+    app: &App,
+    model: &str,
+    only: Option<&crate::accounts::Only>,
+    exclude: &[String],
+    codex_client: bool,
+) -> Option<Dry> {
     let mut paused: Vec<(chrono::DateTime<Utc>, Arc<Account>)> = Vec::new();
     for a in app.pool.all() {
         let disabled = a.state.lock().disabled;
         // As at selection: a held account is out until a sign-in, not back at some time.
-        if exclude.contains(&a.id) || disabled || a.held_out() || app.pool.resolve_account(&a, model, only).is_none() {
+        if exclude.contains(&a.id)
+            || disabled
+            || a.held_out_for(codex_client)
+            || app.pool.resolve_account(&a, model, only).is_none()
+        {
             continue;
         }
         paused.push((a.cooling_until(model)?, a));
@@ -1620,33 +1630,43 @@ fn siwc_unsupported(
     budget.skipped.extend(on_grant.iter().cloned());
     tracker.not_the_accounts_failure();
     let others: Vec<String> = excluded.iter().chain(&on_grant).chain(std::iter::once(&acct.id)).cloned().collect();
-    call.pinned_account.is_none() && another_account_free(app, model, only, &others)
+    // Only a non-Codex caller goes on a grant.
+    call.pinned_account.is_none() && another_account_free(app, model, only, &others, false)
 }
 
-fn another_account_free(app: &App, model: &str, only: Option<&crate::accounts::Only>, exclude: &[String]) -> bool {
+/// Whether an account outside `exclude` could take `model` right now, for this caller
+/// (see [`Account::held_out_for`]).
+fn another_account_free(
+    app: &App,
+    model: &str,
+    only: Option<&crate::accounts::Only>,
+    exclude: &[String],
+    codex_client: bool,
+) -> bool {
     app.pool.all().into_iter().any(|a| {
         let disabled = a.state.lock().disabled;
         !exclude.contains(&a.id)
             && !disabled
-            && !a.held_out()
+            && !a.held_out_for(codex_client)
             && app.pool.resolve_account(&a, model, only).is_some()
             && a.cooling_until(model).is_none()
     })
 }
 
 /// Whether an account outside `exclude` could take `model` right now with a request slot free.
-fn another_slot_free(
+pub(crate) fn another_slot_free(
     app: &App,
     cfg: &crate::config::Config,
     model: &str,
     only: Option<&crate::accounts::Only>,
     exclude: &[String],
+    codex_client: bool,
 ) -> bool {
     app.pool.all().into_iter().any(|a| {
         let disabled = a.state.lock().disabled;
         !exclude.contains(&a.id)
             && !disabled
-            && !a.held_out()
+            && !a.held_out_for(codex_client)
             && app.pool.resolve_account(&a, model, only).is_some()
             && a.cooling_until(model).is_none()
             && !a.at_capacity(cfg)
@@ -1676,9 +1696,10 @@ fn bench_stalled(
     only: Option<&crate::accounts::Only>,
     unreachable: &[String],
     message: &str,
+    codex_client: bool,
 ) -> bool {
     let exclude: Vec<String> = std::iter::once(acct.id.clone()).chain(unreachable.iter().cloned()).collect();
-    if another_account_free(app, model, only, &exclude) {
+    if another_account_free(app, model, only, &exclude, codex_client) {
         acct.stall(model, Utc::now() + Duration::minutes(STALL_PAUSE_MINUTES), message);
         true
     } else {
@@ -1705,11 +1726,12 @@ fn no_account_left(
     status: u16,
     body: Value,
     refusals: bool,
+    codex_client: bool,
 ) -> (u16, Value) {
     if status != 429 || body.get(RETRY_AFTER_KEY).is_some() {
         return (status, body);
     }
-    match dry_pool(app, model, only, exclude) {
+    match dry_pool(app, model, only, exclude, codex_client) {
         Some(Dry::Refused(status, message)) if refusals => (status, formats::error_body(format, status, &message)),
         Some(Dry::Stalled(until)) => {
             let wait = seconds_until(until);
@@ -1832,7 +1854,7 @@ fn native_custom_tools(p: Provider) -> bool {
 }
 
 /// 403s that a token refresh won't fix (region / plan / ToS blocks).
-fn forbidden_for_good(body: &str) -> bool {
+pub(crate) fn forbidden_for_good(body: &str) -> bool {
     let b = body.to_ascii_lowercase();
     ["not available in your", "unsupported_country", "permission_denied", "terms of service"]
         .iter()
@@ -2005,11 +2027,12 @@ fn quota_question(app: &App, call: &Call) -> Option<Reply> {
         None => vec![base.as_str()],
     };
     let mut refused = None;
+    let codex_client = crate::clients::is_codex(&call.headers);
     for member in members {
         let (member, _) = ir::split_model_suffix(member);
         let (only, model) = app.pool.route(&member);
         let model = app.pool.canonical(&model, only.as_ref());
-        if another_account_free(app, &model, only.as_ref(), &[]) {
+        if another_account_free(app, &model, only.as_ref(), &[], codex_client) {
             let answer = json!({"id": "msg_fusebox_quota", "type": "message", "role": "assistant", "model": asked,
                 "content": [], "stop_reason": "max_tokens", "stop_sequence": null,
                 "usage": {"input_tokens": 0, "output_tokens": 0},
@@ -2017,11 +2040,11 @@ fn quota_question(app: &App, call: &Call) -> Option<Reply> {
             return Some(Reply::Json(answer));
         }
         if refused.is_none() {
-            refused = Some(match dry_pool(app, &model, only.as_ref(), &[]) {
+            refused = Some(match dry_pool(app, &model, only.as_ref(), &[], codex_client) {
                 Some(_) => {
                     let message = format!("all accounts for {model} are rate limited");
                     let body = formats::error_body(Format::Claude, 429, &message);
-                    no_account_left(app, Format::Claude, &model, only.as_ref(), &[], 429, body, true)
+                    no_account_left(app, Format::Claude, &model, only.as_ref(), &[], 429, body, true, codex_client)
                 }
                 None => {
                     let message = format!("no available account serves model `{model}`");
@@ -2613,8 +2636,11 @@ async fn execute_models(app: Arc<App>, mut call: Call, mut recovery: Recovery) -
 /// Accounts that sit a request out before routing: all but Codex subscriptions
 /// when the client asked for a Codex residency, and Kimi and Meta for a remote
 /// compaction (Codex asks for it by provider, not model, and they can't compact).
-/// `Err` when every account that could serve a compaction is one that can't.
-/// Reads only, so inspection uses it too.
+/// A non-Codex caller (`codex_client` false) on a Codex subscription with Sign in with
+/// ChatGPT on goes to the public API on the grant, which can't carry a residency: with
+/// one asked for, those accounts sit out too, rather than drop it or fall back to the
+/// outer sign-in. `Err` when every account that could serve a compaction is one that
+/// can't. Reads only, so inspection uses it too.
 pub(crate) fn ineligible_accounts(
     app: &App,
     format: Format,
@@ -2622,12 +2648,13 @@ pub(crate) fn ineligible_accounts(
     model: &str,
     only: Option<&crate::accounts::Only>,
     residency: bool,
+    codex_client: bool,
 ) -> Result<Vec<String>, String> {
     let mut excluded: Vec<String> = if residency {
         app.pool
             .all()
             .into_iter()
-            .filter(|a| a.provider != Provider::Codex || !a.is_oauth())
+            .filter(|a| a.provider != Provider::Codex || !a.is_oauth() || crate::siwc::route(a, codex_client))
             .map(|a| a.id.clone())
             .collect()
     } else {
@@ -2644,7 +2671,7 @@ pub(crate) fn ineligible_accounts(
                 let disabled = a.state.lock().disabled;
                 !excluded.contains(&a.id)
                     && !disabled
-                    && !a.held_out()
+                    && !a.held_out_for(codex_client)
                     && app.pool.resolve_account(a, model, only).is_some()
             })
             .collect();
@@ -2757,7 +2784,10 @@ fn note_downgrades(tracker: &mut Tracker, dropped: Vec<&'static str>) {
 /// How a request goes to this account, or why it can't. Reads nothing but its inputs.
 pub(crate) fn attempt_shape(input: &PlanInput, acct: &Account) -> Result<AttemptShape, Box<Refusal>> {
     let provider = acct.provider;
-    if input.residency && (provider != Provider::Codex || !acct.is_oauth()) {
+    // Sign in with ChatGPT's public API takes no residency: a non-Codex caller's request
+    // on its grant would go without it.
+    if input.residency && (provider != Provider::Codex || !acct.is_oauth() || crate::siwc::applies(acct, input.headers))
+    {
         let message = "Requested Codex residency requires a Codex subscription route; this route cannot honor it";
         return Err(Refusal::new(input.format, 400, message));
     }
@@ -3063,6 +3093,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     let mut pending_selection = call.routing_selection.take();
     let cfg = app.cfg();
     let residency = upstream::residency_requirement(&call.headers).ok().flatten();
+    // A native Codex client never goes on a Sign in with ChatGPT grant; anyone else does
+    // where one is on, which changes which holds keep an account away.
+    let codex_client = crate::clients::is_codex(&call.headers);
     let raw_model = call.requested_model();
     if raw_model.is_empty() {
         return error_reply(call.format, 400, "`model` is required");
@@ -3090,14 +3123,21 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     let mut corrected_replay: PreparationCache = None;
     let mut memo = PlanMemo::default();
     let mut tried: Vec<String> = Vec::new();
-    let mut residency_excluded =
-        match ineligible_accounts(&app, call.format, &routing_body, &model, only.as_ref(), residency.is_some()) {
-            Ok(ids) => ids,
-            Err(message) => {
-                tracker.finish(400, &Usage::default(), Some(message.clone()));
-                return error_reply(call.format, 400, &message);
-            }
-        };
+    let mut residency_excluded = match ineligible_accounts(
+        &app,
+        call.format,
+        &routing_body,
+        &model,
+        only.as_ref(),
+        residency.is_some(),
+        codex_client,
+    ) {
+        Ok(ids) => ids,
+        Err(message) => {
+            tracker.finish(400, &Usage::default(), Some(message.clone()));
+            return error_reply(call.format, 400, &message);
+        }
+    };
     let ag_tos_pause = app.antigravity_tos_paused_until();
     let mut ag_tos_blocked = false;
     if let Some(pause_until) = ag_tos_pause {
@@ -3153,6 +3193,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         .flatten();
 
     while tried.len() < attempts {
+        // The last attempt's slot goes back first: it is never held while this one waits,
+        // picks or refreshes, or waits for itself.
+        tracker.slot = None;
         let excluded: Vec<_> = tried.iter().chain(&residency_excluded).chain(&budget.skipped).cloned().collect();
         // Past the budget, the error so far is the answer rather than another wait.
         if !budget.available() {
@@ -3164,7 +3207,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         let retry = pin.as_deref().and_then(|id| app.pool.get(id)).and_then(|account| {
             if tried.contains(&account.id)
                 || account.state.lock().disabled
-                || account.held_out()
+                || account.held_out_for(codex_client)
                 || account.cooling_until(&model).is_some()
             {
                 return None;
@@ -3209,9 +3252,18 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 only.as_ref(),
                 tracker.latency_context.as_ref(),
                 parent.as_ref(),
+                codex_client,
             )
         } else {
-            match app.sessions.pick_unbound(&app.pool, &cfg, &model, &excluded, pin.as_deref(), only.as_ref()) {
+            match app.sessions.pick_unbound(
+                &app.pool,
+                &cfg,
+                &model,
+                &excluded,
+                pin.as_deref(),
+                only.as_ref(),
+                codex_client,
+            ) {
                 Pick::Ok(a, m) => Ok(crate::affinity::Selected {
                     reason: if pin.as_deref() == Some(a.id.as_str()) {
                         "retry_same"
@@ -3255,7 +3307,17 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 // Judged by the accounts this request could reach, including those it tried.
                 let unreachable: Vec<_> = residency_excluded.iter().chain(&budget.skipped).cloned().collect();
                 let left = |status, body, refusals| {
-                    no_account_left(&app, call.format, &model, only.as_ref(), &unreachable, status, body, refusals)
+                    no_account_left(
+                        &app,
+                        call.format,
+                        &model,
+                        only.as_ref(),
+                        &unreachable,
+                        status,
+                        body,
+                        refusals,
+                        codex_client,
+                    )
                 };
                 if let Some((s, b)) = last_error {
                     let (s, b) = left(s, b, false);
@@ -3282,9 +3344,43 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             break;
         }
         tracker.selected(&selected);
-        // A slot on the account (`max-concurrent-per-account`). A retry gives its last one
-        // back first, so it never waits for itself.
-        tracker.slot = None;
+        // A non-Codex caller on a sign-in with Sign in with ChatGPT on goes on its grant,
+        // never on the outer token: a grant that can't serve moves the request on. The
+        // account is readied before its slot is taken: a renewal, or a wait for another
+        // process's lock on the file, never holds a slot.
+        let siwc = crate::siwc::applies(&selected.account, &call.headers);
+        {
+            let acct = &selected.account;
+            if siwc {
+                if let Err(e) = crate::siwc::ready(&app, acct).await {
+                    tracker.diagnostic_failure(crate::diagnostics::Failure::classified("siwc_unavailable"));
+                    tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                        "Sign in with ChatGPT can't serve this request: {e:#}");
+                    app.broadcast("accounts", Value::Null);
+                    tried.push(acct.id.clone());
+                    last_error = Some((401, formats::error_body(call.format, 401, &format!("{e:#}"))));
+                    continue;
+                }
+            } else if let Err(e) = crate::oauth::ensure_ready(&app, acct).await {
+                let failure = crate::diagnostics::Failure {
+                    kind: "credential_refresh",
+                    causes: crate::diagnostics::cause_chain(e.as_ref()),
+                };
+                tracker.diagnostic_failure(failure.clone());
+                tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                    failure_kind = failure.kind, error_causes = ?failure.causes, "credential refresh failed");
+                // Waiting for a sign-in already keeps it out; a cooldown would hide why. Another
+                // process refreshing the same file is no fault of the account either.
+                if !acct.held_out() && !crate::oauth::lock_busy(&e) {
+                    acct.cool(None, Utc::now() + Duration::minutes(5), &format!("token refresh failed: {e}"));
+                }
+                tried.push(acct.id.clone());
+                last_error = Some((401, formats::error_body(call.format, 401, &format!("token refresh failed: {e}"))));
+                continue;
+            }
+        }
+        // A slot on the account (`max-concurrent-per-account`). The last attempt gave its
+        // own back at the top of the loop, so a retry never waits for itself.
         let limit = selected.account.concurrency_limit(&cfg);
         let gate = selected.account.concurrency();
         let slot = match gate.try_acquire(limit) {
@@ -3298,21 +3394,30 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             }
         };
         let Some(slot) = slot else {
+            // Clients read it: it never names the account (a label is often an email).
             let msg = format!(
-                "account {} is busy: {limit} requests are already in flight on it, and none finished in time",
-                selected.account.label
+                "the selected account is busy: {limit} requests are already in flight on it, and none finished in time"
             );
             let body = with_retry_after(formats::error_body(call.format, 429, &msg), BUSY_RETRY_AFTER);
             tried.push(selected.account.id.clone());
+            // Its own limit turned the request away, not a failure of the account, whether
+            // another account answers or not.
+            tracker.acct = None;
             // Another account with a free slot may take it, if the session's policy lets it
-            // go there; otherwise waiting again would only stack waits.
+            // go there (`never` keeps it on its account); otherwise waiting again would only
+            // stack waits.
+            let kept = cfg.session_affinity
+                && call.session.is_some()
+                && call.session_source != Some("generated_response")
+                && cfg.rebind_on(&model, Some(&selected.model)) == crate::config::RebindOn::Never;
             let others: Vec<String> = excluded.iter().chain(&tried).cloned().collect();
-            if call.pinned_account.is_none() && another_slot_free(&app, &cfg, &model, only.as_ref(), &others) {
+            if !kept
+                && call.pinned_account.is_none()
+                && another_slot_free(&app, &cfg, &model, only.as_ref(), &others, codex_client)
+            {
                 last_error = Some((429, body));
                 continue;
             }
-            // Its own limit turned the request away, not a failure of the account.
-            tracker.acct = None;
             tracker.finish(429, &Usage::default(), Some(msg));
             return Reply::Error(429, body);
         };
@@ -3325,36 +3430,6 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         let (acct, upstream_model) = (selected.account, selected.model);
         // Consumed on this attempt only so refresh/connect/timeout failovers never leak it.
         let compression_latch = pending_compression_latch.take().filter(|(id, _)| id == &acct.id);
-        // A non-Codex caller on a sign-in with Sign in with ChatGPT on goes on its grant,
-        // never on the outer token: a grant that can't serve moves the request on.
-        let siwc = crate::siwc::applies(&acct, &call.headers);
-        if siwc {
-            if let Err(e) = crate::siwc::ready(&app, &acct).await {
-                tracker.diagnostic_failure(crate::diagnostics::Failure::classified("siwc_unavailable"));
-                tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
-                    "Sign in with ChatGPT can't serve this request: {e:#}");
-                app.broadcast("accounts", Value::Null);
-                tried.push(acct.id.clone());
-                last_error = Some((401, formats::error_body(call.format, 401, &format!("{e:#}"))));
-                continue;
-            }
-        } else if let Err(e) = crate::oauth::ensure_ready(&app, &acct).await {
-            let failure = crate::diagnostics::Failure {
-                kind: "credential_refresh",
-                causes: crate::diagnostics::cause_chain(e.as_ref()),
-            };
-            tracker.diagnostic_failure(failure.clone());
-            tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
-                failure_kind = failure.kind, error_causes = ?failure.causes, "credential refresh failed");
-            // Waiting for a sign-in already keeps it out; a cooldown would hide why.
-            if !acct.held_out() {
-                acct.cool(None, Utc::now() + Duration::minutes(5), &format!("token refresh failed: {e}"));
-            }
-            tried.push(acct.id.clone());
-            last_error = Some((401, formats::error_body(call.format, 401, &format!("token refresh failed: {e}"))));
-            continue;
-        }
-
         let quota_epoch = acct.quota_epoch();
         let provider = acct.provider;
         // An API-key dashboard probe is pinned and cannot retry. OAuth probes
@@ -3504,7 +3579,11 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         let first_token = first_token.map(|limit| {
             let mut others: Vec<String> = excluded.clone();
             others.push(acct.id.clone());
-            if another_account_free(&app, &model, only.as_ref(), &others) { limit } else { limit * LONE_STALL_FACTOR }
+            if another_account_free(&app, &model, only.as_ref(), &others, codex_client) {
+                limit
+            } else {
+                limit * LONE_STALL_FACTOR
+            }
         });
         // A stream's headers come before its first token; an upstream that hasn't even
         // sent those by the first-token deadline has stalled.
@@ -3525,7 +3604,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             }
             let msg = stalled_message(first_token);
             tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_stalled"));
-            let benched = bench_stalled(&app, &acct, &model, only.as_ref(), &residency_excluded, &msg);
+            let benched = bench_stalled(&app, &acct, &model, only.as_ref(), &residency_excluded, &msg, codex_client);
             tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                 benched, "upstream sent nothing before the first-token deadline; trying another account");
             app.broadcast("accounts", Value::Null);
@@ -3552,6 +3631,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 if call.pinned_account.is_none() && *n < 1 && e.is_connect() {
                     *n += 1;
                     last_error = Some((502, formats::error_body(call.format, 502, &msg)));
+                    // No slot is held while the retry waits: other requests may use it.
+                    tracker.slot = None;
                     if !budget.wait(std::time::Duration::from_secs(1)).await {
                         break;
                     }
@@ -3762,6 +3843,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         status, retry_delay_seconds = wait.as_secs(), upstream_retry_after_seconds = upstream_wait,
                         "upstream busy; retrying");
                     last_error = Some((status, client_body));
+                    tracker.slot = None;
                     if !budget.wait(wait).await {
                         break;
                     }
@@ -3834,7 +3916,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                             .cloned()
                             .collect();
                         if call.pinned_account.is_some()
-                            || !another_account_free(&app, &model, only.as_ref(), &next_excluded)
+                            || !another_account_free(&app, &model, only.as_ref(), &next_excluded, codex_client)
                         {
                             let pause_msg = antigravity_tos_pause_message(pause_until);
                             budget.terminal = true;
@@ -3861,6 +3943,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 // still use it on the outer sign-in.
                 401 if siwc && !refreshed.contains(&acct.id) => {
                     refreshed.push(acct.id.clone());
+                    // The failed attempt's slot isn't held through the renewal.
+                    tracker.slot = None;
                     if crate::siwc::ensure_fresh(&app, &acct, crate::siwc::refresh_lead(), true).await.is_ok() {
                         retry_same = Some(acct.id.clone());
                         last_error = Some((status, client_body));
@@ -3874,7 +3958,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     app.broadcast("accounts", Value::Null);
                 }
                 403 if siwc => {
-                    crate::siwc::pause(&acct, &msg);
+                    crate::siwc::pause(&acct, &text);
                     app.broadcast("accounts", Value::Null);
                 }
                 401 | 403 if acct.is_oauth() && !refreshed.contains(&acct.id) && !forbidden_for_good(&text) => {
@@ -3882,6 +3966,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         log_codex_401(&acct, bearer(&prepared.headers), tracker.log.id);
                     }
                     refreshed.push(acct.id.clone());
+                    // The failed attempt's slot isn't held through the refresh.
+                    tracker.slot = None;
                     if crate::oauth::ensure_fresh(&app, &acct, Duration::minutes(5), true).await.is_ok() {
                         // Retry the same account with the new token.
                         retry_same = Some(acct.id.clone());
@@ -4041,6 +4127,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                             tracing::info!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                                 status, retry_delay_seconds = wait.as_secs(), "upstream busy before its first token; retrying");
                             last_error = Some((status, formats::error_body(call.format, status, &message)));
+                            tracker.slot = None;
                             if !budget.wait(wait).await {
                                 break;
                             }
@@ -4090,7 +4177,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     }
                     let msg = stalled_message(first_token);
                     tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_stalled"));
-                    let benched = bench_stalled(&app, &acct, &model, only.as_ref(), &residency_excluded, &msg);
+                    let benched =
+                        bench_stalled(&app, &acct, &model, only.as_ref(), &residency_excluded, &msg, codex_client);
                     tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                         benched, "upstream stream stayed silent past the first-token deadline; trying another account");
                     if let Some(c) = tracker.usage_tap() {
@@ -4269,7 +4357,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         (404, formats::error_body(call.format, 404, &format!("no available account serves model `{model}`")))
     });
     let unreachable: Vec<_> = residency_excluded.iter().chain(&budget.skipped).cloned().collect();
-    let (status, body) = no_account_left(&app, call.format, &model, only.as_ref(), &unreachable, status, body, false);
+    let (status, body) =
+        no_account_left(&app, call.format, &model, only.as_ref(), &unreachable, status, body, false, codex_client);
     tracker.finish(status, &Usage::default(), Some(error_message(&body.to_string())));
     Reply::Error(status, body)
 }
@@ -5957,6 +6046,123 @@ mod fast_relay_tests {
         assert_eq!(drain_reply_status(execute(app.clone(), codex_call(body)).await).await, 200);
         release.await.unwrap();
         assert_eq!(acct.concurrency().active(), 0, "the slot is given back when the answer ends");
+        server.abort();
+    }
+
+    /// A request waiting out a backoff before it tries the same account again holds no
+    /// request slot meanwhile: others may use it.
+    #[tokio::test]
+    async fn a_backoff_wait_gives_the_request_slot_back() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let router = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move || {
+                let seen = seen.clone();
+                async move {
+                    if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        axum::response::Response::builder()
+                            .status(503)
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(r#"{"error":{"message":"busy"}}"#))
+                            .unwrap()
+                    } else {
+                        codex_sse_ok()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let app = mock_codex_app(&origin, false, false, None).await;
+        let mut cfg = (*app.cfg()).clone();
+        cfg.max_concurrent_per_account = 1;
+        app.set_config(cfg);
+        let acct = app.pool.all()[0].clone();
+        let body = json!({"model": "gpt-6.1-sol", "stream": true, "input": "hi"});
+        let request = tokio::spawn(execute(app.clone(), codex_call(body)));
+        // The 503 is retried on the same account after a 1 s wait; the slot is free during it.
+        let freed = tokio::time::timeout(std::time::Duration::from_millis(900), async {
+            loop {
+                if calls.load(std::sync::atomic::Ordering::SeqCst) == 1 && acct.concurrency().active() == 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(freed.is_ok(), "the slot was held through the backoff");
+        assert_eq!(drain_reply_status(request.await.unwrap()).await, 200);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    /// A session's account with every slot taken: the request moves to an account with a
+    /// free slot unless `never` keeps the session there, and a 429 never names the account.
+    #[tokio::test]
+    async fn a_full_session_account_moves_the_request_unless_never_keeps_it() {
+        let served: Arc<parking_lot::Mutex<Vec<String>>> = Default::default();
+        let record = served.clone();
+        let router = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |headers: HeaderMap| {
+                let record = record.clone();
+                async move {
+                    let token = headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ");
+                    record.lock().push(token.to_string());
+                    codex_sse_ok()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for never in [false, true] {
+            let key = |key: &str, label: &str| crate::config::KeyEntry {
+                api_key: key.into(),
+                base_url: Some(origin.clone()),
+                label: Some(label.into()),
+                ..Default::default()
+            };
+            let cfg = Config {
+                auth_dir: "/nonexistent".into(),
+                codex_api_key: vec![key("key-a", "alice@example.com"), key("key-b", "bob@example.com")],
+                max_concurrent_per_account: 1,
+                account_concurrency_wait_seconds: 1,
+                session_affinity_rebind_on: if never {
+                    crate::config::RebindOn::Never
+                } else {
+                    crate::config::RebindOn::Quota
+                },
+                ..Default::default()
+            };
+            let app = App::new(cfg, "/nonexistent/config.yaml".into());
+            let call = || Call {
+                session: Some("task".into()),
+                session_source: Some("session_id"),
+                ..codex_call(json!({"model": "gpt-6.1-sol", "stream": true, "input": "hi"}))
+            };
+            assert_eq!(drain_reply_status(execute(app.clone(), call()).await).await, 200);
+            let first = served.lock().last().cloned().unwrap();
+            let label = if first == "key-a" { "alice@example.com" } else { "bob@example.com" };
+            let bound = app.pool.all().into_iter().find(|a| a.label == label).unwrap();
+            let held = bound.concurrency().try_acquire(1).unwrap();
+            match execute(app.clone(), call()).await {
+                Reply::Error(status, body) => {
+                    assert!(never, "the request should have moved: {status} {body}");
+                    assert_eq!(status, 429, "{body}");
+                    let text = body.to_string();
+                    assert!(!text.contains("@example.com"), "a client error never names the account: {text}");
+                }
+                other => {
+                    assert!(!never, "never keeps the session on its account");
+                    assert_eq!(drain_reply_status(other).await, 200);
+                    assert_ne!(served.lock().last(), Some(&first), "it went to the account with a free slot");
+                }
+            }
+            drop(held);
+        }
         server.abort();
     }
 

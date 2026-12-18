@@ -510,7 +510,10 @@ pub(crate) async fn adopt_claude_account_uuid(acct: &Arc<Account>, uuid: &str) -
         return false;
     };
     let _file_lock = match acct.path.as_deref() {
-        Some(path) => lock_credential_file(path, CREDENTIAL_LOCK_WAIT).await,
+        Some(path) => match lock_credential_file(path, CREDENTIAL_LOCK_WAIT).await {
+            Ok(lock) => lock,
+            Err(CredentialLockBusy) => return false,
+        },
         None => None,
     };
     let saved = adopt_claude_account_uuid_locked(acct, uuid);
@@ -600,9 +603,40 @@ pub fn file_safe(s: &str) -> String {
 }
 
 /// How long a refresh waits for another process (a CLI, a second Fusebox) that is
-/// refreshing the same credential file. Past this it refreshes without the lock rather
-/// than stall: a holder that died has already released it, so one still held is slow.
-const CREDENTIAL_LOCK_WAIT: Duration = Duration::from_secs(15);
+/// refreshing the same credential file: longer than a token request may take (30 s), so
+/// a live holder is done by then. A holder that died has already released the lock; one
+/// still holding it is mid-refresh, so the waiter fails rather than send the refresh token
+/// the holder may be rotating ([`CredentialLockBusy`]).
+pub(crate) const CREDENTIAL_LOCK_WAIT: Duration = Duration::from_secs(35);
+
+/// Another process held a credential file's lock for the whole wait: it is refreshing
+/// that file now. A refresh token it may be rotating must not be sent a second time, so
+/// the waiter fails for now; the next try reads what the holder saved.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CredentialLockBusy;
+
+impl std::fmt::Display for CredentialLockBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another process is refreshing this credential file; try again shortly")
+    }
+}
+
+impl std::error::Error for CredentialLockBusy {}
+
+/// How long a refresh waits for the credential file's lock ([`CREDENTIAL_LOCK_WAIT`]).
+pub(crate) fn credential_lock_wait(app: &App) -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = *app.credential_lock_test_wait.lock() {
+        return wait;
+    }
+    let _ = app;
+    CREDENTIAL_LOCK_WAIT
+}
+
+/// The failure is another process holding the credential file's lock, not the account's.
+pub(crate) fn lock_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CredentialLockBusy>().is_some()
+}
 
 /// An exclusive advisory lock on `<credential>.lock`, the file CLIProxyAPI locks around
 /// its Codex token saves. Released when dropped.
@@ -670,21 +704,29 @@ fn lock_credential_file_blocking(
 }
 
 /// The cross-process lock on a credential file, taken off the async runtime and given up
-/// after `wait`. Best effort: when it can't be had (a read-only directory, a holder that
-/// takes too long) the caller goes on without it, as it did before there was a lock.
-pub(crate) async fn lock_credential_file(path: &std::path::Path, wait: Duration) -> Option<CredentialFileLock> {
+/// after `wait`. `Ok(None)` when the file system can't lock (a read-only directory, no
+/// lock support): the caller goes on without it, as it did before there was a lock.
+/// [`CredentialLockBusy`] when another process held it all along: the caller fails
+/// closed, since that process is refreshing the same tokens.
+pub(crate) async fn lock_credential_file(
+    path: &std::path::Path,
+    wait: Duration,
+) -> Result<Option<CredentialFileLock>, CredentialLockBusy> {
     let owned = path.to_path_buf();
     match tokio::task::spawn_blocking(move || lock_credential_file_blocking(&owned, wait)).await {
-        Ok(Ok(Some(lock))) => Some(lock),
+        Ok(Ok(Some(lock))) => Ok(Some(lock)),
         Ok(Ok(None)) => {
-            tracing::warn!("another process held the credential lock for {}s; refreshing without it", wait.as_secs());
-            None
+            tracing::warn!(
+                "another process held the credential lock for {}s; not refreshing alongside it",
+                wait.as_secs()
+            );
+            Err(CredentialLockBusy)
         }
         Ok(Err(e)) => {
-            tracing::debug!("credential lock unavailable ({}); refreshing without it", e.kind());
-            None
+            tracing::debug!("credential lock unavailable ({}); going on without it", e.kind());
+            Ok(None)
         }
-        Err(_) => None,
+        Err(_) => Ok(None),
     }
 }
 
@@ -715,7 +757,7 @@ fn adopt_newer_on_disk(acct: &Account, current: &OAuth, margin: chrono::Duration
     if !rotated && !fresh {
         return None;
     }
-    let state = acct.state.lock();
+    let mut state = acct.state.lock();
     let mut cred = acct.cred.write();
     let identity = Credential::OAuth(disk.clone()).identity(provider);
     if identity != state.credential_identity || cred.identity(provider) != state.credential_identity {
@@ -723,7 +765,11 @@ fn adopt_newer_on_disk(acct: &Account, current: &OAuth, margin: chrono::Duration
     }
     let mut disk = disk;
     crate::siwc::carry(&cred, &mut disk, false, state.siwc.pending_save.is_some());
-    *cred = Credential::OAuth(disk.clone());
+    let adopted = Credential::OAuth(disk.clone());
+    if crate::siwc::differs(&cred, &adopted) {
+        state.siwc_generation += 1;
+    }
+    *cred = adopted;
     Some((disk, fresh))
 }
 
@@ -735,9 +781,10 @@ async fn refresh_file_locked(
     http: reqwest::Client,
     mut old: OAuth,
     margin: chrono::Duration,
+    lock_wait: Duration,
 ) -> Result<()> {
     let _file_lock = match acct.path.as_deref() {
-        Some(path) => lock_credential_file(path, CREDENTIAL_LOCK_WAIT).await,
+        Some(path) => lock_credential_file(path, lock_wait).await?,
         None => None,
     };
     if let Some((disk, fresh)) = adopt_newer_on_disk(acct, &old, margin) {
@@ -770,7 +817,7 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
         app.reload_accounts();
         bail!("account identity changed; reload accounts");
     }
-    retry_pending_save(acct, false);
+    retry_pending_save_file_locked(acct, false).await;
     let identity = acct.cred.read().identity(acct.provider);
     if identity != acct.state.lock().credential_identity {
         app.reload_accounts();
@@ -823,6 +870,7 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     }
     let http = app.http.control_for_account(acct);
     let refreshing = acct.clone();
+    let lock_wait = credential_lock_wait(app);
     let registration = app.refresh_tasks.register()?;
     // Once submitted, a refresh may rotate the provider's token even if the
     // waiting request is cancelled. Keep the bounded refresh + publication alive
@@ -830,7 +878,7 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     let result = tokio::spawn(async move {
         let _registration = registration;
         let _guard = guard;
-        refresh_file_locked(&refreshing, http, old, margin).await
+        refresh_file_locked(&refreshing, http, old, margin, lock_wait).await
     })
     .await
     .context("token refresh task failed")?;
@@ -838,6 +886,17 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     if identity != acct.state.lock().credential_identity {
         app.reload_accounts();
         bail!("account identity changed; reload accounts");
+    }
+    // Another process is refreshing this file: its new token is read on the next try, and
+    // until then the current one serves if it still can.
+    if let Err(e) = &result
+        && lock_busy(e)
+        && !force
+        && matches!(&*acct.cred.read(), Credential::OAuth(o)
+            if !o.access_token.is_empty() && o.expires_at.is_none_or(|t| t > Utc::now()))
+    {
+        tracing::info!(account = %acct.label, "another process is refreshing this sign-in; its current token still serves");
+        return Ok(());
     }
     // A final answer still leaves the access token to serve with until it expires.
     if result.is_err()
@@ -1267,6 +1326,21 @@ pub(crate) fn publish_refreshed(acct: &Account, mut credential: OAuth, extra: Ve
     identity == acct.state.lock().credential_identity
 }
 
+/// [`retry_pending_save`] under the credential file's lock, as every other save of the
+/// file: when another process holds it, this try is skipped and a later one saves.
+pub(crate) async fn retry_pending_save_file_locked(acct: &Account, force: bool) {
+    let due = acct
+        .pending_oauth_save
+        .lock()
+        .as_ref()
+        .is_some_and(|saved| force || saved.retry_at <= std::time::Instant::now());
+    let Some(path) = acct.path.as_deref().filter(|_| due) else { return };
+    if let Ok(_file_lock) = lock_credential_file(path, Duration::ZERO).await {
+        retry_pending_save(acct, force);
+    }
+}
+
+/// The caller holds the credential file's lock, or has found it can't be taken.
 fn retry_pending_save(acct: &Account, force: bool) {
     let mut pending = acct.pending_oauth_save.lock();
     let (Some(saved), Some(path)) = (pending.as_ref(), acct.path.as_ref()) else { return };
@@ -1330,7 +1404,7 @@ pub async fn refresher(app: Arc<App>) {
             .for_each_concurrent(4, |acct| {
                 let app = &app;
                 async move {
-                    retry_pending_save(&acct, true);
+                    retry_pending_save_file_locked(&acct, true).await;
                     if !acct.is_oauth() || acct.state.lock().disabled {
                         return;
                     }
@@ -1346,7 +1420,9 @@ pub async fn refresher(app: Arc<App>) {
                     // Sign in with ChatGPT renews on its own, only where it is on, and only
                     // within its lead and past `earliest_refresh_at` (its gate says when).
                     if crate::siwc::account_enabled(&acct) {
-                        crate::siwc::retry_pending_save(&acct);
+                        if let Err(e) = crate::siwc::retry_pending_save(&acct).await {
+                            tracing::debug!(account = %acct.label, "saving the pending Sign in with ChatGPT grant: {e:#}");
+                        }
                         if crate::siwc::unready(&acct).is_none()
                             && let Err(e) =
                                 crate::siwc::ensure_fresh(app, &acct, crate::siwc::refresh_lead(), false).await
@@ -1944,16 +2020,20 @@ mod tests {
         let held = lock_credential_file_blocking(&path, Duration::ZERO).unwrap().unwrap();
         let waiting = tokio::spawn({
             let path = path.clone();
-            async move { lock_credential_file(&path, Duration::from_secs(10)).await.is_some() }
+            async move { lock_credential_file(&path, Duration::from_secs(10)).await.is_ok_and(|lock| lock.is_some()) }
         });
         // The runtime still runs other work while the lock is awaited.
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiting.is_finished());
         drop(held);
         assert!(tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap());
-        // A lock that can't be had in time is given up, not waited on forever.
+        // A lock another process keeps past the wait is busy: given up, and the caller
+        // told so, rather than waited on forever or skipped.
         let _held = lock_credential_file_blocking(&path, Duration::ZERO).unwrap().unwrap();
-        assert!(lock_credential_file(&path, Duration::from_millis(50)).await.is_none());
+        assert!(lock_credential_file(&path, Duration::from_millis(50)).await.is_err());
+        // A file system that can't lock at all is no contention: the caller goes on without.
+        let unlockable = directory.0.join("missing").join("account.json");
+        assert!(matches!(lock_credential_file(&unlockable, Duration::ZERO).await, Ok(None)));
     }
 
     #[tokio::test]
@@ -2010,6 +2090,44 @@ mod tests {
         assert_eq!(saved["refresh_token"], "FAKE_OURS_NEXT");
         // The lock is free again once the refresh is done.
         assert!(lock_credential_file_blocking(&directory.0.join("account.json"), Duration::ZERO).unwrap().is_some());
+    }
+
+    /// A lock another process keeps past the wait may be held by a refresh about to spend
+    /// the same refresh token: the refresh fails closed and sends nothing. A token that still
+    /// serves keeps serving through it, unless the refresh was forced by a refusal.
+    #[tokio::test]
+    async fn a_credential_lock_that_stays_busy_fails_the_refresh_without_sending_the_token() {
+        let endpoint = TokenEndpoint::new(vec![(
+            "FAKE_OLD",
+            200,
+            json!({"access_token":"FAKE_OURS", "refresh_token":"FAKE_OURS_NEXT", "expires_in":3600}),
+        )])
+        .await;
+        for (left, force, serves) in [
+            (-chrono::Duration::minutes(1), false, false),
+            (chrono::Duration::minutes(2), false, true),
+            (chrono::Duration::minutes(2), true, false),
+        ] {
+            let directory = Directory::new();
+            let app = signed_in(&directory, &endpoint, "FAKE_OLD", left);
+            *app.credential_lock_test_wait.lock() = Some(Duration::from_millis(100));
+            let account = app.pool.all().pop().unwrap();
+            let _other = lock_credential_file_blocking(&directory.0.join("account.json"), Duration::ZERO)
+                .unwrap()
+                .expect("the other process holds the lock");
+            let result = ensure_fresh(&app, &account, chrono::Duration::minutes(5), force).await;
+            match result {
+                Ok(()) => assert!(serves, "left {left}, force {force}: a busy lock must fail closed"),
+                Err(error) => {
+                    assert!(!serves, "left {left}: the current token still serves: {error:#}");
+                    assert!(lock_busy(&error), "{error:#}");
+                }
+            }
+            assert_eq!(endpoint.calls(), 0, "left {left}, force {force}: the refresh token was never sent");
+            let Credential::OAuth(current) = account.cred.read().clone() else { unreachable!() };
+            assert_eq!(current.refresh_token, "FAKE_OLD");
+            assert!(account.state.lock().refresh_hold.is_none(), "a busy lock is no refusal");
+        }
     }
 
     /// A writer that doesn't take the lock can still rotate the token during the request:

@@ -49,6 +49,9 @@ pub struct SiwcLogin {
     /// The client OpenAI issued at the last bind, which binding again reuses.
     pub client_id: Option<String>,
     pub device_id: String,
+    /// The sign-in the bind started for: a grant is never bound to another one that took
+    /// its place meanwhile.
+    pub origin: crate::siwc::Origin,
 }
 
 static CLAUDE_CB: AtomicBool = AtomicBool::new(false);
@@ -195,7 +198,7 @@ pub async fn start_siwc_login(app: &Arc<App>, acct: &Arc<crate::accounts::Accoun
         user_code: None,
         verifier: pkce.verifier,
         created: Instant::now(),
-        siwc: Some(SiwcLogin { account: acct.id.clone(), client_id, device_id }),
+        siwc: Some(SiwcLogin { account: acct.id.clone(), client_id, device_id, origin: crate::siwc::Origin::of(acct) }),
     };
     remember(app, &state, &login);
     Ok((state, login))
@@ -330,6 +333,9 @@ async fn save_sign_in(
         Some(a) => Some(a.refresh_lock.clone().lock_owned().await),
         None => None,
     };
+    // Saved under the credential file's lock, as refreshes save it: another process
+    // rotating the old sign-in's tokens in this file doesn't write over the new one.
+    let _file_lock = crate::oauth::lock_credential_file(&path, crate::oauth::CREDENTIAL_LOCK_WAIT).await?;
     // Deferred saves can retry without the refresh lock. Keep one writer from
     // replacing the new grant with the old grant's tokens, or sharing its temp file.
     let mut pending = existing.as_ref().map(|a| a.pending_oauth_save.lock());
@@ -342,8 +348,13 @@ async fn save_sign_in(
         if let Some(save) = pending.as_deref_mut() {
             *save = None;
         }
-        *a.cred.write() = Credential::OAuth(saved);
+        let saved = Credential::OAuth(saved);
+        let siwc_changed = crate::siwc::differs(&a.cred.read(), &saved);
+        *a.cred.write() = saved;
         let mut st = a.state.lock();
+        if siwc_changed {
+            st.siwc_generation += 1;
+        }
         // Signing in again is the owner's answer to Google's hold too.
         st.end_google_hold();
         if st
@@ -502,12 +513,15 @@ pub async fn complete_login_with(app: &Arc<App>, state: &str, code: &str, client
     let result = async {
         if let Some(siwc) = siwc {
             let acct = app.pool.get(&siwc.account).ok_or_else(|| anyhow!("that Codex sign-in is gone"))?;
+            if !siwc.origin.holds(&acct) {
+                return Err(anyhow!("that Codex sign-in changed since binding started; start again"));
+            }
             let client_id =
                 client_id.map(str::trim).filter(|c| !c.is_empty()).map(String::from).or(siwc.client_id).ok_or_else(
                     || anyhow!("OpenAI's redirect named no issued client_id; paste the whole redirect URL"),
                 )?;
             let grant = crate::siwc::exchange(app, &acct, code.trim(), &client_id, &verifier, &siwc.device_id).await?;
-            crate::siwc::bind(app, &acct, grant).await?;
+            crate::siwc::bind(app, &acct, grant, &siwc.origin).await?;
             app.broadcast("accounts", Value::Null);
             return Ok(format!("Sign in with ChatGPT for {}", acct.label));
         }

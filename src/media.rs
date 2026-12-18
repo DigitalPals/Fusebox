@@ -450,6 +450,17 @@ where
     let _lease = session_key.map(|s| app.sessions.hold(s, cfg.session_affinity_idle_seconds));
     let (only, model) = app.pool.route(model);
     let model = app.pool.canonical(&model, only.as_ref());
+    // Images and compaction have no route on a Sign in with ChatGPT grant, and a caller other
+    // than a Codex client never goes on such an account's outer sign-in either: it doesn't
+    // get these accounts. A native Codex client keeps the outer sign-in, as for chat.
+    let siwc_excluded: Vec<Arc<Account>> = if crate::clients::is_codex(client_headers) {
+        Vec::new()
+    } else {
+        app.pool.all().into_iter().filter(|a| crate::siwc::account_enabled(a)).collect()
+    };
+    let siwc_served = siwc_excluded.iter().any(|a| app.pool.resolve_account(a, &model, only.as_ref()).is_some());
+    let residency_excluded: Vec<String> =
+        residency_excluded.into_iter().chain(siwc_excluded.iter().map(|a| a.id.clone())).collect();
     let mut tracker = Tracker::new(app, Format::Chat, false, kind, &model);
     tracker.client_app(client_headers);
     tracker.session(session_key, session.as_ref().map(|s| s.source), &cfg);
@@ -464,6 +475,12 @@ where
                     if residency.is_some() && status == 404 {
                         status = 400;
                         msg = "Requested Codex residency requires an available Codex subscription route".into();
+                    } else if siwc_served && status == 404 {
+                        status = 400;
+                        msg = format!(
+                            "{kind} has no route on Sign in with ChatGPT, which every account that serves \
+                             `{model}` uses for this client; use a Codex client, or an account without it"
+                        );
                     }
                     let (s, b) = last.unwrap_or_else(|| fail(status, msg));
                     tracker.finish(s, &Usage::default(), Some(error_message(&b.to_string())));

@@ -11,7 +11,6 @@
 //! is never sent with the outer token.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::http::HeaderMap;
@@ -37,8 +36,6 @@ pub const API_BASE: &str = "https://api.openai.com/v1";
 pub const DEFAULT_IDENTIFIER: &str = "Fusebox";
 /// CLIProxyAPI's margin between `expires_at` and the `expired` it writes.
 const EXPIRY_MARGIN_SECONDS: i64 = 180;
-/// How long a renewal waits for another process holding the credential file's lock.
-const LOCK_WAIT: Duration = Duration::from_secs(15);
 /// How long a non-Codex caller stays off an account whose grant OpenAI refused (403).
 const REFUSED_PAUSE_MINUTES: i64 = 10;
 
@@ -123,6 +120,50 @@ impl Hold {
     }
 }
 
+/// The account a renewal, a bind or a pending save started on: its credential identity and
+/// that identity's epoch. A reload may meanwhile give the same file (and the same
+/// [`Account`]) to another sign-in; a grant meant for the first is then written nowhere,
+/// neither in memory nor on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    identity: String,
+    epoch: u64,
+}
+
+impl Origin {
+    pub fn of(acct: &Account) -> Self {
+        let st = acct.state.lock();
+        Self { identity: st.credential_identity.clone(), epoch: st.identity_epoch }
+    }
+
+    /// The account is still the sign-in this started on: its credential in memory, and the
+    /// identity and epoch its state was given for it.
+    pub fn holds(&self, acct: &Account) -> bool {
+        let identity = acct.cred.read().identity(acct.provider);
+        let st = acct.state.lock();
+        identity == self.identity && st.credential_identity == self.identity && st.identity_epoch == self.epoch
+    }
+
+    /// A credential file's sign-in is this one.
+    fn owns(&self, disk: OAuth, provider: Provider) -> bool {
+        Credential::OAuth(disk).identity(provider) == self.identity
+    }
+}
+
+/// A renewed grant the credential file doesn't hold yet, and the account it belongs to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingSave {
+    grant: Map<String, Value>,
+    origin: Origin,
+}
+
+#[cfg(test)]
+impl PendingSave {
+    pub fn new(grant: Map<String, Value>, origin: Origin) -> Self {
+        Self { grant, origin }
+    }
+}
+
 /// SIWC's own renewal state, apart from the outer sign-in's `refresh_hold`.
 #[derive(Debug, Clone, Default)]
 pub struct State {
@@ -135,7 +176,7 @@ pub struct State {
     /// The latest problem, as the dashboard shows it. Never a token.
     pub error: Option<String>,
     /// A renewed grant the credential file doesn't hold yet (saving failed).
-    pub pending_save: Option<Map<String, Value>>,
+    pub pending_save: Option<PendingSave>,
 }
 
 // ------------------------------------------------------------------- reading
@@ -178,7 +219,9 @@ pub fn account_enabled(acct: &Account) -> bool {
 
 /// Whether a request goes on SIWC: a Codex sign-in with `use_siwc` on, and a caller that
 /// is not a native Codex client. Codex clients always keep the outer ChatGPT sign-in.
-/// Images, compaction, model lists and quota checks never ask: they stay on the outer one.
+/// Model lists and quota checks never ask: they stay on the outer one. Images and
+/// compaction have no route on the grant, so a non-Codex caller doesn't get these accounts
+/// for them at all ([`crate::media`]).
 pub fn route(acct: &Account, codex_client: bool) -> bool {
     !codex_client && account_enabled(acct)
 }
@@ -201,6 +244,16 @@ pub fn credentials(acct: &Account) -> (String, String) {
     }
 }
 
+/// Whether two credentials hold different grants or switches, which a reload or a sign-in
+/// saved over the account makes a new grant generation (`siwc_generation`).
+pub fn differs(a: &Credential, b: &Credential) -> bool {
+    let fields = |c: &Credential| match c {
+        Credential::OAuth(o) => (o.raw.get(SIWC_FIELD).cloned(), o.raw.get(USE_FIELD).cloned()),
+        Credential::ApiKey { .. } => (None, None),
+    };
+    fields(a) != fields(b)
+}
+
 /// What request preparation caches must vary on: the grant's access token and switch.
 pub fn stamp(acct: &Account) -> String {
     match &*acct.cred.read() {
@@ -213,13 +266,11 @@ pub fn stamp(acct: &Account) -> String {
 
 /// Why a non-Codex request can't use this account's grant now, without asking OpenAI.
 /// An expired but renewable grant is ready: the request renews it first.
+/// Its text reaches clients, so it never names the account (a label is often an email).
 pub fn unready(acct: &Account) -> Option<String> {
     let now = Utc::now();
     let Some(token) = current(acct) else {
-        return Some(format!(
-            "Sign in with ChatGPT is on for {} but no grant is bound; bind one from the dashboard or with `fusebox login siwc`",
-            acct.label
-        ));
+        return Some(NO_GRANT.into());
     };
     let st = acct.state.lock();
     let refused = st.siwc.access_refused == Some(crate::accounts::token_digest(&token.access_token));
@@ -228,25 +279,27 @@ pub fn unready(acct: &Account) -> Option<String> {
         && !serving
     {
         return Some(format!(
-            "Sign in with ChatGPT for {} can't be renewed ({}); bind it again",
-            acct.label, hold.reason
+            "Sign in with ChatGPT is not ready for this account: it can't be renewed ({}); bind it again",
+            hold.reason
         ));
     }
     if let Some(until) = st.siwc.paused_until.filter(|t| *t > now) {
         return Some(format!(
-            "OpenAI refused Sign in with ChatGPT for {}; next try in {} min",
-            acct.label,
+            "Sign in with ChatGPT is not ready for this account: OpenAI refused it; next try in {} min",
             (until - now).num_minutes().max(1)
         ));
     }
     if !serving && !token.renewable() {
-        return Some(format!(
-            "Sign in with ChatGPT for {} has expired and can't be renewed (no refresh token or issued client id); bind it again",
-            acct.label
-        ));
+        return Some(
+            "Sign in with ChatGPT is not ready for this account: it has expired and can't be renewed (no refresh token or issued client id); bind it again"
+                .into(),
+        );
     }
     None
 }
+
+/// Why a switched-on account can't serve a non-Codex caller when it has no grant.
+const NO_GRANT: &str = "Sign in with ChatGPT is on for this account but no grant is bound; bind one with `fusebox login siwc` or the management API";
 
 /// The account snapshot's `siwc` entry: switches and states, never a token. `None` for
 /// accounts that have neither the switch nor a grant, so their snapshots don't change.
@@ -536,8 +589,9 @@ pub async fn exchange(
 
 // ------------------------------------------------------------------- the file
 
-/// The credential file's JSON object, for a Codex sign-in that is still this account's.
-fn read_own_file(acct: &Account, path: &std::path::Path) -> Result<Map<String, Value>> {
+/// The credential file's JSON object, for a Codex sign-in that is still the one `origin`
+/// names, in the file and in memory.
+fn read_own_file(acct: &Account, path: &std::path::Path, origin: &Origin) -> Result<Map<String, Value>> {
     let text = std::fs::read_to_string(path).context("reading the credential file")?;
     let map: Map<String, Value> = serde_json::from_str(&text).context("the credential file is not JSON")?;
     let (provider, disk, _, _) =
@@ -545,7 +599,7 @@ fn read_own_file(acct: &Account, path: &std::path::Path) -> Result<Map<String, V
     if provider != Provider::Codex {
         bail!("the credential file is not a Codex sign-in any more");
     }
-    if Credential::OAuth(disk).identity(provider) != acct.state.lock().credential_identity {
+    if !origin.owns(disk, provider) || !origin.holds(acct) {
         bail!("the credential file now holds another account; reload accounts");
     }
     Ok(map)
@@ -553,10 +607,15 @@ fn read_own_file(acct: &Account, path: &std::path::Path) -> Result<Map<String, V
 
 /// Writes the grant into the file's `siwc` object, keeping fields it doesn't set and
 /// everything outside it. `expires_at` and `earliest_refresh_at` go when the grant has none.
-fn save_token(acct: &Account, path: &std::path::Path, grant: &Map<String, Value>) -> Result<()> {
-    // One writer at a time with the outer sign-in's saves, which share the temp file.
-    let _save = acct.pending_oauth_save.lock();
-    let mut map = read_own_file(acct, path)?;
+/// The caller holds `pending_oauth_save`: one writer at a time with the outer sign-in's
+/// saves, which share the temp file, and with a reload deciding who the file belongs to.
+fn save_token_locked(
+    acct: &Account,
+    path: &std::path::Path,
+    grant: &Map<String, Value>,
+    origin: &Origin,
+) -> Result<()> {
+    let mut map = read_own_file(acct, path, origin)?;
     let mut merged = map.get(SIWC_FIELD).and_then(Value::as_object).cloned().unwrap_or_default();
     for key in ["expires_at", "earliest_refresh_at"] {
         if !grant.contains_key(key) {
@@ -568,19 +627,27 @@ fn save_token(acct: &Account, path: &std::path::Path, grant: &Map<String, Value>
     crate::accounts::write_credential(path, &map).map_err(|e| anyhow!("{e}"))
 }
 
-/// Gives the account a new grant in memory.
+/// Gives the account a new grant in memory: a new grant generation, so no upstream socket
+/// opened on the old one is reused.
 fn set_memory_token(acct: &Account, grant: &Map<String, Value>) {
     if let Credential::OAuth(o) = &mut *acct.cred.write() {
         o.raw.insert(SIWC_FIELD.into(), Value::Object(grant.clone()));
     }
+    acct.state.lock().siwc_generation += 1;
 }
 
 /// Saves a renewed grant, or keeps it pending when the file can't be written: OpenAI has
-/// already rotated the refresh token, so the new one must not be lost.
-fn publish(acct: &Account, grant: Map<String, Value>) {
+/// already rotated the refresh token, so the new one must not be lost. Nothing is kept
+/// when the account is no longer the sign-in the renewal started on: `false` then.
+fn publish(acct: &Account, grant: Map<String, Value>, origin: &Origin) -> bool {
+    let _save = acct.pending_oauth_save.lock();
+    if !origin.holds(acct) {
+        tracing::warn!(account = %acct.label, "the account changed while Sign in with ChatGPT renewed; its renewed grant is dropped");
+        return false;
+    }
     set_memory_token(acct, &grant);
     let saved = match &acct.path {
-        Some(path) => save_token(acct, path, &grant),
+        Some(path) => save_token_locked(acct, path, &grant, origin),
         None => Ok(()),
     };
     let mut st = acct.state.lock();
@@ -589,22 +656,41 @@ fn publish(acct: &Account, grant: Map<String, Value>) {
         Err(e) => {
             tracing::warn!(account = %acct.label, "renewed Sign in with ChatGPT grant remains in memory; saving will be retried: {e:#}");
             st.siwc.error = Some(format!("saving the renewed Sign in with ChatGPT grant failed: {e:#}"));
-            st.siwc.pending_save = Some(grant);
+            st.siwc.pending_save = Some(PendingSave { grant, origin: origin.clone() });
         }
     }
+    true
 }
 
-/// Retries a pending save of a renewed grant.
-pub fn retry_pending_save(acct: &Account) {
-    let Some(path) = acct.path.as_ref() else { return };
-    let Some(grant) = acct.state.lock().siwc.pending_save.clone() else { return };
-    if save_token(acct, path, &grant).is_ok() {
-        let mut st = acct.state.lock();
+/// Retries a pending save of a renewed grant, one at a time with renewals (the refresh
+/// lock) and with other processes (the credential file's lock). Neither is waited for:
+/// a renewal running now saves what it renews, and another process's save is read
+/// again on the next try. Only the grant it wrote stops being pending.
+pub async fn retry_pending_save(acct: &Arc<Account>) -> Result<()> {
+    let Some(path) = acct.path.clone() else { return Ok(()) };
+    if acct.state.lock().siwc.pending_save.is_none() {
+        return Ok(());
+    }
+    let Ok(_refresh) = acct.refresh_lock.clone().try_lock_owned() else { return Ok(()) };
+    let _file = crate::oauth::lock_credential_file(&path, std::time::Duration::ZERO).await?;
+    let _save = acct.pending_oauth_save.lock();
+    let Some(pending) = acct.state.lock().siwc.pending_save.clone() else { return Ok(()) };
+    let holds = pending.origin.holds(acct);
+    let written = if holds {
+        save_token_locked(acct, &path, &pending.grant, &pending.origin)
+    } else {
+        // It belongs to a sign-in this account no longer is: it can never be written here.
+        tracing::warn!(account = %acct.label, "a pending Sign in with ChatGPT grant belongs to a replaced account; dropped");
+        Err(anyhow!("the account changed; the pending grant was dropped"))
+    };
+    let mut st = acct.state.lock();
+    if st.siwc.pending_save.as_ref() == Some(&pending) && (written.is_ok() || !holds) {
         st.siwc.pending_save = None;
         if st.siwc.error.as_deref().is_some_and(|e| e.starts_with("saving the renewed")) {
             st.siwc.error = None;
         }
     }
+    written
 }
 
 /// Keeps the in-memory grant when `into` (a copy read from disk, or an outer refresh's
@@ -633,9 +719,11 @@ pub fn carry(from: &Credential, into: &mut OAuth, always: bool, pending: bool) {
 }
 
 /// The file's grant when another process (CLIProxyAPI) renewed it since this account
-/// read it, made the account's. Not while a renewed grant waits to be saved here.
-fn adopt_newer_on_disk(acct: &Account, current: &Token) -> Option<Token> {
+/// read it, made the account's. Not while a renewed grant waits to be saved here, and
+/// only while the file and the account are still the sign-in `origin` names.
+fn adopt_newer_on_disk(acct: &Account, current: &Token, origin: &Origin) -> Option<Token> {
     let path = acct.path.as_ref()?;
+    let _save = acct.pending_oauth_save.lock();
     if acct.state.lock().siwc.pending_save.is_some() {
         return None;
     }
@@ -649,29 +737,31 @@ fn adopt_newer_on_disk(acct: &Account, current: &Token) -> Option<Token> {
         return None;
     }
     let grant = disk.raw.get(SIWC_FIELD).and_then(Value::as_object).cloned()?;
-    let st = acct.state.lock();
-    if Credential::OAuth(disk).identity(provider) != st.credential_identity {
+    if !origin.owns(disk, provider) || !origin.holds(acct) {
         return None;
     }
-    drop(st);
     set_memory_token(acct, &grant);
     Some(newer)
 }
 
 /// Binds a grant to a Codex sign-in: under the credential file's lock, the file is read
 /// again and only its `siwc` object and `use_siwc: true` change; the outer tokens and
-/// every other field stay as they are on disk.
-pub async fn bind(app: &App, acct: &Arc<Account>, grant: Map<String, Value>) -> Result<()> {
+/// every other field stay as they are on disk. `origin` is the sign-in the bind started
+/// for: if the file or the account holds another one now, nothing is written.
+pub async fn bind(app: &App, acct: &Arc<Account>, grant: Map<String, Value>, origin: &Origin) -> Result<()> {
     let _ = app;
     let path =
         acct.path.clone().ok_or_else(|| anyhow!("only a file-backed Codex sign-in can take Sign in with ChatGPT"))?;
     if acct.provider != Provider::Codex || !acct.is_oauth() {
         bail!("Sign in with ChatGPT binds only to a Codex sign-in");
     }
+    if !origin.holds(acct) {
+        bail!("that Codex sign-in changed since binding started; start again");
+    }
     let _refresh = acct.refresh_lock.clone().lock_owned().await;
-    let _file = crate::oauth::lock_credential_file(&path, LOCK_WAIT).await;
+    let _file = crate::oauth::lock_credential_file(&path, crate::oauth::CREDENTIAL_LOCK_WAIT).await?;
     let _save = acct.pending_oauth_save.lock();
-    let mut map = read_own_file(acct, &path)?;
+    let mut map = read_own_file(acct, &path, origin)?;
     let text = |k: &str| map.get(k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
     if !text("access_token") || !text("refresh_token") {
         bail!("the Codex sign-in in this file has no tokens; sign in to Codex first");
@@ -683,7 +773,10 @@ pub async fn bind(app: &App, acct: &Arc<Account>, grant: Map<String, Value>) -> 
         o.raw.insert(SIWC_FIELD.into(), Value::Object(grant));
         o.raw.insert(USE_FIELD.into(), Value::Bool(true));
     }
-    acct.state.lock().siwc = State::default();
+    let mut st = acct.state.lock();
+    st.siwc = State::default();
+    st.siwc_generation += 1;
+    drop(st);
     tracing::info!(account = %acct.label, "bound Sign in with ChatGPT");
     Ok(())
 }
@@ -691,14 +784,15 @@ pub async fn bind(app: &App, acct: &Arc<Account>, grant: Map<String, Value>) -> 
 /// Switches `use_siwc`, or (`unbind`) removes the grant and switches it off. Only those
 /// fields of the file change, under its lock.
 pub async fn set_enabled(acct: &Arc<Account>, on: bool, unbind: bool) -> Result<()> {
+    let origin = Origin::of(acct);
     let path = acct.path.clone().ok_or_else(|| anyhow!("only a file-backed Codex sign-in has Sign in with ChatGPT"))?;
     if acct.provider != Provider::Codex || !acct.is_oauth() {
         bail!("Sign in with ChatGPT is only for Codex sign-ins");
     }
     let _refresh = acct.refresh_lock.clone().lock_owned().await;
-    let _file = crate::oauth::lock_credential_file(&path, LOCK_WAIT).await;
+    let _file = crate::oauth::lock_credential_file(&path, crate::oauth::CREDENTIAL_LOCK_WAIT).await?;
     let _save = acct.pending_oauth_save.lock();
-    let mut map = read_own_file(acct, &path)?;
+    let mut map = read_own_file(acct, &path, &origin)?;
     map.insert(USE_FIELD.into(), Value::Bool(on));
     if unbind {
         map.remove(SIWC_FIELD);
@@ -710,9 +804,11 @@ pub async fn set_enabled(acct: &Arc<Account>, on: bool, unbind: bool) -> Result<
             o.raw.remove(SIWC_FIELD);
         }
     }
+    let mut st = acct.state.lock();
     if unbind {
-        acct.state.lock().siwc = State::default();
+        st.siwc = State::default();
     }
+    st.siwc_generation += 1;
     Ok(())
 }
 
@@ -754,8 +850,7 @@ fn gate(acct: &Account, token: &Token, margin: chrono::Duration, force: bool) ->
             return Some(Ok(()));
         }
         return Some(Err(anyhow!(
-            "Sign in with ChatGPT for {} can't be renewed ({}); bind it again",
-            acct.label,
+            "Sign in with ChatGPT is not ready for this account: it can't be renewed ({}); bind it again",
             hold.reason
         )));
     }
@@ -778,23 +873,30 @@ fn gate(acct: &Account, token: &Token, margin: chrono::Duration, force: bool) ->
 /// Renews the account's grant when it expires within `margin` (or, `force`, now: OpenAI
 /// refused it), on its own: the outer sign-in is neither renewed nor marked by it.
 /// Honours `earliest_refresh_at`, and a refresh token OpenAI refused for good is not
-/// tried again until the grant is bound again.
+/// tried again until the grant is bound again. The account is pinned down first
+/// ([`Origin`]): a reload that gives its file to another sign-in meanwhile stops the
+/// renewal before OpenAI is asked, or drops what it renewed.
 pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Duration, force: bool) -> Result<()> {
     if acct.provider != Provider::Codex || !acct.is_oauth() {
         bail!("Sign in with ChatGPT is only for Codex sign-ins");
     }
-    retry_pending_save(acct);
-    let token = current(acct).ok_or_else(|| {
-        anyhow!(
-            "Sign in with ChatGPT is on for {} but no grant is bound; bind one from the dashboard or with `fusebox login siwc`",
-            acct.label
-        )
-    })?;
+    if let Err(e) = retry_pending_save(acct).await {
+        tracing::debug!(account = %acct.label, "saving the pending Sign in with ChatGPT grant failed again: {e:#}");
+    }
+    let origin = Origin::of(acct);
+    if !origin.holds(acct) {
+        app.reload_accounts();
+        bail!("account identity changed; reload accounts");
+    }
+    let token = current(acct).ok_or_else(|| anyhow!(NO_GRANT))?;
     if let Some(answer) = gate(acct, &token, margin, force) {
         return answer;
     }
     let guard = acct.refresh_lock.clone().lock_owned().await;
-    let now_token = current(acct).ok_or_else(|| anyhow!("Sign in with ChatGPT was unbound from {}", acct.label))?;
+    if !origin.holds(acct) {
+        bail!("account identity changed; reload accounts");
+    }
+    let now_token = current(acct).ok_or_else(|| anyhow!("Sign in with ChatGPT was unbound from this account"))?;
     // Another task renewed it while this one waited.
     let renewed = now_token.access_token != token.access_token;
     if let Some(answer) = gate(acct, &now_token, margin, force && !renewed) {
@@ -803,17 +905,18 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     if !now_token.renewable() {
         let message = "it has no refresh token or issued client id; bind it again";
         acct.state.lock().siwc.error = Some(format!("Sign in with ChatGPT can't be renewed: {message}"));
-        bail!("Sign in with ChatGPT for {} can't be renewed: {message}", acct.label);
+        bail!("Sign in with ChatGPT is not ready for this account: it can't be renewed: {message}");
     }
     let http = app.http.control_for_account(acct);
     let url = token_url(app);
+    let lock_wait = crate::oauth::credential_lock_wait(app);
     let registration = app.refresh_tasks.register()?;
     let renewing = acct.clone();
     // Once sent, a renewal may rotate the refresh token even if the caller goes away.
     tokio::spawn(async move {
         let _registration = registration;
         let _guard = guard;
-        renew(&renewing, http, &url, now_token, margin).await
+        renew(&renewing, http, &url, now_token, margin, &origin, lock_wait).await
     })
     .await
     .context("Sign in with ChatGPT renewal task failed")?
@@ -844,14 +947,23 @@ async fn renew(
     url: &str,
     mut old: Token,
     margin: chrono::Duration,
+    origin: &Origin,
+    lock_wait: std::time::Duration,
 ) -> Result<()> {
+    // Another process renewing this file now holds a refresh token it is about to rotate:
+    // sending the same one would spend it twice, so a busy lock fails this renewal.
     let _file = match acct.path.as_deref() {
-        Some(path) => crate::oauth::lock_credential_file(path, LOCK_WAIT).await,
+        Some(path) => crate::oauth::lock_credential_file(path, lock_wait).await?,
         None => None,
     };
-    if let Some(disk) = adopt_newer_on_disk(acct, &old) {
+    if let Some(disk) = adopt_newer_on_disk(acct, &old, origin) {
         let now = Utc::now();
-        if disk.serves(now) && disk.expires_at.is_none_or(|t| t - now >= margin) {
+        // As for the outer sign-in: only a new access token makes the file's copy fresh. A
+        // copy with just a new refresh token still carries the token OpenAI may have refused.
+        if disk.access_token != old.access_token
+            && disk.serves(now)
+            && disk.expires_at.is_none_or(|t| t - now >= margin)
+        {
             tracing::info!(account = %acct.label, "another process already renewed Sign in with ChatGPT; using it");
             let mut st = acct.state.lock();
             st.siwc.error = None;
@@ -859,6 +971,9 @@ async fn renew(
             return Ok(());
         }
         old = disk;
+    }
+    if !origin.holds(acct) {
+        bail!("account identity changed; reload accounts");
     }
     let form = [
         ("grant_type", "refresh_token"),
@@ -885,7 +1000,9 @@ async fn renew(
     let grant = answer.and_then(|v| token_map(&v, &old.client_id, old.device_id.as_deref(), previous.as_ref(), false));
     match grant {
         Ok(grant) => {
-            publish(acct, grant);
+            if !publish(acct, grant, origin) {
+                bail!("account identity changed; the renewed Sign in with ChatGPT grant was dropped");
+            }
             let mut st = acct.state.lock();
             st.siwc.hold = None;
             st.siwc.access_refused = None;
@@ -897,13 +1014,18 @@ async fn renew(
             Ok(())
         }
         Err(error) => {
+            if !origin.holds(acct) {
+                return Err(error.context("Sign in with ChatGPT renewal failed"));
+            }
             let mut st = acct.state.lock();
             if let Some(reason) = crate::oauth::final_codex_answer(&error) {
                 tracing::warn!(account = %acct.label, "Sign in with ChatGPT renewal failed for good: {reason}; it won't be retried until it is bound again");
                 st.siwc.hold =
                     Some(Hold { refresh: crate::accounts::token_digest(&old.refresh_token), reason: reason.clone() });
                 st.siwc.error = Some(format!("Sign in with ChatGPT renewal failed: {reason}; bind it again"));
-                bail!("Sign in with ChatGPT for {} can't be renewed ({reason}); bind it again", acct.label);
+                bail!(
+                    "Sign in with ChatGPT is not ready for this account: it can't be renewed ({reason}); bind it again"
+                );
             }
             tracing::warn!(account = %acct.label, "Sign in with ChatGPT renewal failed: {error:#}");
             st.siwc.error = Some(format!("Sign in with ChatGPT renewal failed: {error:#}"));
@@ -926,10 +1048,35 @@ pub fn refuse_access(acct: &Account, sent: Option<&str>) {
 }
 
 /// OpenAI refused the grant for a while (403): non-Codex callers stay off the account.
-pub fn pause(acct: &Account, message: &str) {
+/// The dashboard is told the refusal's kind (its error code, when OpenAI names a plain
+/// one), never the text OpenAI sent.
+pub fn pause(acct: &Account, upstream_error: &str) {
+    let kind = refusal_kind(upstream_error);
     let mut st = acct.state.lock();
     st.siwc.paused_until = Some(Utc::now() + chrono::Duration::minutes(REFUSED_PAUSE_MINUTES));
-    st.siwc.error = Some(format!("OpenAI refused Sign in with ChatGPT: {message}"));
+    st.siwc.error = Some(format!("OpenAI refused Sign in with ChatGPT (HTTP 403, {kind})"));
+}
+
+/// An upstream error's code or type as a plain identifier, or `forbidden`: what the
+/// snapshot may show of a refusal, which never carries the provider's message.
+fn refusal_kind(upstream_error: &str) -> String {
+    let v: Value = serde_json::from_str(upstream_error).unwrap_or(Value::Null);
+    let error = if v["error"].is_object() {
+        &v["error"]
+    } else if v["response"]["error"].is_object() {
+        &v["response"]["error"]
+    } else {
+        &v
+    };
+    [&error["code"], &error["type"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|s| {
+            (1..=64).contains(&s.len())
+                && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+        })
+        .unwrap_or("forbidden")
+        .to_string()
 }
 
 #[cfg(test)]

@@ -519,13 +519,20 @@ async fn codex_upstream(frames: Vec<Value>) -> (Server, Arc<Turns>) {
 
 /// Codex subscriptions `a` and `b` on one upstream, both able to open native sockets.
 fn codex_app(base: &str) -> Arc<App> {
+    codex_app_with(base, |_| {})
+}
+
+/// [`codex_app`] with its configuration changed first.
+fn codex_app_with(base: &str, change: impl FnOnce(&mut Config)) -> Arc<App> {
     let key = |name: &str| KeyEntry {
         api_key: name.into(),
         base_url: Some(base.into()),
         label: Some(name.into()),
         ..Default::default()
     };
-    let cfg = Config { auth_dir: "/nonexistent".into(), codex_api_key: vec![key("a"), key("b")], ..Default::default() };
+    let mut cfg =
+        Config { auth_dir: "/nonexistent".into(), codex_api_key: vec![key("a"), key("b")], ..Default::default() };
+    change(&mut cfg);
     let app = App::new(cfg, "/nonexistent/config.yaml".into());
     for account in app.pool.all() {
         *account.cred.write() = Credential::OAuth(OAuth {
@@ -539,7 +546,7 @@ fn codex_app(base: &str) -> Arc<App> {
 }
 
 #[tokio::test]
-async fn a_busy_first_frame_falls_back_to_http_but_never_after_output_or_on_a_5xx() {
+async fn a_busy_first_frame_falls_back_to_http_but_never_after_output_or_on_a_bare_5xx() {
     let capacity = json!({"type":"error","status":429,"error":{"type":"server_error","code":"turn_rate_limit_exceeded",
         "message":"Codex is at capacity, please try again later"}});
     let rate_limit = json!({"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"slow down"}});
@@ -549,6 +556,7 @@ async fn a_busy_first_frame_falls_back_to_http_but_never_after_output_or_on_a_5x
         "error":{"code":"server_is_overloaded","message":"Codex is overloaded"}}});
     let server_error =
         json!({"type":"error","status":503,"error":{"code":"server_is_overloaded","message":"overloaded"}});
+    let bare_5xx = json!({"type":"error","status":503,"error":{"message":"upstream hiccup"}});
     let rate_limits =
         json!({"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":10.0,"window_minutes":300}}});
     for (name, frames, falls_back) in [
@@ -571,8 +579,11 @@ async fn a_busy_first_frame_falls_back_to_http_but_never_after_output_or_on_a_5x
         ),
         ("capacity after unknown", vec![created.clone(), json!({"type":"response.future"}), capacity], false),
         ("bad request", vec![created, json!({"type":"error","status":400,"error":{"message":"bad input"}})], false),
-        ("5xx response.failed first", vec![overloaded], false),
-        ("5xx error first", vec![server_error], false),
+        // An overload rejection as the very first frame ran nothing: HTTP takes the turn.
+        ("overloaded response.failed first", vec![overloaded], true),
+        ("overloaded error first", vec![server_error], true),
+        // A bare 5xx is ambiguous: the turn may have run.
+        ("bare 5xx first", vec![bare_5xx], false),
     ] {
         let (upstream, turns) = codex_upstream(frames.clone()).await;
         let app = codex_app(&upstream.url);
@@ -881,4 +892,178 @@ async fn a_refused_token_after_output_puts_a_held_account_out_rather_than_coolin
     assert_eq!(events.last().unwrap()["status"], 401, "{events:?}");
     let refused = app.pool.all().into_iter().find(|a| a.held_out()).expect("the refusing account is out");
     assert!(refused.state.lock().cooldowns.is_empty(), "no cooldown hides the sign-in");
+}
+
+fn warmup_request() -> tungstenite::Message {
+    tungstenite::Message::Text(
+        json!({"type":"response.create","model":"gpt-6.1-sol","input":[],"generate":false}).to_string().into(),
+    )
+}
+
+/// A refused warmup (`generate: false`) reaches the client as refused: HTTP could only
+/// run it as inference, whatever would have moved a real turn there.
+#[tokio::test]
+async fn a_refused_warmup_never_becomes_an_http_inference_call() {
+    for refusal in [
+        json!({"type":"error","status":429,"error":{"type":"server_error","code":"turn_rate_limit_exceeded",
+            "message":"Codex is at capacity, please try again later"}}),
+        json!({"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"slow down"}}),
+        json!({"type":"error","status":503,"error":{"code":"server_is_overloaded","message":"overloaded"}}),
+        json!({"type":"error","status":403,"error":{"code":"unsupported_country_region_territory",
+            "message":"Country, region, or territory not supported"}}),
+    ] {
+        let (upstream, turns) = codex_upstream(vec![refusal.clone()]).await;
+        let proxy = serve(crate::server::router(codex_app(&upstream.url))).await;
+        let mut socket = client(&proxy).await;
+        socket.send(warmup_request()).await.unwrap();
+        assert_eq!(turn_events(&mut socket).await, std::slice::from_ref(&refusal));
+        assert_eq!(turns.websocket.lock().len(), 1, "{refusal}");
+        assert!(turns.http.lock().is_empty(), "{refusal}: no HTTP inference call");
+    }
+}
+
+/// A 401, or a 403 a new token may fix, before anything reached the client is renewed
+/// and moved on as over HTTP. A 403 no token fixes (region, plan, terms) cools the account
+/// for longer and moves the turn too.
+#[tokio::test]
+async fn an_uncommitted_401_or_403_on_a_socket_moves_the_turn() {
+    let created = json!({"type":"response.created","response":{"id":"resp-ws","status":"in_progress"}});
+    let refused = |status: u16, code: &str, message: &str| json!({"type":"error","status":status,"error":{"code":code,"message":message}});
+    for (name, refusal, for_good) in [
+        ("401", refused(401, "invalid_api_key", "token revoked"), false),
+        ("403", refused(403, "token_invalidated", "Your authentication token has been invalidated"), false),
+        (
+            "403 for good",
+            refused(403, "unsupported_country_region_territory", "Country, region, or territory not supported"),
+            true,
+        ),
+    ] {
+        let (upstream, turns) = codex_upstream(vec![created.clone(), refusal]).await;
+        let app = codex_app(&upstream.url);
+        let proxy = serve(crate::server::router(app.clone())).await;
+        let mut socket = client(&proxy).await;
+        create(&mut socket, true, "question").await;
+        let events = turn_events(&mut socket).await;
+        let kinds: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            ["response.created", "response.output_text.delta", "response.completed"],
+            "{name}: {events:?}"
+        );
+        let (websocket, http) = (turns.websocket.lock().clone(), turns.http.lock().clone());
+        assert_eq!((websocket.len(), http.len()), (1, 1), "{name}");
+        assert_ne!(websocket[0], http[0], "{name}: the turn moved to the other account");
+        let refusing = app.pool.all().into_iter().find(|a| a.label == websocket[0]).unwrap();
+        let until = refusing.cooling_until("gpt-6.1-sol").expect("the refusing account sits out");
+        let long = until > chrono::Utc::now() + chrono::Duration::minutes(5);
+        assert_eq!(long, for_good, "{name}: only a 403 no token fixes cools it for minutes");
+    }
+}
+
+/// `session-affinity-rebind-on: never` keeps a socket turn on its account: the account's
+/// own refusal reaches the client, never another account's answer or a generic error.
+#[tokio::test]
+async fn never_rebind_keeps_a_socket_turn_on_its_account_with_the_real_error() {
+    for refusal in [
+        json!({"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"slow down"}}),
+        json!({"type":"error","status":503,"error":{"code":"server_is_overloaded","message":"overloaded"}}),
+        json!({"type":"error","status":403,"error":{"code":"unsupported_country_region_territory",
+            "message":"Country, region, or territory not supported"}}),
+    ] {
+        let (upstream, turns) = codex_upstream(vec![refusal.clone()]).await;
+        let app = codex_app_with(&upstream.url, |cfg| {
+            cfg.session_affinity_rebind_on = crate::config::RebindOn::Never;
+        });
+        let proxy = serve(crate::server::router(app)).await;
+        let mut socket = client(&proxy).await;
+        create(&mut socket, true, "question").await;
+        assert_eq!(turn_events(&mut socket).await, std::slice::from_ref(&refusal));
+        assert!(turns.http.lock().is_empty(), "{refusal}: the turn never left its account");
+    }
+}
+
+/// Frames held for the handshake go out by the pre-output deadline, and that deadline
+/// still holds after them: a stall after `response.created` ends the turn then, not after
+/// the ten-minute read timeout.
+#[tokio::test]
+async fn a_stall_after_held_frames_still_ends_at_the_pre_output_deadline() {
+    let created = json!({"type":"response.created","response":{"id":"resp-ws","status":"in_progress"}});
+    let (upstream, turns) = codex_upstream(vec![created.clone()]).await;
+    let app = codex_app_with(&upstream.url, |cfg| cfg.stream_limits.pre_output_timeout_seconds = 1);
+    let proxy = serve(crate::server::router(app)).await;
+    let mut socket = client(&proxy).await;
+    let started = std::time::Instant::now();
+    create(&mut socket, true, "question").await;
+    let events = turn_events(&mut socket).await;
+    assert_eq!(events[0], created);
+    assert_eq!(events.last().unwrap()["type"], "error", "{events:?}");
+    assert!(started.elapsed() < Duration::from_secs(4), "ended after {:?}", started.elapsed());
+    assert!(turns.http.lock().is_empty(), "a turn the client saw start is never replayed");
+}
+
+/// A session's account with every request slot taken: the turn waits no longer than its
+/// pre-output deadline, moves to an account with a free slot when its policy lets it, and
+/// otherwise answers 429 without naming the account.
+#[tokio::test]
+async fn a_full_account_moves_a_socket_turn_or_answers_429_by_the_deadline() {
+    let frames = vec![
+        json!({"type":"response.created","response":{"id":"resp-ws","status":"in_progress"}}),
+        json!({"type":"response.output_text.delta","delta":"ws"}),
+        json!({"type":"response.completed","response":{"id":"resp-ws","status":"completed","output":[],
+            "usage":{"input_tokens":5,"output_tokens":1}}}),
+    ];
+    for (name, never, other_free) in [("moves", false, true), ("never", true, true), ("alone", false, false)] {
+        let (upstream, turns) = codex_upstream(frames.clone()).await;
+        let app = codex_app_with(&upstream.url, |cfg| {
+            cfg.max_concurrent_per_account = 1;
+            cfg.account_concurrency_wait_seconds = 30;
+            cfg.stream_limits.pre_output_timeout_seconds = 1;
+            if never {
+                cfg.session_affinity_rebind_on = crate::config::RebindOn::Never;
+            }
+        });
+        let proxy = serve(crate::server::router(app.clone())).await;
+        let mut socket = client(&proxy).await;
+        create(&mut socket, true, "first").await;
+        assert_eq!(turn_events(&mut socket).await.last().unwrap()["type"], "response.completed");
+        let bound = turns.websocket.lock()[0].clone();
+        let account = app.pool.all().into_iter().find(|a| a.label == bound).unwrap();
+        if !other_free {
+            for other in app.pool.all().into_iter().filter(|a| a.id != account.id) {
+                other.state.lock().disabled = true;
+            }
+        }
+        // Another request holds the session's account's only slot.
+        let held = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(slot) = account.concurrency().try_acquire(1) {
+                    return slot;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first turn gives its slot back");
+        let started = std::time::Instant::now();
+        create(&mut socket, true, "second").await;
+        let events = turn_events(&mut socket).await;
+        assert!(started.elapsed() < Duration::from_secs(4), "{name}: waited {:?}", started.elapsed());
+        let http = turns.http.lock().clone();
+        if name == "moves" {
+            assert_eq!(events.last().unwrap()["type"], "response.completed", "{name}: {events:?}");
+            assert_eq!(http.len(), 1, "{name}");
+            assert_ne!(http[0], bound, "{name}: the turn went to the account with a free slot");
+        } else {
+            let last = events.last().unwrap();
+            assert_eq!((last["type"].as_str(), last["status"].as_u64()), (Some("error"), Some(429)), "{name}: {last}");
+            assert_eq!(
+                last["error"]["message"],
+                "the selected account is busy: 1 requests are already in flight on it, and none finished in time",
+                "{name}"
+            );
+            assert!(http.is_empty(), "{name}");
+        }
+        assert_eq!(turns.websocket.lock().len(), 1, "{name}: the full account took no second turn");
+        drop(held);
+    }
 }

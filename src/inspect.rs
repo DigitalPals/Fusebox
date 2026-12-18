@@ -292,11 +292,19 @@ fn inspect_model(app: &App, cfg: &crate::config::Config, call: &Call, mut out: V
     out["model"] = model.clone().into();
     out["reasoning_suffix"] = Some(suffix_text).filter(|s| !s.is_empty() && suffix.is_some()).into();
     let residency = crate::upstream::residency_requirement(&call.headers).ok().flatten().is_some();
-    let excluded =
-        match crate::proxy::ineligible_accounts(app, call.format, &call.body, &model, only.as_ref(), residency) {
-            Ok(ids) => ids,
-            Err(message) => return refuse(out, 400, message),
-        };
+    let codex_client = crate::clients::is_codex(&call.headers);
+    let excluded = match crate::proxy::ineligible_accounts(
+        app,
+        call.format,
+        &call.body,
+        &model,
+        only.as_ref(),
+        residency,
+        codex_client,
+    ) {
+        Ok(ids) => ids,
+        Err(message) => return refuse(out, 400, message),
+    };
     let load = app.sessions.account_load(cfg);
     let route = app.pool.route_order(&model, cfg, only.as_ref(), &load);
     out["route"] = serde_json::to_value(&route).unwrap_or_default();

@@ -129,6 +129,9 @@ struct Session {
     upstream_token: Option<String>,
     /// The upstream socket is on the account's Sign in with ChatGPT grant.
     upstream_siwc: bool,
+    /// The grant generation (`siwc_generation`) the socket was opened on: a renewed,
+    /// rebound, unbound or switched grant opens a new one.
+    upstream_siwc_generation: u64,
     key: Option<String>,
     source: Option<&'static str>,
     pending_selection: Option<crate::affinity::Selected>,
@@ -147,6 +150,7 @@ impl Default for Session {
             upstream_session: None,
             upstream_token: None,
             upstream_siwc: false,
+            upstream_siwc_generation: 0,
             key: None,
             source: None,
             pending_selection: None,
@@ -164,6 +168,7 @@ impl Session {
         self.upstream_session = None;
         self.upstream_token = None;
         self.upstream_siwc = false;
+        self.upstream_siwc_generation = 0;
         self.upstream.take()
     }
 
@@ -565,6 +570,14 @@ async fn turn(
                 }
                 Native::Fallback(reason) => {
                     app.stats.performance.lock().websocket(reason);
+                    // HTTP drops `generate: false`, so a warmup sent there would run as a real,
+                    // paid turn. Only a native socket warms up; without one, nothing runs.
+                    if warmup(&body) {
+                        sess.pending_selection = None;
+                        let message = "this warmup (generate: false) needs a native Codex websocket, which this turn can't use; nothing was generated";
+                        let err = json!({"error":{"message":message,"type":"server_error","code":"websocket_warmup_unavailable"}});
+                        return send(tx, error_event(503, &err)).await;
+                    }
                     break;
                 }
             }
@@ -608,6 +621,11 @@ async fn turn(
         }
         Reply::Error(status, body) => send(tx, error_event(status, &body)).await,
     }
+}
+
+/// A turn that asks the provider only to prepare, not to generate (`generate: false`).
+fn warmup(body: &Value) -> bool {
+    body.get("generate") == Some(&Value::Bool(false))
 }
 
 fn capture(
@@ -750,13 +768,16 @@ async fn native_turn(
     recovery: &mut proxy::Recovery,
 ) -> Native {
     let cfg = app.cfg();
-    if let Err(message) = crate::upstream::residency_requirement(headers) {
-        return if send(tx, error_event(400, &json!({"error":{"message":message}}))).await.is_ok() {
-            Native::Done
-        } else {
-            Native::Gone
-        };
-    }
+    let residency = match crate::upstream::residency_requirement(headers) {
+        Ok(residency) => residency,
+        Err(message) => {
+            return if send(tx, error_event(400, &json!({"error":{"message":message}}))).await.is_ok() {
+                Native::Done
+            } else {
+                Native::Gone
+            };
+        }
+    };
     // Native websockets don't go through HTTP proxies.
     if !cfg.proxy_url.is_empty() {
         return Native::Fallback("global_proxy");
@@ -779,6 +800,20 @@ async fn native_turn(
         return Native::Fallback("provider_route");
     }
 
+    // The turn's pre-output deadline runs from its start: a wait for a request slot counts.
+    let pre_output_deadline = (cfg.stream_limits.pre_output_timeout_seconds > 0)
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.stream_limits.pre_output_timeout_seconds));
+    // A native Codex client keeps the outer ChatGPT sign-in; anyone else goes on a grant
+    // where Sign in with ChatGPT is on.
+    let codex_client = crate::clients::is_codex(headers);
+    // The public API a grant goes to takes no Codex residency: a non-Codex caller that asks
+    // for one doesn't get those accounts at all, rather than lose it or the outer token.
+    let residency_excluded: Vec<String> = if residency.is_some() {
+        app.pool.all().into_iter().filter(|a| crate::siwc::route(a, codex_client)).map(|a| a.id.clone()).collect()
+    } else {
+        Vec::new()
+    };
+
     // Refresh the shared assignment every turn, including on an existing socket.
     let latency_context = cfg.latency_routing.then(|| crate::latency::Context::new(body, "ws"));
     let parent = (cfg.session_affinity && cfg.session_affinity_subagents)
@@ -795,13 +830,19 @@ async fn native_turn(
             &model,
             sess.key.as_deref(),
             false,
-            &[],
+            &residency_excluded,
             only.as_ref(),
             latency_context.as_ref(),
             parent.as_ref(),
+            codex_client,
         ) {
             Ok(pair) => pair,
             Err((status, message)) => {
+                let (status, message) = if residency.is_some() && status == 404 {
+                    (400, "Requested Codex residency requires an available Codex subscription route".to_string())
+                } else {
+                    (status, message)
+                };
                 let result = send(tx, error_event(status, &json!({"error":{"message":message}}))).await;
                 return if result.is_ok() { Native::Done } else { Native::Gone };
             }
@@ -815,46 +856,73 @@ async fn native_turn(
     if acct.provider != Provider::Codex || !acct.is_oauth() || acct.proxy_url.is_some() {
         return Native::Fallback("account_ineligible");
     }
-    // A slot on the account (`max-concurrent-per-account`), held until the turn ends. A
-    // session waits for its own account rather than spilling onto another one.
+    // A non-Codex caller goes on the account's Sign in with ChatGPT grant, never on the
+    // outer token. A grant that can't serve leaves the turn to HTTP, which moves on.
+    let siwc = crate::siwc::applies(&acct, headers);
+    if siwc && residency.is_some() {
+        // Switched on since it was picked: HTTP finds a route that keeps the residency.
+        return Native::Fallback("siwc_residency");
+    }
+    // The grant is checked every turn, on a reused socket too: one refused, paused or
+    // unbound since the socket opened no longer serves, and one due is renewed first. This
+    // happens before the turn waits for a slot: a renewal never holds one.
+    if siwc && crate::siwc::ready(app, &acct).await.is_err() {
+        sess.close_upstream("siwc_unavailable").await;
+        return Native::Fallback("siwc_unavailable");
+    }
+    // Read before the token, so a renewal after this only makes the next turn reconnect.
+    let siwc_generation = acct.state.lock().siwc_generation;
+    // `never` keeps the session on its account: that account's own answer is the turn's,
+    // and the turn never moves to another account for it.
+    let kept = cfg.session_affinity
+        && sess.key.is_some()
+        && cfg.rebind_on(&model, Some(&upstream_model)) == crate::config::RebindOn::Never;
+    // A slot on the account (`max-concurrent-per-account`), held until the turn ends. The
+    // wait ends at the pre-output deadline; a client that leaves drops the turn, and the
+    // wait with it.
     let limit = acct.concurrency_limit(&cfg);
     let gate = acct.concurrency();
     let slot = match gate.try_acquire(limit) {
-        Some(slot) => slot,
-        None => match gate.acquire(limit, Duration::from_secs(cfg.account_concurrency_wait_seconds)).await {
-            Some(slot) => slot,
-            None => {
-                let message = format!(
-                    "account {} is busy: {limit} requests are already in flight on it, and none finished in time",
-                    acct.label
-                );
-                let body = proxy::with_retry_after(
-                    json!({"error":{"message":message,"type":"rate_limit_error","code":"rate_limit_exceeded"}}),
-                    5,
-                );
-                let result = send(tx, error_event(429, &body)).await;
-                return if result.is_ok() { Native::Done } else { Native::Gone };
+        Some(slot) => Some(slot),
+        None => {
+            let wait = Duration::from_secs(cfg.account_concurrency_wait_seconds);
+            let deadline = pre_output_deadline.unwrap_or_else(|| tokio::time::Instant::now() + wait);
+            tokio::select! {
+                slot = gate.acquire(limit, wait) => slot,
+                _ = tokio::time::sleep_until(deadline) => None,
             }
-        },
+        }
+    };
+    let Some(slot) = slot else {
+        // Another account with a free slot may take the turn, unless `never` keeps the
+        // session here. Clients read the message: it never names the account.
+        let others = [acct.id.clone()];
+        if !kept && proxy::another_slot_free(app, &cfg, &model, only.as_ref(), &others, codex_client) {
+            recovery.skip = Some(acct.id.clone());
+            return Native::Fallback("account_busy");
+        }
+        let message = format!(
+            "the selected account is busy: {limit} requests are already in flight on it, and none finished in time"
+        );
+        let body = proxy::with_retry_after(
+            json!({"error":{"message":message,"type":"rate_limit_error","code":"rate_limit_exceeded"}}),
+            5,
+        );
+        let result = send(tx, error_event(429, &body)).await;
+        return if result.is_ok() { Native::Done } else { Native::Gone };
     };
     let (cache_key, cache_scope) =
         crate::cache::key(headers, body, sess.key.as_deref(), sess.source, &cfg.prompt_cache);
     let identity_epoch = acct.state.lock().identity_epoch;
     let provider_session = app.sessions.provider_session(sess.key.as_deref(), &acct, cfg.provider_session_idle_seconds);
-    // A non-Codex caller goes on the account's Sign in with ChatGPT grant, never on the
-    // outer token. A grant that can't serve leaves the turn to HTTP, which moves on.
-    let siwc = crate::siwc::applies(&acct, headers);
     let reuse = sess.upstream.as_ref().is_some_and(|(a, _)| a.id == acct.id)
         && sess.upstream_identity_epoch == identity_epoch
         && sess.upstream_siwc == siwc
+        && (!siwc || sess.upstream_siwc_generation == siwc_generation)
         && sess.upstream_session.as_deref() == Some(provider_session.as_str());
     if !reuse {
         sess.close_upstream("account_changed").await;
-        if siwc {
-            if crate::siwc::ready(app, &acct).await.is_err() {
-                return Native::Fallback("siwc_unavailable");
-            }
-        } else if crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), false).await.is_err() {
+        if !siwc && crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), false).await.is_err() {
             return Native::Fallback("oauth_refresh");
         }
         let token = if siwc {
@@ -872,6 +940,7 @@ async fn native_turn(
         match connect(app, &acct, headers, &provider_session, &upstream_model, service_tier, siwc).await {
             Ok(ws) => {
                 sess.upstream_siwc = siwc;
+                sess.upstream_siwc_generation = siwc_generation;
                 sess.upstream_token = token;
                 sess.upstream_quota_epoch = acct.quota_epoch();
                 sess.upstream_identity_epoch = identity_epoch;
@@ -945,10 +1014,8 @@ async fn native_turn(
         cache_scope,
         None,
     ));
-    let generate_false = payload.get("generate") == Some(&Value::Bool(false));
+    let generate_false = warmup(&payload);
     let wire = payload.to_string();
-    let pre_output_deadline = (cfg.stream_limits.pre_output_timeout_seconds > 0)
-        .then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.stream_limits.pre_output_timeout_seconds));
     let deadline = pre_output_deadline.map_or_else(
         || send_deadline(wire.len()),
         |d| d.saturating_duration_since(tokio::time::Instant::now()).min(send_deadline(wire.len())),
@@ -984,13 +1051,20 @@ async fn native_turn(
     let mut evs = Vec::new();
     let mut error: Option<(u16, String)> = None;
     let mut handshake = Handshake::default();
-    let release_at = pre_output_deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(20));
+    // Held frames reach the client within 20 s, or by the pre-output deadline if sooner.
+    let hold_limit = tokio::time::Instant::now() + Duration::from_secs(20);
+    let release_at = pre_output_deadline.map_or(hold_limit, |d| d.min(hold_limit));
     let mut saw_first_token = false;
     let mut terminal = false;
     let drop_private = !proxy::reads_private_events(headers);
+    // A turn whose account the session can't leave, or with no other account to take it,
+    // stays here: the account's own answer reaches the client.
+    let elsewhere = || !kept && app.pool.another_can_serve_for(&model, &acct.id, only.as_ref(), codex_client);
     loop {
+        // The pre-output deadline holds until generated content or a tool call arrives, not
+        // just until held frames went out: a stall after `response.created` still ends then.
         let read_timeout = pre_output_deadline
-            .filter(|_| !handshake.committed)
+            .filter(|_| !saw_first_token)
             .map_or(Duration::from_secs(600), |d| d.saturating_duration_since(tokio::time::Instant::now()));
         let next = tokio::select! {
             biased;
@@ -1123,7 +1197,6 @@ async fn native_turn(
             kind,
             "response.completed" | "response.incomplete" | "response.done" | "response.failed" | "error"
         );
-        let elsewhere = || app.pool.another_can_serve(&model, &acct.id, only.as_ref());
         if terminal && let Some((status, msg)) = error.clone() {
             let detail = if v["response"]["error"].is_object() {
                 &v["response"]["error"]
@@ -1139,7 +1212,8 @@ async fn native_turn(
             if msg == responses::EMPTY_INCOMPLETE_ERROR && status == 502 {
                 sess.discard_upstream();
                 close_upstream(&mut up, &sess.connection_id, "empty_incomplete").await;
-                if uncommitted && elsewhere() {
+                // A warmup never moves to HTTP, which would run it as inference.
+                if uncommitted && !generate_false && elsewhere() {
                     recovery.skip = Some(acct.id.clone());
                     tracker.finish_fallback(status, &usage, Some(msg));
                     return Native::Fallback("upstream_failed");
@@ -1179,7 +1253,7 @@ async fn native_turn(
                 if !retry && status == 401 {
                     crate::siwc::refuse_access(&acct, sess.upstream_token.as_deref());
                 } else if status == 403 {
-                    crate::siwc::pause(&acct, &msg);
+                    crate::siwc::pause(&acct, &text);
                 }
                 app.broadcast("accounts", Value::Null);
                 error = Some((status, msg.clone()));
@@ -1190,8 +1264,12 @@ async fn native_turn(
             } else if matches!(status, 402 | 429) && proxy::quota_exhausted(&acct, &model, status, &text) {
                 proxy::mark_quota_exhausted(&acct, &model, &err_headers, &text);
                 app.broadcast("accounts", Value::Null);
-                fallback = Some("upstream_failed");
-            } else if status == 401 || (!uncommitted && status == 403) {
+                if !kept {
+                    fallback = Some("upstream_failed");
+                }
+            } else if status == 401 || (status == 403 && !proxy::forbidden_for_good(&text)) {
+                // A 403 that a new token may fix is handled like a 401: renew and retry
+                // once while nothing reached the client.
                 if status == 401 {
                     proxy::log_codex_401(&acct, sess.upstream_token.as_deref(), tracker.request_id());
                 }
@@ -1218,6 +1296,15 @@ async fn native_turn(
                     recovery.skip = Some(acct.id.clone());
                     fallback = Some("upstream_closed");
                 }
+            } else if status == 403 {
+                // A region, plan or terms block that no new token fixes: the account sits
+                // out, and HTTP moves the turn while nothing reached the client.
+                acct.cool(None, chrono::Utc::now() + chrono::Duration::minutes(10), &format!("{status}: {msg}"));
+                app.broadcast("accounts", Value::Null);
+                if uncommitted && elsewhere() {
+                    recovery.skip = Some(acct.id.clone());
+                    fallback = Some("upstream_forbidden");
+                }
             } else if proxy::protection_refused(Provider::Codex, status, &msg) {
                 if uncommitted
                     && status == 502
@@ -1230,17 +1317,17 @@ async fn native_turn(
                     return Native::Retry;
                 }
                 tracker.diagnostic_failure(crate::diagnostics::Failure::classified("response_protection_unavailable"));
-            } else if proxy::at_capacity(status, &text)
-                || (status >= 500 && code == "server_is_overloaded" && !handshake.frames.is_empty())
-            {
-                // A bare 5xx is ambiguous. A specific overload rejection during
-                // the handshake, before any work, can safely move to HTTP.
+            } else if proxy::at_capacity(status, &text) || (status >= 500 && code == "server_is_overloaded") {
+                // A bare 5xx is ambiguous. A specific overload rejection before any output,
+                // even as the very first frame, ran no work and can safely move to HTTP.
                 acct.state.lock().set_temporary_error(
                     format!("{status}: {msg}"),
                     chrono::Utc::now() + chrono::Duration::seconds(30),
                 );
                 app.broadcast("accounts", Value::Null);
-                fallback = Some("upstream_busy");
+                if !kept {
+                    fallback = Some("upstream_busy");
+                }
             } else if status == 429 {
                 let until = proxy::reset_after(&err_headers, &text)
                     .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::seconds(60));
@@ -1250,7 +1337,12 @@ async fn native_turn(
                     fallback = Some("upstream_busy");
                 }
             }
-            if uncommitted && let Some(reason) = fallback {
+            // A warmup (`generate: false`) never moves to HTTP, which can only run it as
+            // inference: the upstream's own refusal reaches the client.
+            if uncommitted
+                && !generate_false
+                && let Some(reason) = fallback
+            {
                 sess.discard_upstream();
                 close_upstream(&mut up, &sess.connection_id, reason).await;
                 tracker.finish_fallback(status, &usage, Some(msg));
