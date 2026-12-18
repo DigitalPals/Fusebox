@@ -355,8 +355,14 @@ async fn save_sign_in(
         if siwc_changed {
             st.siwc_generation += 1;
         }
-        // Signing in again is the owner's answer to Google's hold too.
+        // Signing in again is the owner's answer to Google's hold and Anthropic's account_on_hold too.
         st.end_google_hold();
+        if st.refresh_hold.as_ref().is_some_and(|h| match &*a.cred.read() {
+            Credential::OAuth(o) => !h.applies(o),
+            Credential::ApiKey { .. } => true,
+        }) {
+            st.refresh_hold = None;
+        }
         if st
             .last_error(chrono::Utc::now())
             .is_some_and(|e| crate::push::signin_error(e) || crate::oauth::refresh_failure(e))

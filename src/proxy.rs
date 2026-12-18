@@ -4060,14 +4060,6 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 tracker.finish(status, &Usage::default(), Some(msg));
                 return Reply::Error(status, body);
             }
-            if acct.is_account_on_hold() {
-                // An active account_on_hold already keeps this account out of rotation; do not
-                // let concurrent in-flight errors overwrite its restriction message or add cooldowns.
-                app.broadcast("accounts", Value::Null);
-                tried.push(acct.id.clone());
-                last_error = Some((status, client_body));
-                continue;
-            }
             if quota_exhausted(&acct, &model, status, &text) {
                 mark_quota_exhausted(&acct, &model, &headers, &text);
                 if let (Some((claim, resets)), Some(until)) =

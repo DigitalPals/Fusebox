@@ -1172,7 +1172,7 @@ fn adopt_rotated(acct: &Account, refused: &OAuth) -> Option<OAuth> {
     {
         return None;
     }
-    let state = acct.state.lock();
+    let mut state = acct.state.lock();
     let mut cred = acct.cred.write();
     let identity = Credential::OAuth(disk.clone()).identity(provider);
     if identity != state.credential_identity || cred.identity(provider) != state.credential_identity {
@@ -1180,6 +1180,11 @@ fn adopt_rotated(acct: &Account, refused: &OAuth) -> Option<OAuth> {
     }
     let mut disk = disk;
     crate::siwc::carry(&cred, &mut disk, false, state.siwc.pending_save.is_some());
+    if state.refresh_hold.as_ref().is_some_and(|h| !h.applies(&disk))
+        && let Some(id) = state.refresh_hold.take().and_then(|h| h.error_id)
+    {
+        state.clear_error_if(&id);
+    }
     *cred = Credential::OAuth(disk.clone());
     Some(disk)
 }

@@ -712,10 +712,10 @@ impl AccountState {
     }
 
     /// Records a problem that stays until a request succeeds or the account is reset.
-    /// While Google holds the account out, its hold is the error shown: what to do
-    /// matters more than a passing failure, and dismissing it must stay possible.
+    /// While Google or Anthropic (`account_on_hold`) holds the account out, that hold is
+    /// the error shown: what to do matters more than a passing failure.
     pub fn set_error(&mut self, message: impl Into<String>) {
-        if self.google_hold.is_some() {
+        if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
             return;
         }
         self.last_error = Some(AccountError {
@@ -728,7 +728,7 @@ impl AccountState {
 
     /// A recent upstream failure, without requiring another inference to clear it.
     pub fn set_temporary_error(&mut self, message: impl Into<String>, until: DateTime<Utc>) {
-        if self.google_hold.is_some() {
+        if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
             return;
         }
         self.last_error = Some(AccountError {
@@ -805,6 +805,9 @@ impl AccountState {
     }
 
     fn pause_error(&mut self, message: &str, quota: bool, model: &str, until: DateTime<Utc>) {
+        if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
+            return;
+        }
         let pause = Some(ErrorPause { quota, model: model.to_string() });
         self.last_error = Some(AccountError {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1325,6 +1328,9 @@ impl Account {
             }
         }
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         if st.quota_epoch == epoch && !st.quota_refreshing {
             for sibling in siblings {
                 let slot = st.quota_cooldowns.entry(sibling).or_insert(until);
@@ -1338,6 +1344,9 @@ impl Account {
     /// request succeeds, such as a sign-in or permission problem (stalls use `stall`).
     pub fn cool(&self, model: Option<&str>, until: DateTime<Utc>, reason: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         let key = model.unwrap_or("*");
         st.cooldowns.insert(key.to_string(), until);
         st.limit_pauses.remove(key);
@@ -1366,6 +1375,9 @@ impl Account {
     /// next requests go to another account. The error stays until a request succeeds.
     pub fn stall(&self, model: &str, until: DateTime<Utc>, reason: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         let now = Utc::now();
         st.stall_pauses.retain(|_, t| *t > now);
         st.cooldowns.insert(model.to_string(), until);
@@ -1377,6 +1389,9 @@ impl Account {
     /// Pauses a model for a rate limit; the error ends with the pause.
     pub fn rate_limit(&self, model: &str, until: DateTime<Utc>, reason: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         let now = Utc::now();
         st.limit_pauses.retain(|_, t| *t > now);
         st.cooldowns.insert(model.to_string(), until);
@@ -1390,6 +1405,9 @@ impl Account {
     /// error ends with the pause.
     pub fn refuse(&self, until: DateTime<Utc>, reason: &str, status: u16, message: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         st.cooldowns.insert("*".into(), until);
         st.limit_pauses.remove("*");
         st.refusal = Some(Refusal { until, status, message: message.to_string(), reason: reason.to_string() });
@@ -1433,6 +1451,9 @@ impl Account {
 
     pub fn cool_quota(&self, model: &str, until: DateTime<Utc>, reason: &str, epoch: u64) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         if st.quota_epoch == epoch && !st.quota_refreshing {
             st.quota_cooldowns.insert(model.to_string(), until);
             st.pause_error(reason, true, model, until);
@@ -1483,11 +1504,15 @@ impl Account {
         self.held_out()
     }
 
+    fn account_on_hold_locked(&self, st: &AccountState) -> bool {
+        let Some(hold) = st.refresh_hold.as_ref().filter(|h| h.account_on_hold) else { return false };
+        matches!(&*self.cred.read(), Credential::OAuth(o) if hold.applies(o))
+    }
+
     /// Anthropic put this Claude OAuth account on hold / restricted it on refresh.
     pub fn is_account_on_hold(&self) -> bool {
         let st = self.state.lock();
-        let Some(hold) = st.refresh_hold.as_ref().filter(|h| h.account_on_hold) else { return false };
-        matches!(&*self.cred.read(), Credential::OAuth(o) if hold.applies(o))
+        self.account_on_hold_locked(&st)
     }
 
     /// Out of rotation until its owner acts: its refresh token was refused for good and its
@@ -4315,7 +4340,8 @@ claude-api-key:
         api.handle_auth_failure(401, None, until, "401: bad key", true);
         assert!(api.cooling_until("gpt-6-astra").is_some());
 
-        // 6. Active `account_on_hold`: neither 403 nor 401 cools or overwrites the restriction error.
+        // 6. Active `account_on_hold`: concurrent errors (403, quota exhaust, rate limit,
+        //    refusal, stall, streaming errors) neither cool nor overwrite the restriction error.
         let held = make_oauth("tok-cur", "ref-1");
         let hold = RefreshHold::new_account_on_hold(
             "ref-1",
@@ -4329,9 +4355,18 @@ claude-api-key:
             st.refresh_hold = Some(hold);
         }
         held.handle_auth_failure(403, Some("tok-cur"), until, "403: permission_error", true);
+        held.exhaust("claude-fable-5-2", until, "Fable weekly limit reached");
+        held.rate_limit("claude-opus-5-5", until, "429: limited");
+        held.cool(Some("claude-opus-5-5"), until, "500: error");
+        held.stall("claude-opus-5-5", until, "stalled");
+        held.refuse(until, "credit", 402, "credit");
+        held.state.lock().set_temporary_error("502: stream failed", until);
+        held.state.lock().set_error("500: stream failed");
         assert!(held.is_account_on_hold());
         assert!(held.held_out());
-        assert!(held.cooling_until("claude-opus-5-5").is_none(), "403 must not add cooldown over account_on_hold");
+        assert!(held.cooling_until("claude-opus-5-5").is_none());
+        assert!(held.cooling_until("claude-fable-5-2").is_none());
+        assert!(held.refusal().is_none());
         assert_eq!(held.state.lock().last_error(Utc::now()), Some(original_err.as_str()));
     }
 }
