@@ -310,9 +310,12 @@ fn observe_server_tools(o: &mut Observation, v: &Value) {
     }
     let response = if v["response"].is_object() { &v["response"] } else { v };
     if let Some(output) = response["output"].as_array() {
-        let searches = output.iter().filter(|item| item["type"].as_str() == Some("web_search_call")).count();
-        if searches > 0 || v["type"].as_str() == Some("response.completed") {
-            o.numeric_metadata.insert("web_search_requests".into(), searches as u64);
+        let searches = output.iter().filter(|item| item["type"].as_str() == Some("web_search_call")).count() as u64;
+        let prev = o.numeric_metadata.get("web_search_requests").copied().unwrap_or(0);
+        if searches > 0 {
+            o.numeric_metadata.insert("web_search_requests".into(), searches.max(prev));
+        } else if v["type"].as_str() == Some("response.completed") && prev == 0 {
+            o.numeric_metadata.insert("web_search_requests".into(), 0);
         }
     } else if v["type"].as_str() == Some("response.output_item.done")
         && v["item"]["type"].as_str() == Some("web_search_call")
@@ -816,5 +819,14 @@ mod tests {
         observe(&mut o, &json!({"id":"resp_1","output":[{"text":"PRIVATE_MARKER"}]}));
         assert_eq!(o.tokens.total(), None);
         assert!(!serde_json::to_string(&o).unwrap().contains("PRIVATE_MARKER"));
+    }
+
+    #[test]
+    fn empty_completed_output_does_not_erase_observed_web_search_calls() {
+        let mut o = Observation::new("proxy", "id".into(), "openai", chrono::Utc::now().timestamp_millis());
+        observe(&mut o, &json!({"type": "response.output_item.done", "item": {"type": "web_search_call"}}));
+        assert_eq!(o.numeric_metadata.get("web_search_requests").copied(), Some(1));
+        observe(&mut o, &json!({"type": "response.completed", "response": {"output": []}}));
+        assert_eq!(o.numeric_metadata.get("web_search_requests").copied(), Some(1));
     }
 }

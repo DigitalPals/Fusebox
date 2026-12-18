@@ -1098,15 +1098,111 @@ pub(crate) fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> O
     {
         return Some(t.with_timezone(&Utc));
     }
-    // Google: {"details": [{"@type": "...RetryInfo", "retryDelay": "3.5s"}]}
+    // Google: RetryInfo (`retryDelay` / `retry_delay`), ErrorInfo (`metadata.quotaResetDelay` /
+    // `quotaResetTimeStamp`), LocalizedMessage / message `"resets in ..."` / `"reset after ..."`.
+    let max_delay_ms: i64 = Duration::days(7).num_milliseconds();
+    let clamp_delay = |ms: i64| Utc::now() + Duration::milliseconds(ms.clamp(1000, max_delay_ms));
     for d in e["details"].as_array().into_iter().flatten() {
-        if let Some(delay) = d["retryDelay"].as_str().and_then(|s| s.trim_end_matches('s').parse::<f64>().ok()) {
-            return Some(Utc::now() + Duration::milliseconds((delay * 1000.0).max(1000.0) as i64));
+        if let Some(ms) = parse_google_retry_delay(&d["retryDelay"])
+            .or_else(|| parse_google_retry_delay(&d["retry_delay"]))
+            .or_else(|| d["metadata"]["quotaResetDelay"].as_str().and_then(parse_google_duration_ms))
+        {
+            return Some(clamp_delay(ms));
         }
         if let Some(ts) = d["metadata"]["quotaResetTimeStamp"].as_str()
             && let Ok(t) = chrono::DateTime::parse_from_rfc3339(ts)
         {
             return Some(t.with_timezone(&Utc));
+        }
+        if d["@type"].as_str().is_some_and(|t| t.ends_with("LocalizedMessage"))
+            && let Some(ms) = d["message"].as_str().and_then(parse_reset_phrase_ms)
+        {
+            return Some(clamp_delay(ms));
+        }
+    }
+    if let Some(ms) = e["message"].as_str().and_then(parse_reset_phrase_ms) {
+        return Some(clamp_delay(ms));
+    }
+    None
+}
+
+/// Parses a Google RetryInfo duration as either a string (`"3.5s"`, `"1h2m3s"`) or a
+/// protobuf Duration object (`{"seconds": 3, "nanos": 500000000}`).
+fn parse_google_retry_delay(v: &Value) -> Option<i64> {
+    if let Some(s) = v.as_str() {
+        return parse_google_duration_ms(s);
+    }
+    let obj = v.as_object()?;
+    let secs = obj
+        .get("seconds")
+        .and_then(|s| s.as_i64().or_else(|| s.as_str().and_then(|t| t.parse::<i64>().ok())))
+        .unwrap_or(0);
+    let nanos = obj.get("nanos").and_then(Value::as_i64).unwrap_or(0);
+    if secs < 0 || nanos < 0 || (secs == 0 && nanos == 0) {
+        return None;
+    }
+    secs.checked_mul(1000)?.checked_add(nanos / 1_000_000)
+}
+
+/// Parses a compact Go/Google duration string like `"3.5s"`, `"500ms"`, `"1h2m3s"`, `"2d4h"`.
+fn parse_google_duration_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total_ms: f64 = 0.0;
+    let mut matched = false;
+    while i < bytes.len() {
+        let num_start = i;
+        let mut saw_dot = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || (!saw_dot && bytes[i] == b'.')) {
+            if bytes[i] == b'.' {
+                saw_dot = true;
+            }
+            i += 1;
+        }
+        if i == num_start {
+            return None;
+        }
+        let val: f64 = s[num_start..i].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let mult = match &s[unit_start..i] {
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            "d" => 86_400_000.0,
+            _ => return None,
+        };
+        total_ms += val * mult;
+        matched = true;
+    }
+    if !matched || !total_ms.is_finite() || total_ms <= 0.0 {
+        return None;
+    }
+    Some(total_ms.min((Duration::days(7).num_milliseconds()) as f64) as i64)
+}
+
+/// Extracts a reset duration from Google quota error text like
+/// `"Your quota will reset after 2h15m30s."` or `"resets in 45s"`.
+fn parse_reset_phrase_ms(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["reset after ", "resets after ", "resets in ", "reset in "] {
+        if let Some(pos) = lower.find(marker) {
+            let tail = text[pos + marker.len()..].trim_start();
+            let end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.')).unwrap_or(tail.len());
+            let token = tail[..end].trim_end_matches('.');
+            if let Some(ms) = parse_google_duration_ms(token) {
+                return Some(ms);
+            }
         }
     }
     None
@@ -4319,7 +4415,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     }
                     app.broadcast("accounts", Value::Null);
                     tried.push(acct.id.clone());
-                    let body = formats::error_body(call.format, status, &message);
+                    let body = formats::translated_error_body(call.format, native, status, &message);
                     // A capacity shortage passes its wait on, as over plain HTTP, should no
                     // other account answer.
                     let error =
@@ -5019,7 +5115,7 @@ fn observe_sse(acct: &Account, model: &str, usage_tap: &WireTap, sse: &crate::ss
 }
 
 fn is_content(ev: &Event) -> bool {
-    matches!(ev, Event::Text(_) | Event::Reasoning(_) | Event::ToolStart { .. })
+    matches!(ev, Event::Text(_) | Event::Reasoning(_) | Event::ToolStart { .. } | Event::Image { .. })
 }
 
 fn render_stream(
@@ -7756,6 +7852,44 @@ mod fast_relay_tests {
             sent_access_token(Provider::Devin, &[("authorization".into(), "Basic mismatched-other".into())]),
             None
         );
+
+        // Event::Image counts as committed content (never treated as empty).
+        assert!(is_content(&crate::ir::Event::Image { mime: "image/png".into(), data: "AA==".into() }));
+
+        // Google 429 reset durations: retryDelay, protobuf retry_delay, quotaResetDelay,
+        // LocalizedMessage, and plain message "resets in ...".
+        let empty_h = reqwest::header::HeaderMap::new();
+        for (label, body, min_secs, max_secs) in [
+            (
+                "retryDelay",
+                r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"45s"}]}}"#,
+                40,
+                50,
+            ),
+            (
+                "proto_retry_delay",
+                r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":{"seconds":120,"nanos":500000000}}]}}"#,
+                115,
+                126,
+            ),
+            (
+                "quotaResetDelay",
+                r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quotaResetDelay":"1h2m3s"}}]}}"#,
+                3715,
+                3730,
+            ),
+            (
+                "localized_message",
+                r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"Your quota will reset after 2h15m30s."}]}}"#,
+                8120,
+                8140,
+            ),
+            ("message_resets_in", r#"{"error":{"message":"Quota exhausted; resets in 90s"}}"#, 85, 95),
+        ] {
+            let until = reset_after(&empty_h, body).unwrap_or_else(|| panic!("{label}: expected reset_after"));
+            let secs = (until - Utc::now()).num_seconds();
+            assert!((min_secs..=max_secs).contains(&secs), "{label}: got {secs}s");
+        }
 
         server.abort();
     }
