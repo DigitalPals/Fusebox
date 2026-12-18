@@ -8,7 +8,7 @@ authorization: Bearer golden-token
 content-length: 795
 content-type: application/json
 host: <upstream>
-user-agent: claude-cli/2.1.318 (external, cli)
+user-agent: claude-cli/2.1.351 (external, cli)
 x-app: cli
 x-claude-code-session-id: <uuid-1>
 x-client-request-id: <uuid-2>
@@ -21,6 +21,6 @@ x-stainless-runtime: node
 x-stainless-runtime-version: v26.12.1
 x-stainless-timeout: 600
 
-{"model":"claude-sonnet-4-6","max_tokens":64,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.318.a37; cc_entrypoint=cli;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>\nbe brief\n</system-reminder>"},{"type":"text","text":"golden question"}]}],"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}],"stream":true,"cache_control":{"type":"ephemeral"},"metadata":{"user_id":"{\"device_id\":\"<hex64-3>\",\"account_uuid\":\"golden-account\",\"session_id\":\"<uuid-1>\"}"}}
+{"model":"claude-sonnet-4-6","max_tokens":64,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351.a1c; cc_entrypoint=cli;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>\nbe brief\n</system-reminder>"},{"type":"text","text":"golden question"}]}],"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}],"stream":true,"cache_control":{"type":"ephemeral"},"metadata":{"user_id":"{\"device_id\":\"<hex64-3>\",\"account_uuid\":\"golden-account\",\"session_id\":\"<uuid-1>\"}"}}
 
 client status: 200

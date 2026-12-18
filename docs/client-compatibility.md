@@ -26,6 +26,40 @@ before a release allows it by default.
 
 ## 2026-12-18
 
+### Claude Code 2.1.351 identity
+
+The bundled Claude Code identity moves from 2.1.318 to 2.1.351, following
+CLIProxyAPI's 2.1.351 alignment: the SDK stays 0.128.0 and the runtime
+`v26.12.1`, and the billing fingerprint keeps salt `59cf53e54c78` and UTF-16
+positions 4, 7 and 20. Only the version in the hash changes: the 2.1.351
+fingerprint for `Reply OK` is `530`. The npm artifacts after 2.1.318 were not
+inspected here. `reviewed` moves with `version` only because the monitor
+refuses a `reviewed` older than the bundled identity; a review of 2.1.319 to
+2.1.351 is still owed.
+
+### Claude request hygiene
+
+- Generated `count_tokens` requests carry no billing or identity prompt and no
+  `x-stainless-timeout`. The caller's system text moves into the first user turn,
+  and the betas are Claude Code's counting set plus the caller's own.
+- Native Claude Code from a machine other than macOS/arm64 (by `x-stainless-os`
+  and `x-stainless-arch`) gets its own stable `device_id`: SHA-256 of the
+  account's id, the OS and the architecture. Generated requests keep the account's.
+- A sign-in file without `account_uuid` gets it from the profile, so
+  `metadata.user_id` no longer carries an empty one. A refused profile read (a
+  setup token) waits six hours before the next try.
+- Non-native requests that replay signed thinking on Opus, Sonnet or Haiku 5.5 and
+  Fable 5.1 or 5.2 ask for `thinking.block_binding.prefix_mismatch_behavior:
+  drop_block` with `thinking-binding-controls-2026-08-01`, unless they set a
+  binding, force a tool or turn thinking off.
+- `extended-cache-ttl-2025-04-11` is added only when the request already marks
+  a 1h breakpoint.
+- Advisor tool blocks another Claude account made are removed before a
+  conversation goes to a different account.
+- `claude-request-compression` (off by default) gzips bodies of 4 KB or more to
+  `https://api.anthropic.com`. A 415 or an encoding-specific 400 is retried once
+  uncompressed, and that account's endpoint then gets plain bodies.
+
 ### Codex CLI 0.177.1 transport alignment
 
 Inspected `openai/codex` `rust-v0.177.1` client and transport sources (`core/src/client.rs`, `http-client/src/request.rs`, `codex-api/src/common.rs`, `codex-api/src/rate_limits.rs`, `codex-api/src/sse/responses.rs`). Future Codex compatibility reviews should inspect `core/src/client.rs` and `http-client/src/request.rs` alongside `codex-api/*`, because routing hints and request compression live there.

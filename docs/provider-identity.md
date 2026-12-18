@@ -228,6 +228,46 @@ Codex subscription image and compaction requests use the same header and
 generated-session preparation. A residency requirement also excludes incompatible
 API-key routes before an upstream request is made.
 
+### Sign in with ChatGPT
+
+A Codex sign-in can also hold a Sign in with ChatGPT grant: OpenAI's own way for
+other agents to use a ChatGPT subscription. The credential file keeps it the way
+CLIProxyAPI writes it, in a nested `siwc` object with a top-level `use_siwc`
+switch, so both programs can share the file. Outer token refreshes never change
+the grant, and grant renewals never change the outer tokens.
+
+With `use_siwc: true`, requests from anything but a Codex client go on the grant
+to the public Responses API (`https://api.openai.com/v1/responses`, or the
+account's `base_url`; websockets use the same path): the grant's token, a
+`User-Agent` of `<signin-with-chatgpt-identifier> (<os>; <arch>)`, `session_id`
+and `x-client-request-id`, and no `chatgpt-account-id`, `originator` or
+`x-codex-routing-hint`. Bodies are never compressed, carry `store: false`, and
+lose `prompt_cache_retention`, `prompt_cache_options`, `max_completion_tokens`,
+`temperature` and empty `instructions`; `configuration_update` input items fold
+into `reasoning.effort` (a model-name effort suffix wins). Codex clients, image
+generation, compaction, model lists and quota checks always use the outer
+ChatGPT sign-in.
+
+Such a request never falls back to the outer token. Without a usable grant (none
+bound, expired and not renewable, refused) it moves to another account or fails
+with a 401. A refused grant token is renewed once and retried; a renewal OpenAI
+refuses for good is held until the grant is bound again, apart from the outer
+sign-in's own hold. Renewal starts five minutes before expiry and never before
+`earliest_refresh_at`. `subscription_sharing_unsupported_capability` fails only
+that request with a 400 (or moves it to a route off the grant): the account is
+neither cooled nor marked. `subscription_sharing_usage_limit_exceeded` is a
+spent limit, like `usage_limit_reached`.
+
+Bind a grant with `fusebox login siwc <account>` (or `fusebox login codex
+--siwc <account>`; the account id, file name or email), or from the management
+API: `POST /api/accounts/{id}/siwc/login` starts the authorization (answering
+`auth_url` and `state`, finished by the redirect to `127.0.0.1:1455` or by
+pasting it to `POST /api/login/{state}/code`), `POST /api/accounts/{id}/siwc`
+with `{"use_siwc": true|false}` switches it, and `DELETE /api/accounts/{id}/siwc`
+removes it. A first bind names Fusebox to OpenAI (`agent_name_hint`); binding
+again reuses the client OpenAI issued. The account list shows each grant's
+state under `siwc`, never a token.
+
 ## Errors, transport and visibility
 
 OAuth exchange/refresh and related operation errors use safe HTTP status/error

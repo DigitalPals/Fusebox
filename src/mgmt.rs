@@ -36,6 +36,22 @@ pub struct Login {
     pub verifier: String,
     #[serde(skip)]
     pub created: Instant,
+    /// A Sign in with ChatGPT bind for an existing Codex sign-in, not a new sign-in.
+    #[serde(skip)]
+    pub siwc: Option<SiwcLogin>,
+}
+
+/// What a Sign in with ChatGPT bind remembers until OpenAI's redirect comes back.
+#[derive(Clone)]
+pub struct SiwcLogin {
+    /// The Codex sign-in the grant binds to.
+    pub account: String,
+    /// The client OpenAI issued at the last bind, which binding again reuses.
+    pub client_id: Option<String>,
+    pub device_id: String,
+    /// The sign-in the bind started for: a grant is never bound to another one that took
+    /// its place meanwhile.
+    pub origin: crate::siwc::Origin,
 }
 
 static CLAUDE_CB: AtomicBool = AtomicBool::new(false);
@@ -64,7 +80,11 @@ fn settle(app: &Arc<App>, state: &str, result: &Result<String>) {
     app.broadcast("login", json!({ "state": state }));
 }
 
-pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, Login)> {
+pub async fn start_login_with_domain(
+    app: &Arc<App>,
+    provider: Provider,
+    kimi_domain: Option<&str>,
+) -> Result<(String, Login)> {
     let state = oauth::random_state(provider);
     match provider {
         Provider::Claude | Provider::Codex | Provider::Antigravity => {
@@ -81,12 +101,17 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: None,
                 verifier: pkce.verifier,
                 created: Instant::now(),
+                siwc: None,
             };
             remember(app, &state, &login);
             Ok((state, login))
         }
         Provider::Kimi | Provider::Xai | Provider::Meta => {
-            let dev = crate::device::start(app, provider).await?;
+            let dev = if provider == Provider::Kimi {
+                crate::device::start_kimi(app, kimi_domain.unwrap_or(crate::device::kimi::DOMAIN_COM)).await?
+            } else {
+                crate::device::start(app, provider).await?
+            };
             let login = Login {
                 provider,
                 status: "pending",
@@ -97,6 +122,7 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: Some(dev.user_code.clone()),
                 verifier: String::new(),
                 created: Instant::now(),
+                siwc: None,
             };
             remember(app, &state, &login);
             let (app2, state2) = (app.clone(), state.clone());
@@ -131,12 +157,107 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
                 user_code: None,
                 verifier: pkce.verifier,
                 created: Instant::now(),
+                siwc: None,
             };
             remember(app, &state, &login);
             Ok((state, login))
         }
         Provider::Vertex => Err(anyhow!("Vertex uses a service account key: import the JSON instead")),
         Provider::Gemini | Provider::Compat => Err(anyhow!("{} uses API keys", provider.as_str())),
+    }
+}
+
+/// Starts binding Sign in with ChatGPT to a Codex sign-in: OpenAI's authorization page
+/// for its grant, with the redirect on the Codex callback port (or pasted back). A first
+/// bind names Fusebox to OpenAI; binding again reuses the client OpenAI issued.
+pub async fn start_siwc_login(app: &Arc<App>, acct: &Arc<crate::accounts::Account>) -> Result<(String, Login)> {
+    if acct.provider != Provider::Codex || !acct.is_oauth() || acct.path.is_none() || acct.watch.is_some() {
+        return Err(anyhow!("Sign in with ChatGPT binds only to a Codex sign-in saved in a file"));
+    }
+    let state = oauth::random_state(Provider::Codex);
+    let nonce = oauth::random_state(Provider::Codex);
+    let pkce = oauth::pkce();
+    let device_id = crate::siwc::device_id(acct);
+    let client_id = crate::siwc::reauth_client_id(acct);
+    let url = crate::siwc::authorize_url(
+        app.cfg().siwc_identifier(),
+        &state,
+        &nonce,
+        &device_id,
+        &pkce.challenge,
+        client_id.as_deref(),
+    );
+    let callback = ensure_callback_server(app, Provider::Codex).await;
+    let login = Login {
+        provider: Provider::Codex,
+        status: "pending",
+        message: None,
+        url,
+        callback,
+        kind: "redirect",
+        user_code: None,
+        verifier: pkce.verifier,
+        created: Instant::now(),
+        siwc: Some(SiwcLogin { account: acct.id.clone(), client_id, device_id, origin: crate::siwc::Origin::of(acct) }),
+    };
+    remember(app, &state, &login);
+    Ok((state, login))
+}
+
+/// OpenAI's device-code sign-in for a Codex account: shows a code to enter at OpenAI's
+/// page, for machines where the browser sign-in's localhost callback can't be reached.
+/// The account is saved as a browser sign-in saves it.
+pub async fn start_codex_device_login(app: &Arc<App>) -> Result<(String, Login)> {
+    let provider = Provider::Codex;
+    let state = oauth::random_state(provider);
+    let dev = crate::device::codex_start(app).await?;
+    let login = Login {
+        provider,
+        status: "pending",
+        message: None,
+        url: dev.verification_uri.clone(),
+        callback: true,
+        kind: "device",
+        user_code: Some(dev.user_code.clone()),
+        verifier: String::new(),
+        created: Instant::now(),
+        siwc: None,
+    };
+    remember(app, &state, &login);
+    let (app2, state2) = (app.clone(), state.clone());
+    tokio::spawn(async move {
+        let result = async {
+            let signed = crate::device::codex_wait(&app2, &dev).await?;
+            save_signed(&app2, provider, signed).await
+        }
+        .await;
+        settle(&app2, &state2, &result);
+    });
+    Ok((state, login))
+}
+
+/// A sign-in target of the management API or the CLI: a provider, `codex-device` for
+/// Codex's device-code sign-in, or `kimi-global` (`kimi-ai`) for Kimi's international domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoginTarget {
+    pub provider: Provider,
+    pub codex_device: bool,
+    pub kimi_domain: Option<&'static str>,
+}
+
+pub fn login_target(target: &str) -> Option<LoginTarget> {
+    match target.trim().to_ascii_lowercase().as_str() {
+        "codex-device" | "codex_device" => {
+            Some(LoginTarget { provider: Provider::Codex, codex_device: true, kimi_domain: None })
+        }
+        "kimi-global" | "kimi_global" | "kimi-ai" | "kimi_ai" => Some(LoginTarget {
+            provider: Provider::Kimi,
+            codex_device: false,
+            kimi_domain: Some(crate::device::kimi::DOMAIN_AI),
+        }),
+        other => {
+            Provider::parse(other).map(|provider| LoginTarget { provider, codex_device: false, kimi_domain: None })
+        }
     }
 }
 
@@ -212,6 +333,9 @@ async fn save_sign_in(
         Some(a) => Some(a.refresh_lock.clone().lock_owned().await),
         None => None,
     };
+    // Saved under the credential file's lock, as refreshes save it: another process
+    // rotating the old sign-in's tokens in this file doesn't write over the new one.
+    let _file_lock = crate::oauth::lock_credential_file(&path, crate::oauth::CREDENTIAL_LOCK_WAIT).await?;
     // Deferred saves can retry without the refresh lock. Keep one writer from
     // replacing the new grant with the old grant's tokens, or sharing its temp file.
     let mut pending = existing.as_ref().map(|a| a.pending_oauth_save.lock());
@@ -224,8 +348,13 @@ async fn save_sign_in(
         if let Some(save) = pending.as_deref_mut() {
             *save = None;
         }
-        *a.cred.write() = Credential::OAuth(saved);
+        let saved = Credential::OAuth(saved);
+        let siwc_changed = crate::siwc::differs(&a.cred.read(), &saved);
+        *a.cred.write() = saved;
         let mut st = a.state.lock();
+        if siwc_changed {
+            st.siwc_generation += 1;
+        }
         // Signing in again is the owner's answer to Google's hold too.
         st.end_google_hold();
         if st
@@ -327,6 +456,8 @@ fn serve_callback(
 struct CallbackQuery {
     code: Option<String>,
     state: Option<String>,
+    /// The client OpenAI issued, on a Sign in with ChatGPT redirect.
+    client_id: Option<String>,
     error: Option<String>,
     error_description: Option<String>,
 }
@@ -334,7 +465,9 @@ struct CallbackQuery {
 async fn callback(State(app): State<Arc<App>>, Query(q): Query<CallbackQuery>) -> Html<String> {
     let result = match (q.code, q.state, q.error) {
         (_, _, Some(e)) => Err(q.error_description.unwrap_or(e)),
-        (Some(code), Some(state), _) => complete_login(&app, &state, &code).await.map_err(|e| format!("{e:#}")),
+        (Some(code), Some(state), _) => {
+            complete_login_with(&app, &state, &code, q.client_id.as_deref()).await.map_err(|e| format!("{e:#}"))
+        }
         _ => Err("missing code or state".to_string()),
     };
     let (title, body, dot) = match result {
@@ -363,8 +496,10 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<String> {
-    let (provider, verifier) = {
+/// Finishes a redirect sign-in with its code. A Sign in with ChatGPT bind also needs the
+/// `client_id` OpenAI's redirect named (binding again falls back to the client it reused).
+pub async fn complete_login_with(app: &Arc<App>, state: &str, code: &str, client_id: Option<&str>) -> Result<String> {
+    let (provider, verifier, siwc) = {
         let logins = app.logins.lock();
         let l = logins.get(state).ok_or_else(|| anyhow!("unknown or expired login, start again"))?;
         if l.status != "pending" {
@@ -373,9 +508,23 @@ pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<S
         if l.kind == "device" {
             return Err(anyhow!("approve the code in your browser; there is nothing to paste"));
         }
-        (l.provider, l.verifier.clone())
+        (l.provider, l.verifier.clone(), l.siwc.clone())
     };
     let result = async {
+        if let Some(siwc) = siwc {
+            let acct = app.pool.get(&siwc.account).ok_or_else(|| anyhow!("that Codex sign-in is gone"))?;
+            if !siwc.origin.holds(&acct) {
+                return Err(anyhow!("that Codex sign-in changed since binding started; start again"));
+            }
+            let client_id =
+                client_id.map(str::trim).filter(|c| !c.is_empty()).map(String::from).or(siwc.client_id).ok_or_else(
+                    || anyhow!("OpenAI's redirect named no issued client_id; paste the whole redirect URL"),
+                )?;
+            let grant = crate::siwc::exchange(app, &acct, code.trim(), &client_id, &verifier, &siwc.device_id).await?;
+            crate::siwc::bind(app, &acct, grant, &siwc.origin).await?;
+            app.broadcast("accounts", Value::Null);
+            return Ok(format!("Sign in with ChatGPT for {}", acct.label));
+        }
         if provider == Provider::Devin {
             let signed = crate::devin::complete_login(app, code.trim(), &verifier).await?;
             return save_signed(app, provider, signed).await;
@@ -388,6 +537,15 @@ pub async fn complete_login(app: &Arc<App>, state: &str, code: &str) -> Result<S
     .await;
     settle(app, state, &result);
     result
+}
+
+/// The `client_id` in a pasted redirect URL (Sign in with ChatGPT names the issued one).
+pub fn pasted_client_id(input: &str) -> Option<String> {
+    let (_, query) = input.trim().split_once('?')?;
+    url::form_urlencoded::parse(query.split('#').next().unwrap_or(query).as_bytes())
+        .find(|(k, _)| k == "client_id")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Accepts a pasted redirect URL, a `code#state` string or a bare code.
@@ -418,6 +576,8 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/accounts", get(accounts))
         .route("/accounts/{id}", delete(delete_account))
         .route("/accounts/{id}/toggle", post(toggle_account))
+        .route("/accounts/{id}/siwc", post(set_siwc).delete(unbind_siwc))
+        .route("/accounts/{id}/siwc/login", post(siwc_login_start))
         .route("/accounts/{id}/refresh", post(refresh_account))
         .route("/accounts/{id}/reset", post(reset_account))
         .route("/accounts/{id}/error/clear", post(clear_account_error))
@@ -1221,6 +1381,68 @@ async fn toggle_account(State(app): State<Arc<App>>, Path(id): Path<String>, Jso
     ok()
 }
 
+#[derive(Deserialize)]
+struct SiwcBody {
+    use_siwc: bool,
+}
+
+/// A Codex sign-in for the Sign in with ChatGPT endpoints, or the answer that it isn't one.
+fn siwc_account(app: &App, id: &str) -> Result<Arc<crate::accounts::Account>, (StatusCode, &'static str)> {
+    let Some(acct) = app.pool.get(id) else { return Err((StatusCode::NOT_FOUND, "unknown account")) };
+    if acct.watch.is_some() {
+        return Err((StatusCode::CONFLICT, crate::watch::NO_SIGN_IN));
+    }
+    if acct.provider != Provider::Codex || !acct.is_oauth() || acct.path.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "Sign in with ChatGPT is only for Codex sign-ins saved in a file"));
+    }
+    Ok(acct)
+}
+
+/// Starts binding Sign in with ChatGPT: the authorization URL, through the same login
+/// session the dashboard's sign-ins use (status, pasted redirect URL).
+async fn siwc_login_start(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    let acct = match siwc_account(&app, &id) {
+        Ok(acct) => acct,
+        Err((status, message)) => return err(status, message),
+    };
+    match start_siwc_login(&app, &acct).await {
+        Ok((state, l)) => Json(json!({
+            "state": state, "auth_url": l.url, "url": l.url, "callback": l.callback, "kind": l.kind,
+        }))
+        .into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+/// Switches `use_siwc` on or off; the grant stays.
+async fn set_siwc(State(app): State<Arc<App>>, Path(id): Path<String>, Json(b): Json<SiwcBody>) -> Response {
+    let acct = match siwc_account(&app, &id) {
+        Ok(acct) => acct,
+        Err((status, message)) => return err(status, message),
+    };
+    if b.use_siwc && crate::siwc::token_of(&acct).is_none() {
+        return err(StatusCode::CONFLICT, "bind Sign in with ChatGPT first");
+    }
+    if let Err(e) = crate::siwc::set_enabled(&acct, b.use_siwc, false).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save Sign in with ChatGPT: {e:#}"));
+    }
+    app.broadcast("accounts", Value::Null);
+    ok()
+}
+
+/// Removes the grant and switches `use_siwc` off.
+async fn unbind_siwc(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    let acct = match siwc_account(&app, &id) {
+        Ok(acct) => acct,
+        Err((status, message)) => return err(status, message),
+    };
+    if let Err(e) = crate::siwc::set_enabled(&acct, false, true).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save Sign in with ChatGPT: {e:#}"));
+    }
+    app.broadcast("accounts", Value::Null);
+    ok()
+}
+
 async fn refresh_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
     if acct.watch.is_some() {
@@ -1549,6 +1771,8 @@ async fn delete_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
             let mut pending = acct.pending_oauth_save.lock();
             let res = std::fs::remove_file(path);
             if res.is_ok() {
+                // The refresh lock beside it goes too; nothing refreshes a removed file.
+                let _ = std::fs::remove_file(oauth::credential_lock_path(path));
                 *pending = None;
                 let mut state = acct.state.lock();
                 state.disabled = true;
@@ -1802,9 +2026,42 @@ async fn patch_settings(State(app): State<Arc<App>>, Json(body): Json<SettingsBo
     Json(response).into_response()
 }
 
-async fn login_start(State(app): State<Arc<App>>, Path(target): Path<String>) -> Response {
-    let Some(provider) = Provider::parse(&target) else { return err(StatusCode::BAD_REQUEST, "unknown provider") };
-    match start_login(&app, provider).await {
+#[derive(Deserialize)]
+struct LoginStartBody {
+    domain: Option<String>,
+}
+
+async fn login_start(State(app): State<Arc<App>>, Path(target): Path<String>, body: axum::body::Bytes) -> Response {
+    let Some(target) = login_target(&target) else {
+        return err(StatusCode::BAD_REQUEST, "unknown provider");
+    };
+    let mut kimi_domain = target.kimi_domain;
+    if !body.iter().all(u8::is_ascii_whitespace) {
+        let parsed: LoginStartBody = match serde_json::from_slice(&body) {
+            Ok(b) => b,
+            Err(_) => return err(StatusCode::BAD_REQUEST, "invalid login request body"),
+        };
+        if let Some(raw_domain) = parsed.domain {
+            if target.provider != Provider::Kimi {
+                return err(StatusCode::BAD_REQUEST, "domain is only supported for kimi");
+            }
+            let Some(valid) = crate::device::kimi::validate_domain(&raw_domain) else {
+                return err(StatusCode::BAD_REQUEST, "invalid kimi domain; expected kimi.com or kimi.ai");
+            };
+            if let Some(target_domain) = target.kimi_domain
+                && target_domain != valid
+            {
+                return err(StatusCode::BAD_REQUEST, "domain conflicts with login target");
+            }
+            kimi_domain = Some(valid);
+        }
+    }
+    let started = if target.codex_device {
+        start_codex_device_login(&app).await
+    } else {
+        start_login_with_domain(&app, target.provider, kimi_domain).await
+    };
+    match started {
         Ok((state, l)) => Json(json!({
             "state": state, "url": l.url, "callback": l.callback, "kind": l.kind, "user_code": l.user_code,
         }))
@@ -1833,7 +2090,7 @@ async fn login_code(State(app): State<Arc<App>>, Path(target): Path<String>, Jso
     if state.as_deref().is_some_and(|s| s != target) {
         return err(StatusCode::BAD_REQUEST, "that URL belongs to a different login attempt");
     }
-    match complete_login(&app, &target, &code).await {
+    match complete_login_with(&app, &target, &code, pasted_client_id(&b.input).as_deref()).await {
         Ok(label) => Json(json!({ "ok": true, "label": label })).into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, format!("{e:#}")),
     }
@@ -3156,5 +3413,59 @@ mod tests {
         assert_eq!(client_label(&cfg, &format!("key:{}", &hash[..12])), "MacBook Pro (before naming)");
         assert_eq!(client_label(&cfg, &other), format!("Shared key {}…", &other[..8]));
         assert_eq!(client_label(&cfg, "key:"), "Shared key …", "an empty prefix names nobody");
+    }
+
+    #[tokio::test]
+    async fn kimi_login_targets_and_strict_domain_validation() {
+        assert_eq!(
+            login_target("kimi"),
+            Some(LoginTarget { provider: Provider::Kimi, codex_device: false, kimi_domain: None })
+        );
+        assert_eq!(
+            login_target("kimi-global"),
+            Some(LoginTarget { provider: Provider::Kimi, codex_device: false, kimi_domain: Some("kimi.ai") })
+        );
+        assert_eq!(
+            login_target("kimi-ai"),
+            Some(LoginTarget { provider: Provider::Kimi, codex_device: false, kimi_domain: Some("kimi.ai") })
+        );
+        assert_eq!(
+            login_target("codex-device"),
+            Some(LoginTarget { provider: Provider::Codex, codex_device: true, kimi_domain: None })
+        );
+
+        let dir = std::env::temp_dir().join(format!("fusebox-kimi-mgmt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let app = App::new(cfg, dir.join("config.yaml"));
+
+        // Invalid domain is strictly rejected with 400.
+        let bad = login_start(
+            State(app.clone()),
+            Path("kimi".into()),
+            axum::body::Bytes::from_static(br#"{"domain":"evil.example"}"#),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Domain passed to a non-Kimi provider is rejected with 400.
+        let wrong_provider = login_start(
+            State(app.clone()),
+            Path("claude".into()),
+            axum::body::Bytes::from_static(br#"{"domain":"kimi.ai"}"#),
+        )
+        .await;
+        assert_eq!(wrong_provider.status(), StatusCode::BAD_REQUEST);
+
+        // Conflicting domain on kimi-global is rejected with 400.
+        let conflict = login_start(
+            State(app),
+            Path("kimi-global".into()),
+            axum::body::Bytes::from_static(br#"{"domain":"kimi.com"}"#),
+        )
+        .await;
+        assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

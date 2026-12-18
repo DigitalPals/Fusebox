@@ -77,6 +77,7 @@ fn final_claude_preparation_honors_cache_intent_for_api_keys_and_oauth_cloak() {
                         cache_key: None,
                         provider_session: None,
                         cache_defaults: defaults,
+                        siwc: None,
                     },
                     body,
                 );
@@ -129,6 +130,7 @@ fn codex_shared_cache_keys_keep_provider_sessions_separate_and_preserve_cache_ov
                     cache_key: key.as_deref(),
                     provider_session: Some(session),
                     cache_defaults: true,
+                    siwc: None,
                 },
                 body,
             )

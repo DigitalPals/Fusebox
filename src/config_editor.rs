@@ -160,6 +160,9 @@ fn setting_path(doc: &Yaml, field: &str) -> (Vec<Value>, bool) {
         "request-retry" => &["routing", "retry", "request-retry"],
         "force-model-prefix" => &["routing", "force-model-prefix"],
         "session-affinity" => &["routing", "session-affinity"],
+        "session-affinity-subagents" => &["routing", "session-affinity-subagents"],
+        "session-affinity-rebind-on" => &["routing", "session-affinity-rebind-on"],
+        "session-affinity-rebind-on-models" => &["routing", "session-affinity-rebind-on-models"],
         "banked-reset-policy" => &["routing", "banked-reset-policy"],
         "window-starter" => &["routing", "window-starter"],
         "five-hour-reserve-percent" => &["routing", "five-hour-reserve-percent"],
@@ -167,6 +170,9 @@ fn setting_path(doc: &Yaml, field: &str) -> (Vec<Value>, bool) {
         "oauth-model-alias" => &["oauth", "model-alias"],
         "oauth-excluded-models" => &["oauth", "excluded-models"],
         "debug" => &["observability", "logs", "debug"],
+        "signin-with-chatgpt-identifier" => &["oauth", "providers", "codex", "signin-with-chatgpt-identifier"],
+        "antigravity-tos-pause-seconds" => &["oauth", "providers", "antigravity", "tos-pause-window"],
+        "claude-request-compression" => &["upstream", "claude", "upstream-request-compression"],
         _ => &[],
     };
     if field == "routing" {
@@ -477,6 +483,11 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
             "auth-dir" => {
                 ensure!(value.as_str().is_some_and(|s| !s.trim().is_empty()), "Credentials directory cannot be empty")
             }
+            "signin-with-chatgpt-identifier" => {
+                let name = value.as_str().context("Sign in with ChatGPT name: use text")?;
+                crate::config::check_siwc_identifier(name)
+                    .map_err(|e| anyhow::anyhow!("Sign in with ChatGPT name: {e}"))?;
+            }
             "management-allow-remote" => {
                 ensure!(value.is_null() || value.is_boolean(), "Remote access must be enabled or disabled")
             }
@@ -491,12 +502,32 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
             "session-affinity-idle-seconds" => {
                 ensure!(value.as_u64().is_some_and(|n| n >= 60), "Forget idle sessions after at least 60 seconds")
             }
+            "session-affinity-rebind-on" => ensure!(
+                matches!(value.as_str(), Some("any" | "quota" | "never")),
+                "Session moves: choose any, quota or never"
+            ),
+            "session-affinity-rebind-on-models" => ensure!(
+                value.as_array().is_some_and(|a| a.iter().all(|m| m.as_str().is_some_and(|m| !m.trim().is_empty()))),
+                "Models that never move: a list of model names"
+            ),
+            "max-concurrent-per-account" => ensure!(
+                value.as_u64().is_some_and(|n| n <= 10_000),
+                "Requests per account at once must be 0 (unlimited) or a whole number"
+            ),
+            "account-concurrency-wait-seconds" => ensure!(
+                value.as_u64().is_some_and(|n| n <= 600),
+                "Wait for a busy account must be between 0 and 600 seconds"
+            ),
             "provider-session-idle-seconds" => {
                 ensure!(
                     value.as_u64().is_some_and(|n| (1..=86400).contains(&n)),
                     "Provider session inactivity must be between 1 and 86400 seconds"
                 )
             }
+            "antigravity-tos-pause-seconds" => ensure!(
+                value.as_u64().is_some_and(|n| n <= 30 * 86_400),
+                "Antigravity TOS pause must be between 0 (off) and 2592000 seconds"
+            ),
             "prompt-cache" => {
                 let config: crate::cache::Config = serde_json::from_value(value.clone())
                     .context("Prompt cache: choose valid scope and incompatible-hint handling")?;
@@ -535,8 +566,10 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
             | "codex-request-compression"
             | "claude-cloak"
             | "claude-subscription-fast-mode"
+            | "claude-request-compression"
             | "banked-resets"
             | "session-affinity"
+            | "session-affinity-subagents"
             | "force-model-prefix"
             | "debug"
             | "latency-routing" => {
@@ -807,6 +840,10 @@ pub fn apply(text: &str, changes: &Map<String, Value>) -> Result<(String, Config
             let old =
                 if inverse { json!(!before_values[field].as_bool().unwrap()) } else { before_values[field].clone() };
             delta(&mut raw, &old, &value)?;
+            if field == "antigravity-tos-pause-seconds" && path.len() > 1 {
+                after.as_object_mut().unwrap().remove(field);
+                raw = json!(format!("{value}s"));
+            }
             set_path(&mut after, &path, raw)?;
         }
     }
@@ -958,6 +995,39 @@ mod tests {
     }
 
     #[test]
+    fn subagent_rebind_and_concurrency_settings_land_where_each_layout_keeps_them() {
+        let changes = json!({
+            "session-affinity-subagents": false,
+            "session-affinity-rebind-on": "never",
+            "session-affinity-rebind-on-models": ["claude-opus-*"],
+            "max-concurrent-per-account": 4,
+            "account-concurrency-wait-seconds": 10,
+        });
+        let (out, cfg) = edit("config-version: 8\nrouting:\n  strategy: fill-first\n", changes.clone());
+        let doc = yaml(&out).unwrap();
+        assert_eq!(doc["routing"]["session-affinity-subagents"].as_bool(), Some(false));
+        assert_eq!(doc["routing"]["session-affinity-rebind-on"].as_str(), Some("never"));
+        assert_eq!(doc["routing"]["session-affinity-rebind-on-models"][0].as_str(), Some("claude-opus-*"));
+        assert_eq!(doc["max-concurrent-per-account"].as_u64(), Some(4));
+        assert!(!cfg.session_affinity_subagents);
+        assert_eq!(cfg.session_affinity_rebind_on, crate::config::RebindOn::Never);
+        assert_eq!((cfg.max_concurrent_per_account, cfg.account_concurrency_wait_seconds), (4, 10));
+        let (out, cfg) = edit("port: 8317\n", changes);
+        assert_eq!(yaml(&out).unwrap()["session-affinity-rebind-on"].as_str(), Some("never"));
+        assert_eq!(cfg.session_affinity_rebind_on_models, vec!["claude-opus-*"]);
+        for bad in [
+            json!({"session-affinity-rebind-on": "sometimes"}),
+            json!({"session-affinity-rebind-on-models": [""]}),
+            json!({"session-affinity-rebind-on-models": "opus"}),
+            json!({"max-concurrent-per-account": 10001}),
+            json!({"account-concurrency-wait-seconds": 601}),
+            json!({"session-affinity-subagents": "yes"}),
+        ] {
+            assert!(apply("", bad.as_object().unwrap()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn cache_and_admission_settings_round_trip_and_reject_invalid_options() {
         let changes = json!({
             "prompt-cache": {"scope":"workspace", "namespace":"tools-v2", "on-incompatible":"reject"},
@@ -1065,6 +1135,23 @@ mod tests {
         assert!(cfg.claude_api_key.is_empty());
         assert!(cfg.oauth_model_alias.is_empty());
         assert!(out.contains("# Empty v8 config"));
+    }
+
+    #[test]
+    fn claude_request_compression_edits_where_cliproxyapi_reads_it() {
+        // A v8 file keeps it under upstream.claude, where CLIProxyAPI reads it too.
+        let (out, cfg) = edit("config-version: 8\n", json!({"claude-request-compression": true}));
+        assert!(cfg.claude_request_compression);
+        assert!(out.contains("upstream") && out.contains("upstream-request-compression"), "{out}");
+        assert!(!out.contains("claude-request-compression"), "{out}");
+        let (_, cfg) = edit(&out, json!({"claude-request-compression": false}));
+        assert!(!cfg.claude_request_compression);
+        // A flat file keeps the flat key.
+        let (out, cfg) = edit("port: 8317\n", json!({"claude-request-compression": true}));
+        assert!(cfg.claude_request_compression);
+        assert!(out.contains("claude-request-compression: true"), "{out}");
+        let refused = apply("config-version: 8\n", json!({"claude-request-compression": "yes"}).as_object().unwrap());
+        assert!(refused.is_err_and(|e| e.to_string().contains("use a boolean")));
     }
 
     #[test]
@@ -1310,5 +1397,28 @@ mod tests {
         assert_eq!(doc["claude-api-key"][0]["models"][0]["vendor-option"].as_str(), Some("two"));
         assert!(doc["claude-api-key"][0]["models"][1]["vendor-option"].is_null());
         assert!(!out.contains("_row"));
+    }
+
+    #[test]
+    fn antigravity_tos_pause_seconds_round_trips_and_validates() {
+        for source in [
+            "port: 8317\n",
+            "config-version: 8\nserver:\n  port: 8317\n",
+            "config-version: 8\nantigravity-tos-pause-seconds: 900\noauth:\n  providers:\n    antigravity:\n      tos-pause-window: 1h\n",
+        ] {
+            let (out, cfg) = edit(source, json!({"antigravity-tos-pause-seconds": 21600}));
+            if source.starts_with("config-version") {
+                let doc = yaml(&out).unwrap();
+                assert!(doc.get("antigravity-tos-pause-seconds").is_none());
+                assert_eq!(doc["oauth"]["providers"]["antigravity"]["tos-pause-window"], "21600s");
+            }
+            assert_eq!(cfg.antigravity_tos_pause_seconds, 21600);
+            assert_eq!(values(&out).unwrap()["antigravity-tos-pause-seconds"], 21600);
+            let (_, cfg) = edit(&out, json!({"antigravity-tos-pause-seconds": 0}));
+            assert_eq!(cfg.antigravity_tos_pause_seconds, 0);
+        }
+        for bad in [json!(-1), json!("6h"), json!(31 * 86_400)] {
+            assert!(apply("", json!({"antigravity-tos-pause-seconds": bad}).as_object().unwrap()).is_err(), "{bad}");
+        }
     }
 }

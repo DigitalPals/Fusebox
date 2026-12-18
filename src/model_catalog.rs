@@ -115,6 +115,46 @@ pub fn codex(v: &Value) -> Capabilities {
     }
 }
 
+pub(crate) type CodexVersion = (u32, u32, u32);
+
+pub(crate) fn codex_version(s: &str) -> Option<CodexVersion> {
+    let s = s.trim();
+    let core = s.strip_prefix(['v', 'V']).unwrap_or(s).split(['-', '+']).next()?;
+    crate::clients::parse(core)
+}
+
+/// Apply compatibility to the caller's copy, leaving discovery and other clients alone.
+pub(crate) fn filter_codex_levels(template: &mut Value, version: Option<CodexVersion>) {
+    let messages = &template["model_messages"];
+    let persistent = version.is_none_or(|v| v >= (0, 177, 0))
+        && messages["persistent_instructions"].as_str().is_some_and(|s| !s.trim().is_empty())
+        && messages["persistent_turn_budget"]["budget_seconds"].as_u64().is_some_and(|n| n > 0);
+    let supported = |level: &str| match level {
+        "persistent" => persistent,
+        "max" | "ultra" => version.is_none_or(|v| v >= (0, 144, 0)),
+        _ => true,
+    };
+    let replace_default = template["default_reasoning_level"].as_str().is_some_and(|s| !supported(s));
+    let Some(levels) = template.get_mut("supported_reasoning_levels").and_then(Value::as_array_mut) else {
+        return;
+    };
+    fn effort(level: &Value) -> Option<&str> {
+        level["effort"].as_str().or_else(|| level.as_str())
+    }
+    levels.retain(|level| effort(level).is_none_or(supported));
+    if replace_default {
+        let fallback = ["high", "medium"]
+            .into_iter()
+            .find(|&s| levels.iter().any(|l| effort(l) == Some(s)))
+            .or_else(|| levels.iter().find_map(effort));
+        if let Some(level) = fallback {
+            template["default_reasoning_level"] = level.into();
+        } else if let Some(obj) = template.as_object_mut() {
+            obj.remove("default_reasoning_level");
+        }
+    }
+}
+
 static EMPTY_CAPS: Capabilities = Capabilities {
     context_window: None,
     max_output_tokens: None,

@@ -285,7 +285,9 @@ pub fn hold_of(body: &str) -> Option<Hold> {
     let meta = &info["metadata"];
     let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let kind = match info["reason"].as_str()? {
-        "TOS_VIOLATION" => HoldKind::Suspended,
+        "TOS_VIOLATION" | "TOS_VIOLATION_CONTACT_SUPPORT" | "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT" => {
+            HoldKind::Suspended
+        }
         "VALIDATION_REQUIRED" => HoldKind::Verify,
         _ => return None,
     };
@@ -297,7 +299,8 @@ pub fn hold_of(body: &str) -> Option<Hold> {
     // The first one safe to show; a Help link elsewhere leaves the metadata's.
     let safe = |link: Option<String>, link_text: Option<String>| Some((safe_link(&link?)?, link_text));
     let (link, link_text) = match kind {
-        HoldKind::Suspended => safe(text(&meta["appeal_url"]), text(&meta["appeal_url_link_text"])),
+        HoldKind::Suspended => safe(text(&meta["appeal_url"]), text(&meta["appeal_url_link_text"]))
+            .or_else(|| safe(help.and_then(|l| text(&l["url"])), help.and_then(|l| text(&l["description"])))),
         HoldKind::Verify => safe(help.and_then(|l| text(&l["url"])), help.and_then(|l| text(&l["description"])))
             .or_else(|| safe(text(&meta["validation_url"]), text(&meta["validation_url_link_text"])))
             .or_else(|| safe(text(&meta["validation_link"]), text(&meta["validation_url_link_text"])))
@@ -519,20 +522,288 @@ fn models_of(v: &Value) -> Vec<crate::discovery::Listed> {
     out
 }
 
-/// Stable per-conversation session id derived from the first user message.
-fn session_id(req: &Value) -> String {
+/// Sentinel Google accepts on Gemini `functionCall` parts when a prior thought signature
+/// had to be scrubbed during cross-account failover. Never used on Claude-on-Antigravity models.
+pub const SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Quota bucket family for an Antigravity model, matching `src/quota/readings.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuotaFamily {
+    GeminiArgon,
+    GeminiCarbon,
+    GeminiOther,
+    ThirdParty,
+}
+
+/// Maps an Antigravity model name (public or upstream) to its shared quota family.
+pub fn quota_family(model: &str) -> Option<QuotaFamily> {
+    let m = model.trim().to_ascii_lowercase();
+    let m = m.strip_prefix("antigravity/").unwrap_or(&m);
+    let m = crate::ir::split_model_suffix(m).0;
+    if m.starts_with("gemini-") {
+        if m.contains("argon") {
+            Some(QuotaFamily::GeminiArgon)
+        } else if m.contains("carbon") {
+            Some(QuotaFamily::GeminiCarbon)
+        } else {
+            Some(QuotaFamily::GeminiOther)
+        }
+    } else if m.starts_with("claude-")
+        || m.starts_with("gpt-")
+        || m.starts_with("opus-")
+        || m.starts_with("sonnet-")
+        || m.starts_with("haiku-")
+        || m.starts_with("fable-")
+    {
+        Some(QuotaFamily::ThirdParty)
+    } else {
+        None
+    }
+}
+
+pub fn same_quota_family(a: &str, b: &str) -> bool {
+    matches!((quota_family(a), quota_family(b)), (Some(fa), Some(fb)) if fa == fb)
+}
+
+/// Whether `model` is a Claude model routed through Antigravity.
+pub fn is_claude_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    let m = m.strip_prefix("antigravity/").unwrap_or(&m);
+    let m = crate::ir::split_model_suffix(m).0;
+    m.starts_with("claude-")
+        || m.starts_with("opus-")
+        || m.starts_with("sonnet-")
+        || m.starts_with("fable-")
+        || m.starts_with("haiku-")
+}
+
+fn part_thought_signature(part: &Value) -> Option<&str> {
+    part.get("thoughtSignature")
+        .and_then(Value::as_str)
+        .or_else(|| part.get("thought_signature").and_then(Value::as_str))
+        .or_else(|| {
+            part.get("extra_content")
+                .and_then(|e| e.get("google"))
+                .and_then(|g| g.get("thought_signature").or_else(|| g.get("thoughtSignature")))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn strip_part_signatures(part: &mut Value) {
+    let Some(obj) = part.as_object_mut() else { return };
+    obj.remove("thoughtSignature");
+    obj.remove("thought_signature");
+    if let Some(google) = obj.get_mut("extra_content").and_then(|e| e.get_mut("google")).and_then(Value::as_object_mut)
+    {
+        google.remove("thought_signature");
+        google.remove("thoughtSignature");
+        if google.is_empty()
+            && let Some(ec) = obj.get_mut("extra_content").and_then(Value::as_object_mut)
+        {
+            ec.remove("google");
+            if ec.is_empty() {
+                obj.remove("extra_content");
+            }
+        }
+    }
+}
+
+fn replace_part_signatures_with_sentinel(part: &mut Value) {
+    let Some(obj) = part.as_object_mut() else { return };
+    let mut replaced = false;
+    if obj.contains_key("thoughtSignature") {
+        obj.insert("thoughtSignature".into(), SKIP_THOUGHT_SIGNATURE.into());
+        replaced = true;
+    }
+    if obj.contains_key("thought_signature") {
+        obj.insert("thought_signature".into(), SKIP_THOUGHT_SIGNATURE.into());
+        replaced = true;
+    }
+    if let Some(google) = obj.get_mut("extra_content").and_then(|e| e.get_mut("google")).and_then(Value::as_object_mut)
+    {
+        if google.contains_key("thought_signature") {
+            google.insert("thought_signature".into(), SKIP_THOUGHT_SIGNATURE.into());
+            replaced = true;
+        }
+        if google.contains_key("thoughtSignature") {
+            google.insert("thoughtSignature".into(), SKIP_THOUGHT_SIGNATURE.into());
+            replaced = true;
+        }
+    }
+    if !replaced {
+        obj.insert("thoughtSignature".into(), SKIP_THOUGHT_SIGNATURE.into());
+    }
+}
+
+fn part_is_empty_carrier(part: &Value) -> bool {
+    let Some(obj) = part.as_object() else { return false };
+    if obj.is_empty() {
+        return true;
+    }
+    obj.len() == 1 && obj.get("text").and_then(Value::as_str).is_some_and(str::is_empty)
+}
+
+/// Extracts all non-sentinel `thoughtSignature` strings emitted by an Antigravity response or
+/// SSE chunk (wrapped in `{"response": ...}` or unwrapped).
+pub fn extract_response_signatures(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let root = if v.get("response").is_some_and(Value::is_object) && v.get("candidates").is_none() {
+        &v["response"]
+    } else {
+        v
+    };
+    for cand in root.get("candidates").and_then(Value::as_array).into_iter().flatten() {
+        for part in cand.get("content").and_then(|c| c.get("parts")).and_then(Value::as_array).into_iter().flatten() {
+            if let Some(sig) = part_thought_signature(part)
+                && sig != SKIP_THOUGHT_SIGNATURE
+            {
+                out.push(sig.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Scrubs thought signatures in `contents[].parts[]` whose recorded owner is a different
+/// Antigravity account (`owner != account_id`). Own and unknown signatures stay untouched.
+pub fn scrub_foreign_signatures(
+    body: &mut Value,
+    model: &str,
+    account_id: &str,
+    mut lookup: impl FnMut(&str) -> Option<String>,
+) -> usize {
+    let contents = if body.get("contents").is_some_and(Value::is_array) {
+        body.get_mut("contents").and_then(Value::as_array_mut)
+    } else {
+        body.get_mut("request").and_then(|r| r.get_mut("contents")).and_then(Value::as_array_mut)
+    };
+    let Some(contents) = contents else { return 0 };
+    let claude = is_claude_model(model);
+    let mut scrubbed = 0usize;
+    let mut dropped_turn = false;
+    let mut kept_contents: Vec<Value> = Vec::with_capacity(contents.len());
+
+    for mut turn in contents.drain(..) {
+        let Some(parts_val) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
+            kept_contents.push(turn);
+            continue;
+        };
+        let had_parts = !parts_val.is_empty();
+        let mut kept_parts: Vec<Value> = Vec::with_capacity(parts_val.len());
+        let mut dropped_foreign_thought = false;
+        let mut turn_scrubbed = false;
+
+        for mut part in parts_val.drain(..) {
+            let is_foreign = part_thought_signature(&part)
+                .filter(|sig| *sig != SKIP_THOUGHT_SIGNATURE)
+                .and_then(&mut lookup)
+                .is_some_and(|owner| owner != account_id);
+
+            if !is_foreign {
+                kept_parts.push(part);
+                continue;
+            }
+            scrubbed += 1;
+            turn_scrubbed = true;
+            let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+            if is_thought {
+                dropped_foreign_thought = true;
+                continue;
+            }
+            let is_fn_call = part.get("functionCall").is_some() || part.get("function_call").is_some();
+            if is_fn_call {
+                if claude {
+                    strip_part_signatures(&mut part);
+                } else {
+                    replace_part_signatures_with_sentinel(&mut part);
+                }
+                kept_parts.push(part);
+                continue;
+            }
+            strip_part_signatures(&mut part);
+            if !part_is_empty_carrier(&part) {
+                kept_parts.push(part);
+            }
+        }
+
+        if !claude && dropped_foreign_thought {
+            for part in &mut kept_parts {
+                let is_fn_call = part.get("functionCall").is_some() || part.get("function_call").is_some();
+                if is_fn_call && part_thought_signature(part).is_none() {
+                    replace_part_signatures_with_sentinel(part);
+                }
+            }
+        }
+
+        if turn_scrubbed && had_parts && kept_parts.is_empty() {
+            dropped_turn = true;
+            continue;
+        }
+        turn["parts"] = Value::Array(kept_parts);
+        kept_contents.push(turn);
+    }
+
+    if dropped_turn {
+        let mut merged: Vec<Value> = Vec::with_capacity(kept_contents.len());
+        for turn in kept_contents {
+            let same_role = merged
+                .last()
+                .and_then(|prev| prev.get("role").and_then(Value::as_str))
+                .zip(turn.get("role").and_then(Value::as_str))
+                .is_some_and(|(a, b)| a == b);
+            if same_role
+                && let Some(prev_parts) =
+                    merged.last_mut().and_then(|p| p.get_mut("parts")).and_then(Value::as_array_mut)
+                && let Some(next_parts) = turn.get("parts").and_then(Value::as_array)
+            {
+                prev_parts.extend(next_parts.iter().cloned());
+                continue;
+            }
+            merged.push(turn);
+        }
+        *contents = merged;
+    } else {
+        *contents = kept_contents;
+    }
+
+    scrubbed
+}
+
+/// Stable per-account, per-conversation session id derived from the account id,
+/// optional provider/cache session salt, and the first user message.
+fn session_id(req: &Value, account_id: Option<&str>, session_salt: Option<&str>) -> String {
     let first = req["contents"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|c| c["role"] == "user")
         .find_map(|c| c["parts"][0]["text"].as_str().filter(|t| !t.is_empty()));
-    let n = match first {
-        Some(t) => {
-            let h = Sha256::digest(t.as_bytes());
-            i64::from_be_bytes(h[..8].try_into().unwrap()) & i64::MAX
+    let existing = req["sessionId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let acct = account_id.map(str::trim).filter(|s| !s.is_empty());
+    let salt = session_salt.map(str::trim).filter(|s| !s.is_empty());
+    let n = if first.is_some() || salt.is_some() || existing.is_some() {
+        let mut hasher = Sha256::new();
+        if let Some(a) = acct {
+            hasher.update(a.as_bytes());
+            hasher.update([0]);
         }
-        None => rand::random::<i64>() & i64::MAX,
+        if let Some(s) = salt {
+            hasher.update(s.as_bytes());
+            hasher.update([0]);
+        }
+        if let Some(e) = existing {
+            hasher.update(e.as_bytes());
+            hasher.update([0]);
+        }
+        if let Some(t) = first {
+            hasher.update(t.as_bytes());
+        }
+        let h = hasher.finalize();
+        i64::from_be_bytes(h[..8].try_into().unwrap()) & i64::MAX
+    } else {
+        rand::random::<i64>() & i64::MAX
     };
     format!("-{n}")
 }
@@ -588,7 +859,21 @@ fn move_schema_to_instruction(req: &mut Value) -> bool {
 }
 
 /// Wraps a Gemini request for the Cloud Code API.
-pub fn envelope(mut req: Value, model: &str, project: Option<&str>) -> Value {
+#[cfg(test)]
+pub fn envelope(req: Value, model: &str, project: Option<&str>) -> Value {
+    envelope_for(req, model, project, None, None)
+}
+
+/// Wraps a Gemini request for the Cloud Code API, salting `request.sessionId` with
+/// `account_id` and `session_salt` so two Google accounts serving the same conversation
+/// on failover never send the same `sessionId`.
+pub fn envelope_for(
+    mut req: Value,
+    model: &str,
+    project: Option<&str>,
+    account_id: Option<&str>,
+    session_salt: Option<&str>,
+) -> Value {
     let claude = model.contains("claude");
     let image = model.contains("image");
     if let Some(o) = req.as_object_mut() {
@@ -652,8 +937,8 @@ pub fn envelope(mut req: Value, model: &str, project: Option<&str>) -> Value {
             format!("image_gen/{}/{}/12", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4()).into();
     } else {
         env["requestId"] = format!("agent-{}", uuid::Uuid::new_v4()).into();
-        if req["sessionId"].as_str().is_none_or(str::is_empty) {
-            req["sessionId"] = session_id(&req).into();
+        if account_id.is_some() || req["sessionId"].as_str().is_none_or(str::is_empty) {
+            req["sessionId"] = session_id(&req, account_id, session_salt).into();
         }
     }
     env["request"] = req;
@@ -909,5 +1194,111 @@ pub(crate) mod tests {
         assert_eq!(unwrap(v), json!({ "candidates": [] }));
         let plain = json!({ "candidates": [], "response": { "x": 1 } });
         assert_eq!(unwrap(plain.clone()), plain);
+    }
+
+    #[test]
+    fn extra_tos_violation_reason_codes_suspend_and_validate_links() {
+        for reason in ["TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"] {
+            let mut body = tos_violation();
+            body["error"]["details"][0]["reason"] = reason.into();
+            let hold = hold_of(&body.to_string()).unwrap();
+            assert_eq!(hold.kind, HoldKind::Suspended, "{reason}");
+            assert_eq!(hold.link.as_deref(), Some("https://support.google.com/accounts/contact/appeal?case=1"));
+            // Untrusted link is rejected even on extra reason codes.
+            body["error"]["details"][0]["metadata"]["appeal_url"] = "https://evil.example/appeal".into();
+            let hold = hold_of(&body.to_string()).unwrap();
+            assert_eq!(hold.kind, HoldKind::Suspended);
+            assert!(hold.link.is_none());
+        }
+    }
+
+    #[test]
+    fn quota_family_groups_match_antigravity_buckets() {
+        assert_eq!(quota_family("gemini-4-argon-high"), Some(QuotaFamily::GeminiArgon));
+        assert_eq!(quota_family("gemini-4-argon-low"), Some(QuotaFamily::GeminiArgon));
+        assert_eq!(quota_family("gemini-4-carbon-high"), Some(QuotaFamily::GeminiCarbon));
+        assert_eq!(quota_family("gemini-4-neon-high"), Some(QuotaFamily::GeminiOther));
+        assert_eq!(quota_family("gemini-3.8-flash-high"), Some(QuotaFamily::GeminiOther));
+        assert_eq!(quota_family("claude-opus-5-5"), Some(QuotaFamily::ThirdParty));
+        assert_eq!(quota_family("gpt-oss-120b-medium"), Some(QuotaFamily::ThirdParty));
+        assert_eq!(quota_family("fable-5-2"), Some(QuotaFamily::ThirdParty));
+        assert!(same_quota_family("gemini-4-neon-high", "gemini-3.8-flash-high"));
+        assert!(!same_quota_family("gemini-4-neon-high", "gemini-4-argon-high"));
+        assert!(!same_quota_family("gemini-4-argon-high", "gemini-4-carbon-high"));
+        assert!(same_quota_family("claude-opus-5-5", "gpt-oss-120b-medium"));
+        assert!(!same_quota_family("claude-opus-5-5", "gemini-4-neon-high"));
+    }
+
+    #[test]
+    fn scrub_foreign_signatures_handles_gemini_vs_claude_and_keeps_own_and_unknown() {
+        let lookup = |sig: &str| match sig {
+            "sig-from-a" => Some("ag-a".to_string()),
+            "sig-from-b" => Some("ag-b".to_string()),
+            _ => None,
+        };
+
+        // Gemini model: drops foreign thought, replaces foreign functionCall signature with sentinel,
+        // keeps own and unknown signatures untouched.
+        let mut gemini_req = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "go"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {"thought": true, "text": "foreign thoughts", "thoughtSignature": "sig-from-a"},
+                        {"functionCall": {"name": "search", "args": {"q": "x"}}, "thoughtSignature": "sig-from-a"},
+                        {"thought": true, "text": "own thoughts", "thoughtSignature": "sig-from-b"},
+                        {"functionCall": {"name": "read", "args": {}}, "thoughtSignature": "sig-from-b"},
+                        {"functionCall": {"name": "ext", "args": {}}, "thoughtSignature": "sig-unknown"}
+                    ]
+                }
+            ]
+        });
+        let count = scrub_foreign_signatures(&mut gemini_req, "gemini-4-neon-high", "ag-b", lookup);
+        assert_eq!(count, 2);
+        let parts = gemini_req["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0]["functionCall"]["name"], "search");
+        assert_eq!(parts[0]["thoughtSignature"], SKIP_THOUGHT_SIGNATURE);
+        assert_eq!(parts[1]["thought"], true);
+        assert_eq!(parts[1]["thoughtSignature"], "sig-from-b");
+        assert_eq!(parts[2]["thoughtSignature"], "sig-from-b");
+        assert_eq!(parts[3]["thoughtSignature"], "sig-unknown");
+
+        // Claude-on-Antigravity models: drop foreign thoughts, strip foreign signatures WITHOUT
+        // injecting sentinel, and drop empty turns cleanly (merging adjacent user turns).
+        for model in ["claude-opus-5-5", "opus-5-5", "sonnet-5-5", "fable-5-2", "haiku-5-5"] {
+            let mut claude_req = json!({
+                "contents": [
+                    {"role": "user", "parts": [{"text": "turn 1"}]},
+                    {"role": "model", "parts": [{"thought": true, "text": "secret", "thoughtSignature": "sig-from-a"}]},
+                    {"role": "user", "parts": [{"text": "turn 2"}]},
+                    {
+                        "role": "model",
+                        "parts": [
+                            {"thought": true, "text": "foreign", "thoughtSignature": "sig-from-a"},
+                            {"functionCall": {"name": "tool", "args": {}}, "thoughtSignature": "sig-from-a"},
+                            {"thought": true, "text": "mine", "thoughtSignature": "sig-from-b"},
+                            {"text": "answer", "thoughtSignature": "sig-from-a"}
+                        ]
+                    }
+                ]
+            });
+            let n = scrub_foreign_signatures(&mut claude_req, model, "ag-b", lookup);
+            assert_eq!(n, 4, "{model}");
+            let contents = claude_req["contents"].as_array().unwrap();
+            // Empty model turn dropped and adjacent user turns merged cleanly.
+            assert_eq!(contents.len(), 2, "{model}: {claude_req}");
+            assert_eq!(contents[0]["role"], "user");
+            assert_eq!(contents[0]["parts"].as_array().unwrap().len(), 2);
+            let mparts = contents[1]["parts"].as_array().unwrap();
+            assert_eq!(mparts.len(), 3, "{model}: {claude_req}");
+            assert_eq!(mparts[0]["functionCall"]["name"], "tool");
+            assert!(mparts[0].get("thoughtSignature").is_none(), "{model}: never inject sentinel on Claude");
+            assert_eq!(mparts[1]["thoughtSignature"], "sig-from-b");
+            assert_eq!(mparts[2]["text"], "answer");
+            assert!(mparts[2].get("thoughtSignature").is_none());
+            assert!(!claude_req.to_string().contains(SKIP_THOUGHT_SIGNATURE), "{model}");
+        }
     }
 }

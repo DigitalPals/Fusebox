@@ -39,7 +39,8 @@ const GROUPS: &[(&str, &str)] = &[
     ("meta", "meta-api-key"),
 ];
 
-const SHARED: &[&str] = &["base-url", "proxy-url", "headers", "models", "excluded-models", "prefix", "label"];
+const SHARED: &[&str] =
+    &["base-url", "proxy-url", "headers", "models", "excluded-models", "prefix", "label", "max-concurrent"];
 
 /// A v8 group (`{name, base-url, ..., keys: [{api-key, ...}]}`) as flat key entries.
 fn flatten_group(group: &Mapping) -> Vec<Yaml> {
@@ -69,6 +70,64 @@ fn compat_group(group: &Mapping) -> Yaml {
     Yaml::Object(entry)
 }
 
+/// Parses a Go-style duration string (`"6h"`, `"30m"`, `"1h30m"`, `"90s"`, `"0"`, or plain
+/// whole seconds) into whole seconds. Rejects negative values and unknown units.
+pub(crate) fn parse_go_duration_seconds(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    if let Ok(plain) = s.parse::<u64>() {
+        return Some(plain);
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total_secs = 0.0f64;
+    let mut saw_part = false;
+    while i < bytes.len() {
+        let num_start = i;
+        let mut saw_dot = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || (bytes[i] == b'.' && !saw_dot)) {
+            if bytes[i] == b'.' {
+                saw_dot = true;
+            }
+            i += 1;
+        }
+        if i == num_start {
+            return None;
+        }
+        let val: f64 = s[num_start..i].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        let mult = match unit {
+            "ns" => 1e-9,
+            "us" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            "d" => 86_400.0,
+            _ => return None,
+        };
+        total_secs += val * mult;
+        saw_part = true;
+    }
+    if !saw_part || !total_secs.is_finite() || total_secs < 0.0 {
+        return None;
+    }
+    let rounded = total_secs.floor();
+    if rounded > u64::MAX as f64 {
+        return None;
+    }
+    Some(rounded as u64)
+}
+
 /// Rewrites a CLIProxyAPI config into this crate's flat layout, in memory.
 /// Returns the CLIProxyAPI features that have no effect here.
 pub fn normalize(doc: &mut Yaml) -> Vec<String> {
@@ -93,6 +152,9 @@ pub fn normalize(doc: &mut Yaml) -> Vec<String> {
     lift(doc, &["routing", "retry", "request-retry"], "request-retry", true);
     lift(doc, &["routing", "force-model-prefix"], "force-model-prefix", true);
     lift(doc, &["routing", "session-affinity"], "session-affinity", true);
+    lift(doc, &["routing", "session-affinity-subagents"], "session-affinity-subagents", true);
+    lift(doc, &["routing", "session-affinity-rebind-on"], "session-affinity-rebind-on", true);
+    lift(doc, &["routing", "session-affinity-rebind-on-models"], "session-affinity-rebind-on-models", true);
     lift(doc, &["routing", "banked-reset-policy"], "banked-reset-policy", true);
     lift(doc, &["routing", "window-starter"], "window-starter", true);
     // Preserve even an explicit null here so the percentage validator rejects it.
@@ -104,6 +166,21 @@ pub fn normalize(doc: &mut Yaml) -> Vec<String> {
     lift(doc, &["oauth", "model-alias"], "oauth-model-alias", true);
     lift(doc, &["oauth", "excluded-models"], "oauth-excluded-models", true);
     lift(doc, &["observability", "logs", "debug"], "debug", true);
+    lift(
+        doc,
+        &["oauth", "providers", "codex", "signin-with-chatgpt-identifier"],
+        "signin-with-chatgpt-identifier",
+        true,
+    );
+    lift(doc, &["upstream", "claude", "upstream-request-compression"], "claude-request-compression", true);
+
+    if doc.get("antigravity-tos-pause-seconds").is_none()
+        && let Some(raw) = path(doc, &["oauth", "providers", "antigravity", "tos-pause-window"]).cloned()
+    {
+        let secs = raw.as_u64().or_else(|| raw.as_str().and_then(parse_go_duration_seconds));
+        // Preserve invalid values for Config::parse to reject.
+        doc.as_object_mut().unwrap().insert(mkey("antigravity-tos-pause-seconds"), secs.map(Yaml::from).unwrap_or(raw));
+    }
 
     let disable_cloak = path(doc, &["oauth", "providers", "claude", "disable-claude-cloak-mode"])
         .or_else(|| path(doc, &["disable-claude-cloak-mode"]))
@@ -379,9 +456,12 @@ pub fn translate_args(args: Vec<String>) -> Vec<String> {
             }
             "no-browser" => rest.push("--no-browser".into()),
             "claude-login" => login = Some("claude".into()),
-            "codex-login" | "codex-device-login" => login = Some("codex".into()),
+            "codex-login" => login = Some("codex".into()),
+            // OpenAI's device-code sign-in, for machines without a browser or callback port.
+            "codex-device-login" => login = Some("codex-device".into()),
             "antigravity-login" => login = Some("antigravity".into()),
-            "kimi-login" | "kimi-ai-login" => login = Some("kimi".into()),
+            "kimi-login" => login = Some("kimi".into()),
+            "kimi-ai-login" => login = Some("kimi-global".into()),
             "xai-login" => login = Some("xai".into()),
             "meta-login" => login = Some("meta".into()),
             "devin-login" => login = Some("devin".into()),
@@ -504,6 +584,60 @@ disable-claude-cloak-mode: true
     }
 
     #[test]
+    fn reads_v8_session_affinity_and_concurrency_settings() {
+        let v8 = r#"
+config-version: 8
+routing:
+  strategy: fill-first
+  session-affinity-subagents: false
+  session-affinity-rebind-on: never
+  session-affinity-rebind-on-models: ["claude-opus-*"]
+max-concurrent-per-account: 4
+account-concurrency-wait-seconds: 10
+api-keys:
+  codex:
+    - name: c
+      max-concurrent: 2
+      keys:
+        - api-key: "sk-1"
+        - api-key: "sk-2"
+          max-concurrent: 5
+"#;
+        let cfg = Config::parse(v8).unwrap();
+        assert!(!cfg.session_affinity_subagents);
+        assert_eq!(cfg.session_affinity_rebind_on, crate::config::RebindOn::Never);
+        assert_eq!(cfg.session_affinity_rebind_on_models, vec!["claude-opus-*"]);
+        assert_eq!((cfg.max_concurrent_per_account, cfg.account_concurrency_wait_seconds), (4, 10));
+        let limits: Vec<_> = cfg.codex_api_key.iter().map(|k| k.max_concurrent).collect();
+        assert_eq!(limits, vec![Some(2), Some(5)], "a key's own limit wins over its group's");
+    }
+
+    #[test]
+    fn reads_cliproxyapi_claude_request_compression() {
+        let nested = "config-version: 8\nupstream:\n  claude:\n    upstream-request-compression: true\n";
+        assert!(Config::parse(nested).unwrap().claude_request_compression);
+        // The nested CLIProxyAPI spelling wins over a stale flat one.
+        let both = format!("claude-request-compression: false\n{nested}");
+        assert!(Config::parse(&both).unwrap().claude_request_compression);
+        assert!(Config::parse("claude-request-compression: true\n").unwrap().claude_request_compression);
+        assert!(!Config::parse("port: 8317\n").unwrap().claude_request_compression, "off by default");
+    }
+
+    #[test]
+    fn reads_the_sign_in_with_chatgpt_identifier() {
+        let v8 =
+            "config-version: 8\noauth:\n  providers:\n    codex:\n      signin-with-chatgpt-identifier: \"My Proxy\"\n";
+        let cfg = Config::parse(v8).unwrap();
+        assert_eq!(cfg.siwc_identifier(), "My Proxy");
+        assert_eq!(Config::parse("port: 8317\n").unwrap().siwc_identifier(), "Fusebox", "the default");
+        let flat = "signin-with-chatgpt-identifier: \"  \"\n";
+        assert_eq!(Config::parse(flat).unwrap().siwc_identifier(), "Fusebox", "blank means the default");
+        let bad = "signin-with-chatgpt-identifier: \"Fusebox\\r\\nX-Evil: 1\"\n";
+        let error = Config::parse(bad).unwrap_err().to_string();
+        assert!(error.contains("signin-with-chatgpt-identifier"), "{error}");
+    }
+
+    #[test]
     fn reads_the_legacy_layout() {
         let cfg = Config::parse(LEGACY).unwrap();
         assert_eq!(cfg.api_keys, vec!["client-1"]);
@@ -566,5 +700,47 @@ disable-claude-cloak-mode: true
         assert_eq!(a(&["x", "-vertex-import", "k.json"]), ["x", "login", "vertex", "--file", "k.json"]);
         assert_eq!(a(&["x", "login", "codex", "--no-browser"]), ["x", "login", "codex", "--no-browser"]);
         assert_eq!(a(&["x", "-c", "a.yaml"]), ["x", "-c", "a.yaml"]);
+    }
+
+    /// CLIProxyAPI's `-codex-device-login` is the device-code sign-in, not the browser one.
+    #[test]
+    fn codex_device_login_is_its_own_sign_in() {
+        let a = |v: &[&str]| translate_args(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(a(&["x", "-codex-login"]), ["x", "login", "codex"]);
+        assert_eq!(a(&["x", "--codex-login", "-no-browser"]), ["x", "login", "codex", "--no-browser"]);
+        assert_eq!(a(&["x", "-codex-device-login"]), ["x", "login", "codex-device"]);
+        assert_eq!(
+            a(&["x", "--codex-device-login", "--no-browser", "-config", "/c.yaml"]),
+            ["x", "--config", "/c.yaml", "login", "codex-device", "--no-browser"]
+        );
+        assert_ne!(a(&["x", "-codex-device-login"]), a(&["x", "-codex-login"]));
+    }
+
+    #[test]
+    fn kimi_ai_login_and_antigravity_tos_pause_window_translate() {
+        let a = |v: &[&str]| translate_args(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(a(&["x", "-kimi-login"]), ["x", "login", "kimi"]);
+        assert_eq!(a(&["x", "-kimi-ai-login"]), ["x", "login", "kimi-global"]);
+
+        assert_eq!(parse_go_duration_seconds("6h"), Some(21_600));
+        assert_eq!(parse_go_duration_seconds("1h30m"), Some(5_400));
+        assert_eq!(parse_go_duration_seconds("90s"), Some(90));
+        assert_eq!(parse_go_duration_seconds("0s"), Some(0));
+        assert_eq!(parse_go_duration_seconds("300"), Some(300));
+        assert_eq!(parse_go_duration_seconds("-5m"), None);
+        assert_eq!(parse_go_duration_seconds("5w"), None);
+
+        let yaml = "config-version: 8\noauth:\n  providers:\n    antigravity:\n      tos-pause-window: 6h\n";
+        let cfg = Config::parse(yaml).unwrap();
+        assert_eq!(cfg.antigravity_tos_pause_seconds, 21_600);
+        for bad in ["-5m", "5w", "not-a-duration", "31d", "2592001", "18446744073709551615"] {
+            assert!(Config::parse(&yaml.replace("6h", bad)).is_err(), "{bad}");
+        }
+        assert!(Config::parse("antigravity-tos-pause-seconds: 2592001").is_err());
+        assert_eq!(Config::parse(&yaml.replace("6h", "30d")).unwrap().antigravity_tos_pause_seconds, 30 * 86_400);
+        // Flat setting wins if both are present.
+        let both =
+            "antigravity-tos-pause-seconds: 600\noauth:\n  providers:\n    antigravity:\n      tos-pause-window: 6h\n";
+        assert_eq!(Config::parse(both).unwrap().antigravity_tos_pause_seconds, 600);
     }
 }

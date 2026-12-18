@@ -524,7 +524,76 @@ fn antigravity_remaining(bucket: &Value) -> Option<f64> {
     })
 }
 
+/// Tolerance around `now + window` when deciding whether an untouched Antigravity bucket's
+/// `resetTime` is Google's placeholder rather than an active window renewal.
+const ANTIGRAVITY_PLACEHOLDER_TOLERANCE_SECS: i64 = 15 * 60;
+
+/// How long an Antigravity quota bucket window lasts, from its `window` label or `bucketId`.
+fn antigravity_window_seconds(window: &str, bucket_id: Option<&str>) -> Option<i64> {
+    fn parse_token(raw: &str) -> Option<i64> {
+        let s = raw.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "weekly" | "week" => Some(7 * 86_400),
+            "daily" | "day" => Some(86_400),
+            _ => {
+                if let Some(h) = s.strip_suffix('h').and_then(|n| n.parse::<i64>().ok()).filter(|n| *n > 0) {
+                    h.checked_mul(3600)
+                } else if let Some(d) = s.strip_suffix('d').and_then(|n| n.parse::<i64>().ok()).filter(|n| *n > 0) {
+                    d.checked_mul(86_400)
+                } else if let Some(m) = s.strip_suffix('m').and_then(|n| n.parse::<i64>().ok()).filter(|n| *n > 0) {
+                    m.checked_mul(60)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+    if let Some(secs) = parse_token(window) {
+        return Some(secs);
+    }
+    let lower = window.to_ascii_lowercase();
+    if lower.contains("weekly") {
+        return Some(7 * 86_400);
+    }
+    if lower.contains("daily") {
+        return Some(86_400);
+    }
+    if lower.contains("five hour") || lower.contains("5-hour") || lower.contains("5 hour") {
+        return Some(5 * 3600);
+    }
+    bucket_id.and_then(|id| id.rsplit('-').next()).and_then(parse_token)
+}
+
+/// Untouched Antigravity buckets (`remainingFraction >= 1.0`, no description) often carry a
+/// placeholder `resetTime` of `now + window` (or the Unix epoch), which would skew pace marks
+/// and show misleading countdowns on windows that have not started yet.
+fn antigravity_placeholder_reset(
+    bucket: &Value,
+    remaining: f64,
+    window_secs: Option<i64>,
+    resets_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    if remaining < 1.0 || text(&bucket["description"]).is_some() {
+        return false;
+    }
+    if resets_at.timestamp() <= 0 {
+        return true;
+    }
+    let Some(secs) = window_secs else {
+        return false;
+    };
+    let Some(expected) = now.checked_add_signed(chrono::Duration::seconds(secs)) else {
+        return false;
+    };
+    (resets_at - expected).num_seconds().abs() <= ANTIGRAVITY_PLACEHOLDER_TOLERANCE_SECS
+}
+
 pub(super) fn antigravity(v: &Value) -> Reading {
+    antigravity_at(v, Utc::now())
+}
+
+fn antigravity_at(v: &Value, now: DateTime<Utc>) -> Reading {
     let mut out = Reading { replaces_limits: Some("antigravity:"), ..Default::default() };
     let top = serde_json::json!([{ "buckets": v["buckets"] }]);
     let groups = match v["groups"].as_array() {
@@ -593,9 +662,20 @@ pub(super) fn antigravity(v: &Value) -> Reading {
                     (name, scope)
                 }
             };
-            let id = bucket_id.unwrap_or_else(|| window.clone());
+            let id = bucket_id.as_deref().unwrap_or(&window);
             let mut l = limit(&format!("antigravity:{group_id}:{id}"), &format!("{name} · {window}"), scope, bucket);
             l.used_percent = remaining.map(|r| (100.0 - r * 100.0).clamp(0.0, 100.0));
+            if let (Some(r), Some(resets_at)) = (remaining, l.resets_at)
+                && antigravity_placeholder_reset(
+                    bucket,
+                    r,
+                    antigravity_window_seconds(&window, bucket_id.as_deref()),
+                    resets_at,
+                    now,
+                )
+            {
+                l.resets_at = None;
+            }
             if disabled {
                 l.enabled = Some(false);
             }
@@ -991,5 +1071,63 @@ mod tests {
         );
         assert_eq!(st.quota.five_hour_remaining("muse-wonder-1.0"), None);
         assert_eq!(st.quota.weekly_remaining("muse-wonder-1.0"), Some(90.0));
+    }
+
+    #[test]
+    fn antigravity_drops_placeholder_reset_time_for_untouched_buckets_only() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let at = |secs: i64| (now + chrono::Duration::seconds(secs)).to_rfc3339();
+        let reading = antigravity_at(
+            &json!({
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "description": "Models within this group: Gemini 4 Neon",
+                        "buckets": [
+                            // Untouched 5h at exact now + 5h: drop placeholder resetTime.
+                            { "bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": at(5 * 3600) },
+                            // Untouched weekly at now + 7d - 10m (within 15m tolerance) with empty description: drop.
+                            { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": "100%", "description": "  ", "resetTime": at(7 * 86_400 - 600) },
+                            // Untouched 5h with epoch sentinel: drop.
+                            { "bucketId": "gemini-argon-5h", "window": "5h", "remainingFraction": 1, "resetTime": "1970-01-01T00:00:00Z" },
+                            // Untouched 5h named only by display text + bucketId, +10m skew: drop.
+                            { "bucketId": "gemini-carbon-5h", "displayName": "Five Hour Limit Remaining", "remainingFraction": 1.0, "resetTime": at(5 * 3600 + 600) }
+                        ]
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            // Used bucket even right at now + 5h: MUST keep resetTime.
+                            { "bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.99, "resetTime": at(5 * 3600) },
+                            // Exhausted weekly bucket: MUST keep resetTime.
+                            { "bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.0, "resetTime": at(3 * 86_400) }
+                        ]
+                    },
+                    {
+                        "id": "extra",
+                        "displayName": "Extra",
+                        "buckets": [
+                            // Explicit non-empty bucket description keeps resetTime even at remainingFraction == 1.0.
+                            { "bucketId": "with-desc", "window": "5h", "remainingFraction": 1.0, "description": "Resets in 5h", "resetTime": at(5 * 3600) },
+                            // Already-running window (now + 3h, outside 15m of now + 5h) keeps resetTime.
+                            { "bucketId": "in-progress", "window": "5h", "remainingFraction": 1.0, "resetTime": at(3 * 3600) }
+                        ]
+                    }
+                ]
+            }),
+            now,
+        );
+        let find = |suffix: &str| reading.limits.iter().find(|l| l.id.ends_with(suffix)).unwrap();
+
+        assert_eq!(find("gemini-5h").used_percent, Some(0.0));
+        assert_eq!(find("gemini-5h").resets_at, None);
+        assert_eq!(find("gemini-weekly").resets_at, None);
+        assert_eq!(find("gemini-argon-5h").resets_at, None);
+        assert_eq!(find("gemini-carbon-5h").resets_at, None);
+
+        assert_eq!(find("3p-5h").resets_at, Some(now + chrono::Duration::seconds(5 * 3600)));
+        assert_eq!(find("3p-weekly").resets_at, Some(now + chrono::Duration::seconds(3 * 86_400)));
+        assert_eq!(find("with-desc").resets_at, Some(now + chrono::Duration::seconds(5 * 3600)));
+        assert_eq!(find("in-progress").resets_at, Some(now + chrono::Duration::seconds(3 * 3600)));
     }
 }

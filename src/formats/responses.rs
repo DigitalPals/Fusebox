@@ -51,7 +51,8 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     if let Some(i) = v["instructions"].as_str().filter(|s| !s.is_empty()) {
         req.system.push(i.to_string());
     }
-    if let Some(e) = v["reasoning"]["effort"].as_str() {
+    // Persistent mode sends a Codex-only sentinel. Other providers use their default.
+    if let Some(e) = v["reasoning"]["effort"].as_str().filter(|e| *e != "disabled") {
         req.reasoning = Some(Reasoning { effort: Some(e.to_string()), disabled: e == "none", ..Default::default() });
     }
     req.response_format = match v["text"]["format"]["type"].as_str() {
@@ -528,6 +529,24 @@ impl Parser {
     }
 }
 
+/// An announcement with empty text is still pre-output. Treat unfamiliar
+/// part types as content, since they may carry data in other fields.
+pub(crate) fn empty_parts(list: &Value) -> bool {
+    list.is_null() || list.as_array().is_some_and(|a| a.iter().all(empty_part))
+}
+
+pub(crate) fn empty_part(part: &Value) -> bool {
+    match part["type"].as_str() {
+        Some("output_text" | "summary_text" | "text" | "reasoning_text") => empty_text(&part["text"]),
+        Some("refusal") => empty_text(&part["refusal"]),
+        _ => false,
+    }
+}
+
+pub(crate) fn empty_text(value: &Value) -> bool {
+    value.is_null() || value == ""
+}
+
 /// True only when an incomplete response explicitly produced zero output tokens,
 /// zero output items, and zero streamed content, excluding normal client-triggered
 /// stops (`content_filter`, `interrupted`, `cancelled`).
@@ -557,11 +576,17 @@ pub fn usage_of(u: &Value) -> Option<Usage> {
 fn status_of_code(code: &str) -> u16 {
     match code {
         "rate_limit_exceeded"
+        | "free-usage-exhausted"
         | "usage_limit_reached"
+        | "credit_balance_exhausted"
+        | "subscription_sharing_usage_limit_exceeded"
         | "insufficient_quota"
         | "quota_exhausted"
         | "turn_rate_limit_exceeded" => 429,
-        "invalid_prompt" | "invalid_request_error" | "context_length_exceeded" => 400,
+        "invalid_prompt"
+        | "invalid_request_error"
+        | "context_length_exceeded"
+        | "subscription_sharing_unsupported_capability" => 400,
         "server_is_overloaded" | "slow_down" => 503,
         _ => 500,
     }
@@ -610,11 +635,11 @@ impl StreamParser for Parser {
             }
             "response.output_item.added" => {
                 let item = &v["item"];
-                if item["content"].as_array().is_some_and(|a| !a.is_empty())
-                    || item["summary"].as_array().is_some_and(|a| !a.is_empty())
-                    || item["encrypted_content"].as_str().is_some_and(|s| !s.is_empty())
-                    || item["arguments"].as_str().is_some_and(|s| !s.is_empty())
-                    || item["input"].as_str().is_some_and(|s| !s.is_empty())
+                if !empty_parts(&item["content"])
+                    || !empty_parts(&item["summary"])
+                    || !empty_text(&item["encrypted_content"])
+                    || !empty_text(&item["arguments"])
+                    || !empty_text(&item["input"])
                 {
                     self.produced_output = true;
                 }
@@ -1258,6 +1283,20 @@ pub fn render_full(agg: &Aggregate, model: &str, req: &Request) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_sentinel_is_local_to_codex() {
+        let input = json!({"input":"question", "reasoning":{"effort":"disabled"}});
+        let req = parse_request(&input).unwrap();
+        assert!(req.reasoning.is_none());
+        for body in [
+            crate::formats::chat::build_request(&req, "other"),
+            crate::formats::claude::build_request(&req, "claude-sonnet-4-6"),
+            crate::formats::gemini::build_request(&req, "gemini-3-pro"),
+        ] {
+            assert!(!body.to_string().contains("disabled"), "{body}");
+        }
+    }
 
     fn incomplete_event(reason: Option<&str>, usage: Value, output: Value) -> Value {
         let mut resp = json!({

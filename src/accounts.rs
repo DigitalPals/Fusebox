@@ -535,6 +535,9 @@ pub struct AccountState {
     pub latency: HashMap<(String, crate::latency::Context), crate::latency::Sample>,
     /// Shared across account reloads so in-flight requests remain counted.
     pub active_requests: Arc<AtomicUsize>,
+    /// Slots for `max-concurrent-per-account`; shared across reloads like `active_requests`,
+    /// so a changed limit applies to the requests already running.
+    pub concurrency: Arc<ConcurrencyGate>,
     /// Codex's `x-models-etag` from the latest response: a changed value means its model list changed.
     pub models_etag: Option<String>,
     pub disabled: bool,
@@ -571,6 +574,13 @@ pub struct AccountState {
     pub strikes: u32,
     /// A refresh token the token endpoint refused for good.
     pub refresh_hold: Option<RefreshHold>,
+    /// Sign in with ChatGPT's own renewal state, kept apart from `refresh_hold` so either
+    /// grant's trouble leaves the other serving (see [`crate::siwc`]).
+    pub siwc: crate::siwc::State,
+    /// Rises whenever the Sign in with ChatGPT grant or its switch changes in memory (a
+    /// renewal, bind, unbind, switch or reload), and never falls: an upstream socket
+    /// opened on an older grant is not reused.
+    pub siwc_generation: u64,
     /// Google holds this Antigravity account out (suspended, or to be verified).
     pub google_hold: Option<crate::antigravity::Hold>,
     /// A watch-only account's latest reading from its collector (see [`crate::watch`]).
@@ -579,6 +589,10 @@ pub struct AccountState {
     pub refresh_backoff: Option<(DateTime<Utc>, u32)>,
     /// The access token (SHA-256) whose missing refresh token was already reported.
     pub no_refresh_reported: Option<[u8; 32]>,
+    /// Reading a Claude sign-in's account uuid from its profile: not again before this,
+    /// and how many reads failed in a row (`oauth::backfill_claude_account_uuid`).
+    pub account_uuid_backoff: Option<(std::time::Instant, u32)>,
+    pub account_uuid_in_flight: bool,
     last_error: Option<AccountError>,
     pub last_used: Option<DateTime<Utc>>,
     pub counters: Counters,
@@ -614,12 +628,28 @@ impl AccountState {
         self.attribution.dirty = true;
         self.strikes = 0;
         self.refresh_hold = None;
+        self.siwc = Default::default();
+        self.siwc_generation += 1;
         self.google_hold = None;
         self.watch = None;
         self.refresh_backoff = None;
+        self.account_uuid_backoff = None;
+        self.account_uuid_in_flight = false;
         self.no_refresh_reported = None;
         self.clear_error();
         true
+    }
+
+    /// The same sign-in, now also known by its provider account id where only its email
+    /// named it: its identity moves, but nothing learned about the account is dropped.
+    /// Prepared requests still change (`identity_epoch`): they carry the id.
+    pub(crate) fn rebind_identity(&mut self, identity: String) {
+        if self.credential_identity != identity {
+            self.credential_identity = identity;
+            self.identity_epoch += 1;
+            self.account_uuid_backoff = None;
+            self.account_uuid_in_flight = false;
+        }
     }
 
     /// A quota reading: the windows, and the attribution of whatever rose since the last one.
@@ -806,6 +836,70 @@ impl Drop for RequestLoad {
     }
 }
 
+/// The requests in flight on one account, over HTTP and WebSocket, for
+/// `max-concurrent-per-account`. Every request takes a slot, limited or not, so a limit
+/// set later counts the requests already running.
+#[derive(Default)]
+pub struct ConcurrencyGate {
+    active: AtomicUsize,
+    freed: tokio::sync::Notify,
+}
+
+impl std::fmt::Debug for ConcurrencyGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConcurrencyGate").field("active", &self.active()).finish()
+    }
+}
+
+impl ConcurrencyGate {
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// A slot now, if fewer than `limit` are taken (0 is unlimited).
+    pub fn try_acquire(self: &Arc<Self>, limit: usize) -> Option<ConcurrencyPermit> {
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            if limit > 0 && current >= limit {
+                return None;
+            }
+            match self.active.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(ConcurrencyPermit(self.clone())),
+                Err(now) => current = now,
+            }
+        }
+    }
+
+    /// A slot as soon as one is free, or `None` after `wait`. Dropping the future (the
+    /// client left) gives up its place without taking a slot.
+    pub async fn acquire(self: &Arc<Self>, limit: usize, wait: std::time::Duration) -> Option<ConcurrencyPermit> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            // Registered before the check, so a slot freed in between still wakes it.
+            freed.as_mut().enable();
+            if let Some(permit) = self.try_acquire(limit) {
+                return Some(permit);
+            }
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return self.try_acquire(limit);
+            }
+        }
+    }
+}
+
+/// One request's slot on an account, given back when dropped: when the request ends,
+/// fails, is cancelled or its stream is dropped.
+pub struct ConcurrencyPermit(Arc<ConcurrencyGate>);
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+        self.0.freed.notify_waiters();
+    }
+}
+
 pub struct Account {
     pub id: String,
     pub provider: Provider,
@@ -853,6 +947,9 @@ pub struct Account {
     /// Optional per-instance account key within the watch collector (`quota_account`, e.g.
     /// `"antigravity_<uuid>"` from T3 Code). `None` and `"antigravity"` denote the default instance.
     pub watch_account: Option<String>,
+    /// Requests it may have in flight at once (the file's `max_concurrent`, a key's
+    /// `max-concurrent`), instead of `max-concurrent-per-account`; 0 is unlimited.
+    pub max_concurrent: Option<usize>,
 }
 
 /// `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-6-1-sol` -> `gpt-6.1-sol`
@@ -908,6 +1005,22 @@ pub fn wildcard(pattern: &str, s: &str) -> bool {
 impl Account {
     pub fn first_party(&self, model: &str) -> bool {
         !self.models.is_empty() || self.provider.first_party(model)
+    }
+
+    /// Requests it may have in flight at once; 0 is unlimited.
+    pub fn concurrency_limit(&self, cfg: &Config) -> usize {
+        self.max_concurrent.unwrap_or(cfg.max_concurrent_per_account)
+    }
+
+    /// Its slots for in-flight requests.
+    pub fn concurrency(&self) -> Arc<ConcurrencyGate> {
+        self.state.lock().concurrency.clone()
+    }
+
+    /// Every slot is taken: another request would wait for one.
+    pub fn at_capacity(&self, cfg: &Config) -> bool {
+        let limit = self.concurrency_limit(cfg);
+        limit > 0 && self.state.lock().concurrency.active() >= limit
     }
 
     pub fn is_oauth(&self) -> bool {
@@ -1056,12 +1169,22 @@ impl Account {
             .quota
             .exhausted_until(&quota_model)
             .or_else(|| st.quota.exhausted(&quota_model).then(|| Utc::now() + chrono::Duration::minutes(5)));
+        let family_cooldown = (self.provider == Provider::Antigravity && self.watch.is_none())
+            .then(|| {
+                st.quota_cooldowns
+                    .iter()
+                    .filter(|(k, t)| **t > now && crate::antigravity::same_quota_family(&quota_model, k))
+                    .map(|(_, t)| *t)
+                    .max()
+            })
+            .flatten();
         [
             st.cooldowns.get("*"),
             st.cooldowns.get(model),
             st.quota_cooldowns.get("*"),
             st.quota_cooldowns.get(model),
             spent.as_ref(),
+            family_cooldown.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -1073,14 +1196,24 @@ impl Account {
     pub fn exhausted_until(&self, model: &str) -> Option<DateTime<Utc>> {
         let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
         let st = self.state.lock();
+        let now = Utc::now();
         let spent = st
             .quota
             .exhausted_until(&quota_model)
-            .or_else(|| st.quota.exhausted(&quota_model).then(|| Utc::now() + chrono::Duration::minutes(5)));
-        [st.quota_cooldowns.get("*"), st.quota_cooldowns.get(model), spent.as_ref()]
+            .or_else(|| st.quota.exhausted(&quota_model).then(|| now + chrono::Duration::minutes(5)));
+        let family_cooldown = (self.provider == Provider::Antigravity && self.watch.is_none())
+            .then(|| {
+                st.quota_cooldowns
+                    .iter()
+                    .filter(|(k, t)| **t > now && crate::antigravity::same_quota_family(&quota_model, k))
+                    .map(|(_, t)| *t)
+                    .max()
+            })
+            .flatten();
+        [st.quota_cooldowns.get("*"), st.quota_cooldowns.get(model), spent.as_ref(), family_cooldown.as_ref()]
             .into_iter()
             .flatten()
-            .filter(|t| **t > Utc::now())
+            .filter(|t| **t > now)
             .max()
             .copied()
     }
@@ -1117,6 +1250,46 @@ impl Account {
     pub fn exhaust(&self, model: &str, until: DateTime<Utc>, reason: &str) {
         let epoch = self.quota_epoch();
         self.cool_quota(model, until, reason, epoch);
+    }
+
+    /// Cools `model` and every sibling model sharing its Antigravity quota family on this
+    /// direct-proxy account (`gemini-*argon*`, `gemini-*carbon*`, other `gemini-*`, or `3p-*`
+    /// Claude/GPT). Falls back to cooling only `model` when no family applies.
+    pub fn exhaust_antigravity_family(&self, model: &str, until: DateTime<Utc>, reason: &str) {
+        let epoch = self.quota_epoch();
+        if self.provider != Provider::Antigravity
+            || self.watch.is_some()
+            || crate::antigravity::quota_family(model).is_none()
+        {
+            self.cool_quota(model, until, reason, epoch);
+            return;
+        }
+        let mut siblings: Vec<String> = vec![model.to_string()];
+        if let Some(resolved) = self.resolve(model)
+            && !siblings.iter().any(|s| s.eq_ignore_ascii_case(&resolved))
+        {
+            siblings.push(resolved);
+        }
+        for candidate in self
+            .public_models()
+            .into_iter()
+            .chain(self.discovered.read().iter().cloned())
+            .chain(self.provider.builtin_models().iter().map(|s| (*s).to_string()))
+        {
+            if crate::antigravity::same_quota_family(model, &candidate)
+                && !siblings.iter().any(|s| s.eq_ignore_ascii_case(&candidate))
+            {
+                siblings.push(candidate);
+            }
+        }
+        let mut st = self.state.lock();
+        if st.quota_epoch == epoch && !st.quota_refreshing {
+            for sibling in siblings {
+                let slot = st.quota_cooldowns.entry(sibling).or_insert(until);
+                *slot = (*slot).max(until);
+            }
+            st.pause_error(reason, true, model, until);
+        }
     }
 
     /// Pauses the account (or one model) for a problem that stays shown until a
@@ -1257,6 +1430,17 @@ impl Account {
         self.state.lock().end_google_hold();
     }
 
+    /// [`Self::held_out`] for one caller. A non-Codex caller on a Codex sign-in with Sign in
+    /// with ChatGPT on is served by the grant, never by the outer ChatGPT sign-in, so the
+    /// outer sign-in's refresh hold doesn't keep it away while the grant can serve. Google's
+    /// hold still does; a native Codex client is held out exactly as before.
+    pub fn held_out_for(&self, codex_client: bool) -> bool {
+        if !codex_client && crate::siwc::account_enabled(self) && crate::siwc::unready(self).is_none() {
+            return self.state.lock().google_hold.is_some();
+        }
+        self.held_out()
+    }
+
     /// Out of rotation until its owner acts: its refresh token was refused for good and its
     /// access token can't serve any more (see [`RefreshHold`]), or Google holds it out.
     pub fn held_out(&self) -> bool {
@@ -1343,6 +1527,11 @@ impl Account {
         {
             out["quota"]["plan_name"] = name.into();
         }
+        drop(st);
+        // Only Codex sign-ins with Sign in with ChatGPT get the entry; never a token.
+        if let Some(siwc) = crate::siwc::snapshot(self) {
+            out["siwc"] = siwc;
+        }
         out
     }
 
@@ -1379,7 +1568,7 @@ impl Account {
 
 // --------------------------------------------------------------------- loading
 
-fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
     match v {
         Value::String(s) => DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&Utc)),
         Value::Number(n) => {
@@ -1615,7 +1804,7 @@ pub fn write_oauth_file(path: &Path, provider: Provider, o: &OAuth, extra: &[(&s
 
 /// Credential files are replaced atomically and are never readable by others, not
 /// even while they are being written.
-fn write_credential(path: &Path, map: &Map<String, Value>) -> std::io::Result<()> {
+pub(crate) fn write_credential(path: &Path, map: &Map<String, Value>) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(map)?;
     crate::files::write_private_via(path, &path.with_extension("json.tmp"), &bytes).map_err(std::io::Error::other)
 }
@@ -1684,6 +1873,7 @@ struct Spec {
     /// The collector a watch-only account takes its quota from.
     watch: Option<String>,
     watch_account: Option<String>,
+    max_concurrent: Option<usize>,
 }
 
 /// Config sections keyed by provider name (`claude`, `codex`, `aistudio`, ...).
@@ -1754,8 +1944,11 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
         let problem = problem.or(watch_problem);
         let priority =
             map.get("priority").and_then(Value::as_i64).map(|p| p.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        let max_concurrent =
+            map.get("max_concurrent").and_then(Value::as_u64).map(|n| n.min(usize::MAX as u64) as usize);
         let is_watch = watch.is_some();
         specs.push(Spec {
+            max_concurrent,
             prefix,
             excluded,
             aliases,
@@ -1825,6 +2018,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 problem: None,
                 watch: None,
                 watch_account: None,
+                max_concurrent: e.max_concurrent,
             });
         }
     }
@@ -1851,6 +2045,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 problem: None,
                 watch: None,
                 watch_account: None,
+                max_concurrent: c.max_concurrent,
             });
         }
         // Keyless local endpoints (Ollama, LM Studio, ...)
@@ -1876,6 +2071,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 problem: None,
                 watch: None,
                 watch_account: None,
+                max_concurrent: c.max_concurrent,
             });
         }
     }
@@ -1975,14 +2171,20 @@ impl Pool {
     /// Resolve a pinned account without replacing it with a different provider.
     /// Whether an account other than `except` could take `model` now: switched on, not
     /// held out for a sign-in, and not paused for it.
+    #[cfg(test)]
     pub fn another_can_serve(&self, model: &str, except: &str, only: Option<&Only>) -> bool {
+        self.another_can_serve_for(model, except, only, true)
+    }
+
+    /// [`Self::another_can_serve`] for one caller (see [`Account::held_out_for`]).
+    pub fn another_can_serve_for(&self, model: &str, except: &str, only: Option<&Only>, codex_client: bool) -> bool {
         self.all().iter().any(|a| {
             if a.id == except {
                 return false;
             }
             let disabled = a.state.lock().disabled;
             !disabled
-                && !a.held_out()
+                && !a.held_out_for(codex_client)
                 && self.resolve_account(a, model, only).is_some()
                 && a.cooling_until(model).is_none()
         })
@@ -2081,7 +2283,18 @@ impl Pool {
                 let identity = s.cred.identity(s.provider);
                 identity_changed = current_identity != identity || prev.state.lock().credential_identity != identity;
                 if !identity_changed && ((guard.is_ok() && pending.is_none()) || s.watch.is_some()) {
-                    *prev.cred.write() = s.cred.clone();
+                    // A renewed Sign in with ChatGPT grant not saved yet is newer than the file's.
+                    let siwc_pending = prev.state.lock().siwc.pending_save.is_some();
+                    let mut cred = prev.cred.write();
+                    if let Credential::OAuth(o) = &mut s.cred {
+                        crate::siwc::carry(&cred, o, false, siwc_pending);
+                    }
+                    let siwc_changed = crate::siwc::differs(&cred, &s.cred);
+                    *cred = s.cred.clone();
+                    drop(cred);
+                    if siwc_changed {
+                        prev.state.lock().siwc_generation += 1;
+                    }
                 }
                 if identity_changed {
                     prev.state.lock().update_identity(identity);
@@ -2102,7 +2315,8 @@ impl Pool {
                     && prev.priority == s.priority
                     && prev.billing == s.billing
                     && prev.watch == s.watch
-                    && prev.watch_account == s.watch_account;
+                    && prev.watch_account == s.watch_account
+                    && prev.max_concurrent == s.max_concurrent;
                 if same_shape {
                     let mut st = prev.state.lock();
                     // Watch-only accounts never route: out of rotation like a disabled one.
@@ -2124,6 +2338,7 @@ impl Pool {
                     let st = p.state.lock();
                     AccountState {
                         active_requests: st.active_requests.clone(),
+                        concurrency: st.concurrency.clone(),
                         cooldowns: st.cooldowns.clone(),
                         quota_cooldowns: st.quota_cooldowns.clone(),
                         quota_epoch: st.quota_epoch,
@@ -2211,6 +2426,7 @@ impl Pool {
                 billing: s.billing,
                 watch: s.watch,
                 watch_account: s.watch_account,
+                max_concurrent: s.max_concurrent,
             }));
         }
         // Another program (CLIProxyAPI itself) may be rewriting a credential file
@@ -2342,6 +2558,7 @@ impl Pool {
         (None, model.to_string())
     }
 
+    #[cfg(test)]
     pub fn pick(
         &self,
         model: &str,
@@ -2354,6 +2571,7 @@ impl Pool {
         self.pick_with_context(model, exclude, cfg, pinned, only, session_load, None)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn pick_with_context(
         &self,
@@ -2365,6 +2583,24 @@ impl Pool {
         session_load: &HashMap<String, usize>,
         context: Option<&crate::latency::Context>,
     ) -> Pick {
+        self.pick_for_caller(model, exclude, cfg, pinned, only, session_load, context, true)
+    }
+
+    /// [`Self::pick_with_context`] for one caller: whether it is a native Codex client
+    /// decides which of a Sign in with ChatGPT account's holds keep it away
+    /// (see [`Account::held_out_for`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_for_caller(
+        &self,
+        model: &str,
+        exclude: &[String],
+        cfg: &Config,
+        pinned: Option<&str>,
+        only: Option<&Only>,
+        session_load: &HashMap<String, usize>,
+        context: Option<&crate::latency::Context>,
+        codex_client: bool,
+    ) -> Pick {
         let force = self.force_prefix.load(std::sync::atomic::Ordering::Relaxed);
         let accounts = self.accounts.read();
         let mut candidates: Vec<(&Arc<Account>, String)> = Vec::new();
@@ -2375,7 +2611,7 @@ impl Pool {
                 Some(Only::Prefix(x)) => a.prefix.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(x)),
                 None => !(force && a.prefix.is_some()),
             };
-            if !allowed || exclude.contains(&a.id) || a.state.lock().disabled || a.held_out() {
+            if !allowed || exclude.contains(&a.id) || a.state.lock().disabled || a.held_out_for(codex_client) {
                 continue;
             }
             let forced = matches!(only, Some(Only::Provider(_)));
@@ -2393,6 +2629,15 @@ impl Pool {
             && let Some((a, m)) = candidates.iter().find(|(a, _)| a.id == pin)
         {
             return Pick::Ok((*a).clone(), m.clone());
+        }
+        // An account with every request slot taken would make this request wait: another
+        // with a free slot goes first, whatever its priority. With all full, it waits.
+        if candidates.len() > 1 {
+            let full: Vec<bool> = candidates.iter().map(|(a, _)| a.at_capacity(cfg)).collect();
+            if full.contains(&true) && full.contains(&false) {
+                let mut full = full.into_iter();
+                candidates.retain(|_| !full.next().unwrap_or(false));
+            }
         }
         // Higher priorities go first; lower ones only take over when none of them is ready.
         let top = candidates.iter().map(|(a, _)| a.priority).max().unwrap_or(0);
@@ -2506,6 +2751,18 @@ impl Pool {
         only: Option<&Only>,
         session_load: &HashMap<String, usize>,
     ) -> Vec<RouteStep> {
+        self.route_order_for(model, cfg, only, session_load, true)
+    }
+
+    /// [`Self::route_order`] for one caller (see [`Account::held_out_for`]).
+    pub fn route_order_for(
+        &self,
+        model: &str,
+        cfg: &Config,
+        only: Option<&Only>,
+        session_load: &HashMap<String, usize>,
+        codex_client: bool,
+    ) -> Vec<RouteStep> {
         let accounts = self.accounts.read();
         let mut ready: Vec<(&Arc<Account>, String)> = Vec::new();
         let mut rest: Vec<RouteStep> = Vec::new();
@@ -2515,7 +2772,7 @@ impl Pool {
                 rest.push(RouteStep::new(a, upstream, "disabled", None));
             } else if a.google_hold().is_some() {
                 rest.push(RouteStep::new(a, upstream, "held", None));
-            } else if a.held_out() {
+            } else if a.held_out_for(codex_client) {
                 rest.push(RouteStep::new(a, upstream, "signin", None));
             } else if let Some(until) = a.cooling_until(model) {
                 rest.push(RouteStep::new(a, upstream, "cooling", Some(until)));
@@ -2792,6 +3049,84 @@ fn least_used_score(a: &Account, model: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrency_slots_queue_release_when_dropped_and_time_out() {
+        use std::time::Duration;
+        let gate = Arc::new(ConcurrencyGate::default());
+        let first = gate.try_acquire(2).unwrap();
+        let second = gate.try_acquire(2).unwrap();
+        assert!(gate.try_acquire(2).is_none());
+        // Unlimited still counts, so a limit set later sees the requests already running.
+        let unlimited = gate.try_acquire(0).unwrap();
+        assert_eq!(gate.active(), 3);
+        drop(unlimited);
+        // A waiting request takes the first slot given back.
+        let waiter = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.acquire(2, Duration::from_secs(10)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        drop(first);
+        let third = tokio::time::timeout(Duration::from_secs(5), waiter).await.unwrap().unwrap().expect("a slot");
+        assert_eq!(gate.active(), 2);
+        // With none given back, the wait ends without one.
+        let started = tokio::time::Instant::now();
+        assert!(gate.acquire(2, Duration::from_millis(50)).await.is_none());
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        // A client that leaves gives up its place and takes nothing.
+        let abandoned = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.acquire(2, Duration::from_secs(30)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        abandoned.abort();
+        assert!(matches!(abandoned.await, Err(e) if e.is_cancelled()));
+        assert_eq!(gate.active(), 2);
+        drop((second, third));
+        assert_eq!(gate.active(), 0);
+        // Many waiters for one slot each get it in turn.
+        let held = gate.try_acquire(1).unwrap();
+        let waiters: Vec<_> = (0..4)
+            .map(|_| {
+                let gate = gate.clone();
+                tokio::spawn(async move {
+                    let slot = gate.acquire(1, Duration::from_secs(10)).await.expect("a slot");
+                    assert_eq!(gate.active(), 1);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    drop(slot);
+                })
+            })
+            .collect();
+        drop(held);
+        for waiter in waiters {
+            tokio::time::timeout(Duration::from_secs(5), waiter).await.unwrap().unwrap();
+        }
+        assert_eq!(gate.active(), 0);
+    }
+
+    #[test]
+    fn credential_files_set_their_own_concurrency_limit() {
+        let dir = std::env::temp_dir().join(format!("fusebox-max-concurrent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |limit: Option<u64>| {
+            let mut value = serde_json::json!({"type": "codex", "access_token": "t", "email": "c@example.invalid"});
+            if let Some(limit) = limit {
+                value["max_concurrent"] = limit.into();
+            }
+            value.to_string()
+        };
+        std::fs::write(dir.join("codex-a.json"), file(Some(2))).unwrap();
+        std::fs::write(dir.join("codex-b.json"), file(None)).unwrap();
+        let cfg =
+            Config { auth_dir: dir.to_string_lossy().into(), max_concurrent_per_account: 6, ..Default::default() };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        let limit = |id: &str| pool.get(id).unwrap().concurrency_limit(&cfg);
+        assert_eq!((limit("file:codex-a.json"), limit("file:codex-b.json")), (2, 6));
+    }
 
     struct AuthDirectory(PathBuf);
 
@@ -3774,6 +4109,7 @@ claude-api-key:
             billing: None,
             watch: None,
             watch_account: None,
+            max_concurrent: None,
         };
         let renamed = acct(vec![a(false)]);
         assert_eq!(renamed.resolve("opus").as_deref(), Some("claude-opus-5-5"));

@@ -46,6 +46,9 @@ mod schema;
 #[cfg(test)]
 mod schema_props;
 mod server;
+mod siwc;
+#[cfg(test)]
+mod siwc_tests;
 mod source;
 mod sse;
 #[cfg(test)]
@@ -105,12 +108,26 @@ enum Cmd {
     },
     /// Run the proxy server (default).
     Serve,
-    /// Sign in to an account: claude, codex, antigravity, kimi, xai, meta, devin or vertex.
+    /// Sign in to an account: claude, codex, antigravity, kimi, xai, meta, devin or vertex
+    /// (codex-device for Codex's device-code sign-in). `login siwc <account>` binds Sign in
+    /// with ChatGPT to a Codex sign-in.
     Login {
         provider: String,
+        /// siwc: the Codex sign-in to bind (account id, file name or email).
+        account: Option<String>,
+        /// Codex: bind Sign in with ChatGPT to this Codex sign-in (account id, file name or
+        /// email) instead of adding a sign-in.
+        #[arg(long, value_name = "ACCOUNT")]
+        siwc: Option<String>,
         /// Print the URL instead of opening a browser.
         #[arg(long)]
         no_browser: bool,
+        /// Codex: sign in with a code shown here instead of a browser redirect.
+        #[arg(long)]
+        device: bool,
+        /// Kimi: sign in on the international kimi.ai domain instead of kimi.com.
+        #[arg(long)]
+        global: bool,
         /// Vertex: path to a service account key (JSON).
         #[arg(long)]
         file: Option<PathBuf>,
@@ -258,8 +275,25 @@ async fn run() -> Result<()> {
 
     let app = tokio::task::spawn_blocking(move || App::new(cfg, path)).await?;
     match command {
-        Some(Cmd::Login { provider, no_browser, file, location }) => {
-            login(app, &provider, no_browser, file, &location).await
+        Some(Cmd::Login { provider, account, siwc, no_browser, device, global, file, location }) => {
+            let siwc = match (provider.as_str(), siwc, account) {
+                ("siwc", None, Some(account)) | ("siwc" | "codex", Some(account), None) => Some(account),
+                ("siwc", _, _) => anyhow::bail!("name the Codex sign-in once: fusebox login siwc <account>"),
+                (_, Some(_), _) => {
+                    anyhow::bail!("`--siwc` binds to a Codex sign-in: fusebox login codex --siwc <account>")
+                }
+                (_, None, Some(extra)) => anyhow::bail!("unexpected argument `{extra}`"),
+                (_, None, None) => None,
+            };
+            match siwc {
+                Some(account) => {
+                    if global {
+                        anyhow::bail!("`--global` is for kimi; Sign in with ChatGPT has no regional sign-in");
+                    }
+                    login_siwc(app, &account, no_browser, device).await
+                }
+                None => login(app, &provider, no_browser, device, global, file, &location).await,
+            }
         }
         _ => serve(app).await,
     }
@@ -673,10 +707,29 @@ async fn watch(app: Arc<App>) {
     }
 }
 
-async fn login(app: Arc<App>, provider: &str, no_browser: bool, file: Option<PathBuf>, location: &str) -> Result<()> {
-    let Some(provider) = Provider::parse(provider) else {
-        anyhow::bail!("unknown provider `{provider}` (claude, codex, antigravity, kimi, xai, meta, devin, vertex)")
+async fn login(
+    app: Arc<App>,
+    provider: &str,
+    no_browser: bool,
+    device: bool,
+    global: bool,
+    file: Option<PathBuf>,
+    location: &str,
+) -> Result<()> {
+    let Some(target) = mgmt::login_target(provider) else {
+        anyhow::bail!(
+            "unknown provider `{provider}` (claude, codex, codex-device, antigravity, kimi, kimi-global, xai, meta, devin, vertex)"
+        )
     };
+    let provider = target.provider;
+    // Kimi, xAI and Meta always sign in with a device code.
+    let codex_device = provider == Provider::Codex && (device || target.codex_device);
+    if device && !matches!(provider, Provider::Codex | Provider::Kimi | Provider::Xai | Provider::Meta) {
+        anyhow::bail!("`--device` is for codex; {} signs in through the browser", provider.as_str());
+    }
+    if global && provider != Provider::Kimi {
+        anyhow::bail!("`--global` is for kimi; {} has no regional sign-in", provider.as_str());
+    }
     if provider == Provider::Vertex {
         let Some(path) = file else { anyhow::bail!("pass the service account key with --file key.json") };
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -684,7 +737,36 @@ async fn login(app: Arc<App>, provider: &str, no_browser: bool, file: Option<Pat
         println!("\n✓ Added Vertex service account {label}");
         return Ok(());
     }
-    let (state, login) = mgmt::start_login(&app, provider).await?;
+    let kimi_domain = if provider == Provider::Kimi {
+        Some(if global { device::kimi::DOMAIN_AI } else { target.kimi_domain.unwrap_or(device::kimi::DOMAIN_COM) })
+    } else {
+        None
+    };
+    let (state, login) = if codex_device {
+        mgmt::start_codex_device_login(&app).await?
+    } else {
+        mgmt::start_login_with_domain(&app, provider, kimi_domain).await?
+    };
+    finish_login(app, state, login, no_browser).await
+}
+
+/// Binds Sign in with ChatGPT to a Codex sign-in: OpenAI's authorization page, with the
+/// redirect on the loopback callback (port 1455) or pasted here.
+async fn login_siwc(app: Arc<App>, account: &str, no_browser: bool, device: bool) -> Result<()> {
+    if device {
+        anyhow::bail!("Sign in with ChatGPT has no device-code sign-in; use the browser redirect");
+    }
+    let acct = siwc::find_account(&app, account)?;
+    let (state, login) = mgmt::start_siwc_login(&app, &acct).await?;
+    println!(
+        "
+Binding Sign in with ChatGPT to {}",
+        acct.label
+    );
+    finish_login(app, state, login, no_browser).await
+}
+
+async fn finish_login(app: Arc<App>, state: String, login: mgmt::Login, no_browser: bool) -> Result<()> {
     if login.kind == "device" {
         println!(
             "\nOpen this URL and enter the code:\n\n  {}\n\n  code: \x1b[1m{}\x1b[0m\n",
@@ -719,7 +801,7 @@ async fn login(app: Arc<App>, provider: &str, no_browser: bool, file: Option<Pat
         tokio::select! {
             Some(input) = rx.recv(), if login.kind != "device" => {
                 let (code, _) = mgmt::parse_pasted(&input);
-                match mgmt::complete_login(&app, &state, &code).await {
+                match mgmt::complete_login_with(&app, &state, &code, mgmt::pasted_client_id(&input).as_deref()).await {
                     Ok(label) => { println!("\n✓ Signed in as {label}"); return Ok(()); }
                     Err(e) => { println!("\n✗ {e:#}"); return Err(e); }
                 }

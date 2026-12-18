@@ -944,10 +944,8 @@ fn codex_catalog(
     if crate::clients::observe_trusted(headers, crate::policy::trusted_identity_source(&cfg, headers)) {
         app.models.save_clients();
     }
-    let version = |s: &str| -> Option<Vec<u64>> {
-        s.split(['-', '+']).next().unwrap_or(s).split('.').map(str::parse).collect::<Result<Vec<_>, _>>().ok()
-    };
-    let requested_version = query.get("client_version").and_then(|s| version(s));
+    use crate::model_catalog::{codex_version, filter_codex_levels};
+    let requested_version = query.get("client_version").and_then(|s| codex_version(s));
     let snapshot = crate::model_catalog::CatalogSnapshot::new(app);
     let mut seen_slugs = std::collections::HashSet::new();
     let mut models: Vec<Value> = listed_models(app)
@@ -956,11 +954,15 @@ fn codex_catalog(
         .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| crate::policy::model_allowed(client, id)))
         .filter_map(|(id, _)| snapshot.codex_template(app, &id))
         .filter(|m| {
-            requested_version.as_ref().is_none_or(|requested| {
-                m["minimal_client_version"].as_str().and_then(version).is_none_or(|min| requested >= &min)
+            requested_version.is_none_or(|requested| {
+                m["minimal_client_version"].as_str().and_then(codex_version).is_none_or(|min| requested >= min)
             })
         })
         .filter(|m| m["slug"].as_str().is_some_and(|s| !s.trim().is_empty() && seen_slugs.insert(s.to_string())))
+        .map(|mut model| {
+            filter_codex_levels(&mut model, requested_version);
+            model
+        })
         .collect();
     if models.is_empty() {
         return (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(json!({"error":"No complete Codex model metadata is available for the selected models/client version. Check for new models in Fusebox or use the client's built-in catalog."}))).into_response();

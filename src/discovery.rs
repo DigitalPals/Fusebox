@@ -509,7 +509,21 @@ impl Store {
 /// Fetches an admitted account's model list. None if ineligible, too recent,
 /// not due, or already being checked by another caller.
 async fn refresh(app: &App, acct: &Arc<Account>, manual: bool) -> Option<bool> {
+    if !manual
+        && acct.provider == Provider::Antigravity
+        && acct.watch.is_none()
+        && app.antigravity_tos_paused_until().is_some()
+    {
+        return None;
+    }
     let _permit = app.models.begin_refresh(acct, manual).await?;
+    if !manual
+        && acct.provider == Provider::Antigravity
+        && acct.watch.is_none()
+        && app.antigravity_tos_paused_until().is_some()
+    {
+        return None;
+    }
     let now = Utc::now();
     let result = async {
         crate::oauth::ensure_fresh(app, acct, chrono::Duration::minutes(5), false).await?;
@@ -553,12 +567,14 @@ pub async fn refresh_due(app: &Arc<App>) -> bool {
 
 async fn refresh_accounts(app: &App, manual: bool) -> (usize, bool) {
     let now = Utc::now();
+    let tos_paused = !manual && app.antigravity_tos_paused_until().is_some();
     // Mark the whole manual batch due before waiting for slots, so cancellation
     // leaves its queued accounts available to the next automatic poll.
     let accounts: Vec<_> = app
         .pool
         .all()
         .into_iter()
+        .filter(|a| !(tos_paused && a.provider == Provider::Antigravity && a.watch.is_none()))
         .filter(|a| if manual { app.models.bring_forward(a, now) } else { app.models.due(a, now) })
         .collect();
     stream::iter(accounts)
@@ -1191,6 +1207,38 @@ mod tests {
         assert!(!store.due(&codex, at(30 + FIRST_RETRY + 60)));
         let reloaded = Store::load(&dir);
         assert!(!reloaded.due(&codex, at(30 + FIRST_RETRY + MIN_GAP + 1)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_antigravity_tos_pause_skips_background_discovery_for_direct_accounts() {
+        let dir = std::env::temp_dir().join(format!("fusebox-disc-tos-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("antigravity-a@x.json"),
+            json!({
+                "type": "antigravity",
+                "access_token": "tok",
+                "email": "a@x",
+                "project_id": "proj-a",
+                "expired": (Utc::now() + chrono::Duration::hours(2)).to_rfc3339()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = crate::config::Config {
+            auth_dir: dir.display().to_string(),
+            antigravity_tos_pause_seconds: 600,
+            ..Default::default()
+        };
+        let app = App::new(cfg, dir.join("config.yaml"));
+        let acct = app.pool.all().into_iter().find(|a| a.provider == Provider::Antigravity).unwrap();
+        assert!(app.models.due(&acct, Utc::now()));
+        app.arm_antigravity_tos_pause(600);
+        assert!(app.antigravity_tos_paused_until().is_some());
+        let (asked, changed) = refresh_accounts(&app, false).await;
+        assert_eq!((asked, changed), (0, false), "TOS pause must suppress background Antigravity discovery");
+        assert!(app.models.due(&acct, Utc::now()), "skipped account was not recorded as attempted");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

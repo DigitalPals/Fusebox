@@ -582,6 +582,7 @@ fn google_url(app: &App, acct: &Account, headers: &HeaderMap, model: &str) -> (S
         cache_key: None,
         provider_session: None,
         cache_defaults: true,
+        siwc: None,
     };
     let p = upstream::prepare(&t, json!({}));
     (p.url, p.headers)

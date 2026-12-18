@@ -37,10 +37,10 @@ struct RefreshLifecycle {
     active: usize,
 }
 
-struct RefreshRegistration(Arc<RefreshTaskState>);
+pub(crate) struct RefreshRegistration(Arc<RefreshTaskState>);
 
 impl RefreshTasks {
-    fn register(&self) -> Result<RefreshRegistration> {
+    pub(crate) fn register(&self) -> Result<RefreshRegistration> {
         let mut lifecycle = self.inner.lifecycle.lock();
         if lifecycle.closing {
             bail!("token refresh is unavailable while the server is shutting down");
@@ -312,11 +312,14 @@ pub async fn exchange(
                 account_id: v["account"]["uuid"].as_str().map(String::from),
                 ..Default::default()
             };
-            if o.email.is_none()
+            // Requests name the account uuid; without one in the token answer, the profile has it.
+            if (o.email.is_none() || o.account_id.is_none())
                 && let Ok(p) = claude_profile(&http, &o.access_token).await
             {
-                o.email = p["account"]["email"].as_str().map(String::from);
-                o.account_id = o.account_id.or_else(|| p["account"]["uuid"].as_str().map(String::from));
+                o.email = o.email.or_else(|| p["account"]["email"].as_str().map(String::from));
+                o.account_id = o.account_id.or_else(|| {
+                    p["account"]["uuid"].as_str().map(str::trim).filter(|u| valid_account_uuid(u)).map(String::from)
+                });
             }
             let name = format!("claude-{}.json", file_safe(o.email.as_deref().unwrap_or("account")));
             let device: String = (0..32).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
@@ -368,47 +371,244 @@ pub async fn exchange(
                 vec![("expires_in", v["expires_in"].clone()), ("timestamp", Utc::now().timestamp_millis().into())];
             Ok((o, name, extra))
         }
-        _ => {
-            let form = [
-                ("grant_type", "authorization_code"),
-                ("client_id", codex::CLIENT_ID),
-                ("code", code),
-                ("redirect_uri", codex::REDIRECT),
-                ("code_verifier", verifier),
-            ];
-            let v = read_json(
-                http.post(codex::TOKEN_URL)
-                    .header("Accept", "application/json")
-                    .form(&form)
-                    .send()
-                    .await
-                    .map_err(transport_error)?,
-            )
-            .await?;
-            let id_token = v["id_token"].as_str().unwrap_or_default().to_string();
-            let claims = jwt_claims(&id_token);
-            let auth = &claims["https://api.openai.com/auth"];
-            let o = OAuth {
-                access_token: v["access_token"].as_str().unwrap_or_default().to_string(),
-                refresh_token: v["refresh_token"].as_str().unwrap_or_default().to_string(),
-                expires_at: expiry(&v),
-                email: claims["email"].as_str().map(String::from),
-                account_id: auth["chatgpt_account_id"].as_str().map(String::from),
-                ..Default::default()
-            };
-            let plan = auth["chatgpt_plan_type"].as_str().unwrap_or("free").to_string();
-            let name =
-                format!("codex-{}-{}.json", file_safe(o.email.as_deref().unwrap_or("account")), file_safe(&plan));
-            Ok((o, name, vec![("id_token", id_token.into()), ("plan_type", plan.into())]))
-        }
+        _ => codex_exchange(&http, codex::TOKEN_URL, code, codex::REDIRECT, verifier).await,
     }
+}
+
+/// Trades a Codex authorization code for tokens and names the credential file. The
+/// browser sign-in and the device-code sign-in (whose code and verifier OpenAI hands
+/// out itself, for its own redirect URI) both end here, so their files are alike.
+pub(crate) async fn codex_exchange(
+    http: &reqwest::Client,
+    token_url: &str,
+    code: &str,
+    redirect_uri: &str,
+    verifier: &str,
+) -> Result<(OAuth, String, Vec<(&'static str, Value)>)> {
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", codex::CLIENT_ID),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", verifier),
+    ];
+    let v = read_json(
+        http.post(token_url).header("Accept", "application/json").form(&form).send().await.map_err(transport_error)?,
+    )
+    .await?;
+    let id_token = v["id_token"].as_str().unwrap_or_default().to_string();
+    let claims = jwt_claims(&id_token);
+    let auth = &claims["https://api.openai.com/auth"];
+    let o = OAuth {
+        access_token: v["access_token"].as_str().unwrap_or_default().to_string(),
+        refresh_token: v["refresh_token"].as_str().unwrap_or_default().to_string(),
+        expires_at: expiry(&v),
+        email: claims["email"].as_str().map(String::from),
+        account_id: auth["chatgpt_account_id"].as_str().map(String::from),
+        ..Default::default()
+    };
+    let plan = auth["chatgpt_plan_type"].as_str().unwrap_or("free").to_string();
+    let name = format!("codex-{}-{}.json", file_safe(o.email.as_deref().unwrap_or("account")), file_safe(&plan));
+    Ok((o, name, vec![("id_token", id_token.into()), ("plan_type", plan.into())]))
 }
 
 /// The signed-in account and its organization, which says the subscription plan.
 pub(crate) async fn claude_profile(http: &reqwest::Client, token: &str) -> Result<Value> {
-    let resp =
-        claude_headers(http.get(claude::PROFILE_URL)).bearer_auth(token).send().await.map_err(transport_error)?;
+    claude_profile_at(http, claude::PROFILE_URL, token).await
+}
+
+async fn claude_profile_at(http: &reqwest::Client, url: &str, token: &str) -> Result<Value> {
+    let resp = claude_headers(http.get(url)).bearer_auth(token).send().await.map_err(transport_error)?;
     read_json(resp).await
+}
+
+/// A Claude account uuid as the profile gives it: one plain token, nothing to escape.
+fn valid_account_uuid(uuid: &str) -> bool {
+    (1..=128).contains(&uuid.len()) && uuid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A Claude sign-in whose file has no `account_uuid`: its requests would carry an empty
+/// one in `metadata.user_id`. Gateways (`base_url`) and watch-only accounts are left alone.
+pub(crate) fn lacks_account_uuid(acct: &Account) -> bool {
+    acct.provider == Provider::Claude
+        && acct.watch.is_none()
+        && matches!(&*acct.cred.read(), Credential::OAuth(o)
+            if o.account_id.is_none() && o.base_url.is_none() && !o.access_token.is_empty())
+}
+
+/// How long until a failed profile read for the account uuid is tried again: a refusal
+/// (a setup token has no profile scope) waits six hours, other failures from five minutes
+/// up, doubling.
+fn account_uuid_backoff(failures: u32, refused: bool) -> Duration {
+    if refused {
+        return Duration::from_secs(6 * 3600);
+    }
+    Duration::from_secs((300u64 << failures.saturating_sub(1).min(7)).min(6 * 3600))
+}
+
+/// Claim a single background read per sign-in. The request never waits for the
+/// profile endpoint or the credential file. Shutdown drains accepted writes.
+fn backfill_claude_account_uuid(app: &Arc<App>, acct: &Arc<Account>) {
+    if !lacks_account_uuid(acct) || app.shutdown.is_cancelled() {
+        return;
+    }
+    #[cfg(test)]
+    let Some(url) = app.claude_profile_test_url.lock().clone() else { return };
+    #[cfg(not(test))]
+    let url = claude::PROFILE_URL.to_string();
+    let Ok(registration) = app.refresh_tasks.register() else { return };
+    let epoch = {
+        let mut st = acct.state.lock();
+        if st.account_uuid_in_flight || st.account_uuid_backoff.is_some_and(|(at, _)| at > std::time::Instant::now()) {
+            return;
+        }
+        st.account_uuid_in_flight = true;
+        st.identity_epoch
+    };
+    let (app, acct) = (app.clone(), acct.clone());
+    tokio::spawn(async move {
+        let _registration = registration;
+        let result = tokio::select! {
+            _ = app.shutdown.cancelled() => None,
+            result = read_account_uuid(&app, &acct, &url, epoch) => Some(result),
+        };
+        let refused = match result {
+            Some(Ok(uuid)) if adopt_claude_account_uuid(&acct, &uuid, epoch).await => {
+                tracing::info!(account = %acct.label, "filled in the Claude account uuid from its profile");
+                false
+            }
+            Some(Err(refused)) => refused,
+            _ => false,
+        };
+        let mut st = acct.state.lock();
+        // Rebinding (including successful adoption) clears the old claim.
+        if st.identity_epoch == epoch {
+            st.account_uuid_in_flight = false;
+            if !app.shutdown.is_cancelled() {
+                let failures = st.account_uuid_backoff.map_or(1, |(_, n)| n.saturating_add(1));
+                st.account_uuid_backoff =
+                    Some((std::time::Instant::now() + account_uuid_backoff(failures, refused), failures));
+            }
+        }
+    });
+}
+
+/// A 401 can be a stale access token. Retry once with a fresh token before
+/// treating it as a profile-scope refusal. Other failures use the shorter backoff.
+async fn read_account_uuid(app: &App, acct: &Arc<Account>, url: &str, epoch: u64) -> Result<String, bool> {
+    let http = app.http.control_for_account(acct);
+    for attempt in 0..=1 {
+        if acct.state.lock().identity_epoch != epoch || !lacks_account_uuid(acct) {
+            return Err(false);
+        }
+        let (token, can_refresh) = match &*acct.cred.read() {
+            Credential::OAuth(o) => (o.access_token.clone(), !o.refresh_token.is_empty()),
+            _ => return Err(false),
+        };
+        let read = tokio::time::timeout(Duration::from_secs(5), claude_profile_at(&http, url, &token)).await;
+        let status = match read {
+            Ok(Ok(profile)) => {
+                return profile["account"]["uuid"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|u| valid_account_uuid(u))
+                    .map(String::from)
+                    .ok_or(false);
+            }
+            Ok(Err(e)) => e.downcast_ref::<OAuthResponseFailure>().map(|f| f.status.as_u16()),
+            Err(_) => None,
+        };
+        if status != Some(401) || attempt == 1 || !can_refresh {
+            return Err(matches!(status, Some(401 | 403)));
+        }
+        if matches!(&*acct.cred.read(), Credential::OAuth(o) if o.access_token == token) {
+            ensure_fresh(app, acct, chrono::Duration::minutes(5), true).await.map_err(|_| false)?;
+        }
+    }
+    unreachable!()
+}
+
+/// Makes `uuid` the Claude sign-in's account uuid, in its file and in memory, when the
+/// account still lacks one. The file is written first, under the refresh lock and the
+/// credential file's lock, so a refresh or another process never loses it, and only the
+/// one field changes. The account keeps its quota, pauses and history.
+pub(crate) async fn adopt_claude_account_uuid(acct: &Arc<Account>, uuid: &str, epoch: u64) -> bool {
+    let uuid = uuid.trim();
+    if !valid_account_uuid(uuid) || !lacks_account_uuid(acct) {
+        return false;
+    }
+    let Ok(_guard) = tokio::time::timeout(CREDENTIAL_LOCK_WAIT, acct.refresh_lock.clone().lock_owned()).await else {
+        return false;
+    };
+    let _file_lock = match acct.path.as_deref() {
+        Some(path) => match lock_credential_file(path, CREDENTIAL_LOCK_WAIT).await {
+            Ok(lock) => lock,
+            Err(CredentialLockBusy) => return false,
+        },
+        None => None,
+    };
+    let (acct, uuid) = (acct.clone(), uuid.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let _locks = (_guard, _file_lock);
+        adopt_claude_account_uuid_locked(&acct, &uuid, epoch, crate::accounts::set_file_field).is_some()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn adopt_claude_account_uuid_locked(
+    acct: &Account,
+    uuid: &str,
+    epoch: u64,
+    write: impl FnOnce(&std::path::Path, &str, Option<Value>) -> std::io::Result<()>,
+) -> Option<()> {
+    let identity = {
+        let state = acct.state.lock();
+        let cred = acct.cred.read();
+        if state.identity_epoch != epoch
+            || cred.identity(acct.provider) != state.credential_identity
+            || !matches!(&*cred, Credential::OAuth(o) if o.account_id.is_none() && o.base_url.is_none())
+        {
+            return None;
+        }
+        state.credential_identity.clone()
+    };
+    if let Some(path) = acct.path.as_deref() {
+        // Finish a pending rotation first, so it cannot overwrite the uuid later.
+        retry_pending_save(acct, true);
+        if acct.pending_oauth_save.lock().is_some() {
+            return None;
+        }
+        // Only the refresh and file locks span disk I/O. A concurrent reload can
+        // change the allocation, so verify it again before publishing.
+        let (provider, disk, _, _) = crate::accounts::read_oauth_file(path)?;
+        if provider != acct.provider
+            || disk.account_id.is_some()
+            || Credential::OAuth(disk).identity(provider) != identity
+        {
+            return None;
+        }
+        if let Err(error) = write(path, "account_uuid", Some(uuid.into())) {
+            tracing::warn!(account = %acct.label, "saving the Claude account uuid failed: {error}");
+            return None;
+        }
+    }
+    let mut state = acct.state.lock();
+    let mut cred = acct.cred.write();
+    if state.identity_epoch != epoch
+        || state.credential_identity != identity
+        || cred.identity(acct.provider) != identity
+    {
+        return None;
+    }
+    let Credential::OAuth(o) = &mut *cred else { return None };
+    if o.account_id.is_some() || o.base_url.is_some() {
+        return None;
+    }
+    o.account_id = Some(uuid.to_string());
+    o.raw.insert("account_uuid".into(), uuid.into());
+    state.rebind_identity(cred.identity(acct.provider));
+    Some(())
 }
 
 /// The plan a Claude profile names, written the way ChatGPT names its plans: `max_20x`,
@@ -448,6 +648,207 @@ pub fn file_safe(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || "@._-".contains(c) { c } else { '_' }).collect()
 }
 
+/// How long a refresh waits for another process (a CLI, a second Fusebox) that is
+/// refreshing the same credential file: longer than a token request may take (30 s), so
+/// a live holder is done by then. A holder that died has already released the lock; one
+/// still holding it is mid-refresh, so the waiter fails rather than send the refresh token
+/// the holder may be rotating ([`CredentialLockBusy`]).
+pub(crate) const CREDENTIAL_LOCK_WAIT: Duration = Duration::from_secs(35);
+
+/// Another process held a credential file's lock for the whole wait: it is refreshing
+/// that file now. A refresh token it may be rotating must not be sent a second time, so
+/// the waiter fails for now; the next try reads what the holder saved.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CredentialLockBusy;
+
+impl std::fmt::Display for CredentialLockBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another process is refreshing this credential file; try again shortly")
+    }
+}
+
+impl std::error::Error for CredentialLockBusy {}
+
+/// How long a refresh waits for the credential file's lock ([`CREDENTIAL_LOCK_WAIT`]).
+pub(crate) fn credential_lock_wait(app: &App) -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = *app.credential_lock_test_wait.lock() {
+        return wait;
+    }
+    let _ = app;
+    CREDENTIAL_LOCK_WAIT
+}
+
+/// The failure is another process holding the credential file's lock, not the account's.
+pub(crate) fn lock_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CredentialLockBusy>().is_some()
+}
+
+/// An exclusive advisory lock on `<credential>.lock`, the file CLIProxyAPI locks around
+/// its Codex token saves. Released when dropped.
+pub(crate) struct CredentialFileLock {
+    file: std::fs::File,
+}
+
+impl Drop for CredentialFileLock {
+    fn drop(&mut self) {
+        // By name: newer standard libraries have an inherent File::unlock. A forked child
+        // may still hold the descriptor, so release explicitly rather than on close.
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+/// `<credential>.lock`, beside the credential file. The account scan and the auth
+/// directory watcher read only `.json` files, so it is never taken for an account.
+pub(crate) fn credential_lock_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    name.into()
+}
+
+fn open_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    // A lock file another program made with looser permissions is made private too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata().is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(file)
+}
+
+/// Takes the lock, trying again until `wait` runs out: `Ok(None)` then. Blocks the
+/// calling thread, so async code goes through [`lock_credential_file`].
+fn lock_credential_file_blocking(
+    path: &std::path::Path,
+    wait: Duration,
+) -> std::io::Result<Option<CredentialFileLock>> {
+    let file = open_lock_file(&credential_lock_path(path))?;
+    let deadline = std::time::Instant::now() + wait;
+    let contended = fs2::lock_contended_error().raw_os_error();
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(Some(CredentialFileLock { file })),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == contended => {}
+            Err(e) => return Err(e),
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(left.min(Duration::from_millis(25)));
+    }
+}
+
+/// The cross-process lock on a credential file, taken off the async runtime and given up
+/// after `wait`. `Ok(None)` when the file system can't lock (a read-only directory, no
+/// lock support): the caller goes on without it, as it did before there was a lock.
+/// [`CredentialLockBusy`] when another process held it all along: the caller fails
+/// closed, since that process is refreshing the same tokens.
+pub(crate) async fn lock_credential_file(
+    path: &std::path::Path,
+    wait: Duration,
+) -> Result<Option<CredentialFileLock>, CredentialLockBusy> {
+    let owned = path.to_path_buf();
+    match tokio::task::spawn_blocking(move || lock_credential_file_blocking(&owned, wait)).await {
+        Ok(Ok(Some(lock))) => Ok(Some(lock)),
+        Ok(Ok(None)) => {
+            tracing::warn!(
+                "another process held the credential lock for {}s; not refreshing alongside it",
+                wait.as_secs()
+            );
+            Err(CredentialLockBusy)
+        }
+        Ok(Err(e)) => {
+            tracing::debug!("credential lock unavailable ({}); going on without it", e.kind());
+            Ok(None)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Under the credential file's lock, before asking the token endpoint: the file's copy
+/// when another process (a CLI, a second Fusebox) rotated the token since this account
+/// last read it, made the account's credential. The `bool` says its access token is
+/// fresh beyond `margin`, so no refresh is needed at all; otherwise the refresh goes on
+/// with the newer refresh token. `None` while a save is pending (memory is newer than the
+/// file), when the file holds another account (a reload replaces it), or when the file
+/// has nothing newer.
+fn adopt_newer_on_disk(acct: &Account, current: &OAuth, margin: chrono::Duration) -> Option<(OAuth, bool)> {
+    let path = acct.path.as_ref()?;
+    let pending = acct.pending_oauth_save.lock();
+    if pending.is_some() {
+        return None;
+    }
+    let (provider, disk, _, _) = crate::accounts::read_oauth_file(path)?;
+    if provider != acct.provider {
+        return None;
+    }
+    if matches!((disk.expires_at, current.expires_at), (Some(d), Some(c)) if d < c) {
+        return None;
+    }
+    let rotated = !disk.refresh_token.is_empty() && disk.refresh_token != current.refresh_token;
+    let fresh = !disk.access_token.is_empty()
+        && disk.access_token != current.access_token
+        && disk.expires_at.is_none_or(|t| t - Utc::now() >= margin);
+    if !rotated && !fresh {
+        return None;
+    }
+    let mut state = acct.state.lock();
+    let mut cred = acct.cred.write();
+    let identity = Credential::OAuth(disk.clone()).identity(provider);
+    if identity != state.credential_identity || cred.identity(provider) != state.credential_identity {
+        return None;
+    }
+    let mut disk = disk;
+    crate::siwc::carry(&cred, &mut disk, false, state.siwc.pending_save.is_some());
+    let adopted = Credential::OAuth(disk.clone());
+    if crate::siwc::differs(&cred, &adopted) {
+        state.siwc_generation += 1;
+    }
+    *cred = adopted;
+    Some((disk, fresh))
+}
+
+/// The refresh itself, with the credential file locked against other processes for the
+/// whole of it: read the file again, use a token another process already rotated, and
+/// only otherwise ask the token endpoint and save what it answers.
+async fn refresh_file_locked(
+    acct: &Arc<Account>,
+    http: reqwest::Client,
+    mut old: OAuth,
+    margin: chrono::Duration,
+    lock_wait: Duration,
+) -> Result<()> {
+    let _file_lock = match acct.path.as_deref() {
+        Some(path) => lock_credential_file(path, lock_wait).await?,
+        None => None,
+    };
+    if let Some((disk, fresh)) = adopt_newer_on_disk(acct, &old, margin) {
+        if fresh {
+            tracing::info!(account = %acct.label, "another process already refreshed the token; using it");
+            let mut st = acct.state.lock();
+            st.refresh_backoff = None;
+            if st.last_error(Utc::now()).is_some_and(refresh_failure) {
+                st.clear_error();
+            }
+            return Ok(());
+        }
+        tracing::info!(account = %acct.label, "the credential file holds a newer refresh token; refreshing with it");
+        old = disk;
+    }
+    refresh_and_report(acct, http, old, margin).await
+}
+
 /// Refreshes an account's access token if it expires within `margin`.
 pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Duration, force: bool) -> Result<()> {
     // Nothing reaches the provider for a watch-only account: model lists, quota checks,
@@ -462,7 +863,7 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
         app.reload_accounts();
         bail!("account identity changed; reload accounts");
     }
-    retry_pending_save(acct, false);
+    retry_pending_save_file_locked(acct, false).await;
     let identity = acct.cred.read().identity(acct.provider);
     if identity != acct.state.lock().credential_identity {
         app.reload_accounts();
@@ -515,6 +916,7 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     }
     let http = app.http.control_for_account(acct);
     let refreshing = acct.clone();
+    let lock_wait = credential_lock_wait(app);
     let registration = app.refresh_tasks.register()?;
     // Once submitted, a refresh may rotate the provider's token even if the
     // waiting request is cancelled. Keep the bounded refresh + publication alive
@@ -522,7 +924,7 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     let result = tokio::spawn(async move {
         let _registration = registration;
         let _guard = guard;
-        refresh_and_report(&refreshing, http, old, margin).await
+        refresh_file_locked(&refreshing, http, old, margin, lock_wait).await
     })
     .await
     .context("token refresh task failed")?;
@@ -530,6 +932,17 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     if identity != acct.state.lock().credential_identity {
         app.reload_accounts();
         bail!("account identity changed; reload accounts");
+    }
+    // Another process is refreshing this file: its new token is read on the next try, and
+    // until then the current one serves if it still can.
+    if let Err(e) = &result
+        && lock_busy(e)
+        && !force
+        && matches!(&*acct.cred.read(), Credential::OAuth(o)
+            if !o.access_token.is_empty() && o.expires_at.is_none_or(|t| t > Utc::now()))
+    {
+        tracing::info!(account = %acct.label, "another process is refreshing this sign-in; its current token still serves");
+        return Ok(());
     }
     // A final answer still leaves the access token to serve with until it expires.
     if result.is_err()
@@ -583,6 +996,13 @@ fn lift_stale_hold(acct: &Account) {
     if let Some(id) = st.refresh_hold.take().and_then(|hold| hold.error_id) {
         st.clear_error_if(&id);
     }
+}
+
+/// The token endpoint's final answer to a Codex-style refresh, as safe text: one no retry
+/// with the same refresh token can change. Sign in with ChatGPT holds its grant on it.
+pub(crate) fn final_codex_answer(error: &anyhow::Error) -> Option<String> {
+    let failure = error.downcast_ref::<OAuthResponseFailure>()?;
+    final_refresh_answer(Provider::Codex, failure).then(|| failure.to_string())
 }
 
 /// Token-endpoint answers that no retry with the same refresh token can change. Vertex
@@ -684,6 +1104,8 @@ fn adopt_rotated(acct: &Account, refused: &OAuth) -> Option<OAuth> {
     if identity != state.credential_identity || cred.identity(provider) != state.credential_identity {
         return None;
     }
+    let mut disk = disk;
+    crate::siwc::carry(&cred, &mut disk, false, state.siwc.pending_save.is_some());
     *cred = Credential::OAuth(disk.clone());
     Some(disk)
 }
@@ -772,10 +1194,11 @@ async fn refresh_locked(acct: &Arc<Account>, http: reqwest::Client, old: OAuth) 
                 "refresh_token": old.refresh_token,
                 "scope": claude::SCOPE,
             });
-            let v = read_json(
-                claude_headers(http.post(claude::TOKEN_URL)).json(&body).send().await.map_err(transport_error)?,
-            )
-            .await?;
+            let token_url = claude::TOKEN_URL;
+            #[cfg(test)]
+            let token_url = old.field("token_endpoint").unwrap_or(token_url);
+            let v = read_json(claude_headers(http.post(token_url)).json(&body).send().await.map_err(transport_error)?)
+                .await?;
             OAuth {
                 email: v["account"]["email_address"].as_str().map(String::from).or(old.email.clone()),
                 account_id: v["account"]["uuid"].as_str().map(String::from).or(old.account_id.clone()),
@@ -824,12 +1247,17 @@ async fn refresh_locked(acct: &Arc<Account>, http: reqwest::Client, old: OAuth) 
         }
         Provider::Kimi => {
             let device_id = old.field("device_id").map(String::from).unwrap_or_else(|| acct.device_id.clone());
+            let domain = device::kimi::domain_of(&old);
+            extra.push(("domain", domain.into()));
+            let token_url = device::kimi::token_url(domain);
+            #[cfg(test)]
+            let token_url = old.field("token_endpoint").unwrap_or(token_url);
             let form = [
                 ("client_id", device::kimi::CLIENT_ID),
                 ("grant_type", "refresh_token"),
                 ("refresh_token", old.refresh_token.as_str()),
             ];
-            let mut rb = http.post(device::kimi::TOKEN_URL).header("accept", "application/json").form(&form);
+            let mut rb = http.post(token_url).header("accept", "application/json").form(&form);
             for (k, v) in device::kimi_headers(&device_id) {
                 rb = rb.header(k, v);
             }
@@ -907,20 +1335,34 @@ pub(crate) fn publish_refreshed(acct: &Account, mut credential: OAuth, extra: Ve
             fields.retain(|(existing, _)| existing != key);
             fields.push((key.into(), value));
         }
-        let refreshed = Credential::OAuth(credential.clone());
-        let identity = refreshed.identity(acct.provider);
+        let identity = Credential::OAuth(credential.clone()).identity(acct.provider);
         let mut state = acct.state.lock();
         let mut cred = acct.cred.write();
         if cred.identity(acct.provider) != state.credential_identity {
             *pending = None;
             return false;
         }
+        // The outer sign-in's refresh never changes Sign in with ChatGPT: keep the grant
+        // (and its switch) as memory holds them now, which a SIWC renewal may have changed
+        // since this refresh started.
+        crate::siwc::carry(&cred, &mut credential, true, false);
+        let refreshed = Credential::OAuth(credential.clone());
         let expected_identity = pending
             .as_ref()
             .map(|save| save.expected_identity.clone())
             .unwrap_or_else(|| state.credential_identity.clone());
+        // A Claude refresh that names the account uuid the file lacked is the same sign-in.
+        let gained_uuid = acct.provider == Provider::Claude
+            && matches!(&*cred, Credential::OAuth(old) if old.account_id.is_none()
+                && credential.account_id.is_some()
+                && old.base_url == credential.base_url
+                && (old.email.is_none() || old.email == credential.email));
         *cred = refreshed;
-        state.update_identity(identity);
+        if gained_uuid {
+            state.rebind_identity(identity);
+        } else {
+            state.update_identity(identity);
+        }
         if acct.path.is_some() {
             *pending = Some(PendingOAuthSave {
                 credential,
@@ -935,6 +1377,21 @@ pub(crate) fn publish_refreshed(acct: &Account, mut credential: OAuth, extra: Ve
     identity == acct.state.lock().credential_identity
 }
 
+/// [`retry_pending_save`] under the credential file's lock, as every other save of the
+/// file: when another process holds it, this try is skipped and a later one saves.
+pub(crate) async fn retry_pending_save_file_locked(acct: &Account, force: bool) {
+    let due = acct
+        .pending_oauth_save
+        .lock()
+        .as_ref()
+        .is_some_and(|saved| force || saved.retry_at <= std::time::Instant::now());
+    let Some(path) = acct.path.as_deref().filter(|_| due) else { return };
+    if let Ok(_file_lock) = lock_credential_file(path, Duration::ZERO).await {
+        retry_pending_save(acct, force);
+    }
+}
+
+/// The caller holds the credential file's lock, or has found it can't be taken.
 fn retry_pending_save(acct: &Account, force: bool) {
     let mut pending = acct.pending_oauth_save.lock();
     let (Some(saved), Some(path)) = (pending.as_ref(), acct.path.as_ref()) else { return };
@@ -979,12 +1436,14 @@ fn access_of(v: &Value) -> Result<String> {
     Ok(v["access_token"].as_str().ok_or_else(|| anyhow!("missing access_token"))?.to_string())
 }
 
-/// Fresh credentials plus any per-provider setup (Antigravity's Cloud project).
-pub async fn ensure_ready(app: &App, acct: &Arc<Account>) -> Result<()> {
+/// Fresh credentials plus any per-provider setup (Antigravity's Cloud project, a Claude
+/// sign-in's account uuid).
+pub async fn ensure_ready(app: &Arc<App>, acct: &Arc<Account>) -> Result<()> {
     ensure_fresh(app, acct, chrono::Duration::minutes(5), false).await?;
     if acct.provider == Provider::Antigravity && acct.is_oauth() {
         antigravity::ensure_ready(app, acct).await.map_err(sanitize_custom_error)?;
     }
+    backfill_claude_account_uuid(app, acct);
     Ok(())
 }
 
@@ -996,7 +1455,7 @@ pub async fn refresher(app: Arc<App>) {
             .for_each_concurrent(4, |acct| {
                 let app = &app;
                 async move {
-                    retry_pending_save(&acct, true);
+                    retry_pending_save_file_locked(&acct, true).await;
                     if !acct.is_oauth() || acct.state.lock().disabled {
                         return;
                     }
@@ -1008,6 +1467,19 @@ pub async fn refresher(app: Arc<App>) {
                     // `ensure_fresh` logs and shows its failures, once each.
                     if let Err(e) = ensure_fresh(app, &acct, chrono::Duration::minutes(10), false).await {
                         tracing::debug!(account = %acct.label, "token refresh: {e:#}");
+                    }
+                    // Sign in with ChatGPT renews on its own, only where it is on, and only
+                    // within its lead and past `earliest_refresh_at` (its gate says when).
+                    if crate::siwc::account_enabled(&acct) {
+                        if let Err(e) = crate::siwc::retry_pending_save(&acct).await {
+                            tracing::debug!(account = %acct.label, "saving the pending Sign in with ChatGPT grant: {e:#}");
+                        }
+                        if crate::siwc::unready(&acct).is_none()
+                            && let Err(e) =
+                                crate::siwc::ensure_fresh(app, &acct, crate::siwc::refresh_lead(), false).await
+                        {
+                            tracing::debug!(account = %acct.label, "Sign in with ChatGPT renewal: {e:#}");
+                        }
                     }
                 }
             })
@@ -1111,6 +1583,290 @@ mod tests {
         app.reload_accounts();
         assert!(!app.pool.all()[0].state.lock().disabled);
         assert_eq!(app.pool.all()[0].priority, 0);
+    }
+
+    fn claude_file_without_uuid(directory: &Directory) -> std::path::PathBuf {
+        let path = directory.0.join("claude-user.json");
+        std::fs::write(
+            &path,
+            json!({"type":"claude","access_token":"FAKE_ACCESS","refresh_token":"FAKE_REFRESH",
+                "email":"user@example.test","retained":"keep"})
+            .to_string(),
+        )
+        .unwrap();
+        path
+    }
+
+    async fn wait_for_profile(acct: &Account) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while acct.state.lock().account_uuid_in_flight {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("background profile task finished");
+    }
+
+    #[tokio::test]
+    async fn kimi_refresh_persists_the_resolved_domain_after_normalizing_the_file_type() {
+        for (kind, domain) in [("kimi-ai", "kimi.ai"), ("kimi", "kimi.com")] {
+            let directory = Directory::new();
+            let endpoint =
+                TokenEndpoint::new(vec![("old", 200, json!({"access_token":"new","expires_in":3600}))]).await;
+            let path = directory.0.join("account.json");
+            std::fs::write(
+                &path,
+                json!({"type":kind,"access_token":"old","refresh_token":"old","token_endpoint":endpoint.url})
+                    .to_string(),
+            )
+            .unwrap();
+            let app = App::new(
+                Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+                directory.0.join("config.yaml"),
+            );
+            let acct = app.pool.all().remove(0);
+            ensure_fresh(&app, &acct, chrono::Duration::zero(), true).await.unwrap();
+            let (_, disk, _, _) = crate::accounts::read_oauth_file(&path).unwrap();
+            assert_eq!(disk.field("type"), Some("kimi"));
+            assert_eq!(disk.field("domain"), Some(domain));
+            assert_eq!(device::kimi::domain_of(&disk), domain);
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_401_refreshes_once_and_retries_with_the_new_access_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let server = crate::routing_tests::serve(
+            axum::Router::new()
+                .route(
+                    "/token",
+                    axum::routing::post(|| async { axum::Json(json!({"access_token":"renewed","expires_in":3600})) }),
+                )
+                .route(
+                    "/profile",
+                    axum::routing::get(move |headers: axum::http::HeaderMap| {
+                        let n = seen.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if n == 0 {
+                                assert_eq!(headers["authorization"], "Bearer FAKE_ACCESS");
+                                (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({})))
+                            } else {
+                                assert_eq!(headers["authorization"], "Bearer renewed");
+                                (axum::http::StatusCode::OK, axum::Json(json!({"account":{"uuid":"renewed-uuid"}})))
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let directory = Directory::new();
+        let path = claude_file_without_uuid(&directory);
+        crate::accounts::set_file_field(&path, "token_endpoint", Some(json!(format!("{}/token", server.url)))).unwrap();
+        let app = App::new(
+            Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+            directory.0.join("config.yaml"),
+        );
+        *app.claude_profile_test_url.lock() = Some(format!("{}/profile", server.url));
+        let acct = app.pool.all().remove(0);
+        ensure_ready(&app, &acct).await.unwrap();
+        wait_for_profile(&acct).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(crate::upstream::creds(&acct).3.as_deref(), Some("renewed-uuid"));
+        assert!(acct.state.lock().account_uuid_backoff.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_claude_sign_in_without_account_uuid_gets_it_from_its_profile_once() {
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let status = Arc::new(AtomicU16::new(403));
+        let (seen, answer) = (calls.clone(), status.clone());
+        let router = axum::Router::new().route(
+            "/api/oauth/profile",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let (seen, answer) = (seen.clone(), answer.clone());
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(headers["authorization"], "Bearer FAKE_ACCESS");
+                    let status = answer.load(Ordering::SeqCst);
+                    let body = if status == 200 {
+                        json!({"account":{"uuid":"acct-uuid-1","email":"user@example.test"}})
+                    } else {
+                        json!({"error":{"type":"permission_error","message":"setup tokens have no profile"}})
+                    };
+                    (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let directory = Directory::new();
+        let path = claude_file_without_uuid(&directory);
+        let app = App::new(
+            Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+            directory.0.join("config.yaml"),
+        );
+        *app.claude_profile_test_url.lock() = Some(format!("{origin}/api/oauth/profile"));
+        let account = app.pool.all()[0].clone();
+        assert!(lacks_account_uuid(&account));
+        let paused = Utc::now() + chrono::Duration::minutes(10);
+        account.rate_limit("claude-opus-5-5", paused, "429: limited");
+        let (identity, epoch) = {
+            let st = account.state.lock();
+            (st.credential_identity.clone(), st.identity_epoch)
+        };
+
+        // A refused profile (a setup token) isn't asked again on the next request.
+        ensure_ready(&app, &account).await.unwrap();
+        assert!(account.state.lock().account_uuid_in_flight, "ensure_ready returns before the profile read");
+        ensure_ready(&app, &account).await.unwrap();
+        wait_for_profile(&account).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(lacks_account_uuid(&account));
+        let (retry_at, failures) = account.state.lock().account_uuid_backoff.unwrap();
+        assert_eq!(failures, 1);
+        assert!(retry_at > std::time::Instant::now() + Duration::from_secs(5 * 3600));
+
+        // Once it answers, the uuid is in the file and in memory, and nothing else moves.
+        status.store(200, Ordering::SeqCst);
+        account.state.lock().account_uuid_backoff = None;
+        ensure_ready(&app, &account).await.unwrap();
+        wait_for_profile(&account).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(crate::upstream::creds(&account).3.as_deref(), Some("acct-uuid-1"));
+        let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["account_uuid"], "acct-uuid-1");
+        assert_eq!((&disk["access_token"], &disk["refresh_token"]), (&json!("FAKE_ACCESS"), &json!("FAKE_REFRESH")));
+        assert_eq!(disk["retained"], "keep");
+        {
+            let st = account.state.lock();
+            assert_eq!(st.credential_identity, account.cred.read().identity(Provider::Claude));
+            assert_ne!(st.credential_identity, identity);
+            assert_eq!(st.identity_epoch, epoch + 1, "prepared requests carry the new uuid");
+            assert!(st.account_uuid_backoff.is_none());
+        }
+        assert_eq!(account.cooling_until("claude-opus-5-5"), Some(paused), "the account keeps its pauses");
+        // A reload finds the same sign-in.
+        app.reload_accounts();
+        let reloaded = app.pool.all()[0].clone();
+        assert_eq!(reloaded.cooling_until("claude-opus-5-5"), Some(paused));
+        assert_eq!(reloaded.state.lock().identity_epoch, epoch + 1);
+        // Nothing more to ask.
+        ensure_ready(&app, &reloaded).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn uuid_save_releases_account_locks_and_rechecks_the_epoch_after_io() {
+        let directory = Directory::new();
+        let path = claude_file_without_uuid(&directory);
+        let app = App::new(
+            Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+            directory.0.join("config.yaml"),
+        );
+        let acct = app.pool.all().remove(0);
+        let epoch = acct.state.lock().identity_epoch;
+        let _guard = acct.refresh_lock.lock().await;
+        let _file = lock_credential_file(&path, CREDENTIAL_LOCK_WAIT).await.unwrap();
+        let mut wrote = false;
+        let saved = adopt_claude_account_uuid_locked(&acct, "uuid", epoch, |path, key, value| {
+            assert!(acct.cred.try_write().is_some());
+            let mut state = acct.state.try_lock().expect("state lock released for disk I/O");
+            state.identity_epoch += 1;
+            drop(state);
+            wrote = true;
+            crate::accounts::set_file_field(path, key, value)
+        });
+        assert!(wrote && saved.is_none());
+        assert!(lacks_account_uuid(&acct));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_stalled_profile_read_and_drains_its_registration() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let server = crate::routing_tests::serve(axum::Router::new().fallback(move || {
+            signal.notify_one();
+            std::future::pending::<String>()
+        }))
+        .await;
+        let dir = Directory::new();
+        claude_file_without_uuid(&dir);
+        let app = App::new(
+            Config { auth_dir: dir.0.to_string_lossy().into(), ..Default::default() },
+            dir.0.join("config.yaml"),
+        );
+        *app.claude_profile_test_url.lock() = Some(server.url.clone());
+        let acct = app.pool.all().remove(0);
+        tokio::time::timeout(Duration::from_secs(2), ensure_ready(&app, &acct)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+        app.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), app.refresh_tasks.shutdown()).await.unwrap();
+        assert!(!acct.state.lock().account_uuid_in_flight);
+        assert!(acct.state.lock().account_uuid_backoff.is_none());
+        assert!(lacks_account_uuid(&acct));
+    }
+
+    #[tokio::test]
+    async fn an_account_uuid_is_only_adopted_for_the_sign_in_the_file_still_holds() {
+        let directory = Directory::new();
+        let path = claude_file_without_uuid(&directory);
+        let app = App::new(
+            Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+            directory.0.join("config.yaml"),
+        );
+        let account = app.pool.all()[0].clone();
+        let epoch = account.state.lock().identity_epoch;
+        assert!(!adopt_claude_account_uuid(&account, "bad uuid with spaces", epoch).await);
+        assert!(!adopt_claude_account_uuid(&account, "", epoch).await);
+        // Another sign-in replaced the file meanwhile: the reload sorts that out.
+        crate::accounts::set_file_field(&path, "email", Some(json!("someone-else@example.test"))).unwrap();
+        assert!(!adopt_claude_account_uuid(&account, "acct-uuid-1", epoch).await);
+        assert!(lacks_account_uuid(&account));
+        let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk.get("account_uuid").is_none());
+        // A gateway sign-in (`base_url`) is left alone.
+        crate::accounts::set_file_field(&path, "email", Some(json!("user@example.test"))).unwrap();
+        crate::accounts::set_file_field(&path, "base_url", Some(json!("https://gateway.example"))).unwrap();
+        app.reload_accounts();
+        assert!(!lacks_account_uuid(&app.pool.all()[0]));
+        assert!(!adopt_claude_account_uuid(&app.pool.all()[0], "acct-uuid-1", epoch).await);
+        // Backoff: refusals wait six hours, other failures from five minutes up.
+        assert_eq!(account_uuid_backoff(1, true), Duration::from_secs(6 * 3600));
+        assert_eq!(account_uuid_backoff(1, false), Duration::from_secs(300));
+        assert_eq!(account_uuid_backoff(3, false), Duration::from_secs(1200));
+        assert_eq!(account_uuid_backoff(30, false), Duration::from_secs(6 * 3600));
+    }
+
+    #[test]
+    fn a_claude_refresh_that_names_the_missing_uuid_keeps_the_accounts_state() {
+        let directory = Directory::new();
+        let path = claude_file_without_uuid(&directory);
+        let app = App::new(
+            Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() },
+            directory.0.join("config.yaml"),
+        );
+        let account = app.pool.all()[0].clone();
+        let paused = Utc::now() + chrono::Duration::minutes(10);
+        account.rate_limit("claude-opus-5-5", paused, "429: limited");
+        let epoch = account.state.lock().identity_epoch;
+        let Credential::OAuth(mut credential) = account.cred.read().clone() else { unreachable!() };
+        credential.access_token = "FAKE_ROTATED".into();
+        credential.account_id = Some("acct-uuid-1".into());
+        assert!(publish_refreshed(&account, credential.clone(), vec![]));
+        assert_eq!(account.cooling_until("claude-opus-5-5"), Some(paused));
+        assert_eq!(account.state.lock().identity_epoch, epoch + 1);
+        let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["account_uuid"], "acct-uuid-1");
+        // A different sign-in is still a new account.
+        credential.account_id = Some("acct-uuid-2".into());
+        assert!(publish_refreshed(&account, credential, vec![]));
+        assert!(account.cooling_until("claude-opus-5-5").is_none());
     }
 
     #[test]
@@ -1368,7 +2124,8 @@ mod tests {
         assert_eq!(account.state.lock().last_error(Utc::now()), None, "the sign-in error ends with the hold");
         assert_eq!(endpoint.calls(), 1);
 
-        // Another program rotated the token on disk before the refusal: use its token.
+        // Another program rotated the token on disk before the refresh: the file is read
+        // again under its lock, so the old refresh token is never sent.
         let directory = Directory::new();
         let app = signed_in(&directory, &endpoint, "FAKE_REFUSED", -chrono::Duration::minutes(1));
         let account = app.pool.all().pop().unwrap();
@@ -1379,13 +2136,242 @@ mod tests {
         )
         .unwrap();
         ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await.unwrap();
-        assert_eq!(endpoint.calls(), 3, "the refused token, then the one on disk");
+        assert_eq!(endpoint.calls(), 2, "only the token on disk");
         let Credential::OAuth(current) = account.cred.read().clone() else { unreachable!() };
         assert_eq!((current.access_token.as_str(), current.refresh_token.as_str()), ("FAKE_RENEWED", "FAKE_NEXT"));
         assert!(account.state.lock().refresh_hold.is_none());
         assert!(!account.held_out());
         let saved: Value = serde_json::from_slice(&std::fs::read(directory.0.join("account.json")).unwrap()).unwrap();
         assert_eq!(saved["refresh_token"], "FAKE_NEXT");
+    }
+
+    /// Writes what another process's refresh leaves in an xAI credential file.
+    fn rotate_on_disk(directory: &Directory, endpoint: &TokenEndpoint, access: &str, refresh: &str) {
+        std::fs::write(
+            directory.0.join("account.json"),
+            json!({"type":"xai", "access_token":access, "refresh_token":refresh,
+                "expired": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(), "token_endpoint":endpoint.url})
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_credential_lock_is_exclusive_private_and_never_waits_past_its_bound() {
+        let directory = Directory::new();
+        let path = directory.0.join("account.json");
+        let lock_path = credential_lock_path(&path);
+        assert_eq!(lock_path, directory.0.join("account.json.lock"));
+        // A lock file left behind, not held, with looser permissions: taken at once, made private.
+        std::fs::write(&lock_path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let first = lock_credential_file_blocking(&path, Duration::ZERO).unwrap().expect("a stale lock file is free");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // A second holder (another open, as another process has) waits, then gives up.
+        let started = std::time::Instant::now();
+        assert!(lock_credential_file_blocking(&path, Duration::from_millis(80)).unwrap().is_none());
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert!(started.elapsed() < Duration::from_secs(2), "bounded");
+        // Released by the first holder while the second waits: the second gets it.
+        let waiter = std::thread::spawn({
+            let path = path.clone();
+            move || lock_credential_file_blocking(&path, Duration::from_secs(10)).unwrap().is_some()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished(), "no overlap while the first holds it");
+        drop(first);
+        assert!(waiter.join().unwrap());
+        // The lock file is not a credential: the account scan skips it.
+        std::fs::write(&path, json!({"type":"codex","access_token":"FAKE_ACCESS"}).to_string()).unwrap();
+        let cfg = Config { auth_dir: directory.0.to_string_lossy().into(), ..Default::default() };
+        let app = App::new(cfg, directory.0.join("config.yaml"));
+        assert_eq!(app.pool.all().len(), 1);
+        assert!(lock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_credential_lock_does_not_block_the_runtime() {
+        let directory = Directory::new();
+        let path = directory.0.join("account.json");
+        let held = lock_credential_file_blocking(&path, Duration::ZERO).unwrap().unwrap();
+        let waiting = tokio::spawn({
+            let path = path.clone();
+            async move { lock_credential_file(&path, Duration::from_secs(10)).await.is_ok_and(|lock| lock.is_some()) }
+        });
+        // The runtime still runs other work while the lock is awaited.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        drop(held);
+        assert!(tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap());
+        // A lock another process keeps past the wait is busy: given up, and the caller
+        // told so, rather than waited on forever or skipped.
+        let _held = lock_credential_file_blocking(&path, Duration::ZERO).unwrap().unwrap();
+        assert!(lock_credential_file(&path, Duration::from_millis(50)).await.is_err());
+        // A file system that can't lock at all is no contention: the caller goes on without.
+        let unlockable = directory.0.join("missing").join("account.json");
+        assert!(matches!(lock_credential_file(&unlockable, Duration::ZERO).await, Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn a_token_another_process_refreshed_under_the_lock_is_used_without_asking_again() {
+        let endpoint = TokenEndpoint::new(vec![(
+            "FAKE_OLD",
+            200,
+            json!({"access_token":"FAKE_OURS", "refresh_token":"FAKE_OURS_NEXT", "expires_in":3600}),
+        )])
+        .await;
+        let directory = Directory::new();
+        let app = signed_in(&directory, &endpoint, "FAKE_OLD", -chrono::Duration::minutes(1));
+        let account = app.pool.all().pop().unwrap();
+        // Another process (a CLI, a second Fusebox) is refreshing the same file.
+        let path = directory.0.join("account.json");
+        let other = lock_credential_file_blocking(&path, Duration::ZERO).unwrap().unwrap();
+        let refresh = tokio::spawn({
+            let (app, account) = (app.clone(), account.clone());
+            async move { ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!refresh.is_finished(), "the refresh waits for the other process");
+        assert_eq!(endpoint.calls(), 0);
+        rotate_on_disk(&directory, &endpoint, "FAKE_THEIRS", "FAKE_THEIRS_NEXT");
+        drop(other);
+        tokio::time::timeout(Duration::from_secs(5), refresh).await.unwrap().unwrap().unwrap();
+        assert_eq!(endpoint.calls(), 0, "the rotated refresh token was never sent again");
+        let Credential::OAuth(current) = account.cred.read().clone() else { unreachable!() };
+        assert_eq!(
+            (current.access_token.as_str(), current.refresh_token.as_str()),
+            ("FAKE_THEIRS", "FAKE_THEIRS_NEXT")
+        );
+        assert!(account.pending_oauth_save.lock().is_none());
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["refresh_token"], "FAKE_THEIRS_NEXT");
+
+        // A fresh access token on disk under the same refresh token is used as well.
+        let directory = Directory::new();
+        let app = signed_in(&directory, &endpoint, "FAKE_OLD", -chrono::Duration::minutes(1));
+        let account = app.pool.all().pop().unwrap();
+        rotate_on_disk(&directory, &endpoint, "FAKE_THEIRS", "FAKE_OLD");
+        ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await.unwrap();
+        assert_eq!(endpoint.calls(), 0);
+        let Credential::OAuth(current) = account.cred.read().clone() else { unreachable!() };
+        assert_eq!(current.access_token, "FAKE_THEIRS");
+
+        // Nothing newer on disk: the refresh asks the endpoint once and saves under the lock.
+        let directory = Directory::new();
+        let app = signed_in(&directory, &endpoint, "FAKE_OLD", -chrono::Duration::minutes(1));
+        let account = app.pool.all().pop().unwrap();
+        ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await.unwrap();
+        assert_eq!(endpoint.calls(), 1);
+        let saved: Value = serde_json::from_slice(&std::fs::read(directory.0.join("account.json")).unwrap()).unwrap();
+        assert_eq!(saved["refresh_token"], "FAKE_OURS_NEXT");
+        // The lock is free again once the refresh is done.
+        assert!(lock_credential_file_blocking(&directory.0.join("account.json"), Duration::ZERO).unwrap().is_some());
+    }
+
+    /// A lock another process keeps past the wait may be held by a refresh about to spend
+    /// the same refresh token: the refresh fails closed and sends nothing. A token that still
+    /// serves keeps serving through it, unless the refresh was forced by a refusal.
+    #[tokio::test]
+    async fn a_credential_lock_that_stays_busy_fails_the_refresh_without_sending_the_token() {
+        let endpoint = TokenEndpoint::new(vec![(
+            "FAKE_OLD",
+            200,
+            json!({"access_token":"FAKE_OURS", "refresh_token":"FAKE_OURS_NEXT", "expires_in":3600}),
+        )])
+        .await;
+        for (left, force, serves) in [
+            (-chrono::Duration::minutes(1), false, false),
+            (chrono::Duration::minutes(2), false, true),
+            (chrono::Duration::minutes(2), true, false),
+        ] {
+            let directory = Directory::new();
+            let app = signed_in(&directory, &endpoint, "FAKE_OLD", left);
+            *app.credential_lock_test_wait.lock() = Some(Duration::from_millis(100));
+            let account = app.pool.all().pop().unwrap();
+            let _other = lock_credential_file_blocking(&directory.0.join("account.json"), Duration::ZERO)
+                .unwrap()
+                .expect("the other process holds the lock");
+            let result = ensure_fresh(&app, &account, chrono::Duration::minutes(5), force).await;
+            match result {
+                Ok(()) => assert!(serves, "left {left}, force {force}: a busy lock must fail closed"),
+                Err(error) => {
+                    assert!(!serves, "left {left}: the current token still serves: {error:#}");
+                    assert!(lock_busy(&error), "{error:#}");
+                }
+            }
+            assert_eq!(endpoint.calls(), 0, "left {left}, force {force}: the refresh token was never sent");
+            let Credential::OAuth(current) = account.cred.read().clone() else { unreachable!() };
+            assert_eq!(current.refresh_token, "FAKE_OLD");
+            assert!(account.state.lock().refresh_hold.is_none(), "a busy lock is no refusal");
+        }
+    }
+
+    /// A writer that doesn't take the lock can still rotate the token during the request:
+    /// the refusal of the old one then looks at the file once more, as before.
+    #[tokio::test]
+    async fn a_rotation_during_the_request_is_still_adopted_after_the_refusal() {
+        let directory = Directory::new();
+        let path = directory.0.join("account.json");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let router = axum::Router::new().route(
+            "/token",
+            axum::routing::post({
+                let (calls, path, url) = (calls.clone(), path.clone(), url.clone());
+                move |form: String| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (path, url) = (path.clone(), url.clone());
+                    async move {
+                        if form.contains("refresh_token=FAKE_REFUSED") {
+                            std::fs::write(
+                                &path,
+                                json!({"type":"xai", "access_token":"FAKE_ACCESS", "refresh_token":"FAKE_ON_DISK",
+                                    "expired": (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339(),
+                                    "token_endpoint":url})
+                                .to_string(),
+                            )
+                            .unwrap();
+                            return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error":"invalid_grant"})));
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(
+                                json!({"access_token":"FAKE_RENEWED", "refresh_token":"FAKE_NEXT", "expires_in":3600}),
+                            ),
+                        )
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        std::fs::write(
+            &path,
+            json!({"type":"xai", "access_token":"FAKE_ACCESS", "refresh_token":"FAKE_REFUSED",
+                "expired": (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339(), "token_endpoint":url})
+            .to_string(),
+        )
+        .unwrap();
+        let cfg =
+            Config { auth_dir: directory.0.to_string_lossy().into(), proxy_url: "direct".into(), ..Default::default() };
+        let app = App::new(cfg, directory.0.join("config.yaml"));
+        let account = app.pool.all().pop().unwrap();
+        ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "the refused token, then the one on disk");
+        let Credential::OAuth(current) = account.cred.read().clone() else { unreachable!() };
+        assert_eq!(current.refresh_token, "FAKE_NEXT");
+        assert!(account.state.lock().refresh_hold.is_none());
+        server.abort();
     }
 
     #[tokio::test]
@@ -1457,6 +2443,8 @@ mod tests {
         if let Credential::OAuth(o) = &mut *account.cred.write() {
             o.refresh_token = "FAKE_WORKS".into();
         }
+        crate::accounts::set_file_field(&directory.0.join("account.json"), "refresh_token", Some(json!("FAKE_WORKS")))
+            .unwrap();
         ensure_fresh(&app, &account, chrono::Duration::minutes(5), false).await.unwrap();
         assert_eq!(account.state.lock().last_error(Utc::now()), None);
         // Other errors are not the refresh's to clear.

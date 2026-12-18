@@ -33,10 +33,11 @@ const GOOGLE_CREDITS: &str = "antigravity:credits";
 
 /// Accounts without quota data count as half used.
 pub const UNKNOWN: f64 = 50.0;
-const POLL_EVERY: i64 = 5 * 60;
-/// Response headers keep a busy account's shared windows current, so the usage endpoint
-/// is only needed now and then, for the model-specific windows headers don't carry.
-const BUSY_POLL_EVERY: i64 = 30 * 60;
+/// Background usage polling cadence: 30 to 60 minutes, jittered per account and cycle
+/// so a pool never polls in lockstep. Live response headers and stream frames keep
+/// active accounts current in between; window renewals still refresh promptly.
+const POLL_MIN: i64 = 30 * 60;
+const POLL_MAX: i64 = 60 * 60;
 /// Banked resets change rarely; opening the dashboard panel checks on demand.
 const RESET_POLL_EVERY: i64 = 30 * 60;
 /// Subscription plans change only with an upgrade or a downgrade.
@@ -138,7 +139,7 @@ pub fn in_families(patterns: &[String], model: &str) -> bool {
         && !patterns.iter().filter_map(|p| p.strip_prefix('!')).any(matches)
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Reading {
     windows: Vec<Window>,
     limits: Vec<Limit>,
@@ -277,6 +278,21 @@ pub(crate) fn usage_answered(acct: &Account, status: reqwest::StatusCode, header
         let until = acct.state.lock().quota.usage_limited(now, retry_after_seconds(headers, now));
         tracing::info!(account = %acct.label, until = %until, "usage endpoint rate limited; waiting");
     }
+}
+
+/// Per-account, per-cycle background poll interval in `[POLL_MIN, POLL_MAX]` (30–60 minutes).
+/// Keying on both the account id and the last refresh timestamp spreads accounts across the
+/// window so a pool never polls in lockstep, and varies each account's cadence across cycles.
+fn poll_interval_secs(account_id: &str, refreshed: DateTime<Utc>) -> i64 {
+    use sha2::{Digest, Sha256};
+    const SPAN: u64 = (POLL_MAX - POLL_MIN + 1) as u64;
+    let mut hasher = Sha256::new();
+    hasher.update(account_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(refreshed.timestamp().to_le_bytes());
+    let digest = hasher.finalize();
+    let raw = u64::from_le_bytes(digest[..8].try_into().expect("sha256 has 32 bytes"));
+    POLL_MIN + (raw % SPAN) as i64
 }
 
 /// Whether two plan identifiers name the same plan: Claude's Ultra may one day be
@@ -441,7 +457,32 @@ impl Quota {
     }
 
     /// `pauses`: when the account's quota pauses end.
+    #[cfg(test)]
     pub(crate) fn needs_refresh(&self, now: DateTime<Utc>, pauses: impl IntoIterator<Item = DateTime<Utc>>) -> bool {
+        self.needs_refresh_at("", now, pauses)
+    }
+
+    /// Background poll check for one account: applies per-account jitter so accounts
+    /// in a pool never poll in lockstep, and avoids re-minting idle Meta accounts.
+    pub(crate) fn needs_background_refresh(
+        &self,
+        provider: Provider,
+        account_id: &str,
+        now: DateTime<Utc>,
+        pauses: impl IntoIterator<Item = DateTime<Utc>>,
+    ) -> bool {
+        if provider == Provider::Meta {
+            return self.needs_meta_refresh(now, pauses);
+        }
+        self.needs_refresh_at(account_id, now, pauses)
+    }
+
+    fn needs_refresh_at(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+        pauses: impl IntoIterator<Item = DateTime<Utc>>,
+    ) -> bool {
         if self.usage_wait(now).is_some() {
             return false;
         }
@@ -452,13 +493,13 @@ impl Quota {
         // A check that brought no data waits 2, 4, 8 ... up to 30 minutes before the next.
         if self.check_failures > 0
             && let Some(at) = self.checked_at
-            && (now - at).num_seconds() < (60i64 << self.check_failures.min(5)).min(BUSY_POLL_EVERY)
+            && (now - at).num_seconds() < (60i64 << self.check_failures.min(5)).min(POLL_MIN)
         {
             return false;
         }
         let Some(refreshed) = self.refreshed_at else { return true };
         // A window renewed or a quota pause ended since the last reading: confirm it at
-        // the next round rather than up to five minutes later.
+        // the next round rather than waiting for the slow background cadence.
         let ended = |t: DateTime<Utc>| t > refreshed && t <= now;
         if self
             .windows
@@ -470,8 +511,36 @@ impl Quota {
         {
             return true;
         }
-        let busy = self.updated_at.is_some_and(|u| u > refreshed && (now - u).num_seconds() < POLL_EVERY);
-        (now - refreshed).num_seconds() >= if busy { BUSY_POLL_EVERY } else { POLL_EVERY }
+        (now - refreshed).num_seconds() >= poll_interval_secs(account_id, refreshed)
+    }
+
+    /// Meta has no usage endpoint; polling it mints a key (`POST /muse-code/key`).
+    /// Live `response.subscription_usage` stream frames update windows during traffic, so
+    /// background polling only mints once on startup when no reading exists yet, or once
+    /// after a previously-exhausted window or quota pause has reset. Explicit manual
+    /// refreshes and post-sign-in checks call `poll` directly.
+    fn needs_meta_refresh(&self, now: DateTime<Utc>, pauses: impl IntoIterator<Item = DateTime<Utc>>) -> bool {
+        if self.usage_wait(now).is_some() {
+            return false;
+        }
+        let has_reading = self.refreshed_at.is_some()
+            || self.updated_at.is_some()
+            || !self.windows.is_empty()
+            || !self.limits.is_empty();
+        if !has_reading && self.checked_at.is_none() {
+            return true;
+        }
+        let last_seen = [self.refreshed_at, self.updated_at, self.checked_at].into_iter().flatten().max();
+        let ended = |t: DateTime<Utc>| t <= now && last_seen.is_none_or(|seen| t > seen);
+        self.windows
+            .iter()
+            .filter(|w| w.used >= 100.0)
+            .filter_map(|w| w.resets_at)
+            .chain(
+                self.limits.iter().filter(|l| l.used_percent.is_some_and(|u| u >= 100.0)).filter_map(|l| l.resets_at),
+            )
+            .chain(pauses)
+            .any(ended)
     }
 
     fn checked(&mut self, now: DateTime<Utc>, refreshed: bool) {
@@ -703,8 +772,9 @@ fn codex_windows(v: &Value) -> Vec<Window> {
 
 /// Meta has no usage endpoint. Its key mint is free, hands back the account's
 /// same key, and may carry the subscription snapshot; stream frames are the
-/// reliable source. A mint without one counts as a check that brought no data,
-/// so idle polling backs off to every 30 minutes.
+/// reliable source. Background polling skips idle Meta accounts and only runs
+/// this once on startup without a reading or after an exhausted window resets;
+/// manual refreshes and sign-in call `poll` directly.
 async fn poll_meta(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
     if !matches!(&*acct.cred.read(), Credential::OAuth(o) if o.field("dca_token").is_some()) {
         return Ok(());
@@ -716,9 +786,31 @@ async fn poll_meta(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
     let mut st = acct.state.lock();
     if !st.quota_refreshing {
         st.quota_epoch += 1;
+        st.quota.checked_at = Some(Utc::now());
         apply_reading(&mut st, readings::meta(&minted));
     }
     Ok(())
+}
+
+async fn fetch_antigravity_quota(
+    http: &reqwest::Client,
+    acct: &Account,
+    base: &str,
+    token: &str,
+    project: &str,
+) -> anyhow::Result<Reading> {
+    usage_gate(acct)?;
+    let resp = http
+        .post(format!("{base}/v1internal:retrieveUserQuotaSummary"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "project": project }))
+        .header("user-agent", crate::antigravity::user_agent())
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?;
+    usage_answered(acct, resp.status(), resp.headers());
+    let v: Value = resp.error_for_status()?.json().await?;
+    Ok(readings::antigravity(&v))
 }
 
 /// Asks the provider's usage endpoint (free, no tokens) for current quota.
@@ -736,7 +828,7 @@ pub async fn poll(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
         _ => return Ok(()),
     };
     let http = app.http.control_for_account(acct);
-    if matches!(acct.provider, Provider::Claude | Provider::Codex) {
+    if matches!(acct.provider, Provider::Claude | Provider::Codex | Provider::Antigravity) {
         usage_gate(acct)?;
     }
     let answered = |resp: reqwest::Response| {
@@ -771,18 +863,7 @@ pub async fn poll(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
         }
         Provider::Antigravity => {
             let Some(project) = crate::antigravity::project(acct) else { return Ok(()) };
-            let v: Value = http
-                .post(format!("{}/v1internal:retrieveUserQuotaSummary", crate::antigravity::request_base(acct)))
-                .bearer_auth(&token)
-                .json(&serde_json::json!({ "project": project }))
-                .header("user-agent", crate::antigravity::user_agent())
-                .timeout(Duration::from_secs(15))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            readings::antigravity(&v)
+            fetch_antigravity_quota(&http, acct, &crate::antigravity::request_base(acct), &token, &project).await?
         }
         _ => return Ok(()),
     };
@@ -818,16 +899,28 @@ pub async fn poll_plan(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
     if !matches!(acct.provider, Provider::Claude | Provider::Codex | Provider::Antigravity) || acct.watch.is_some() {
         return Ok(());
     }
-    let epoch = acct.quota_epoch();
+    let (epoch, identity_epoch) = {
+        let st = acct.state.lock();
+        (st.quota_epoch, st.identity_epoch)
+    };
     let (token, account_id) = match &*acct.cred.read() {
         Credential::OAuth(o) if o.base_url.is_none() => (o.access_token.clone(), o.account_id.clone()),
         _ => return Ok(()),
     };
     let http = app.http.control_for_account(acct);
     let details = match acct.provider {
-        Provider::Claude => crate::oauth::claude_profile(&http, &token).await.map(|profile| {
-            PlanDetails::Named(crate::oauth::claude_plan(&profile), crate::oauth::claude_plan_name(&profile))
-        }),
+        Provider::Claude => match crate::oauth::claude_profile(&http, &token).await {
+            Ok(profile) => {
+                // The profile names the account uuid a sign-in's file may lack.
+                if account_id.is_none()
+                    && let Some(uuid) = profile["account"]["uuid"].as_str()
+                {
+                    crate::oauth::adopt_claude_account_uuid(acct, uuid, identity_epoch).await;
+                }
+                Ok(PlanDetails::Named(crate::oauth::claude_plan(&profile), crate::oauth::claude_plan_name(&profile)))
+            }
+            Err(e) => Err(e),
+        },
         Provider::Codex => {
             async {
                 let Some(id) = account_id.as_deref().filter(|id| !id.is_empty()) else {
@@ -1051,6 +1144,9 @@ async fn poll_batch<F: std::future::Future<Output = bool>>(checks: impl IntoIter
 }
 
 async fn poll_account(app: &Arc<App>, acct: Arc<Account>) -> bool {
+    if acct.provider == Provider::Antigravity && acct.watch.is_none() && app.antigravity_tos_paused_until().is_some() {
+        return false;
+    }
     let mut changed = false;
     // Find an Antigravity account's project without waiting for a request; its model
     // list and quota need it.
@@ -1120,7 +1216,14 @@ async fn poll_account(app: &Arc<App>, acct: Arc<Account>) -> bool {
     let held = acct.google_hold().is_some();
     let stale = {
         let st = acct.state.lock();
-        !held && !st.disabled && st.quota.needs_refresh(Utc::now(), st.quota_cooldowns.values().copied())
+        !held
+            && !st.disabled
+            && st.quota.needs_background_refresh(
+                acct.provider,
+                &acct.id,
+                Utc::now(),
+                st.quota_cooldowns.values().copied(),
+            )
     };
     if !stale || crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), false).await.is_err() {
         return changed;
@@ -1317,6 +1420,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bounded_tos_pause_skips_background_antigravity_checks() {
+        let dir = std::env::temp_dir().join(format!("fusebox-ag-pause-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ag.json"),
+            json!({"type":"antigravity","access_token":"fake",
+            "project_id":"test","expired":"2000-01-01T00:00:00Z"})
+            .to_string(),
+        )
+        .unwrap();
+        let app = App::new(
+            crate::config::Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() },
+            dir.join("config.yaml"),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        let acct = app.pool.all().remove(0);
+        let before = Utc::now();
+        let until = app.arm_antigravity_tos_pause(u64::MAX).unwrap();
+        assert!((before + chrono::Duration::days(30)..=Utc::now() + chrono::Duration::days(30)).contains(&until));
+        assert!(!poll_account(&app, acct.clone()).await);
+        assert!(acct.state.lock().last_error(Utc::now()).is_none());
+        *app.antigravity_tos_pause_until.lock() = Some(before);
+        poll_account(&app, acct.clone()).await;
+        assert!(acct.state.lock().last_error(Utc::now()).is_some(), "refresh attempted after pause");
+    }
+
+    #[tokio::test]
     async fn quota_refreshes_are_bounded_and_a_stalled_account_does_not_stop_others() {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let release_first = Arc::new(tokio::sync::Notify::new());
@@ -1417,7 +1547,10 @@ mod tests {
             assert_eq!(st.quota.weekly_remaining("muse-wonder-1.0"), Some(99.0));
             assert!(st.quota.updated_at.is_some());
             assert!(st.quota.refreshed_at.is_none(), "a frame is an observation, not a mint");
-            assert!(st.quota.needs_refresh(Utc::now(), []), "the first mint poll is still due");
+            assert!(
+                !st.quota.needs_background_refresh(Provider::Meta, &acct.id, Utc::now(), []),
+                "a live stream frame satisfies Meta quota without idle re-minting"
+            );
         }
         // Other frames and payload-less usage frames change nothing.
         observe_meta_frame(acct, &json!({"type": "response.created", "response": {"id": "r1"}}));
@@ -1448,8 +1581,11 @@ mod tests {
             let mut st = acct.state.lock();
             usage(&mut st, Provider::Codex, &usage_value);
             refreshed = st.quota.refreshed_at.unwrap();
-            assert!(!st.quota.needs_refresh(refreshed + chrono::Duration::seconds(POLL_EVERY - 1), []));
-            assert!(st.quota.needs_refresh(refreshed + chrono::Duration::seconds(POLL_EVERY), []));
+            let interval = poll_interval_secs("", refreshed);
+            assert!((POLL_MIN..=POLL_MAX).contains(&interval));
+            assert!(!st.quota.needs_refresh(refreshed + chrono::Duration::seconds(POLL_MIN - 1), []));
+            assert!(!st.quota.needs_refresh(refreshed + chrono::Duration::seconds(interval - 1), []));
+            assert!(st.quota.needs_refresh(refreshed + chrono::Duration::seconds(interval), []));
         }
         observe(acct, &headers, acct.quota_epoch());
         let event = json!({"type":"codex.rate_limits","primary":{"window_minutes":300,"used_percent":95,"reset_after_seconds":3600}});
@@ -1457,16 +1593,16 @@ mod tests {
         {
             let st = acct.state.lock();
             assert_eq!(st.quota.refreshed_at, Some(refreshed));
-            // A busy account still refreshes its model-specific windows, just less often.
-            assert!(!st.quota.needs_refresh(refreshed + chrono::Duration::seconds(POLL_EVERY), []));
-            assert!(st.quota.needs_refresh(refreshed + chrono::Duration::seconds(BUSY_POLL_EVERY), []));
+            // Active accounts stay on the slow 30–60m cadence while live updates keep windows current.
+            assert!(!st.quota.needs_refresh(refreshed + chrono::Duration::seconds(POLL_MIN - 1), []));
+            assert!(st.quota.needs_refresh(refreshed + chrono::Duration::seconds(POLL_MAX), []));
             assert_eq!(st.quota.windows.len(), 2); // WebSocket update also retains the weekly window
             assert_eq!(st.quota.five_hour_remaining("gpt-6.1-sol"), Some(5.0));
         }
         let mut st = acct.state.lock();
         usage(&mut st, Provider::Codex, &json!({}));
         assert_eq!(st.quota.refreshed_at, Some(refreshed)); // empty data does not claim a refresh
-        st.quota.refreshed_at = Some(refreshed - chrono::Duration::seconds(POLL_EVERY));
+        st.quota.refreshed_at = Some(refreshed - chrono::Duration::seconds(POLL_MAX));
         usage(&mut st, Provider::Codex, &usage_value);
         assert!(!st.quota.needs_refresh(Utc::now(), []));
         assert_eq!(st.quota.five_hour_remaining("gpt-6.1-sol"), Some(5.0));
@@ -1794,12 +1930,13 @@ mod tests {
         for _ in 0..10 {
             q.checked(now, false);
         }
-        assert!(!q.needs_refresh(now + chrono::Duration::seconds(BUSY_POLL_EVERY - 1), []));
-        assert!(q.needs_refresh(now + chrono::Duration::seconds(BUSY_POLL_EVERY), []));
-        // A successful check ends the backoff; a banked reset can still force the next one.
+        assert!(!q.needs_refresh(now + chrono::Duration::seconds(POLL_MIN - 1), []));
+        assert!(q.needs_refresh(now + chrono::Duration::seconds(POLL_MIN), []));
+        // A successful check ends the backoff; normal polling waits 30–60 minutes.
         q.refreshed_at = Some(now);
         q.checked(now, true);
-        assert!(q.needs_refresh(now + chrono::Duration::seconds(POLL_EVERY), []));
+        assert!(!q.needs_refresh(now + chrono::Duration::seconds(POLL_MIN - 1), []));
+        assert!(q.needs_refresh(now + chrono::Duration::seconds(POLL_MAX), []));
         q.refreshed_at = None;
         assert!(q.needs_refresh(now, []));
     }
@@ -2337,5 +2474,256 @@ mod tests {
         assert_eq!(st.quota.limits.iter().filter(|l| l.id == "code_review:primary_window").count(), 1);
         assert_eq!(st.quota.limits.iter().filter(|l| l.id == "additional:codex_bengalfox:primary_window").count(), 1);
         assert_eq!(st.quota.limits.iter().filter(|l| l.id == "credits").count(), 1);
+    }
+
+    #[test]
+    fn idle_polling_waits_at_least_thirty_minutes_and_spreads_accounts_across_the_window() {
+        let refreshed = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let secs = chrono::Duration::seconds;
+        let q = Quota { refreshed_at: Some(refreshed), ..Default::default() };
+        let mut minute_buckets = std::collections::HashSet::new();
+        for i in 0..20 {
+            let id = format!("acct-{i}");
+            let interval = poll_interval_secs(&id, refreshed);
+            assert!(
+                (POLL_MIN..=POLL_MAX).contains(&interval),
+                "{id}: interval {interval}s must stay within 30–60 minutes"
+            );
+            minute_buckets.insert(interval / 60);
+            for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+                assert!(
+                    !q.needs_background_refresh(provider, &id, refreshed + secs(300), []),
+                    "idle accounts must not poll at 5 minutes"
+                );
+                assert!(!q.needs_background_refresh(provider, &id, refreshed + secs(POLL_MIN - 1), []));
+                assert!(!q.needs_background_refresh(provider, &id, refreshed + secs(interval - 1), []));
+                assert!(q.needs_background_refresh(provider, &id, refreshed + secs(interval), []));
+                assert!(q.needs_background_refresh(provider, &id, refreshed + secs(POLL_MAX), []));
+            }
+        }
+        assert!(
+            minute_buckets.len() >= 5,
+            "pool accounts refreshed together must spread across ticks, got {minute_buckets:?}"
+        );
+        // The same account varies its interval across consecutive cycles.
+        let mut t = refreshed;
+        let mut cycle_intervals = std::collections::HashSet::new();
+        for _ in 0..6 {
+            let interval = poll_interval_secs("acct-0", t);
+            assert!((POLL_MIN..=POLL_MAX).contains(&interval));
+            cycle_intervals.insert(interval);
+            t += secs(interval);
+        }
+        assert!(cycle_intervals.len() > 1, "consecutive cycles should not stay metronomic");
+    }
+
+    #[test]
+    fn post_reset_window_expiry_triggers_prompt_repoll_before_slow_cadence() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let secs = chrono::Duration::seconds;
+        let renews = now + secs(120);
+
+        // Claude/Codex window reset prompts an immediate re-poll well before 30 minutes.
+        let mut q = Quota { refreshed_at: Some(now), ..Default::default() };
+        q.set(vec![Window { name: "5h".into(), used: 100.0, resets_at: Some(renews), model: None }], None);
+        assert!(!q.needs_background_refresh(Provider::Claude, "claude-1", renews - secs(1), []));
+        assert!(q.needs_background_refresh(Provider::Claude, "claude-1", renews, []));
+        q.refreshed_at = Some(renews + secs(1));
+        assert!(!q.needs_background_refresh(Provider::Claude, "claude-1", renews + secs(600), []));
+
+        // Antigravity limit reset prompts an immediate re-poll too.
+        let mut ag = Quota {
+            refreshed_at: Some(now),
+            limits: vec![Limit {
+                id: "antigravity:Gemini Models:gemini-5h".into(),
+                name: "Gemini Models · 5h".into(),
+                scope: Scope::ModelFamilies(vec!["gemini-".into()]),
+                used_percent: Some(100.0),
+                used: None,
+                limit: None,
+                remaining: None,
+                unit: None,
+                unlimited: None,
+                enabled: None,
+                resets_at: Some(renews),
+            }],
+            ..Default::default()
+        };
+        assert!(!ag.needs_background_refresh(Provider::Antigravity, "ag-1", renews - secs(1), []));
+        assert!(ag.needs_background_refresh(Provider::Antigravity, "ag-1", renews, []));
+        ag.refreshed_at = Some(renews + secs(1));
+        assert!(!ag.needs_background_refresh(Provider::Antigravity, "ag-1", renews + secs(600), []));
+    }
+
+    #[tokio::test]
+    async fn meta_background_polling_skips_idle_reminting_but_runs_initial_post_exhaustion_and_explicit_refresh() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let secs = chrono::Duration::seconds;
+
+        // 1. Fresh account without any reading runs its initial startup check once.
+        let mut q = Quota::default();
+        assert!(q.needs_background_refresh(Provider::Meta, "meta-1", now, []));
+        // Even if the startup mint returned no `subs_usage`, idle polling stops after that check.
+        q.checked(now, false);
+        assert!(!q.needs_background_refresh(Provider::Meta, "meta-1", now + secs(300), []));
+        assert!(!q.needs_background_refresh(Provider::Meta, "meta-1", now + secs(4 * 3600), []));
+
+        // 2. Idle account with a non-exhausted reading never re-mints, even past its window reset.
+        let non_exhausted_reset = now + secs(5 * 3600);
+        let mut idle = Quota { refreshed_at: Some(now), updated_at: Some(now), ..Default::default() };
+        idle.windows.push(Window { name: "5h".into(), used: 20.0, resets_at: Some(non_exhausted_reset), model: None });
+        assert!(!idle.needs_background_refresh(Provider::Meta, "meta-1", now + secs(300), []));
+        assert!(!idle.needs_background_refresh(Provider::Meta, "meta-1", now + secs(3600), []));
+        assert!(!idle.needs_background_refresh(Provider::Meta, "meta-1", non_exhausted_reset + secs(60), []));
+
+        // 3. Previously-exhausted window reset triggers a single prompt refresh.
+        let exhausted_reset = now + secs(600);
+        let mut exhausted = Quota { updated_at: Some(now), ..Default::default() };
+        exhausted.windows.push(Window {
+            name: "5h".into(),
+            used: 100.0,
+            resets_at: Some(exhausted_reset),
+            model: None,
+        });
+        assert!(!exhausted.needs_background_refresh(Provider::Meta, "meta-1", exhausted_reset - secs(1), []));
+        assert!(exhausted.needs_background_refresh(Provider::Meta, "meta-1", exhausted_reset, []));
+        exhausted.checked(exhausted_reset + secs(1), false);
+        assert!(
+            !exhausted.needs_background_refresh(Provider::Meta, "meta-1", exhausted_reset + secs(60), []),
+            "must not spin-loop re-minting if the mint omitted subs_usage"
+        );
+
+        // 4. Quota pause ending also triggers a single check.
+        let pause_end = now + secs(900);
+        assert!(!q.needs_background_refresh(Provider::Meta, "meta-1", pause_end - secs(1), [pause_end]));
+        assert!(q.needs_background_refresh(Provider::Meta, "meta-1", pause_end, [pause_end]));
+        q.checked(pause_end + secs(1), false);
+        assert!(!q.needs_background_refresh(Provider::Meta, "meta-1", pause_end + secs(60), [pause_end]));
+
+        // 5. End-to-end `poll_account` vs explicit `poll`: idle background polling skips
+        //    `meta_mint_refresh`, while explicit `poll` still invokes it and missing initial
+        //    readings still run once on startup.
+        let dir = std::env::temp_dir().join(format!("fusebox-meta-poll-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("meta-a.json"),
+            json!({
+                "type": "meta",
+                "auth_kind": "oauth",
+                "api_key": "test-only",
+                "base_url": "https://api.meta.ai/v1",
+                "dca_token": "test-dca",
+                "email": "a@example.invalid"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("meta-nodca.json"),
+            json!({
+                "type": "meta",
+                "auth_kind": "oauth",
+                "api_key": "test-only",
+                "base_url": "https://api.meta.ai/v1",
+                "email": "b@example.invalid"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app = App::new(
+            crate::config::Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() },
+            dir.join("config.yaml"),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let with_dca = app.pool.all().into_iter().find(|a| a.id == "file:meta-a.json").unwrap();
+        observe_meta_frame(
+            &with_dca,
+            &json!({"type": "response.subscription_usage", "subscription": {
+                "weekly": { "resets_at": 4102444800i64, "used_percent": 10 },
+                "window": { "resets_at": 4102444800i64, "used_percent": 5, "window_duration_mins": 300 },
+            }}),
+        );
+        assert!(!poll_account(&app, with_dca.clone()).await, "idle Meta account skips background polling");
+        assert!(with_dca.state.lock().quota.checked_at.is_none(), "background poller never called poll_meta");
+
+        // Explicit `poll` (manual refresh / post-sign-in) still enters `meta_mint_refresh`.
+        with_dca.state.lock().credential_identity = "stale-for-test".into();
+        let err = poll(&app, &with_dca).await.unwrap_err();
+        assert!(
+            err.to_string().contains("account identity changed"),
+            "explicit poll must invoke meta_mint_refresh, got: {err:#}"
+        );
+
+        // Missing initial reading runs once on startup, then stays quiet on subsequent rounds.
+        let startup = app.pool.all().into_iter().find(|a| a.id == "file:meta-nodca.json").unwrap();
+        assert!(poll_account(&app, startup.clone()).await, "initial missing reading runs once on startup");
+        let first_check = startup.state.lock().quota.checked_at.expect("startup check recorded");
+        assert!(!poll_account(&app, startup.clone()).await, "subsequent idle rounds do not re-poll");
+        assert_eq!(startup.state.lock().quota.checked_at, Some(first_check));
+    }
+
+    #[tokio::test]
+    async fn antigravity_quota_checks_back_off_on_http_429() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server_hits = hits.clone();
+        let router = axum::Router::new().fallback(axum::routing::post(move |uri: axum::http::Uri| {
+            let server_hits = server_hits.clone();
+            async move {
+                assert_eq!(uri.path(), "/v1internal:retrieveUserQuotaSummary");
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                (axum::http::StatusCode::TOO_MANY_REQUESTS, [("retry-after", "240")], axum::Json(json!({})))
+            }
+        }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("fusebox-ag-429-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("antigravity-a.json"),
+            json!({
+                "type": "antigravity",
+                "access_token": "tok",
+                "email": "a@example.invalid",
+                "project_id": "proj-1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app = App::new(
+            crate::config::Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() },
+            dir.join("config.yaml"),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let acct = app.pool.all()[0].clone();
+        let http = app.http.control_for_account(&acct);
+
+        let before = Utc::now();
+        let err = fetch_antigravity_quota(&http, &acct, &base, "tok", "proj-1").await.unwrap_err();
+        assert!(err.downcast_ref::<UsageWait>().is_none(), "first 429 is the HTTP error: {err:#}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let until = acct.state.lock().quota.usage_wait(Utc::now()).expect("429 starts shared usage wait");
+        assert!(
+            until >= before + chrono::Duration::seconds(240) && until <= Utc::now() + chrono::Duration::seconds(240)
+        );
+        assert!(
+            !acct.state.lock().quota.needs_background_refresh(Provider::Antigravity, &acct.id, Utc::now(), []),
+            "background poller respects Antigravity 429 wait"
+        );
+
+        // Subsequent checks (helper and public `poll`) hit the shared gate without calling upstream.
+        let err = fetch_antigravity_quota(&http, &acct, &base, "tok", "proj-1").await.unwrap_err();
+        assert!(err.downcast_ref::<UsageWait>().is_some(), "{err:#}");
+        let err = poll(&app, &acct).await.unwrap_err();
+        assert!(err.downcast_ref::<UsageWait>().is_some(), "{err:#}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }
