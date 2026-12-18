@@ -132,7 +132,7 @@ impl Reply {
 
 /// Reuse encoded preparation for same-account retries. Bytes clone cheaply;
 /// keeping only the latest preparation bounds memory to one payload per request.
-type PreparationKey = (String, String, Format, String);
+type PreparationKey = (String, String, Format, String, bool);
 type PreparationCache = Option<(PreparationKey, Arc<WireRequest>)>;
 
 pub(crate) struct WireRequest {
@@ -143,6 +143,101 @@ pub(crate) struct WireRequest {
     pub(crate) names: HashMap<String, String>,
     /// Whether the body sent asks for Claude fast mode (`speed: "fast"`).
     pub(crate) fast: bool,
+    /// Whether `payload` is zstd-compressed with `content-encoding: zstd`.
+    pub(crate) compressed: bool,
+}
+
+const CODEX_ZSTD_LEVEL: i32 = 3;
+const CODEX_ZSTD_BLOCKING_THRESHOLD: usize = 256 * 1024;
+
+fn is_official_codex_responses_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case("chatgpt.com"))
+            && u.port().is_none()
+            && u.path() == "/backend-api/codex/responses"
+            && u.query().is_none()
+            && u.fragment().is_none()
+    })
+}
+
+fn should_compress_codex_request(
+    app: &App,
+    cfg: &crate::config::Config,
+    acct: &Account,
+    url: &str,
+    headers: &[(String, String)],
+    upstream_stream: bool,
+    uncompressed_fallback: bool,
+) -> bool {
+    if uncompressed_fallback
+        || !upstream_stream
+        || !cfg.codex_request_compression
+        || app.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed)
+        || acct.provider != Provider::Codex
+        || !acct.is_oauth()
+        || headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+    {
+        return false;
+    }
+    if is_official_codex_responses_url(url) {
+        return true;
+    }
+    #[cfg(test)]
+    if app
+        .codex_compression_test_origin
+        .lock()
+        .as_deref()
+        .is_some_and(|origin| url == format!("{}/responses", origin.trim_end_matches('/')))
+    {
+        return true;
+    }
+    false
+}
+
+async fn compress_codex_zstd(payload: bytes::Bytes) -> Result<bytes::Bytes, String> {
+    let len = payload.len();
+    let encode = move || {
+        zstd::stream::encode_all(std::io::Cursor::new(payload.as_ref()), CODEX_ZSTD_LEVEL)
+            .map(bytes::Bytes::from)
+            .map_err(|e| e.to_string())
+    };
+    if len >= CODEX_ZSTD_BLOCKING_THRESHOLD {
+        tokio::task::spawn_blocking(encode).await.map_err(|e| e.to_string())?
+    } else {
+        encode()
+    }
+}
+
+async fn decompress_codex_zstd(payload: bytes::Bytes) -> Result<bytes::Bytes, String> {
+    let len = payload.len();
+    let decode = move || {
+        zstd::stream::decode_all(std::io::Cursor::new(payload.as_ref()))
+            .map(bytes::Bytes::from)
+            .map_err(|e| e.to_string())
+    };
+    if len >= 64 * 1024 { tokio::task::spawn_blocking(decode).await.map_err(|e| e.to_string())? } else { decode() }
+}
+
+fn compression_rejected(status: u16, body: &str) -> bool {
+    if status == 415 {
+        return true;
+    }
+    if status != 400 {
+        return false;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && !v["error"]["param"].is_null()
+    {
+        // Naming a JSON parameter proves upstream already decompressed and parsed the body.
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    ["zstd", "content-encoding", "content encoding", "decompress", "unsupported encoding", "invalid encoding"]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 /// The same upstream value feeds accounting and sanitized cache diagnostics.
@@ -713,7 +808,7 @@ pub fn error_message(body: &str) -> String {
 }
 
 /// When the upstream told us its quota resets.
-fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> Option<chrono::DateTime<Utc>> {
+pub(crate) fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> Option<chrono::DateTime<Utc>> {
     let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string());
     if let Some(s) = h("retry-after").and_then(|s| s.parse::<i64>().ok()) {
         return Some(Utc::now() + Duration::seconds(s.clamp(1, 6 * 3600)));
@@ -2376,7 +2471,15 @@ pub(crate) fn plan_attempt(
     };
     Ok(Plan {
         shape,
-        wire: WireRequest { url: prepared.url, headers: prepared.headers, payload, policy, names, fast },
+        wire: WireRequest {
+            url: prepared.url,
+            headers: prepared.headers,
+            payload,
+            policy,
+            names,
+            fast,
+            compressed: false,
+        },
         control_downgrades,
     })
 }
@@ -2422,6 +2525,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     let mut refreshed: Vec<String> = Vec::new();
     let mut last_error: Option<(u16, Value)> = None;
     let mut retry_same: Option<String> = None;
+    let mut uncompressed_fallback = false;
+    let mut pending_compression_latch: Option<(String, u16)> = None;
     // Same-account retries for blips (capacity errors, soft rate limits).
     let mut soft_tries: HashMap<String, u32> = HashMap::new();
     // A pinned call (the dashboard's account test) gets exactly one account:
@@ -2563,6 +2668,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         // client sees any of the answer.
         let mut durable = if inferred { None } else { app.sessions.begin_persist(&selected) };
         let (acct, upstream_model) = (selected.account, selected.model);
+        // Consumed on this attempt only so refresh/connect/timeout failovers never leak it.
+        let compression_latch = pending_compression_latch.take().filter(|(id, _)| id == &acct.id);
 
         if let Err(e) = crate::oauth::ensure_ready(&app, &acct).await {
             let failure = crate::diagnostics::Failure {
@@ -2610,11 +2717,18 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         };
         let provider_session =
             app.sessions.provider_session(call.session.as_deref(), &acct, cfg.provider_session_idle_seconds);
+        let compress_codex = cfg.codex_request_compression
+            && !uncompressed_fallback
+            && !app.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed)
+            && provider == Provider::Codex
+            && acct.is_oauth()
+            && upstream_stream;
         let preparation_key = (
             acct.id.clone(),
             upstream_model.clone(),
             native,
             format!("{}:{provider_session}", upstream::credential_stamp(&acct)),
+            compress_codex,
         );
         // Antigravity and Devin stamp each prepared request with fresh request and
         // session ids, so a retry must prepare again rather than resend them.
@@ -2624,17 +2738,52 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         {
             cached.clone()
         } else {
-            let plan = match plan_attempt(input, &acct, &upstream_model, &provider_session, &mut memo) {
+            let mut plan = match plan_attempt(input, &acct, &upstream_model, &provider_session, &mut memo) {
                 Ok(plan) => plan,
                 Err(refusal) => return refuse(&mut tracker, *refusal),
             };
             // A new plan's reasons replace the last account's, even when it dropped nothing.
             note_downgrades(&mut tracker, plan.control_downgrades.unwrap_or_default());
+            if should_compress_codex_request(
+                &app,
+                &cfg,
+                &acct,
+                &plan.wire.url,
+                &plan.wire.headers,
+                upstream_stream,
+                uncompressed_fallback,
+            ) {
+                let raw_len = plan.wire.payload.len();
+                let started = Instant::now();
+                #[cfg(test)]
+                app.codex_compression_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match compress_codex_zstd(plan.wire.payload.clone()).await {
+                    Ok(compressed) => {
+                        tracing::debug!(
+                            request_id = tracker.log.id,
+                            pre_compression_bytes = raw_len,
+                            post_compression_bytes = compressed.len(),
+                            compression_duration_ms = started.elapsed().as_millis() as u64,
+                            "compressed Codex upstream request with zstd"
+                        );
+                        plan.wire.payload = compressed;
+                        plan.wire.headers.push(("content-encoding".into(), "zstd".into()));
+                        plan.wire.compressed = true;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            request_id = tracker.log.id,
+                            error = %error,
+                            "zstd compression failed; sending Codex request uncompressed"
+                        );
+                    }
+                }
+            }
             if cfg.debug {
                 tracing::debug!(provider = provider.as_str(), "upstream request prepared");
             }
             let wire = Arc::new(plan.wire);
-            preparation_cache = Some((preparation_key, wire.clone()));
+            preparation_cache = Some((preparation_key.clone(), wire.clone()));
             wire
         };
         let names = prepared.names.clone();
@@ -2744,6 +2893,57 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             } else {
                 formats::translated_error_body(call.format, native, status, &msg)
             };
+            if let Some((_, initial_status)) = compression_latch {
+                let confirmed = if initial_status == 415 {
+                    !compression_rejected(status, &text) && !matches!(status, 429 | 500..=599)
+                } else {
+                    matches!(status, 400 | 422) && !compression_rejected(status, &text)
+                };
+                if confirmed {
+                    app.codex_compression_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        request_id = tracker.log.id,
+                        account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                        initial_status,
+                        status,
+                        "confirmed ChatGPT Codex rejected zstd compression; disabling request compression until reload or restart"
+                    );
+                }
+            }
+            if prepared.compressed && !uncompressed_fallback && compression_rejected(status, &text) {
+                uncompressed_fallback = true;
+                pending_compression_latch = Some((acct.id.clone(), status));
+                tracing::warn!(
+                    request_id = tracker.log.id,
+                    account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                    status,
+                    "ChatGPT Codex upstream rejected zstd request body; retrying once uncompressed"
+                );
+                if let Ok(plain) = decompress_codex_zstd(prepared.payload.clone()).await {
+                    let mut headers = prepared.headers.clone();
+                    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+                    let plain_wire = Arc::new(WireRequest {
+                        url: prepared.url.clone(),
+                        headers,
+                        payload: plain,
+                        policy: prepared.policy.clone(),
+                        names: prepared.names.clone(),
+                        fast: prepared.fast,
+                        compressed: false,
+                    });
+                    let mut fallback_key = preparation_key.clone();
+                    fallback_key.4 = false;
+                    preparation_cache = Some((fallback_key, plain_wire));
+                } else {
+                    preparation_cache = None;
+                }
+                if budget.remaining_attempts == 0 {
+                    budget.remaining_attempts = 1;
+                }
+                last_error = Some((status, client_body));
+                retry_same = Some(acct.id.clone());
+                continue;
+            }
             // The request itself is refused: answered at once, and the account is fine.
             if protection_refused(provider, status, &msg) {
                 let failure = crate::diagnostics::Failure::classified("response_protection_unavailable");
@@ -2914,6 +3114,16 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             continue;
         }
 
+        if compression_latch.is_some() {
+            app.codex_compression_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                request_id = tracker.log.id,
+                account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                "uncompressed Codex retry succeeded after encoding rejection; disabling request compression until reload or restart"
+            );
+        }
+
+        let reject_empty_incomplete = provider == Provider::Codex && acct.is_oauth();
         // The ChatGPT backend streams without any Content-Type, so a stream we
         // asked for counts as one unless it says it's JSON.
         let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default();
@@ -2931,8 +3141,16 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 .chain(absolute_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now())))
                 .min();
             let mut first_error = None;
-            let boot =
-                bootstrap(stream, native, first_event, &cfg.stream_limits, &upstream_model, &mut first_error).await;
+            let boot = bootstrap(
+                stream,
+                native,
+                first_event,
+                &cfg.stream_limits,
+                &upstream_model,
+                &mut first_error,
+                reject_empty_incomplete,
+            )
+            .await;
             if provider == Provider::Codex
                 && let Some(error) = &first_error
             {
@@ -3079,7 +3297,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             };
             if status == 200
                 && !unwrap
-                && let Some(raw) = native_json_metadata(native, &body)
+                && let Some(raw) = native_json_metadata(native, &body, reject_empty_incomplete)
             {
                 tracker.observe_wire(&raw.metadata);
                 tracker.finish(status, &raw.usage, None);
@@ -3105,7 +3323,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             // The body goes back as it came: only its usage and error count here, so
             // its content isn't gathered up as an `Aggregate` would.
             let (mut usage, mut error) = (Usage::default(), None);
-            for event in checked_full_events(native, &v) {
+            for event in checked_full_events(native, &v, reject_empty_incomplete) {
                 match event {
                     Event::Usage(u) => usage.merge(&u),
                     Event::Error { status, message } => error = Some((status, message)),
@@ -3189,6 +3407,7 @@ fn stream_error_frame(format: Format, status: u16, message: &str) -> Frame {
     if format == Format::Responses {
         body["type"] = "error".into();
         body["status"] = status.into();
+        body["error"]["code"] = formats::responses::error_code(status).into();
     }
     Frame::named_bytes("error", body.to_string())
 }
@@ -3202,7 +3421,7 @@ struct NativeJson {
 
 /// Extract the fields usage and diagnostic observers read. The body can go
 /// directly to the client once it is in the same form serde_json would emit.
-fn native_json_metadata(format: Format, bytes: &bytes::Bytes) -> Option<NativeJson> {
+fn native_json_metadata(format: Format, bytes: &bytes::Bytes, reject_empty_incomplete: bool) -> Option<NativeJson> {
     use crate::lazy_json::{array_items, object_field};
 
     if !matches!(format, Format::Responses | Format::Claude | Format::Chat) {
@@ -3225,10 +3444,14 @@ fn native_json_metadata(format: Format, bytes: &bytes::Bytes) -> Option<NativeJs
 
     let output = match format {
         Format::Responses => {
-            if !matches!(body.raw("status"), Some("\"completed\"" | "\"incomplete\"")) {
+            let status = body.raw("status");
+            if !matches!(status, Some("\"completed\"" | "\"incomplete\"")) {
                 return None;
             }
             let output = body.raw("output").filter(|output| output.starts_with('['))?;
+            if reject_empty_incomplete && status == Some("\"incomplete\"") && output == "[]" {
+                return None;
+            }
             if output.contains("\"internal_chat_message_metadata_passthrough\"") {
                 return None;
             }
@@ -3294,8 +3517,12 @@ fn native_json_metadata(format: Format, bytes: &bytes::Bytes) -> Option<NativeJs
 
 /// Full-body parsers assume a valid completed object; validate that assumption
 /// before allowing their default finish reasons to turn partial JSON into success.
-fn checked_full_events(format: Format, body: &Value) -> Vec<Event> {
-    let mut events = formats::full_to_events(format, body);
+fn checked_full_events(format: Format, body: &Value, reject_empty_incomplete: bool) -> Vec<Event> {
+    let mut events = if format == Format::Responses {
+        formats::responses::full_to_events_checked(body, reject_empty_incomplete)
+    } else {
+        formats::full_to_events(format, body)
+    };
     let response = if format == Format::Responses && body["response"].is_object() { &body["response"] } else { body };
     if response["error"].is_object() || (format == Format::Responses && response["status"] == "failed") {
         events.retain(|e| !matches!(e, Event::Finish(_) | Event::Error { .. }));
@@ -3363,6 +3590,7 @@ async fn bootstrap(
     limits: &crate::stream_limits::Limits,
     model: &str,
     first_error: &mut Option<FirstError>,
+    reject_empty_incomplete: bool,
 ) -> Boot {
     let start = tokio::time::Instant::now();
     let stall_at = first_event.map(|d| start + d);
@@ -3371,6 +3599,7 @@ async fn bootstrap(
     let mut held_bytes = 0usize;
     let mut dec = SseDecoder::with_limit(limits.for_model(model));
     let mut parser = formats::parser(native);
+    parser.set_reject_empty_incomplete(reject_empty_incomplete);
     let mut events = Vec::new();
     let mut reasoning_at = None;
     let ready = |held: Vec<bytes::Bytes>, rest: ByteStream, reasoning_at| -> Boot {
@@ -3400,6 +3629,23 @@ async fn bootstrap(
                 reasoning_at = Some(tokio::time::Instant::now());
             }
             let opens = |e: &Event| is_content(e) || matches!(e, Event::Error { .. } | Event::Finish(_));
+            if native == Format::Responses
+                && !events[..before].iter().any(opens)
+                && let Some(v) = parsed.as_ref()
+                && (v["type"] == "response.incomplete" || v["response"]["status"] == "incomplete")
+            {
+                let r = &v["response"];
+                let reason = r["incomplete_details"]["reason"].as_str();
+                let output_tokens = r["usage"]["output_tokens"].as_u64();
+                let failing_over = events[before..].iter().any(|e| matches!(e, Event::Error { status: 502, .. }));
+                tracing::warn!(
+                    model,
+                    reason,
+                    output_tokens,
+                    failing_over,
+                    "responses stream opened with content-less response.incomplete"
+                );
+            }
             if first_error.is_none()
                 && !events[..before].iter().any(opens)
                 && events[before..].iter().any(|e| matches!(e, Event::Error { .. }))
@@ -3455,16 +3701,18 @@ fn full_events(
                 return;
             }
         };
+        let reject_empty_incomplete = acct.provider == Provider::Codex && acct.is_oauth();
         let evs = match json_or_text(body) {
             Ok(v) => {
                 observe_quota_value(&acct, &model, &v);
                 usage_tap.wire(&v);
-                checked_full_events(native, &v)
+                checked_full_events(native, &v, reject_empty_incomplete)
             }
             // Mislabelled stream: decode it as SSE after all.
             Err(text) => {
                 let mut dec = SseDecoder::with_limit(event_limit);
                 let mut parser = formats::parser(native);
+                parser.set_reject_empty_incomplete(reject_empty_incomplete);
                 let mut out = Vec::new();
                 for sse in dec.push_bytes(&bytes::Bytes::from(text)).into_iter().chain(dec.finish_bytes()) {
                     let parsed = observe_sse(&acct, &model, &usage_tap, &sse);
@@ -3547,6 +3795,7 @@ fn sse_events(
     Box::pin(async_stream::stream! {
         let mut dec = SseDecoder::with_limit(event_limit);
         let mut parser = formats::parser(native);
+        parser.set_reject_empty_incomplete(acct.provider == Provider::Codex && acct.is_oauth());
         let mut out = Vec::new();
         let mut finished = false;
         loop {
@@ -3675,6 +3924,10 @@ pub(crate) fn private_frame(event: Option<&str>, data: Option<&Value>, events: &
         && (event.is_some_and(private_event) || data.and_then(|v| v["type"].as_str()).is_some_and(private_event))
 }
 
+fn tracker_rejects_empty_incomplete(tracker: &Tracker) -> bool {
+    tracker.acct.as_ref().is_some_and(|acct| acct.provider == Provider::Codex && acct.is_oauth())
+}
+
 /// Forwards upstream SSE events untouched while tapping usage. With `drop_private`, a
 /// native Responses stream leaves out the private events of `private_event`.
 fn passthrough_stream(
@@ -3762,8 +4015,20 @@ fn passthrough_stream(
                         );
                         continue;
                     }
+                    let mut empty_incomplete_error: Option<(u16, String)> = None;
                     for ev in events {
                         this.tracker.observe_stream_event(&ev);
+                        if this.native == Format::Responses
+                            && let Event::Error { status, message } = &ev
+                            && message == formats::responses::EMPTY_INCOMPLETE_ERROR
+                        {
+                            empty_incomplete_error = Some((*status, message.clone()));
+                        }
+                    }
+                    if let Some((status, message)) = empty_incomplete_error {
+                        this.tracker.finish_stream();
+                        this.finished = true;
+                        return Poll::Ready(Some(stream_error_frame(this.native, status, &message)));
                     }
                     let claude_stop = this.native == Format::Claude
                         && (sse.event.as_deref() == Some("message_stop")
@@ -3857,6 +4122,8 @@ fn passthrough_stream(
         }
     }
 
+    let mut parser = formats::parser(native);
+    parser.set_reject_empty_incomplete(tracker_rejects_empty_incomplete(&tracker));
     Box::pin(PassthroughStream {
         body,
         native,
@@ -3865,7 +4132,7 @@ fn passthrough_stream(
         drop_private,
         fast_deltas,
         dec: SseDecoder::with_limit(event_limit),
-        parser: formats::parser(native),
+        parser,
         evs: Vec::new(),
         batch: Vec::new(),
         batch_cursor: 0,
@@ -3890,6 +4157,7 @@ async fn collect_passthrough(
 ) -> Reply {
     let mut dec = SseDecoder::with_limit(event_limit);
     let mut parser = formats::parser(native);
+    parser.set_reject_empty_incomplete(tracker_rejects_empty_incomplete(&tracker));
     let mut agg = Aggregate::default();
     let mut final_obj: Option<Value> = None;
     let mut evs = Vec::new();
@@ -4589,7 +4857,7 @@ mod fast_relay_tests {
     async fn boot(events: Events) -> Boot {
         let limits = crate::stream_limits::Limits::default();
         let mut first_error = None;
-        bootstrap(body(&[events], true), Format::Claude, None, &limits, "model-x", &mut first_error).await
+        bootstrap(body(&[events], true), Format::Claude, None, &limits, "model-x", &mut first_error, false).await
     }
 
     #[tokio::test]
@@ -4602,5 +4870,496 @@ mod fast_relay_tests {
         assert!(matches!(boot(late_error).await, Boot::Ready(..)));
         let early_error = vec![start, overloaded, text];
         assert!(matches!(boot(early_error).await, Boot::Failed { status: 529, .. }));
+    }
+
+    #[test]
+    fn codex_zstd_url_and_rejection_guards() {
+        assert!(is_official_codex_responses_url("https://chatgpt.com/backend-api/codex/responses"));
+        assert!(is_official_codex_responses_url("https://CHATGPT.COM/backend-api/codex/responses"));
+        for excluded in [
+            "http://chatgpt.com/backend-api/codex/responses",
+            "https://user@chatgpt.com/backend-api/codex/responses",
+            "https://chatgpt.com:8443/backend-api/codex/responses",
+            "https://chatgpt.com/backend-api/codex/responses/compact",
+            "https://chatgpt.com/backend-api/codex/responses?foo=1",
+            "https://api.openai.com/v1/responses",
+            "https://custom.example/backend-api/codex/responses",
+        ] {
+            assert!(!is_official_codex_responses_url(excluded), "{excluded}");
+        }
+        assert!(compression_rejected(415, ""));
+        assert!(compression_rejected(400, r#"{"error":{"message":"invalid Content-Encoding: zstd"}}"#));
+        assert!(compression_rejected(400, r#"{"error":{"message":"failed to decompress request body"}}"#));
+        assert!(!compression_rejected(
+            400,
+            r#"{"error":{"message":"Invalid tool name 'decompress_logs'","param":"tools[0].name"}}"#
+        ));
+        assert!(!compression_rejected(400, r#"{"error":{"message":"unknown parameter foo"}}"#));
+        assert!(!compression_rejected(500, "zstd"));
+    }
+
+    async fn mock_codex_app(
+        base: &str,
+        oauth: bool,
+        compression_enabled: bool,
+        compression_origin: Option<&str>,
+    ) -> Arc<App> {
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_request_compression: compression_enabled,
+            codex_api_key: vec![crate::config::KeyEntry {
+                api_key: "loopback-only".into(),
+                base_url: Some(base.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        if let Some(origin) = compression_origin {
+            *app.codex_compression_test_origin.lock() = Some(origin.into());
+        }
+        if oauth {
+            let acct = &app.pool.all()[0];
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-only".into(),
+                base_url: Some(base.into()),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+        app
+    }
+
+    fn codex_sse_ok() -> axum::response::Response {
+        let sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        );
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(sse))
+            .unwrap()
+    }
+
+    async fn drain_reply_status(reply: Reply) -> u16 {
+        match reply {
+            Reply::Stream { mut frames, .. } => {
+                while frames.next().await.is_some() {}
+                200
+            }
+            Reply::Json(_) | Reply::RawJson { .. } => 200,
+            Reply::Error(status, _) => status,
+        }
+    }
+
+    fn codex_call(body: Value) -> Call {
+        Call {
+            raw_body: None,
+            format: Format::Responses,
+            body,
+            headers: HeaderMap::new(),
+            stream: true,
+            transport: "http",
+            path_model: None,
+            session: None,
+            session_source: None,
+            routing_selection: None,
+            pinned_account: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_zstd_request_compression_round_trips_and_respects_exclusions_and_kill_switch() {
+        type Recorded = Arc<parking_lot::Mutex<Vec<(Option<String>, bytes::Bytes)>>>;
+        let seen: Recorded = Default::default();
+        let seen_cb = seen.clone();
+        let router = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |headers: HeaderMap, body: bytes::Bytes| {
+                let seen_cb = seen_cb.clone();
+                async move {
+                    let enc = headers.get("content-encoding").and_then(|v| v.to_str().ok()).map(String::from);
+                    seen_cb.lock().push((enc, body));
+                    codex_sse_ok()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        // 1. OAuth Codex compresses with zstd and decompresses byte-for-byte identically to plain JSON.
+        let req_body = json!({
+            "text": {"format": {"type": "text"}},
+            "prompt_cache_options": {"retention": "24h"},
+            "prompt_cache_key": "cache-k",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+            "model": "gpt-6.1-sol",
+            "stream": true
+        });
+        let app_compressed = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_compressed.clone(), codex_call(req_body.clone())).await).await, 200);
+        let (enc, wire_bytes) = seen.lock().pop().unwrap();
+        assert_eq!(enc.as_deref(), Some("zstd"));
+        let decoded = zstd::stream::decode_all(std::io::Cursor::new(wire_bytes.as_ref())).unwrap();
+
+        // Compare byte-for-byte against the kill-switch uncompressed request (preserving field order).
+        let app_plain = mock_codex_app(&origin, true, false, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_plain, codex_call(req_body.clone())).await).await, 200);
+        let (plain_enc, plain_bytes) = seen.lock().pop().unwrap();
+        assert_eq!(plain_enc, None);
+        assert_eq!(decoded, plain_bytes.as_ref(), "zstd payload must match uncompressed JSON byte for byte");
+
+        // 2. API-key Codex route is never compressed.
+        let app_api_key = mock_codex_app(&origin, false, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_api_key, codex_call(req_body.clone())).await).await, 200);
+        assert_eq!(seen.lock().pop().unwrap().0, None);
+
+        // 3. OAuth Codex with non-official base URL is never compressed.
+        let app_custom_base = mock_codex_app(&origin, true, true, Some("http://127.0.0.1:1")).await;
+        assert_eq!(drain_reply_status(execute(app_custom_base, codex_call(req_body)).await).await, 200);
+        assert_eq!(seen.lock().pop().unwrap().0, None);
+
+        // 4. An 8 MiB payload round-trips cleanly via spawn_blocking.
+        let big_text = "x".repeat(8 * 1024 * 1024);
+        let big_body = json!({
+            "model": "gpt-6.1-sol",
+            "stream": true,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": big_text}]}]
+        });
+        assert_eq!(drain_reply_status(execute(app_compressed, codex_call(big_body)).await).await, 200);
+        let (big_enc, big_wire) = seen.lock().pop().unwrap();
+        assert_eq!(big_enc.as_deref(), Some("zstd"));
+        assert!(big_wire.len() < 128 * 1024, "8 MiB repetitive JSON should compress well, got {} B", big_wire.len());
+        let big_decoded: Value =
+            serde_json::from_slice(&zstd::stream::decode_all(std::io::Cursor::new(big_wire.as_ref())).unwrap())
+                .unwrap();
+        assert_eq!(big_decoded["input"][0]["content"][0]["text"].as_str().map(str::len), Some(8 * 1024 * 1024));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_zstd_fallback_and_retry_caching() {
+        let mode = Arc::new(parking_lot::Mutex::new("415"));
+        let requests: Arc<parking_lot::Mutex<Vec<Option<String>>>> = Default::default();
+        let watched_app: Arc<parking_lot::Mutex<Option<Arc<App>>>> = Default::default();
+        let error_seen_before_retry: Arc<parking_lot::Mutex<Option<Option<String>>>> = Default::default();
+        let mode_cb = mode.clone();
+        let reqs_cb = requests.clone();
+        let watched_cb = watched_app.clone();
+        let err_cb = error_seen_before_retry.clone();
+        let router = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |headers: HeaderMap, _body: bytes::Bytes| {
+                let mode_cb = mode_cb.clone();
+                let reqs_cb = reqs_cb.clone();
+                let watched_cb = watched_cb.clone();
+                let err_cb = err_cb.clone();
+                async move {
+                    let enc = headers.get("content-encoding").and_then(|v| v.to_str().ok()).map(String::from);
+                    let attempt = {
+                        let mut list = reqs_cb.lock();
+                        list.push(enc.clone());
+                        list.len()
+                    };
+                    if attempt == 2
+                        && let Some(app) = watched_cb.lock().clone()
+                    {
+                        let current = app.pool.all()[0].state.lock().last_error(Utc::now()).map(String::from);
+                        *err_cb.lock() = Some(current);
+                    }
+                    match *mode_cb.lock() {
+                        "415" if enc.is_some() => axum::response::Response::builder()
+                            .status(415)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"unsupported media type"}}"#))
+                            .unwrap(),
+                        "400-enc" if enc.is_some() => axum::response::Response::builder()
+                            .status(400)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"invalid Content-Encoding: zstd"}}"#))
+                            .unwrap(),
+                        "400-both-decompress" => axum::response::Response::builder()
+                            .status(400)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"tool decompress failed"}}"#))
+                            .unwrap(),
+                        "400-then-504" if enc.is_some() => axum::response::Response::builder()
+                            .status(400)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"invalid Content-Encoding: zstd"}}"#))
+                            .unwrap(),
+                        "400-then-504" => axum::response::Response::builder()
+                            .status(504)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"gateway timeout"}}"#))
+                            .unwrap(),
+                        "400-param" => axum::response::Response::builder()
+                            .status(400)
+                            .body(axum::body::Body::from(
+                                r#"{"error":{"message":"Invalid tool name 'decompress_logs'","param":"tools[0].name"}}"#,
+                            ))
+                            .unwrap(),
+                        "400-plain" => axum::response::Response::builder()
+                            .status(400)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"unknown parameter foo"}}"#))
+                            .unwrap(),
+                        "503-once" if attempt == 1 => axum::response::Response::builder()
+                            .status(503)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"temporarily unavailable"}}"#))
+                            .unwrap(),
+                        _ => codex_sse_ok(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let sample = || json!({ "model": "gpt-6.1-sol", "stream": true, "input": "hi" });
+
+        // A. HTTP 415 falls back once uncompressed without recording an account error, and disables compression.
+        let app_415 = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        *watched_app.lock() = Some(app_415.clone());
+        assert_eq!(drain_reply_status(execute(app_415.clone(), codex_call(sample())).await).await, 200);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into()), None]);
+        assert_eq!(*error_seen_before_retry.lock(), Some(None), "415 fallback must not record an account error");
+        assert!(app_415.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
+        // Next request on the same App goes uncompressed right away.
+        requests.lock().clear();
+        assert_eq!(drain_reply_status(execute(app_415.clone(), codex_call(sample())).await).await, 200);
+        assert_eq!(*requests.lock(), vec![None]);
+        // Toggling codex-request-compression off and back on via config reload clears the latch.
+        let mut reloaded = (*app_415.cfg()).clone();
+        reloaded.codex_request_compression = false;
+        app_415.set_config(reloaded.clone());
+        reloaded.codex_request_compression = true;
+        app_415.set_config(reloaded);
+        assert!(!app_415.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
+        *watched_app.lock() = None;
+
+        // B. Encoding-mentioning 400 also falls back cleanly and disables compression once confirmed.
+        *mode.lock() = "400-enc";
+        requests.lock().clear();
+        let app_400_enc = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_400_enc.clone(), codex_call(sample())).await).await, 200);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into()), None]);
+        assert!(app_400_enc.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
+
+        // C. A 400 echoing a JSON param name is never retried and never disables compression.
+        *mode.lock() = "400-param";
+        requests.lock().clear();
+        let app_400_param = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_400_param.clone(), codex_call(sample())).await).await, 400);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into())]);
+        assert!(!app_400_param.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
+
+        // D. A false-positive 400 that repeats uncompressed must NOT disable compression for the process.
+        *mode.lock() = "400-both-decompress";
+        requests.lock().clear();
+        let app_400_both = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_400_both.clone(), codex_call(sample())).await).await, 400);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into()), None]);
+        assert!(!app_400_both.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
+
+        // D2. A 400 followed by a transient 5xx on the uncompressed retry must NOT disable compression.
+        *mode.lock() = "400-then-504";
+        requests.lock().clear();
+        let app_400_5xx = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_400_5xx.clone(), codex_call(sample())).await).await, 504);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into()), None]);
+        assert!(!app_400_5xx.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
+
+        // E. Ordinary 400 is never retried and never disables compression.
+        *mode.lock() = "400-plain";
+        requests.lock().clear();
+        let app_400 = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_400.clone(), codex_call(sample())).await).await, 400);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into())]);
+        assert!(!app_400.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
+
+        // F. Same-account retry (503) reuses cached compressed WireRequest without compressing twice.
+        *mode.lock() = "503-once";
+        requests.lock().clear();
+        let app_retry = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_retry.clone(), codex_call(sample())).await).await, 200);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into()), Some("zstd".into())]);
+        assert_eq!(app_retry.codex_compression_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        server.abort();
+    }
+
+    #[test]
+    fn stream_error_frame_uses_string_code_for_responses() {
+        let frame = stream_error_frame(Format::Responses, 502, "upstream failed");
+        assert_eq!(frame.event.as_deref(), Some("error"));
+        let parsed: Value = serde_json::from_str(frame.data_str()).unwrap();
+        assert_eq!(parsed["type"], "error");
+        assert_eq!(parsed["status"], 502);
+        assert_eq!(parsed["error"]["code"], "server_error");
+        assert_eq!(parsed["error"]["message"], "upstream failed");
+    }
+
+    #[tokio::test]
+    async fn empty_incomplete_response_fails_over_in_bootstrap_and_errors_in_passthrough_and_collect() {
+        let empty_incomplete = json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_empty",
+                "status": "incomplete",
+                "output": [],
+                "usage": { "input_tokens": 5, "output_tokens": 0 }
+            }
+        });
+        let created = json!({
+            "type": "response.created",
+            "response": { "id": "resp_empty", "status": "in_progress" }
+        });
+
+        // 1. bootstrap turns empty response.incomplete into Boot::Failed(502) for Codex OAuth,
+        // while content_filter and non-Codex Responses providers stay Ready.
+        let limits = crate::stream_limits::Limits::default();
+        let mut first_error = None;
+        let failed = bootstrap(
+            body(
+                &[vec![("response.created", created.clone()), ("response.incomplete", empty_incomplete.clone())]],
+                true,
+            ),
+            Format::Responses,
+            None,
+            &limits,
+            "gpt-6.1-sol",
+            &mut first_error,
+            true,
+        )
+        .await;
+        assert!(matches!(failed, Boot::Failed { status: 502, .. }));
+
+        let mut first_error = None;
+        let non_codex_ready = bootstrap(
+            body(
+                &[vec![("response.created", created.clone()), ("response.incomplete", empty_incomplete.clone())]],
+                true,
+            ),
+            Format::Responses,
+            None,
+            &limits,
+            "grok-4",
+            &mut first_error,
+            false,
+        )
+        .await;
+        assert!(matches!(non_codex_ready, Boot::Ready(..)));
+
+        let filtered = json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_filter",
+                "status": "incomplete",
+                "incomplete_details": { "reason": "content_filter" },
+                "output": [],
+                "usage": { "input_tokens": 5, "output_tokens": 0 }
+            }
+        });
+        let mut first_error = None;
+        let ready = bootstrap(
+            body(&[vec![("response.created", created.clone()), ("response.incomplete", filtered)]], true),
+            Format::Responses,
+            None,
+            &limits,
+            "gpt-6.1-sol",
+            &mut first_error,
+            true,
+        )
+        .await;
+        assert!(matches!(ready, Boot::Ready(..)));
+
+        // 2. PassthroughStream converts empty response.incomplete into a Responses error frame for Codex OAuth,
+        // and leaves non-Codex/API-key Responses providers untouched.
+        let codex_oauth_tracker = || {
+            let (app, mut tr) = tracker(Format::Responses);
+            let acct = app.pool.all()[0].clone();
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-only".into(),
+                ..Default::default()
+            });
+            tr.acct = Some(acct);
+            (app, tr)
+        };
+        let (app, tr) = codex_oauth_tracker();
+        let frames: Vec<Frame> = passthrough_stream(
+            body(
+                &[vec![("response.created", created.clone()), ("response.incomplete", empty_incomplete.clone())]],
+                true,
+            ),
+            Format::Responses,
+            tr,
+            false,
+            16 << 20,
+            false,
+        )
+        .collect()
+        .await;
+        let last: Value = serde_json::from_str(frames.last().unwrap().data_str()).unwrap();
+        assert_eq!(last["type"], "error");
+        assert_eq!(last["status"], 502);
+        assert_eq!(last["error"]["code"], "server_error");
+        assert_eq!(app.stats.recent.lock()[0].status, 502);
+
+        let (app_other, tr_other) = tracker(Format::Responses);
+        let frames_other: Vec<Frame> = passthrough_stream(
+            body(
+                &[vec![("response.created", created.clone()), ("response.incomplete", empty_incomplete.clone())]],
+                true,
+            ),
+            Format::Responses,
+            tr_other,
+            false,
+            16 << 20,
+            false,
+        )
+        .collect()
+        .await;
+        let last_other: Value = serde_json::from_str(frames_other.last().unwrap().data_str()).unwrap();
+        assert_eq!(last_other["type"], "response.incomplete");
+        assert_eq!(app_other.stats.recent.lock()[0].status, 200);
+
+        // 3. collect_passthrough returns Reply::Error(502, ...) for Codex OAuth and Reply::Json otherwise.
+        let (_app, tr) = codex_oauth_tracker();
+        let collected = collect_passthrough(
+            body(
+                &[vec![("response.created", created.clone()), ("response.incomplete", empty_incomplete.clone())]],
+                true,
+            ),
+            Format::Responses,
+            tr,
+            Format::Responses,
+            16 << 20,
+        )
+        .await;
+        assert!(matches!(collected, Reply::Error(502, _)));
+
+        let (_app, tr) = tracker(Format::Responses);
+        let collected_other = collect_passthrough(
+            body(&[vec![("response.created", created), ("response.incomplete", empty_incomplete.clone())]], true),
+            Format::Responses,
+            tr,
+            Format::Responses,
+            16 << 20,
+        )
+        .await;
+        assert!(matches!(collected_other, Reply::Json(_)));
+
+        // 4. native_json_metadata and checked_full_events reject empty incomplete only when enabled.
+        let raw_json = bytes::Bytes::from(empty_incomplete["response"].to_string());
+        assert!(native_json_metadata(Format::Responses, &raw_json, true).is_none());
+        assert!(native_json_metadata(Format::Responses, &raw_json, false).is_some());
+        let events = checked_full_events(Format::Responses, &empty_incomplete["response"], true);
+        assert!(events.iter().any(|e| matches!(e, Event::Error { status: 502, .. })));
+        let events_other = checked_full_events(Format::Responses, &empty_incomplete["response"], false);
+        assert!(events_other.iter().any(|e| matches!(e, Event::Finish(crate::ir::Finish::Stop))));
     }
 }

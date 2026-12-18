@@ -24,6 +24,17 @@ Forwarding one is a deliberate change (one header per commit), usually through
 the `upstream-header-allowlist` config escape hatch for operators who need it
 before a release allows it by default.
 
+## 2026-12-18
+
+### Codex CLI 0.177.1 transport alignment
+
+Inspected `openai/codex` `rust-v0.177.1` client and transport sources (`core/src/client.rs`, `http-client/src/request.rs`, `codex-api/src/common.rs`, `codex-api/src/rate_limits.rs`, `codex-api/src/sse/responses.rs`). Future Codex compatibility reviews should inspect `core/src/client.rs` and `http-client/src/request.rs` alongside `codex-api/*`, because routing hints and request compression live there.
+
+- **`X-Codex-Routing-Hint`.** Real Codex sends `x-codex-routing-hint: model=<slug>[;tier=<service_tier>]` on ChatGPT OAuth HTTP requests and WebSocket handshakes, omitting it when `x-codex-guardian: reviewer` is present. Fusebox now generates this header from the final prepared body on OAuth Codex routes (including `/responses/compact`, though `0.177.1` `client.rs` has no compact call to verify against) and treats both `x-codex-routing-hint` and `content-encoding` as reserved so caller or custom headers cannot spoof them.
+- **Outbound zstd compression.** `EnableRequestCompression` is stable and default-on in `0.177.1`: Codex compresses streaming ChatGPT HTTP POST bodies with zstd level 3 and `Content-Encoding: zstd`. Fusebox now does the same for official ChatGPT OAuth `/responses` HTTP requests (controllable via `codex-request-compression`, default `true`), caching compressed bytes across same-account retries and falling back once uncompressed on HTTP 415 or encoding-related 400 responses (latching compression off only once the uncompressed retry confirms compression was the cause, and resetting if toggled via config reload).
+- **Field order and rate-limit scopes.** Added `prompt_cache_options` between `prompt_cache_key` and `text` in `CODEX_FIELD_ORDER`, guarded WebSocket `codex.rate_limits` events so metered non-`codex` limits cannot overwrite account-wide windows, and added parsing for WebSocket `error` frame headers.
+- **Unchanged decisions.** `x-codex-exclude` and `x-codex-exclude-stream-fields` stay excluded (preserve usage attribution), `x-responsesapi-include-timing-metrics` stays off (opt-in telemetry), WebSocket `permessage-deflate` is omitted (requires forked `tungstenite`), and `max_output_tokens` stays stripped (absent from `ResponsesApiRequest`). Fusebox still cannot synthesize client attestation headers or installation IDs.
+
 ## 2026-12-11
 
 ### Codex CLI 0.177.1

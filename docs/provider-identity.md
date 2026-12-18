@@ -205,9 +205,15 @@ the `overage` claim (the monthly billing boundary), and caps it at a week.
 Codex recognizes supported CLI, Desktop and custom app-server attribution with
 validated release syntax and consistent fields. Native attribution can remain
 even when that client is not trusted to teach a shared identity. Subscription
-requests bind `chatgpt-account-id` to the selected account and replace incoming
+requests bind `chatgpt-account-id` to the selected account, generate
+`x-codex-routing-hint` from the final upstream model and optional `service_tier`
+(omitted when `x-codex-guardian: reviewer` is present), and replace incoming
 `session_id`/`session-id` with the generated `session-id`, while retaining
-supported thread/window/turn context and native `client_metadata`.
+supported thread/window/turn context and native `client_metadata`. Official
+ChatGPT OAuth HTTP `/responses` bodies are zstd-compressed by default
+(`codex-request-compression`); both `x-codex-routing-hint` and
+`content-encoding` are reserved and cannot be overridden by callers or custom
+headers.
 
 HTTP and native WebSockets preserve
 `x-openai-internal-codex-residency` and

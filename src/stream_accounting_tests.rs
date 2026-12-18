@@ -357,7 +357,7 @@ fn incomplete_json_cannot_gain_a_default_successful_finish_reason() {
         (Format::Responses, json!({"status":"in_progress","output":[]})),
         (Format::Gemini, json!({"candidates":[{"content":{"parts":[{"text":"PARTIAL"}]}}]})),
     ] {
-        let events = checked_full_events(format, &body);
+        let events = checked_full_events(format, &body, false);
         assert!(events.iter().any(|e| matches!(e, Event::Error { status: 502, .. })));
         assert!(!events.iter().any(|e| matches!(e, Event::Finish(_))));
     }
@@ -369,7 +369,7 @@ async fn failed_complete_json_keeps_billable_usage() {
     let body = json!({"id":"failed","status":"failed","output":[],
         "error":{"code":"server_error","message":"generation failed"},
         "usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80},"output_tokens":4}});
-    let events = futures::stream::iter(checked_full_events(Format::Responses, &body));
+    let events = futures::stream::iter(checked_full_events(Format::Responses, &body, false));
     assert!(matches!(
         collect(Box::pin(events), Format::Responses, "test", &Request::default(), tracker).await,
         Reply::Error(502, _)

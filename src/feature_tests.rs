@@ -1780,6 +1780,7 @@ fn readings_past_the_limit_count_as_a_full_window() {
     let windows = acct.state.lock().quota.windows.clone();
     assert_eq!(windows.len(), 1, "{windows:?}");
     assert_eq!(windows[0].used, 100.0);
+    assert!(windows[0].resets_at.is_some(), "resets_in_seconds should populate resets_at");
 }
 
 #[tokio::test]

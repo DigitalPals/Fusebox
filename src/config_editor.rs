@@ -532,6 +532,7 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
                 policy.validate()?;
             }
             "codex-websockets"
+            | "codex-request-compression"
             | "claude-cloak"
             | "claude-subscription-fast-mode"
             | "banked-resets"
@@ -1048,7 +1049,7 @@ mod tests {
         let source = "# Empty v8 config\nconfig-version: 8\n";
         let (out, cfg) = edit(
             source,
-            json!({"api-keys": ["client"], "force-model-prefix": true, "claude-cloak": false,
+            json!({"api-keys": ["client"], "force-model-prefix": true, "claude-cloak": false, "codex-request-compression": false,
             "oauth-model-alias": {"claude": [{"name": "original", "alias": "friendly", "fork": true}]},
             "claude-api-key": [{"api-key": "upstream", "models": [], "headers": {"X-Test": "true"}}],
             "openai-compatibility": [{"name": "local", "base-url": "http://localhost:11434/v1", "api-keys": [], "models": []}]}),
@@ -1056,6 +1057,7 @@ mod tests {
         assert_eq!(cfg.api_keys, ["client"]);
         assert!(cfg.force_model_prefix);
         assert!(!cfg.claude_cloak);
+        assert!(!cfg.codex_request_compression);
         assert_eq!(cfg.claude_api_key[0].headers["X-Test"], "true");
         assert_eq!(cfg.openai_compatibility.len(), 1);
         let (out, cfg) = edit(&out, json!({"api-keys": [], "claude-api-key": [], "oauth-model-alias": {}}));

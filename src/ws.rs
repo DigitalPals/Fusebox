@@ -269,6 +269,41 @@ fn message_bytes(message: &Message) -> usize {
     }
 }
 
+/// Extracts bounded HTTP-like headers carried inside a Codex WebSocket `error` frame.
+fn ws_error_headers(v: &Value) -> reqwest::header::HeaderMap {
+    const MAX_HEADERS: usize = 64;
+    const MAX_VALUE_LEN: usize = 1024;
+    let mut out = reqwest::header::HeaderMap::new();
+    let candidates =
+        [v.get("error").and_then(|e| e.get("headers")), v.get("body").and_then(|b| b.get("headers")), v.get("headers")];
+    for map in candidates.into_iter().flatten().filter_map(Value::as_object) {
+        for (key, value) in map {
+            if out.len() >= MAX_HEADERS {
+                return out;
+            }
+            let Ok(name) = reqwest::header::HeaderName::from_bytes(key.trim().as_bytes()) else {
+                continue;
+            };
+            if out.contains_key(&name) {
+                continue;
+            }
+            let raw = match value {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            if raw.trim().is_empty() || raw.len() > MAX_VALUE_LEN {
+                continue;
+            }
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(&raw) {
+                out.insert(name, val);
+            }
+        }
+    }
+    out
+}
+
 fn error_event(status: u16, body: &Value) -> String {
     let mut err = if body["error"].is_object() {
         body["error"].clone()
@@ -597,8 +632,10 @@ async fn connect(
     acct: &Arc<Account>,
     client_headers: &HeaderMap,
     session: &str,
+    model: &str,
+    service_tier: Option<&str>,
 ) -> Result<Upstream, UpstreamFailure> {
-    let (url, mut headers) = crate::upstream::codex_ws_url(acct, &app.cfg(), client_headers);
+    let (url, mut headers) = crate::upstream::codex_ws_url(acct, &app.cfg(), client_headers, model, service_tier);
     crate::upstream::bind_codex_session(&mut headers, session);
     let mut req = tungstenite::client::IntoClientRequest::into_client_request(url.as_str())
         .map_err(|e| UpstreamFailure::socket("handshake", &e))?;
@@ -699,7 +736,7 @@ async fn native_turn(
             crate::accounts::Credential::OAuth(o) => Some(o.access_token.clone()),
             crate::accounts::Credential::ApiKey { .. } => None,
         };
-        match connect(app, &acct, headers, &provider_session).await {
+        match connect(app, &acct, headers, &provider_session, &upstream_model, body["service_tier"].as_str()).await {
             Ok(ws) => {
                 sess.upstream_token = token;
                 sess.upstream_quota_epoch = acct.quota_epoch();
@@ -764,6 +801,7 @@ async fn native_turn(
         cache_scope,
         None,
     ));
+    let generate_false = payload.get("generate") == Some(&Value::Bool(false));
     let payload = payload.to_string();
     let pre_output_deadline = (cfg.stream_limits.pre_output_timeout_seconds > 0)
         .then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.stream_limits.pre_output_timeout_seconds));
@@ -796,6 +834,7 @@ async fn native_turn(
     }
 
     let mut parser = responses::Parser::default();
+    parser.set_reject_empty_incomplete(!generate_false);
     let mut aggregate = ir::Aggregate::default();
     let mut usage = Usage::default();
     let mut evs = Vec::new();
@@ -810,6 +849,8 @@ async fn native_turn(
         let next = tokio::select! {
             next = tokio::time::timeout(if !forwarded { pre_output_deadline.map(|d|d.saturating_duration_since(tokio::time::Instant::now())).unwrap_or(Duration::from_secs(600)) } else { Duration::from_secs(600) }, up.next()) => next,
             Some(text) = next_interrupt(&mut sess.interrupts) => {
+                // The client explicitly asked to stop this response; an empty incomplete end is expected.
+                parser.set_reject_empty_incomplete(false);
                 // The response still ends with response.completed, read as usual.
                 if let Err(failure) = upstream_write("interrupt", up.send(tungstenite::Message::Text(text.into()))).await {
                     failure.log(&sess.connection_id, "interrupt");
@@ -890,6 +931,10 @@ async fn native_turn(
         let mut v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         tracker.observe_wire(&v);
         let kind = v["type"].as_str().unwrap_or_default();
+        let err_headers = if kind == "error" { ws_error_headers(&v) } else { reqwest::header::HeaderMap::new() };
+        if !err_headers.is_empty() {
+            crate::quota::observe(&acct, &err_headers, quota_epoch);
+        }
         crate::quota::observe_codex_event(&acct, &v, quota_epoch);
         // The message is already parsed; the parser reads the value, not the text.
         parser.feed_event(None, "", Some(&v), &mut evs);
@@ -920,7 +965,7 @@ async fn native_turn(
             && let Some((status, msg)) = error.clone()
         {
             if proxy::quota_exhausted(&acct, &model, status, &text) {
-                proxy::mark_quota_exhausted(&acct, &model, &reqwest::header::HeaderMap::new(), &text);
+                proxy::mark_quota_exhausted(&acct, &model, &err_headers, &text);
                 app.broadcast("accounts", Value::Null);
                 if !forwarded {
                     sess.discard_upstream();
@@ -946,7 +991,9 @@ async fn native_turn(
                 app.broadcast("accounts", Value::Null);
             } else if status == 429 {
                 // A plain rate limit: step aside briefly. Sessions detour meanwhile.
-                acct.rate_limit(&model, chrono::Utc::now() + chrono::Duration::seconds(60), &format!("429: {msg}"));
+                let until = proxy::reset_after(&err_headers, &text)
+                    .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::seconds(60));
+                acct.rate_limit(&model, until, &format!("429: {msg}"));
                 app.broadcast("accounts", Value::Null);
             } else if matches!(status, 401 | 403) {
                 if status == 401 {
@@ -979,7 +1026,25 @@ async fn native_turn(
                 return Native::Fallback("upstream_busy");
             }
         }
-        terminal = matches!(kind, "response.completed" | "response.incomplete" | "response.failed" | "error");
+        terminal = matches!(
+            kind,
+            "response.completed" | "response.incomplete" | "response.done" | "response.failed" | "error"
+        );
+        if matches!(kind, "response.incomplete" | "response.completed" | "response.done")
+            && let Some((status, msg)) = error.clone()
+            && msg == responses::EMPTY_INCOMPLETE_ERROR
+        {
+            sess.discard_upstream();
+            close_upstream(&mut up, &sess.connection_id, "empty_incomplete").await;
+            let body =
+                json!({ "error": { "message": msg, "type": "server_error", "code": responses::error_code(status) } });
+            if send(tx, error_event(status, &body)).await.is_err() {
+                tracker.finish(499, &usage, Some("client disconnected".into()));
+                return Native::Gone;
+            }
+            tracker.finish(status, &usage, Some(msg));
+            return Native::Done;
+        }
         if matches!(kind, "response.completed" | "response.incomplete")
             && let Some(response) = v.get_mut("response")
         {
@@ -1157,5 +1222,398 @@ mod tests {
         }
         let error = tungstenite::Error::Protocol(tungstenite::error::ProtocolError::ResetWithoutClosingHandshake);
         assert!(UpstreamFailure::socket("read", &error).message.contains("Connection reset without closing handshake"));
+    }
+
+    #[test]
+    fn ws_error_headers_extracts_bounded_headers_from_error_frames() {
+        let mut big = serde_json::Map::new();
+        big.insert("retry-after".into(), json!("5"));
+        big.insert("x-newline".into(), json!("\n5\n"));
+        for i in 0..80 {
+            big.insert(format!("x-extra-{i}"), json!("ok"));
+        }
+        big.insert("x-too-long".into(), json!("a".repeat(2000)));
+        big.insert("bad header name".into(), json!("nope"));
+        big.insert("x-object".into(), json!({"nested": true}));
+        let frame = json!({
+            "type": "error",
+            "headers": {
+                "retry-after": 120,
+                "x-flag": true,
+                "x-empty": "   "
+            },
+            "body": {
+                "headers": {
+                    "retry-after": "999",
+                    "x-codex-primary-used-percent": "75"
+                }
+            },
+            "error": {
+                "headers": big
+            }
+        });
+        let headers = ws_error_headers(&frame);
+        // `error.headers` takes precedence over `body.headers` and top-level `headers` (matching Codex 0.177.1).
+        assert_eq!(headers.get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+        assert!(headers.get("x-newline").is_none(), "control chars in header values must be rejected");
+        assert!(headers.get("x-empty").is_none());
+        assert!(headers.get("x-too-long").is_none());
+        assert!(headers.get("x-object").is_none());
+        assert_eq!(headers.len(), 64);
+
+        // Smaller map verifies body + top-level fallback when error.headers does not fill the cap.
+        let layered = ws_error_headers(&json!({
+            "type": "error",
+            "headers": { "retry-after": 12, "x-flag": true },
+            "body": { "headers": { "x-codex-primary-used-percent": "75" } },
+            "error": { "headers": { "retry-after": "5" } }
+        }));
+        assert_eq!(layered.get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+        assert_eq!(layered.get("x-flag").and_then(|v| v.to_str().ok()), Some("true"));
+        assert_eq!(layered.get("x-codex-primary-used-percent").and_then(|v| v.to_str().ok()), Some("75"));
+    }
+
+    #[tokio::test]
+    async fn native_ws_error_frame_headers_update_quota_and_rate_limit_wait() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let upstream_task = tokio::spawn(async move {
+            let (socket, _) = upstream_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(tungstenite::Message::Text(
+                json!({
+                    "type": "error",
+                    "status": 429,
+                    "headers": {
+                        "retry-after": "180",
+                        "x-codex-primary-window-minutes": "300",
+                        "x-codex-primary-used-percent": "88"
+                    },
+                    "error": { "message": "rate limit exceeded", "type": "rate_limit_error" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry {
+                api_key: "loopback-only".into(),
+                base_url: Some(upstream_base.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        {
+            let acct = &app.pool.all()[0];
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-only".into(),
+                base_url: Some(upstream_base),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = app.clone();
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                crate::server::router(proxy_app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/v1/responses")).await.unwrap();
+        client
+            .send(tungstenite::Message::Text(
+                json!({ "type": "response.create", "model": "gpt-6.1-sol", "input": "hi" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap().unwrap();
+        let tungstenite::Message::Text(reply_text) = reply else { panic!("expected text error frame") };
+        let reply_json: Value = serde_json::from_str(&reply_text).unwrap();
+        assert_eq!(reply_json["type"], "error");
+        assert_eq!(reply_json["status"], 429);
+
+        {
+            let acct = &app.pool.all()[0];
+            let st = acct.state.lock();
+            assert_eq!(st.quota.five_hour_remaining("gpt-6.1-sol"), Some(12.0));
+            let wait = st
+                .cooldowns
+                .get("gpt-6.1-sol")
+                .expect("429 should set model cooldown")
+                .signed_duration_since(chrono::Utc::now())
+                .num_seconds();
+            assert!(wait > 120, "retry-after header should drive cooldown (>120s), got {wait}s");
+        }
+
+        proxy_task.abort();
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_ws_handshake_sends_routing_hint_and_reuses_socket_across_model_changes() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let seen_hint = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let seen_hint_cb = seen_hint.clone();
+        let upstream_task = tokio::spawn(async move {
+            let (socket, _) = upstream_listener.accept().await.unwrap();
+            #[allow(clippy::result_large_err)]
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                socket,
+                move |req: &tungstenite::handshake::server::Request, resp: tungstenite::handshake::server::Response| {
+                    *seen_hint_cb.lock() =
+                        req.headers().get("x-codex-routing-hint").and_then(|v| v.to_str().ok()).map(String::from);
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            for id in ["resp_1", "resp_2"] {
+                let _ = ws.next().await;
+                ws.send(tungstenite::Message::Text(
+                    json!({
+                        "type": "response.completed",
+                        "response": { "id": id, "status": "completed", "output": [], "usage": { "input_tokens": 1, "output_tokens": 1 } }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry {
+                api_key: "loopback-only".into(),
+                base_url: Some(upstream_base.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        {
+            let acct = &app.pool.all()[0];
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-only".into(),
+                base_url: Some(upstream_base),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = app.clone();
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                crate::server::router(proxy_app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/v1/responses")).await.unwrap();
+        for (model, tier, expected_id) in [("gpt-6.1-sol", Some("priority"), "resp_1"), ("gpt-6-astra", None, "resp_2")]
+        {
+            let mut turn = json!({ "type": "response.create", "model": model, "input": "hi" });
+            if let Some(tier) = tier {
+                turn["service_tier"] = tier.into();
+            }
+            client.send(tungstenite::Message::Text(turn.to_string().into())).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap().unwrap();
+            let tungstenite::Message::Text(reply_text) = reply else { panic!("expected text frame") };
+            let reply_json: Value = serde_json::from_str(&reply_text).unwrap();
+            assert_eq!(reply_json["type"], "response.completed");
+            assert_eq!(reply_json["response"]["id"], expected_id);
+        }
+
+        assert_eq!(seen_hint.lock().as_deref(), Some("model=gpt-6.1-sol;tier=priority"));
+        proxy_task.abort();
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_ws_empty_incomplete_emits_502_while_generate_false_and_interrupted_pass_through() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conns_cb = connections.clone();
+        let upstream_task = tokio::spawn(async move {
+            // Connection 1:
+            //   turn 1 (generate: false) -> empty incomplete OK;
+            //   turn 2 (client sends in-flight response.interrupt) -> empty incomplete without reason OK;
+            //   turn 3 (ordinary turn) -> response.completed with status=incomplete + 0 tokens => 502 + socket closed.
+            let (socket, _) = upstream_listener.accept().await.unwrap();
+            conns_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            for (id, wait_interrupt, event_kind) in [
+                ("resp_warm", false, "response.incomplete"),
+                ("resp_int", true, "response.incomplete"),
+                ("resp_bad", false, "response.completed"),
+            ] {
+                let _ = ws.next().await;
+                ws.send(tungstenite::Message::Text(
+                    json!({"type":"response.created","response":{"id":id,"status":"in_progress"}}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                if wait_interrupt {
+                    let msg = ws.next().await.unwrap().unwrap();
+                    let tungstenite::Message::Text(txt) = msg else { panic!("expected interrupt text") };
+                    let parsed: Value = serde_json::from_str(&txt).unwrap();
+                    assert_eq!(parsed["type"], "response.interrupt");
+                }
+                let resp = json!({
+                    "id": id,
+                    "status": "incomplete",
+                    "output": [],
+                    "usage": { "input_tokens": 2, "output_tokens": 0 }
+                });
+                ws.send(tungstenite::Message::Text(json!({ "type": event_kind, "response": resp }).to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            // Connection 2 proves turn 3 discarded the upstream socket.
+            let (socket2, _) = upstream_listener.accept().await.unwrap();
+            conns_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut ws2 = tokio_tungstenite::accept_async(socket2).await.unwrap();
+            let _ = ws2.next().await;
+            ws2.send(tungstenite::Message::Text(
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_ok", "status": "completed", "output": [], "usage": { "input_tokens": 1, "output_tokens": 1 } }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry {
+                api_key: "loopback-only".into(),
+                base_url: Some(upstream_base.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        {
+            let acct = &app.pool.all()[0];
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-only".into(),
+                base_url: Some(upstream_base),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = app.clone();
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                crate::server::router(proxy_app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/v1/responses")).await.unwrap();
+        async fn recv(client: &mut Upstream) -> Value {
+            let frame = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap().unwrap();
+            let tungstenite::Message::Text(text) = frame else { panic!("expected text") };
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+
+        async fn wait_recent(app: &App, expected_len: usize) -> u16 {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let status = {
+                        let recent = app.stats.recent.lock();
+                        (recent.len() >= expected_len).then(|| recent.back().unwrap().status)
+                    };
+                    if let Some(status) = status {
+                        return status;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("expected request log entry")
+        }
+
+        // Turn 1: generate=false warmup passes through as response.incomplete (status 200).
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"warm","generate":false})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.created");
+        assert_eq!(recv(&mut client).await["type"], "response.incomplete");
+        assert_eq!(wait_recent(&app, 1).await, 200);
+
+        // Turn 2: in-flight client response.interrupt allows an empty incomplete (even without reason) as 200.
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"stop"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.created");
+        client.send(tungstenite::Message::Text(json!({"type":"response.interrupt"}).to_string().into())).await.unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.incomplete");
+        assert_eq!(wait_recent(&app, 2).await, 200);
+
+        // Turn 3: empty incomplete without output becomes 502 error frame with string code, discards socket.
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"hi"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.created");
+        let err = recv(&mut client).await;
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["status"], 502);
+        assert_eq!(err["error"]["code"], "server_error");
+        assert_eq!(wait_recent(&app, 3).await, 502);
+
+        // Turn 4 opens a fresh upstream connection, proving turn 3 discarded the broken socket.
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"retry"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.completed");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        proxy_task.abort();
+        upstream_task.await.unwrap();
     }
 }

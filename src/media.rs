@@ -126,7 +126,11 @@ pub(crate) fn openai_base(
         provider_session: Some(&session),
         cache_defaults: true,
     };
-    let p = upstream::prepare(&t, json!({}));
+    let mut seed = json!({});
+    if let Some(tier) = body["service_tier"].as_str() {
+        seed["service_tier"] = tier.into();
+    }
+    let p = upstream::prepare(&t, seed);
     let base = p.url.trim_end_matches("/chat/completions").trim_end_matches("/responses").to_string();
     let headers = p.headers.into_iter().filter(|(k, _)| k != "accept" && k != "x-grok-conv-id").collect();
     (base, headers)
@@ -701,5 +705,33 @@ mod tests {
     fn edit_inputs_accept_every_shape() {
         let b = json!({ "image": "data:image/png;base64,AA", "images": [{ "image_url": "https://x/y.png" }, "data:image/jpeg;base64,BB"] });
         assert_eq!(image_inputs(&b).len(), 3);
+    }
+
+    #[test]
+    fn openai_base_includes_codex_routing_hint_only_for_oauth_accounts() {
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "key".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        let acct = &app.pool.all()[0];
+        let headers = HeaderMap::new();
+        let body = json!({ "model": "gpt-6-astra", "service_tier": "priority" });
+
+        // API-key Codex omits x-codex-routing-hint.
+        let (_, api_headers) = openai_base(&app, acct, &headers, "gpt-6-astra", &body);
+        assert!(!api_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-codex-routing-hint")));
+
+        // OAuth Codex emits x-codex-routing-hint with service_tier for /responses/compact.
+        *acct.cred.write() = Credential::OAuth(crate::accounts::OAuth {
+            access_token: "token".into(),
+            account_id: Some("acct-1".into()),
+            ..Default::default()
+        });
+        let (_, oauth_headers) = openai_base(&app, acct, &headers, "gpt-6-astra", &body);
+        let hint =
+            oauth_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-codex-routing-hint")).map(|(_, v)| v.as_str());
+        assert_eq!(hint, Some("model=gpt-6-astra;tier=priority"));
     }
 }
