@@ -896,6 +896,11 @@ mod tests {
                             "event: response.done\ndata: {\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"image_content_policy_violation\",\"message\":\"safety block\"}}}\n\n",
                         )
                             .into_response(),
+                        "cf1010_sse" => (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":403,\"message\":\"error code: 1010\"}}}\n\n",
+                        )
+                            .into_response(),
                         _ => (
                             [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
                             "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"image_content_policy_violation\",\"message\":\"safety block\"}}}\n\n",
@@ -949,19 +954,18 @@ mod tests {
             });
             a.state.lock().credential_identity = a.cred.read().identity(a.provider);
         }
-        for case in ["policy", "policy_done_sse"] {
+        for (case, want_status) in [("policy", 400), ("policy_done_sse", 400), ("cf1010_sse", 403)] {
             calls.store(0, Ordering::SeqCst);
             *mode.lock() = case;
             let err =
                 images(app.clone(), HeaderMap::new(), json!({ "model": "gpt-image-2", "prompt": "blocked" }), false)
                     .await
                     .unwrap_err();
-            assert_eq!(err.0, 400, "{case}");
-            assert_eq!(
-                calls.load(Ordering::SeqCst),
-                1,
-                "{case}: image policy block must not fail over across accounts"
-            );
+            assert_eq!(err.0, want_status, "{case}");
+            if case == "cf1010_sse" {
+                assert_eq!(err.1["error"]["code"], "unauthorized_client");
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}: must not fail over across accounts");
             for a in app.pool.all() {
                 assert!(a.cooling_until("gpt-image-2").is_none());
                 assert!(a.state.lock().last_error(Utc::now()).is_none());

@@ -681,6 +681,7 @@ pub(crate) fn parse_error_event(envelope: &Value, default_message: &str) -> Even
     let err_type = e["type"].as_str().unwrap_or_default().trim();
     let status = parse_http_status(&envelope["status"])
         .or_else(|| parse_http_status(&e["status"]))
+        .or_else(|| parse_http_status(&e["code"]))
         .unwrap_or_else(|| if !code.is_empty() { status_of_code(code) } else { status_of_code(err_type) });
     let message = e["message"]
         .as_str()

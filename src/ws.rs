@@ -653,6 +653,8 @@ async fn turn(
                                 .or_else(|| v["error"]["status"].as_u64())
                                 .or_else(|| v["response"]["error"]["status"].as_u64())
                                 .or_else(|| v["error"]["code"].as_u64())
+                                .or_else(|| v["response"]["error"]["code"].as_u64())
+                                .or_else(|| v["code"].as_u64())
                                 .and_then(|n| u16::try_from(n).ok())
                                 .unwrap_or(0);
                             let msg = v["error"]["message"]
