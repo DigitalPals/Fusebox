@@ -37,6 +37,12 @@ pub struct App {
     pub reset_test_origin: Mutex<Option<String>>,
     #[cfg(test)]
     pub window_starter_test_origin: Mutex<Option<String>>,
+    /// Turned on for the rest of the process if ChatGPT Codex rejects zstd-compressed requests.
+    pub codex_compression_disabled: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub codex_compression_test_origin: Mutex<Option<String>>,
+    #[cfg(test)]
+    pub codex_compression_calls: std::sync::atomic::AtomicUsize,
     pub started: DateTime<Utc>,
     pub live: broadcast::Sender<String>,
     /// Hash of the last model list dashboards were told about.
@@ -123,6 +129,11 @@ impl App {
             reset_test_origin: Mutex::new(None),
             #[cfg(test)]
             window_starter_test_origin: Mutex::new(None),
+            codex_compression_disabled: Default::default(),
+            #[cfg(test)]
+            codex_compression_test_origin: Mutex::new(None),
+            #[cfg(test)]
+            codex_compression_calls: Default::default(),
             started: Utc::now(),
             live,
             models_fingerprint: Default::default(),

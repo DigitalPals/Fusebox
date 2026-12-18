@@ -132,7 +132,7 @@ impl Reply {
 
 /// Reuse encoded preparation for same-account retries. Bytes clone cheaply;
 /// keeping only the latest preparation bounds memory to one payload per request.
-type PreparationKey = (String, String, Format, String);
+type PreparationKey = (String, String, Format, String, bool);
 type PreparationCache = Option<(PreparationKey, Arc<WireRequest>)>;
 
 pub(crate) struct WireRequest {
@@ -143,6 +143,97 @@ pub(crate) struct WireRequest {
     pub(crate) names: HashMap<String, String>,
     /// Whether the body sent asks for Claude fast mode (`speed: "fast"`).
     pub(crate) fast: bool,
+    /// Whether `payload` is zstd-compressed with `content-encoding: zstd`.
+    pub(crate) compressed: bool,
+}
+
+const CODEX_ZSTD_LEVEL: i32 = 3;
+const CODEX_ZSTD_BLOCKING_THRESHOLD: usize = 256 * 1024;
+
+fn is_official_codex_responses_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case("chatgpt.com"))
+            && u.port().is_none()
+            && u.path() == "/backend-api/codex/responses"
+            && u.query().is_none()
+            && u.fragment().is_none()
+    })
+}
+
+fn should_compress_codex_request(
+    app: &App,
+    cfg: &crate::config::Config,
+    acct: &Account,
+    url: &str,
+    headers: &[(String, String)],
+    upstream_stream: bool,
+    uncompressed_fallback: bool,
+) -> bool {
+    if uncompressed_fallback
+        || !upstream_stream
+        || !cfg.codex_request_compression
+        || app.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed)
+        || acct.provider != Provider::Codex
+        || !acct.is_oauth()
+        || headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+    {
+        return false;
+    }
+    if is_official_codex_responses_url(url) {
+        return true;
+    }
+    #[cfg(test)]
+    if app
+        .codex_compression_test_origin
+        .lock()
+        .as_deref()
+        .is_some_and(|origin| url == format!("{}/responses", origin.trim_end_matches('/')))
+    {
+        return true;
+    }
+    false
+}
+
+async fn compress_codex_zstd(payload: bytes::Bytes) -> Result<bytes::Bytes, String> {
+    let len = payload.len();
+    let encode = move || {
+        zstd::stream::encode_all(std::io::Cursor::new(payload.as_ref()), CODEX_ZSTD_LEVEL)
+            .map(bytes::Bytes::from)
+            .map_err(|e| e.to_string())
+    };
+    if len >= CODEX_ZSTD_BLOCKING_THRESHOLD {
+        tokio::task::spawn_blocking(encode).await.map_err(|e| e.to_string())?
+    } else {
+        encode()
+    }
+}
+
+async fn decompress_codex_zstd(payload: bytes::Bytes) -> Result<bytes::Bytes, String> {
+    let len = payload.len();
+    let decode = move || {
+        zstd::stream::decode_all(std::io::Cursor::new(payload.as_ref()))
+            .map(bytes::Bytes::from)
+            .map_err(|e| e.to_string())
+    };
+    if len >= 64 * 1024 {
+        tokio::task::spawn_blocking(decode).await.map_err(|e| e.to_string())?
+    } else {
+        decode()
+    }
+}
+
+fn compression_rejected(status: u16, body: &str) -> bool {
+    if status == 415 {
+        return true;
+    }
+    if status != 400 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    ["zstd", "content-encoding", "content encoding", "decompress", "unsupported encoding", "invalid encoding"]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 /// The same upstream value feeds accounting and sanitized cache diagnostics.
@@ -2376,7 +2467,7 @@ pub(crate) fn plan_attempt(
     };
     Ok(Plan {
         shape,
-        wire: WireRequest { url: prepared.url, headers: prepared.headers, payload, policy, names, fast },
+        wire: WireRequest { url: prepared.url, headers: prepared.headers, payload, policy, names, fast, compressed: false },
         control_downgrades,
     })
 }
@@ -2422,6 +2513,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     let mut refreshed: Vec<String> = Vec::new();
     let mut last_error: Option<(u16, Value)> = None;
     let mut retry_same: Option<String> = None;
+    let mut uncompressed_fallback = false;
     // Same-account retries for blips (capacity errors, soft rate limits).
     let mut soft_tries: HashMap<String, u32> = HashMap::new();
     // A pinned call (the dashboard's account test) gets exactly one account:
@@ -2610,11 +2702,18 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         };
         let provider_session =
             app.sessions.provider_session(call.session.as_deref(), &acct, cfg.provider_session_idle_seconds);
+        let compress_codex = cfg.codex_request_compression
+            && !uncompressed_fallback
+            && !app.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed)
+            && provider == Provider::Codex
+            && acct.is_oauth()
+            && upstream_stream;
         let preparation_key = (
             acct.id.clone(),
             upstream_model.clone(),
             native,
             format!("{}:{provider_session}", upstream::credential_stamp(&acct)),
+            compress_codex,
         );
         // Antigravity and Devin stamp each prepared request with fresh request and
         // session ids, so a retry must prepare again rather than resend them.
@@ -2624,17 +2723,52 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         {
             cached.clone()
         } else {
-            let plan = match plan_attempt(input, &acct, &upstream_model, &provider_session, &mut memo) {
+            let mut plan = match plan_attempt(input, &acct, &upstream_model, &provider_session, &mut memo) {
                 Ok(plan) => plan,
                 Err(refusal) => return refuse(&mut tracker, *refusal),
             };
             // A new plan's reasons replace the last account's, even when it dropped nothing.
             note_downgrades(&mut tracker, plan.control_downgrades.unwrap_or_default());
+            if should_compress_codex_request(
+                &app,
+                &cfg,
+                &acct,
+                &plan.wire.url,
+                &plan.wire.headers,
+                upstream_stream,
+                uncompressed_fallback,
+            ) {
+                let raw_len = plan.wire.payload.len();
+                let started = Instant::now();
+                #[cfg(test)]
+                app.codex_compression_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match compress_codex_zstd(plan.wire.payload.clone()).await {
+                    Ok(compressed) => {
+                        tracing::debug!(
+                            request_id = tracker.log.id,
+                            pre_compression_bytes = raw_len,
+                            post_compression_bytes = compressed.len(),
+                            compression_duration_ms = started.elapsed().as_millis() as u64,
+                            "compressed Codex upstream request with zstd"
+                        );
+                        plan.wire.payload = compressed;
+                        plan.wire.headers.push(("content-encoding".into(), "zstd".into()));
+                        plan.wire.compressed = true;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            request_id = tracker.log.id,
+                            error = %error,
+                            "zstd compression failed; sending Codex request uncompressed"
+                        );
+                    }
+                }
+            }
             if cfg.debug {
                 tracing::debug!(provider = provider.as_str(), "upstream request prepared");
             }
             let wire = Arc::new(plan.wire);
-            preparation_cache = Some((preparation_key, wire.clone()));
+            preparation_cache = Some((preparation_key.clone(), wire.clone()));
             wire
         };
         let names = prepared.names.clone();
@@ -2744,6 +2878,40 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             } else {
                 formats::translated_error_body(call.format, native, status, &msg)
             };
+            if prepared.compressed && !uncompressed_fallback && compression_rejected(status, &text) {
+                uncompressed_fallback = true;
+                app.codex_compression_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    request_id = tracker.log.id,
+                    account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                    status,
+                    "ChatGPT Codex upstream rejected zstd request body; disabling compression and retrying uncompressed"
+                );
+                if let Ok(plain) = decompress_codex_zstd(prepared.payload.clone()).await {
+                    let mut headers = prepared.headers.clone();
+                    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+                    let plain_wire = Arc::new(WireRequest {
+                        url: prepared.url.clone(),
+                        headers,
+                        payload: plain,
+                        policy: prepared.policy.clone(),
+                        names: prepared.names.clone(),
+                        fast: prepared.fast,
+                        compressed: false,
+                    });
+                    let mut fallback_key = preparation_key.clone();
+                    fallback_key.4 = false;
+                    preparation_cache = Some((fallback_key, plain_wire));
+                } else {
+                    preparation_cache = None;
+                }
+                if budget.remaining_attempts == 0 {
+                    budget.remaining_attempts = 1;
+                }
+                last_error = Some((status, client_body));
+                retry_same = Some(acct.id.clone());
+                continue;
+            }
             // The request itself is refused: answered at once, and the account is fine.
             if protection_refused(provider, status, &msg) {
                 let failure = crate::diagnostics::Failure::classified("response_protection_unavailable");
@@ -4602,5 +4770,256 @@ mod fast_relay_tests {
         assert!(matches!(boot(late_error).await, Boot::Ready(..)));
         let early_error = vec![start, overloaded, text];
         assert!(matches!(boot(early_error).await, Boot::Failed { status: 529, .. }));
+    }
+
+    #[test]
+    fn codex_zstd_url_and_rejection_guards() {
+        assert!(is_official_codex_responses_url("https://chatgpt.com/backend-api/codex/responses"));
+        assert!(is_official_codex_responses_url("https://CHATGPT.COM/backend-api/codex/responses"));
+        for excluded in [
+            "http://chatgpt.com/backend-api/codex/responses",
+            "https://chatgpt.com:8443/backend-api/codex/responses",
+            "https://chatgpt.com/backend-api/codex/responses/compact",
+            "https://chatgpt.com/backend-api/codex/responses?foo=1",
+            "https://api.openai.com/v1/responses",
+            "https://custom.example/backend-api/codex/responses",
+        ] {
+            assert!(!is_official_codex_responses_url(excluded), "{excluded}");
+        }
+        assert!(compression_rejected(415, ""));
+        assert!(compression_rejected(400, r#"{"error":{"message":"invalid Content-Encoding: zstd"}}"#));
+        assert!(compression_rejected(400, r#"{"error":{"message":"failed to decompress request body"}}"#));
+        assert!(!compression_rejected(400, r#"{"error":{"message":"unknown parameter foo"}}"#));
+        assert!(!compression_rejected(500, "zstd"));
+    }
+
+    async fn mock_codex_app(
+        base: &str,
+        oauth: bool,
+        compression_enabled: bool,
+        compression_origin: Option<&str>,
+    ) -> Arc<App> {
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_request_compression: compression_enabled,
+            codex_api_key: vec![crate::config::KeyEntry {
+                api_key: "loopback-only".into(),
+                base_url: Some(base.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        if let Some(origin) = compression_origin {
+            *app.codex_compression_test_origin.lock() = Some(origin.into());
+        }
+        if oauth {
+            let acct = &app.pool.all()[0];
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-only".into(),
+                base_url: Some(base.into()),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+        app
+    }
+
+    fn codex_sse_ok() -> axum::response::Response {
+        let sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        );
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(sse))
+            .unwrap()
+    }
+
+    async fn drain_reply_status(reply: Reply) -> u16 {
+        match reply {
+            Reply::Stream { mut frames, .. } => {
+                while frames.next().await.is_some() {}
+                200
+            }
+            Reply::Json(_) | Reply::RawJson { .. } => 200,
+            Reply::Error(status, _) => status,
+        }
+    }
+
+    fn codex_call(body: Value) -> Call {
+        Call {
+            raw_body: None,
+            format: Format::Responses,
+            body,
+            headers: HeaderMap::new(),
+            stream: true,
+            transport: "http",
+            path_model: None,
+            session: None,
+            session_source: None,
+            routing_selection: None,
+            pinned_account: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_zstd_request_compression_round_trips_and_respects_exclusions_and_kill_switch() {
+        let seen: Arc<parking_lot::Mutex<Vec<(Option<String>, bytes::Bytes)>>> = Default::default();
+        let seen_cb = seen.clone();
+        let router = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |headers: HeaderMap, body: bytes::Bytes| {
+                let seen_cb = seen_cb.clone();
+                async move {
+                    let enc = headers.get("content-encoding").and_then(|v| v.to_str().ok()).map(String::from);
+                    seen_cb.lock().push((enc, body));
+                    codex_sse_ok()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        // 1. OAuth Codex compresses with zstd and decompresses byte-for-byte identically to plain JSON.
+        let req_body = json!({
+            "text": {"format": {"type": "text"}},
+            "prompt_cache_options": {"retention": "24h"},
+            "prompt_cache_key": "cache-k",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+            "model": "gpt-6.1-sol",
+            "stream": true
+        });
+        let app_compressed = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_compressed.clone(), codex_call(req_body.clone())).await).await, 200);
+        let (enc, wire_bytes) = seen.lock().pop().unwrap();
+        assert_eq!(enc.as_deref(), Some("zstd"));
+        let decoded = zstd::stream::decode_all(std::io::Cursor::new(wire_bytes.as_ref())).unwrap();
+
+        // Compare byte-for-byte against the kill-switch uncompressed request (preserving field order).
+        let app_plain = mock_codex_app(&origin, true, false, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_plain, codex_call(req_body.clone())).await).await, 200);
+        let (plain_enc, plain_bytes) = seen.lock().pop().unwrap();
+        assert_eq!(plain_enc, None);
+        assert_eq!(decoded, plain_bytes.as_ref(), "zstd payload must match uncompressed JSON byte for byte");
+
+        // 2. API-key Codex route is never compressed.
+        let app_api_key = mock_codex_app(&origin, false, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_api_key, codex_call(req_body.clone())).await).await, 200);
+        assert_eq!(seen.lock().pop().unwrap().0, None);
+
+        // 3. OAuth Codex with non-official base URL is never compressed.
+        let app_custom_base = mock_codex_app(&origin, true, true, Some("http://127.0.0.1:1")).await;
+        assert_eq!(drain_reply_status(execute(app_custom_base, codex_call(req_body)).await).await, 200);
+        assert_eq!(seen.lock().pop().unwrap().0, None);
+
+        // 4. An 8 MiB payload round-trips cleanly via spawn_blocking.
+        let big_text = "x".repeat(8 * 1024 * 1024);
+        let big_body = json!({
+            "model": "gpt-6.1-sol",
+            "stream": true,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": big_text}]}]
+        });
+        assert_eq!(drain_reply_status(execute(app_compressed, codex_call(big_body)).await).await, 200);
+        let (big_enc, big_wire) = seen.lock().pop().unwrap();
+        assert_eq!(big_enc.as_deref(), Some("zstd"));
+        assert!(big_wire.len() < 128 * 1024, "8 MiB repetitive JSON should compress well, got {} B", big_wire.len());
+        let big_decoded: Value =
+            serde_json::from_slice(&zstd::stream::decode_all(std::io::Cursor::new(big_wire.as_ref())).unwrap())
+                .unwrap();
+        assert_eq!(big_decoded["input"][0]["content"][0]["text"].as_str().map(str::len), Some(8 * 1024 * 1024));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_zstd_fallback_and_retry_caching() {
+        let mode = Arc::new(parking_lot::Mutex::new("415"));
+        let requests: Arc<parking_lot::Mutex<Vec<Option<String>>>> = Default::default();
+        let mode_cb = mode.clone();
+        let reqs_cb = requests.clone();
+        let router = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |headers: HeaderMap, _body: bytes::Bytes| {
+                let mode_cb = mode_cb.clone();
+                let reqs_cb = reqs_cb.clone();
+                async move {
+                    let enc = headers.get("content-encoding").and_then(|v| v.to_str().ok()).map(String::from);
+                    let attempt = {
+                        let mut list = reqs_cb.lock();
+                        list.push(enc.clone());
+                        list.len()
+                    };
+                    match *mode_cb.lock() {
+                        "415" if enc.is_some() => axum::response::Response::builder()
+                            .status(415)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"unsupported media type"}}"#))
+                            .unwrap(),
+                        "400-enc" if enc.is_some() => axum::response::Response::builder()
+                            .status(400)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"invalid Content-Encoding: zstd"}}"#))
+                            .unwrap(),
+                        "400-plain" => axum::response::Response::builder()
+                            .status(400)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"unknown parameter foo"}}"#))
+                            .unwrap(),
+                        "503-once" if attempt == 1 => axum::response::Response::builder()
+                            .status(503)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"temporarily unavailable"}}"#))
+                            .unwrap(),
+                        _ => codex_sse_ok(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let sample = || json!({ "model": "gpt-6.1-sol", "stream": true, "input": "hi" });
+
+        // A. HTTP 415 falls back once uncompressed without recording an account error, and disables compression.
+        let app_415 = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_415.clone(), codex_call(sample())).await).await, 200);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into()), None]);
+        assert!(app_415.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(app_415.pool.all()[0].state.lock().last_error(Utc::now()), None);
+        // Next request on the same App goes uncompressed right away.
+        requests.lock().clear();
+        assert_eq!(drain_reply_status(execute(app_415, codex_call(sample())).await).await, 200);
+        assert_eq!(*requests.lock(), vec![None]);
+
+        // B. Encoding-mentioning 400 also falls back cleanly and disables compression.
+        *mode.lock() = "400-enc";
+        requests.lock().clear();
+        let app_400_enc = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_400_enc.clone(), codex_call(sample())).await).await, 200);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into()), None]);
+        assert!(app_400_enc.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
+
+        // C. Ordinary 400 is never retried and never disables compression.
+        *mode.lock() = "400-plain";
+        requests.lock().clear();
+        let app_400 = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_400.clone(), codex_call(sample())).await).await, 400);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into())]);
+        assert!(!app_400.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
+
+        // D. Same-account retry (503) reuses cached compressed WireRequest without compressing twice.
+        *mode.lock() = "503-once";
+        requests.lock().clear();
+        let app_retry = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_retry.clone(), codex_call(sample())).await).await, 200);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into()), Some("zstd".into())]);
+        assert_eq!(app_retry.codex_compression_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        server.abort();
     }
 }
