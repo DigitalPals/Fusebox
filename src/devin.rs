@@ -33,8 +33,10 @@ const DEFAULT_MAX_TOKENS: u64 = 64_000;
 const MAX_TOKENS: u64 = 128_000;
 const TOKEN_PREFIX: &str = "devin-session-token$";
 
-/// Thinking levels each Devin model accepts (model UID = `<model>-<level>`).
+/// Thinking levels each Devin model accepts (model UID = `<model>-<level>`,
+/// or `<stem>-<level>-lightning` for `-lightning` tiers).
 const LEVELS: &[(&str, &[&str])] = &[
+    ("claude-fable-5-2", &["low", "medium", "high", "xhigh", "max"]),
     ("claude-opus-5-5", &["low", "medium", "high", "xhigh", "max"]),
     ("claude-fable-5-1", &["low", "medium", "high", "xhigh", "max"]),
     ("claude-sonnet-5-5", &["low", "medium", "high", "xhigh", "max"]),
@@ -44,8 +46,12 @@ const LEVELS: &[(&str, &[&str])] = &[
     ("claude-5-fable", &["low", "medium", "high", "xhigh", "max"]),
     ("claude-opus-4-8", &["low", "medium", "high", "xhigh", "max"]),
     ("claude-opus-4-7", &["low", "medium", "high", "xhigh", "max"]),
+    ("gpt-6-3-astra", &["low", "medium", "high", "xhigh", "max"]),
+    ("gpt-6-2-astra", &["low", "medium", "high", "xhigh", "max"]),
     ("gpt-6-astra", &["low", "medium", "high", "xhigh", "max"]),
+    ("gpt-6-2-sol", &["low", "medium", "high", "xhigh", "max"]),
     ("gpt-6-1-sol", &["low", "medium", "high", "xhigh", "max"]),
+    ("gpt-6-1-terra", &["low", "medium", "high", "xhigh", "max"]),
     ("gpt-6-sol", &["none", "low", "medium", "high", "xhigh", "max"]),
     ("gpt-6-luna", &["none", "low", "medium", "high", "xhigh", "max"]),
     ("gpt-5-6-sol", &["none", "low", "medium", "high", "xhigh", "max"]),
@@ -55,24 +61,36 @@ const LEVELS: &[(&str, &[&str])] = &[
     ("gpt-5-4", &["none", "low", "medium", "high", "xhigh"]),
     ("gpt-5-4-mini", &["low", "medium", "high", "xhigh"]),
     ("gpt-5-3-codex", &["low", "medium", "high", "xhigh"]),
+    ("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
+    ("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
+    ("gemini-4-carbon", &["low", "medium", "high"]),
+    ("gemini-4-argon", &["low", "medium", "high"]),
     ("gemini-3-8-flash", &["low", "medium", "high"]),
     ("gemini-3-7-flash", &["low", "medium", "high"]),
     ("gemini-3-6-flash", &["minimal", "low", "medium", "high"]),
     ("gemini-3-5-flash", &["minimal", "low", "medium", "high"]),
-    ("gemini-3-1-pro", &["low", "high"]),
     ("grok-4-7", &["low", "medium", "high", "xhigh"]),
     ("grok-4-6", &["low", "medium", "high", "xhigh"]),
     ("grok-4-5", &["low", "medium", "high"]),
+    ("kimi-k3-1-pro", &["low", "medium", "high", "max"]),
     ("kimi-k3", &["low", "high", "max"]),
     ("glm-5-3", &["low", "high", "max"]),
     ("glm-5-3-flash", &["low", "high", "max"]),
     ("deepseek-v4-pro", &["high", "max"]),
     ("deepseek-v4-flash", &["high", "max"]),
-    ("deepseek-v4-1-flash", &["high", "max"]),
+    ("deepseek-v4-1-flash-1017", &["none", "low", "high", "max"]),
+    ("swe-2-1", &["low", "medium", "high", "xhigh", "max"]),
+    ("swe-2-1-lightning", &["low", "medium", "high", "xhigh", "max"]),
     ("swe-2", &["medium", "high", "max"]),
-    ("swe-1-7-lightning", &["medium"]),
+    ("swe-2-lightning", &["medium", "high", "max"]),
+    ("swe-2-flash", &["medium", "high", "max"]),
+    ("swe-2-flash-lightning", &["medium", "high", "max"]),
     ("inkling", &["none", "low", "medium", "high", "xhigh", "max"]),
+    ("nemotron-3-5-super", &["none", "medium", "high"]),
+    ("nemotron-3-5-lightning", &["none", "high"]),
     ("nemotron-3-ultra", &["none", "medium", "high"]),
+    ("muse-wonder-1-0", &["minimal", "low", "medium", "high", "xhigh", "max"]),
+    ("ergo-1-0", &["low", "medium", "high", "xhigh", "max"]),
 ];
 
 const ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
@@ -83,20 +101,34 @@ const FAST: &[&str] = &["claude-opus-5-5", "claude-opus-5"];
 fn has_effort_suffix(m: &str) -> bool {
     [
         "-none",
+        "-minimal",
         "-low",
         "-medium",
         "-high",
         "-xhigh",
         "-max",
         "-fast",
+        "-slow",
+        "-priority",
         "-thinking",
         "-thinking-1m",
+        "-max-1m",
+        "-none-1m",
+        "-minimal-lightning",
+        "-low-lightning",
+        "-medium-lightning",
+        "-high-lightning",
+        "-xhigh-lightning",
+        "-max-lightning",
+        "-none-lightning",
         "_low",
         "_medium",
         "_high",
         "_xhigh",
+        "_max",
         "_minimal",
         "_none",
+        "_thinking",
     ]
     .iter()
     .any(|s| m.ends_with(s))
@@ -107,7 +139,7 @@ fn clamp(requested: Option<&str>, allowed: &[&str], default: &str) -> String {
     if let Some(a) = allowed.iter().find(|a| a.eq_ignore_ascii_case(req)) {
         return a.to_string();
     }
-    let Some(ri) = ORDER.iter().position(|o| *o == req) else { return default.into() };
+    let Some(ri) = ORDER.iter().position(|o| o.eq_ignore_ascii_case(req)) else { return default.into() };
     allowed
         .iter()
         .filter_map(|a| ORDER.iter().position(|o| o == a).map(|i| (a, i)))
@@ -137,16 +169,21 @@ fn default_effort(model: &str, levels: &[&str]) -> String {
 
 /// Maps a public model name plus requested effort to Devin's model UID.
 pub fn model_uid(model: &str, effort: Option<&str>) -> String {
-    let lower = model.trim().to_ascii_lowercase();
-    if has_effort_suffix(&lower) || lower.starts_with("model_") {
-        return model.trim().to_string();
+    let trimmed = model.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("model_") {
+        return trimmed.to_string();
     }
-    let effort = effort.map(|e| match e {
+    let base = lower.replace('.', "-");
+    if has_effort_suffix(&base) {
+        return base;
+    }
+    let effort_owned = effort.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
+    let effort = effort_owned.as_deref().map(|e| match e {
         "off" | "disabled" => "none",
         "auto" | "adaptive" => "high",
         other => other,
     });
-    let base = lower.replace('.', "-");
     let thinking = effort.is_some_and(|e| e != "none");
     match base.as_str() {
         "claude-haiku-4-5" => return "MODEL_PRIVATE_11".into(),
@@ -155,13 +192,44 @@ pub fn model_uid(model: &str, effort: Option<&str>) -> String {
         "claude-opus-4-6" | "claude-sonnet-4-6" => {
             return if thinking { format!("{base}-thinking") } else { base };
         }
+        "claude-opus-4-6-1m" => {
+            return if thinking { "claude-opus-4-6-thinking-1m" } else { "claude-opus-4-6-1m" }.into();
+        }
+        "claude-sonnet-4-6-1m" => {
+            return if thinking { "claude-sonnet-4-6-thinking-1m" } else { "claude-sonnet-4-6-1m" }.into();
+        }
+        "glm-5-2" => {
+            return match effort {
+                Some("none") => "glm-5-2-none",
+                Some("max") => "glm-5-2-max",
+                _ => "glm-5-2",
+            }
+            .into();
+        }
+        "glm-5-2-1m" => {
+            return match effort {
+                Some("none") => "glm-5-2-none-1m",
+                Some("max") => "glm-5-2-max-1m",
+                _ => "glm-5-2-1m",
+            }
+            .into();
+        }
         "swe-1-7" => return if effort == Some("medium") { "swe-1-7-medium" } else { "swe-1-7" }.into(),
+        "swe-1-6" => {
+            return match effort {
+                Some("fast") => "swe-1-6-fast",
+                Some("slow") => "swe-1-6-slow",
+                _ => "swe-1-6",
+            }
+            .into();
+        }
         _ => {}
     }
     let base = if base == "gemini-3-flash" { "gemini-3-8-flash".to_string() } else { base };
     match LEVELS.iter().find(|(m, _)| *m == base) {
         Some((_, levels)) => {
-            let def = default_effort(&base, levels);
+            let lightning_stem = base.strip_suffix("-lightning");
+            let def = default_effort(lightning_stem.unwrap_or(&base), levels);
             // `(high-fast)` picks the fast UID at that level, and `(fast)` at the default
             // level, where the model has fast UIDs. `Some(None)` is the default level.
             let fast = effort.filter(|_| FAST.contains(&base.as_str())).and_then(|e| match e {
@@ -171,7 +239,11 @@ pub fn model_uid(model: &str, effort: Option<&str>) -> String {
             let effort = fast.unwrap_or(effort);
             let level =
                 if effort == Some("none") && !levels.contains(&"none") { def } else { clamp(effort, levels, &def) };
-            format!("{base}-{level}{}", if fast.is_some() { "-fast" } else { "" })
+            if let Some(stem) = lightning_stem {
+                format!("{stem}-{level}-lightning")
+            } else {
+                format!("{base}-{level}{}", if fast.is_some() { "-fast" } else { "" })
+            }
         }
         None => base,
     }
@@ -1300,6 +1372,81 @@ mod tests {
         assert_eq!(model_uid("gpt-6-1-sol", Some("none")), "gpt-6-1-sol-medium");
         assert_eq!(model_uid("claude-haiku-5-5", Some("max")), "claude-haiku-5-5-max");
         assert_eq!(model_uid("claude-sonnet-5-5", Some("xhigh")), "claude-sonnet-5-5-xhigh");
+        assert_eq!(model_uid("claude-fable-5-2", None), "claude-fable-5-2-medium");
+        assert_eq!(model_uid("claude-fable-5-2", Some("max")), "claude-fable-5-2-max");
+        assert_eq!(model_uid("claude-opus-4-6-1m", None), "claude-opus-4-6-1m");
+        assert_eq!(model_uid("claude-opus-4-6-1m", Some("high")), "claude-opus-4-6-thinking-1m");
+        assert_eq!(model_uid("claude-sonnet-4-6-1m", Some("high")), "claude-sonnet-4-6-thinking-1m");
+        assert_eq!(model_uid("claude-opus-4-6-thinking-1m", Some("none")), "claude-opus-4-6-thinking-1m");
+        assert_eq!(model_uid("gpt-6-3-astra", None), "gpt-6-3-astra-medium");
+        assert_eq!(model_uid("gpt-6.3-astra", Some("xhigh")), "gpt-6-3-astra-xhigh");
+        assert_eq!(model_uid("gpt-6-2-astra", Some("max")), "gpt-6-2-astra-max");
+        assert_eq!(model_uid("gpt-6-2-sol", Some("low")), "gpt-6-2-sol-low");
+        assert_eq!(model_uid("gpt-6-1-terra", Some("high")), "gpt-6-1-terra-high");
+        assert_eq!(model_uid("gemini-4-neon", None), "gemini-4-neon-high");
+        assert_eq!(model_uid("gemini-4-neon", Some("xhigh")), "gemini-4-neon-xhigh");
+        assert_eq!(model_uid("gemini-4-carbon", Some("xhigh")), "gemini-4-carbon-high");
+        assert_eq!(model_uid("kimi-k3-1-pro", None), "kimi-k3-1-pro-high");
+        assert_eq!(model_uid("kimi-k3-1-pro", Some("medium")), "kimi-k3-1-pro-medium");
+        assert_eq!(model_uid("kimi-k2-6", Some("high")), "kimi-k2-6");
+        assert_eq!(model_uid("glm-5-2", None), "glm-5-2");
+        assert_eq!(model_uid("glm-5-2", Some("none")), "glm-5-2-none");
+        assert_eq!(model_uid("glm-5-2", Some("max")), "glm-5-2-max");
+        assert_eq!(model_uid("glm-5-2-1m", None), "glm-5-2-1m");
+        assert_eq!(model_uid("glm-5-2-1m", Some("none")), "glm-5-2-none-1m");
+        assert_eq!(model_uid("glm-5-2-1m", Some("max")), "glm-5-2-max-1m");
+        assert_eq!(model_uid("glm-5-2-max-1m", Some("none")), "glm-5-2-max-1m");
+        assert_eq!(model_uid("deepseek-v4-1-flash-1017", None), "deepseek-v4-1-flash-1017-high");
+        assert_eq!(model_uid("deepseek-v4-1-flash-1017", Some("none")), "deepseek-v4-1-flash-1017-none");
+        assert_eq!(model_uid("nemotron-3-5-super", None), "nemotron-3-5-super-high");
+        assert_eq!(model_uid("nemotron-3-5-lightning", None), "nemotron-3-5-high-lightning");
+        assert_eq!(model_uid("nemotron-3-5-lightning", Some("none")), "nemotron-3-5-none-lightning");
+        assert_eq!(model_uid("muse-wonder-1-0", Some("minimal")), "muse-wonder-1-0-minimal");
+        assert_eq!(model_uid("ergo-1-0", None), "ergo-1-0-medium");
+        assert_eq!(model_uid("swe-2-1", None), "swe-2-1-high");
+        assert_eq!(model_uid("swe-2-1", Some("xhigh")), "swe-2-1-xhigh");
+        assert_eq!(model_uid("swe-2-1-lightning", None), "swe-2-1-high-lightning");
+        assert_eq!(model_uid("swe-2-1-lightning", Some("low")), "swe-2-1-low-lightning");
+        assert_eq!(model_uid("swe-2-lightning", None), "swe-2-high-lightning");
+        assert_eq!(model_uid("swe-2-lightning", Some("medium")), "swe-2-medium-lightning");
+        assert_eq!(model_uid("swe-2-high-lightning", Some("max")), "swe-2-high-lightning");
+        assert_eq!(model_uid("swe-2-flash", None), "swe-2-flash-high");
+        assert_eq!(model_uid("swe-2-flash-lightning", Some("max")), "swe-2-flash-max-lightning");
+        assert_eq!(model_uid("swe-2-1-priority", Some("high")), "swe-2-1-priority");
+        assert_eq!(model_uid("swe-2.1-priority", None), "swe-2-1-priority");
+        assert_eq!(model_uid("swe-1-6", None), "swe-1-6");
+        assert_eq!(model_uid("swe-1-6", Some("fast")), "swe-1-6-fast");
+        assert_eq!(model_uid("swe-1-6", Some("slow")), "swe-1-6-slow");
+        assert_eq!(model_uid("swe-1-6-slow", Some("high")), "swe-1-6-slow");
+        assert_eq!(model_uid("muse-wonder-1-0-minimal", Some("high")), "muse-wonder-1-0-minimal");
+        // Mixed-case and whitespace efforts normalize cleanly across all branches.
+        assert_eq!(model_uid("claude-opus-4-6-1m", Some(" NONE ")), "claude-opus-4-6-1m");
+        assert_eq!(model_uid("claude-opus-4-6-1m", Some("OFF")), "claude-opus-4-6-1m");
+        assert_eq!(model_uid("glm-5-2-1m", Some("MAX")), "glm-5-2-max-1m");
+        assert_eq!(model_uid("glm-5-2", Some("DISABLED")), "glm-5-2-none");
+        assert_eq!(model_uid("swe-1-6", Some("FAST")), "swe-1-6-fast");
+        assert_eq!(model_uid("swe-1-6", Some("SLOW")), "swe-1-6-slow");
+        assert_eq!(model_uid("swe-2-1-lightning", Some("MINIMAL")), "swe-2-1-low-lightning");
+        assert_eq!(model_uid("claude-opus-5-5", Some(" HIGH-FAST ")), "claude-opus-5-5-high-fast");
+        for model in crate::accounts::Provider::Devin.builtin_models() {
+            for effort in [
+                None,
+                Some("none"),
+                Some("minimal"),
+                Some("low"),
+                Some("medium"),
+                Some("high"),
+                Some("xhigh"),
+                Some("max"),
+            ] {
+                let uid = model_uid(model, effort);
+                assert!(!uid.is_empty(), "{model} {effort:?}");
+                if model.ends_with("-lightning") {
+                    assert!(uid.ends_with("-lightning"), "{model} {effort:?} -> {uid}");
+                    assert!(has_effort_suffix(&uid), "{model} {effort:?} -> {uid}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
-  "version": "t3-2026-12-11.1",
-  "verified_at": "2026-12-11",
+  "version": "t3-2026-12-18.1",
+  "verified_at": "2026-12-18",
   "calculation": "t3",
   "rates": [
     {
@@ -478,6 +478,22 @@
           5
         ]
       }
+    },
+    {
+      "provider": "meta",
+      "models": [
+        "muse-ember-1.1"
+      ],
+      "effective_from": null,
+      "effective_until": null,
+      "source_url": "https://dev.meta.ai/docs/pricing-rate-limits",
+      "input_nanos_per_token": 70,
+      "cache_read_nanos_per_token": 2,
+      "cache_write_nanos_per_token": 70,
+      "cache_write_5m_nanos_per_token": null,
+      "cache_write_1h_nanos_per_token": null,
+      "output_nanos_per_token": 350,
+      "tier_multipliers": {}
     },
     {
       "provider": "meta",

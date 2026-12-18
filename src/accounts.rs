@@ -91,35 +91,79 @@ const ANTIGRAVITY_RETIRED: &[&str] = &[
 ];
 
 const DEVIN_MODELS: &[&str] = &[
-    "claude-opus-5-5",
+    // Cognition
+    "swe-2-1",
+    "swe-2-1-lightning",
+    "swe-2-1-priority",
+    "swe-2",
+    "swe-2-lightning",
+    "swe-2-flash",
+    "swe-2-flash-lightning",
+    "swe-1-7",
+    "swe-1-6",
+    // Anthropic
+    "claude-fable-5-2",
     "claude-fable-5-1",
+    "claude-5-fable",
+    "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
-    "claude-sonnet-5",
     "claude-opus-5",
+    "claude-sonnet-5",
     "claude-opus-4-8",
     "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-opus-4-6-1m",
     "claude-sonnet-4-6",
+    "claude-sonnet-4-6-1m",
+    // OpenAI
+    "gpt-6-3-astra",
+    "gpt-6-2-astra",
     "gpt-6-astra",
+    "gpt-6-2-sol",
     "gpt-6-1-sol",
+    "gpt-6-1-terra",
     "gpt-6-sol",
     "gpt-6-luna",
     "gpt-5-6-sol",
     "gpt-5-6-terra",
     "gpt-5-6-luna",
+    "gpt-5-5",
+    "gpt-5-4",
+    "gpt-5-4-mini",
+    // Google
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-argon",
     "gemini-3-8-flash",
     "gemini-3-7-flash",
-    "gemini-3-1-pro",
+    "gemini-3-6-flash",
+    "gemini-3-5-flash",
+    // xAI
     "grok-4-7",
     "grok-4-6",
+    // Moonshot
+    "kimi-k3-1-pro",
     "kimi-k3",
+    "kimi-k2-7",
+    "kimi-k2-6",
+    // Zhipu
     "glm-5-3",
     "glm-5-3-flash",
+    "glm-5-2",
+    "glm-5-2-1m",
+    // DeepSeek
     "deepseek-v4-pro",
-    "deepseek-v4-1-flash",
-    "swe-2",
-    "swe-1-7",
-    "swe-1-7-lightning",
+    "deepseek-v4-flash",
+    "deepseek-v4-1-flash-1017",
+    // Nvidia
+    "nemotron-3-5-super",
+    "nemotron-3-5-lightning",
+    "nemotron-3-ultra",
+    // Meta / Devin
+    "muse-wonder-1-0",
+    "ergo-1-0",
 ];
 
 impl Provider {
@@ -174,9 +218,25 @@ impl Provider {
     /// aggregator knows (`gemini-3.8-flash-high`, `gpt-5-6-sol`) stay with it.
     pub fn serves(self, model: &str) -> bool {
         let aggregator_only = || {
-            let known = |list: &[&str]| list.iter().any(|m| m.eq_ignore_ascii_case(model));
-            (known(ANTIGRAVITY_MODELS) || known(ANTIGRAVITY_RETIRED) || known(DEVIN_MODELS))
-                && !known(self.builtin_models())
+            let known = |list: &[&str], name: &str| list.iter().any(|m| m.eq_ignore_ascii_case(name));
+            let is_aggregator_model = |name: &str| {
+                (known(ANTIGRAVITY_MODELS, name) || known(ANTIGRAVITY_RETIRED, name) || known(DEVIN_MODELS, name))
+                    && !known(self.builtin_models(), name)
+            };
+            if is_aggregator_model(model) {
+                return true;
+            }
+            // Anthropic uses hyphenated Claude IDs (never dotted `4.6` or `-1m` suffixes);
+            // dotted spellings of aggregator-only Claude names (e.g. `claude-opus-4.6-1m`)
+            // must stay off Provider::Claude too.
+            if self == Provider::Claude {
+                let lower = model.to_ascii_lowercase();
+                let h = hyphen_versions(&lower);
+                if h != lower && is_aggregator_model(&h) {
+                    return true;
+                }
+            }
+            false
         };
         self.family(model) && (matches!(self, Provider::Antigravity | Provider::Devin) || !aggregator_only())
     }
@@ -258,6 +318,7 @@ impl Provider {
                 "gemini-3.1-flash-image-preview",
                 "gemini-3.1-flash-image",
                 "gemini-3.1-flash-lite-image",
+                "gemini-nano-banana-3",
                 "gemini-nano-banana-2.1",
                 "gemini-2.5-pro",
                 "gemini-2.5-flash",
@@ -272,6 +333,7 @@ impl Provider {
                 "gemini-3.1-pro",
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-image",
+                "gemini-nano-banana-3",
                 "gemini-2.5-pro",
                 "gemini-2.5-flash",
                 "imagen-4.0-generate-001",
@@ -310,6 +372,7 @@ impl Provider {
             Provider::Meta => &[
                 "muse-wonder-1.0",
                 "muse-wonder-full-1.0",
+                "muse-ember-1.1",
                 "muse-ember-1.0",
                 "muse-spark-1.3",
                 "muse-spark-1.2",
@@ -997,17 +1060,41 @@ pub struct Account {
     pub max_concurrent: Option<usize>,
 }
 
-/// `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-6-1-sol` -> `gpt-6.1-sol`
-/// (single digits joined by a hyphen are a version number).
+/// `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-6-1-sol` -> `gpt-6.1-sol`,
+/// `kimi-k3-1-pro` -> `kimi-k3.1-pro` (single digits joined by a hyphen are a version number).
 fn dot_versions(m: &str) -> String {
     let b = m.as_bytes();
     let mut out = String::with_capacity(m.len());
     for (i, c) in m.char_indices() {
         let digit = |j: usize| b.get(j).is_some_and(|c| c.is_ascii_digit());
-        let lone = |j: usize| digit(j) && !digit(j.wrapping_sub(1)) && !digit(j + 1);
-        // Only between two single digits, so dates (20251001) are left alone.
-        if c == '-' && i > 0 && lone(i - 1) && lone(i + 1) && (i < 2 || b[i - 2] == b'-') {
+        let major_ok = i > 0
+            && digit(i - 1)
+            && !digit(i.wrapping_sub(2))
+            && (i < 2 || b[i - 2] == b'-' || (i >= 3 && b[i - 3] == b'-' && b[i - 2].is_ascii_alphabetic()));
+        let minor_ok = digit(i + 1) && b.get(i + 2).is_none_or(|c| *c == b'-');
+        // Only between two single digits, so dates (20251001) and `1m` suffixes are left alone.
+        if c == '-' && major_ok && minor_ok {
             out.push('.');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Inverse of [`dot_versions`]: `gpt-5.5` -> `gpt-5-5`, `kimi-k3.1-pro` -> `kimi-k3-1-pro`.
+fn hyphen_versions(m: &str) -> String {
+    let b = m.as_bytes();
+    let mut out = String::with_capacity(m.len());
+    for (i, c) in m.char_indices() {
+        let digit = |j: usize| b.get(j).is_some_and(|c| c.is_ascii_digit());
+        let major_ok = i > 0
+            && digit(i - 1)
+            && !digit(i.wrapping_sub(2))
+            && (i < 2 || b[i - 2] == b'-' || (i >= 3 && b[i - 3] == b'-' && b[i - 2].is_ascii_alphabetic()));
+        let minor_ok = digit(i + 1) && b.get(i + 2).is_none_or(|c| *c == b'-');
+        if c == '.' && major_ok && minor_ok {
+            out.push('-');
         } else {
             out.push(c);
         }
@@ -1202,6 +1289,15 @@ impl Account {
         out
     }
 
+    fn matches_cooldown_key(&self, key: &str, model: &str) -> bool {
+        key == "*"
+            || key == model
+            || (self.provider == Provider::Devin
+                && key != "*"
+                && model != "*"
+                && hyphen_versions(&key.to_ascii_lowercase()) == hyphen_versions(&model.to_ascii_lowercase()))
+    }
+
     pub fn cooling_until(&self, model: &str) -> Option<DateTime<Utc>> {
         let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
         let st = self.state.lock();
@@ -1223,19 +1319,14 @@ impl Account {
                     .max()
             })
             .flatten();
-        [
-            st.cooldowns.get("*"),
-            st.cooldowns.get(model),
-            st.quota_cooldowns.get("*"),
-            st.quota_cooldowns.get(model),
-            spent.as_ref(),
-            family_cooldown.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|t| **t > now)
-        .max()
-        .copied()
+        let matching = |map: &HashMap<String, DateTime<Utc>>| {
+            map.iter().filter(|(k, t)| **t > now && self.matches_cooldown_key(k, model)).map(|(_, t)| *t).max()
+        };
+        [matching(&st.cooldowns), matching(&st.quota_cooldowns), spent, family_cooldown]
+            .into_iter()
+            .flatten()
+            .filter(|t| *t > now)
+            .max()
     }
 
     pub fn exhausted_until(&self, model: &str) -> Option<DateTime<Utc>> {
@@ -1255,12 +1346,13 @@ impl Account {
                     .max()
             })
             .flatten();
-        [st.quota_cooldowns.get("*"), st.quota_cooldowns.get(model), spent.as_ref(), family_cooldown.as_ref()]
-            .into_iter()
-            .flatten()
-            .filter(|t| **t > now)
-            .max()
-            .copied()
+        let quota_match = st
+            .quota_cooldowns
+            .iter()
+            .filter(|(k, t)| **t > now && self.matches_cooldown_key(k, model))
+            .map(|(_, t)| *t)
+            .max();
+        [quota_match, spent, family_cooldown].into_iter().flatten().filter(|t| *t > now).max()
     }
 
     /// Remembers the limit Anthropic named, and its reset, when it refused `model` and that
@@ -1428,9 +1520,10 @@ impl Account {
     pub fn paused_by_limit(&self, model: &str) -> bool {
         let st = self.state.lock();
         let now = Utc::now();
-        ["*", model]
-            .into_iter()
-            .all(|key| st.cooldowns.get(key).is_none_or(|t| *t <= now || st.limit_pauses.get(key) == Some(t)))
+        st.cooldowns
+            .iter()
+            .filter(|(key, _)| self.matches_cooldown_key(key, model))
+            .all(|(key, t)| *t <= now || st.limit_pauses.get(key) == Some(t))
     }
 
     /// Whether a stalled upstream (`stall`) keeps `model` off this account, with nothing
@@ -1438,11 +1531,15 @@ impl Account {
     pub fn paused_by_stall(&self, model: &str) -> bool {
         let st = self.state.lock();
         let now = Utc::now();
-        let live = |key: &str| st.cooldowns.get(key).filter(|t| **t > now);
-        let stalled = |key: &str| live(key).is_some_and(|t| st.stall_pauses.get(key) == Some(t));
-        let limited = |key: &str| live(key).is_some_and(|t| st.limit_pauses.get(key) == Some(t));
-        ["*", model].iter().any(|key| stalled(key))
-            && ["*", model].iter().all(|key| live(key).is_none() || stalled(key) || limited(key))
+        let live: Vec<(&str, DateTime<Utc>)> = st
+            .cooldowns
+            .iter()
+            .filter(|(key, t)| **t > now && self.matches_cooldown_key(key, model))
+            .map(|(k, t)| (k.as_str(), *t))
+            .collect();
+        let stalled = |key: &str, t: DateTime<Utc>| st.stall_pauses.get(key) == Some(&t);
+        let limited = |key: &str, t: DateTime<Utc>| st.limit_pauses.get(key) == Some(&t);
+        live.iter().any(|&(k, t)| stalled(k, t)) && live.iter().all(|&(k, t)| stalled(k, t) || limited(k, t))
     }
 
     pub fn quota_epoch(&self) -> u64 {
@@ -2619,9 +2716,11 @@ impl Pool {
             .filter(|a| !a.state.lock().disabled)
             .collect();
         // A listed model beats one that only matches a family (`gpt-*` takes anything).
+        let is_aggregator = |a: &&Arc<Account>| matches!(a.provider, Provider::Antigravity | Provider::Devin);
         let known = |m: &str| usable.iter().any(|a| a.lists(m));
         let forced = matches!(only, Some(Only::Provider(_)));
         let served = |m: &str| usable.iter().any(|a| a.resolve_with(m, forced).is_some());
+        let vendor_served = |m: &str| usable.iter().any(|a| !is_aggregator(a) && a.resolve_with(m, forced).is_some());
         if known(model) {
             return model.to_string();
         }
@@ -2631,9 +2730,14 @@ impl Pool {
                 bases.push(rest.to_string());
             }
         }
-        for b in bases.clone() {
-            bases.push(dot_versions(&b));
+        let mut dotted = Vec::new();
+        for b in &bases {
+            let d = dot_versions(b);
+            if d != *b {
+                dotted.push(d);
+            }
         }
+        bases.extend(dotted);
         for b in bases.clone() {
             if let Some(rest) = b.strip_suffix("-preview") {
                 bases.push(rest.to_string());
@@ -2644,10 +2748,21 @@ impl Pool {
         if let Some(c) = candidates.iter().find(|c| known(c)) {
             return c.clone();
         }
+        if vendor_served(model) {
+            return model.to_string();
+        }
+        // First-party vendor family fallback runs before aggregator fallback so prefixed vendor
+        // names (`models/gemini-3.5-flash`) stay on the vendor rather than Devin. Never synthesize
+        // effort suffixes or dot-rewrite Claude names.
+        let orig_lower = model.to_ascii_lowercase();
+        let valid_family_candidate = |c: &String| !(c != &orig_lower && c.starts_with("claude-") && c.contains('.'));
+        if let Some(c) = bases.iter().find(|c| valid_family_candidate(c) && vendor_served(c)) {
+            return c.clone();
+        }
         if served(model) {
             return model.to_string();
         }
-        candidates.into_iter().find(|c| served(c)).unwrap_or_else(|| model.to_string())
+        bases.into_iter().find(|c| valid_family_candidate(c) && served(c)).unwrap_or_else(|| model.to_string())
     }
 
     pub fn all(&self) -> Vec<Arc<Account>> {
@@ -2657,8 +2772,13 @@ impl Pool {
     /// True when this release or a provider's own model list already has `model`,
     /// so an `extra-models` entry for it is no longer needed.
     pub fn knows(&self, provider: Provider, model: &str) -> bool {
-        let same =
-            |m: &str| m.eq_ignore_ascii_case(model) || dot_versions(m).eq_ignore_ascii_case(&dot_versions(model));
+        // Aggregators (Devin, Antigravity) serve only exact catalog names — never a family
+        // wildcard — so a hyphenated Devin builtin (`gpt-5-5`) must not prune an explicit
+        // dotted `extra-models` entry (`gpt-5.5`) used for vendor overflow or dotted clients.
+        let exact_only = matches!(provider, Provider::Devin | Provider::Antigravity);
+        let same = |m: &str| {
+            m.eq_ignore_ascii_case(model) || (!exact_only && dot_versions(m).eq_ignore_ascii_case(&dot_versions(model)))
+        };
         let builtin = provider.builtin_models().iter().any(|m| same(m));
         let accounts = self.accounts.read();
         let mut mine = accounts.iter().filter(|a| a.provider == provider).peekable();
@@ -4050,7 +4170,15 @@ oauth-model-alias:
         assert_eq!(dot_versions("gemini-3-8-flash"), "gemini-3.8-flash");
         assert_eq!(dot_versions("gpt-6-1-sol"), "gpt-6.1-sol");
         assert_eq!(dot_versions("claude-haiku-4-5-20251001"), "claude-haiku-4.5-20251001");
+        assert_eq!(dot_versions("claude-opus-4-6-1m"), "claude-opus-4.6-1m");
+        assert_eq!(dot_versions("kimi-k3-1-pro"), "kimi-k3.1-pro");
+        assert_eq!(dot_versions("kimi-k2-6"), "kimi-k2.6");
+        assert_eq!(dot_versions("deepseek-v4-1-flash-1017"), "deepseek-v4.1-flash-1017");
         assert_eq!(dot_versions("gpt-5.5"), "gpt-5.5");
+        assert_eq!(hyphen_versions("gpt-5.5"), "gpt-5-5");
+        assert_eq!(hyphen_versions("kimi-k3.1-pro"), "kimi-k3-1-pro");
+        assert_eq!(hyphen_versions("claude-opus-4.6"), "claude-opus-4-6");
+        assert_eq!(hyphen_versions("muse-wonder-1.0"), "muse-wonder-1-0");
         let cfg = Config {
             auth_dir: "/nonexistent".into(),
             codex_api_key: vec![crate::config::KeyEntry { api_key: "k".into(), ..Default::default() }],
@@ -4117,11 +4245,30 @@ oauth-model-alias:
             (Provider::Vertex, "gemini-4-neon"),
             (Provider::Vertex, "gemini-4-carbon"),
             (Provider::Vertex, "gemini-4-hydrogen"),
+            (Provider::Gemini, "gemini-nano-banana-3"),
+            (Provider::Vertex, "gemini-nano-banana-3"),
+            (Provider::Meta, "muse-ember-1.1"),
             (Provider::Kimi, "kimi-k3.1-pro"),
             (Provider::Kimi, "kimi-k3.1-pro-highspeed"),
             (Provider::Xai, "grok-imagine-video-1.5-lite"),
             (Provider::Devin, "gpt-6-1-sol"),
+            (Provider::Devin, "gpt-6-3-astra"),
+            (Provider::Devin, "gpt-6-2-astra"),
+            (Provider::Devin, "gpt-6-2-sol"),
+            (Provider::Devin, "gpt-6-1-terra"),
             (Provider::Devin, "claude-haiku-5-5"),
+            (Provider::Devin, "claude-fable-5-2"),
+            (Provider::Devin, "claude-opus-4-6-1m"),
+            (Provider::Devin, "gemini-4-neon"),
+            (Provider::Devin, "gemini-4-carbon"),
+            (Provider::Devin, "kimi-k3-1-pro"),
+            (Provider::Devin, "muse-wonder-1-0"),
+            (Provider::Devin, "ergo-1-0"),
+            (Provider::Devin, "swe-2-1"),
+            (Provider::Devin, "swe-2-1-lightning"),
+            (Provider::Devin, "swe-2-1-priority"),
+            (Provider::Devin, "nemotron-3-5-lightning"),
+            (Provider::Devin, "deepseek-v4-1-flash-1017"),
             (Provider::Antigravity, "gemini-4-argon-high"),
             (Provider::Antigravity, "claude-sonnet-5-5-high"),
             (Provider::Antigravity, "gemini-3.8-flash-low"),
@@ -4132,6 +4279,10 @@ oauth-model-alias:
             assert!(provider.serves(model), "{} serves {model}", provider.as_str());
         }
         assert!(!Provider::Codex.serves("gpt-6-1-sol"));
+        assert!(!Provider::Codex.serves("gpt-6-3-astra"));
+        assert!(!Provider::Kimi.serves("kimi-k3-1-pro"));
+        assert!(!Provider::Meta.serves("muse-wonder-1-0"));
+        assert!(!Provider::Claude.serves("claude-opus-4-6-1m"));
         assert!(!Provider::Codex.serves("gemini-4-argon-high"));
         assert!(!Provider::Gemini.serves("gemini-4-argon-high"));
         assert!(!Provider::Gemini.serves("gemini-4-neon-xhigh"));
@@ -4142,6 +4293,167 @@ oauth-model-alias:
         assert!(!Provider::Antigravity.family("gpt-6.1-terra"));
         assert!(!Provider::Devin.family("gpt-6.1-terra"));
         assert!(!Provider::Devin.first_party("claude-haiku-5-5"));
+        assert!(!Provider::Devin.first_party("claude-fable-5-2"));
+        assert!(!Provider::Devin.first_party("gemini-4-neon"));
+        assert!(Provider::Devin.first_party("swe-2-1"));
+        assert!(Provider::Devin.first_party("ergo-1-0"));
+        assert!(Provider::Devin.first_party("gpt-6-3-astra"));
+        assert!(Provider::Devin.first_party("muse-wonder-1-0"));
+        assert!(!Provider::Gemini.builtin_models().contains(&"gemini-omni-1.2-flash"));
+        assert!(!Provider::Vertex.builtin_models().contains(&"gemini-omni-1.2-flash"));
+    }
+
+    #[test]
+    fn canonical_handles_devin_dotted_spellings_kimi_hyphens_and_never_invents_effort_suffixes() {
+        use crate::config::KeyEntry;
+        // 1. Codex-only pool: hyphenated `gpt-5-4` maps to `gpt-5.4`, never `gpt-5-4-high`.
+        let codex_cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let codex_pool = Pool::default();
+        codex_pool.reload(&codex_cfg);
+        assert_eq!(codex_pool.canonical("gpt-5-4", None), "gpt-5.4");
+        assert_eq!(codex_pool.canonical("gpt-5-4-mini", None), "gpt-5.4-mini");
+
+        // 2. Kimi-only pool: hyphenated Kimi IDs canonicalize to dotted Kimi listings.
+        let kimi_cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            kimi_api_key: vec![KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let kimi_pool = Pool::default();
+        kimi_pool.reload(&kimi_cfg);
+        assert_eq!(kimi_pool.canonical("kimi-k3-1-pro", None), "kimi-k3.1-pro");
+        assert_eq!(kimi_pool.canonical("kimi-k3-1-pro", Some(&Only::Provider(Provider::Kimi))), "kimi-k3.1-pro");
+        assert_eq!(kimi_pool.canonical("kimi-k2-6", None), "kimi-k2.6");
+        assert!(kimi_pool.knows(Provider::Kimi, "kimi-k3-1-pro"));
+
+        // 3. Claude-only pool: Devin-only `claude-opus-4-6-1m` and its dotted spelling
+        //    `claude-opus-4.6-1m` both stay unroutable (no synthetic `-high` or `.6`).
+        let claude_cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            claude_api_key: vec![KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let claude_pool = Pool::default();
+        claude_pool.reload(&claude_cfg);
+        assert_eq!(claude_pool.canonical("claude-opus-4-6-1m", None), "claude-opus-4-6-1m");
+        assert!(claude_pool.all()[0].resolve("claude-opus-4-6-1m").is_none());
+        assert_eq!(claude_pool.canonical("claude-opus-4.6-1m", None), "claude-opus-4.6-1m");
+        assert!(claude_pool.all()[0].resolve("claude-opus-4.6-1m").is_none());
+
+        // 4. Devin-only pool: `knows(Devin, ...)` matches exact catalog names so explicit
+        //    dotted `extra-models` entries are never pruned away, and per-account exclusions
+        //    and non-fork aliases are enforced per candidate during selection.
+        let dir = std::env::temp_dir().join(format!("fusebox-devin-canon-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("devin-a.json"),
+            r#"{"type":"devin","session_token":"tok","email":"a@example.invalid"}"#,
+        )
+        .unwrap();
+        let mut devin_cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        devin_cfg.extra_models.insert("devin".into(), vec!["gpt-5.5".into()]);
+        let devin_pool = Pool::default();
+        devin_pool.reload(&devin_cfg);
+        assert!(devin_pool.knows(Provider::Devin, "gpt-5-5"));
+        assert!(devin_pool.knows(Provider::Devin, "kimi-k3-1-pro"));
+        assert!(!devin_pool.knows(Provider::Devin, "gpt-5.5"));
+        assert!(!devin_pool.knows(Provider::Devin, "kimi-k3.1-pro"));
+        assert_eq!(devin_pool.canonical("gpt-5.5", None), "gpt-5.5");
+        assert!(matches!(devin_pool.pick("gpt-5.5", &[], &devin_cfg, None, None, &HashMap::new()), Pick::Ok(..)));
+
+        // Two Devin accounts with `extra-models: {devin: [gpt-5.5]}` where `devin-b` excludes
+        // `gpt-5.5`: `pick()` selects `devin-a` and never selects `devin-b`.
+        let dir2 = std::env::temp_dir().join(format!("fusebox-devin-two-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(
+            dir2.join("devin-a.json"),
+            r#"{"type":"devin","session_token":"tok-a","email":"a@example.invalid"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.join("devin-b.json"),
+            r#"{"type":"devin","session_token":"tok-b","email":"b@example.invalid","excluded_models":["gpt-5.5"]}"#,
+        )
+        .unwrap();
+        let mut two_cfg = Config { auth_dir: dir2.to_string_lossy().into(), ..Default::default() };
+        two_cfg.extra_models.insert("devin".into(), vec!["gpt-5.5".into()]);
+        let two_pool = Pool::default();
+        two_pool.reload(&two_cfg);
+        let _ = std::fs::remove_dir_all(&dir2);
+        assert_eq!(two_pool.canonical("gpt-5.5", None), "gpt-5.5");
+        let Pick::Ok(picked_a, picked_model) = two_pool.pick("gpt-5.5", &[], &two_cfg, None, None, &HashMap::new())
+        else {
+            panic!("expected permitted Devin account devin-a to serve gpt-5.5");
+        };
+        assert_eq!((picked_a.id.as_str(), picked_model.as_str()), ("file:devin-a.json", "gpt-5.5"));
+        assert!(matches!(
+            two_pool.pick("gpt-5.5", std::slice::from_ref(&picked_a.id), &two_cfg, None, None, &HashMap::new()),
+            Pick::None
+        ));
+
+        // 5. Codex + Claude + Gemini + Devin pool:
+        //    - dotted `gpt-5.4` routes to Codex; `models/gemini-3.5-flash` routes to Gemini.
+        //    - dotted `claude-opus-4.6-1m` stays off Anthropic.
+        //    - explicit `devin/gpt-5.5` stays on Devin (and `devin::model_uid` maps dots to hyphens).
+        //    - without `extra-models`, Devin never shadows Codex's dotted models.
+        //    - with `extra-models: {devin: [gpt-5.5]}`, pruning keeps it and Devin takes overflow
+        //      when Codex cools down, while sharing cooldowns across `gpt-5-5` and `gpt-5.5`.
+        let both_cfg = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            codex_api_key: vec![KeyEntry { api_key: "k-codex".into(), ..Default::default() }],
+            claude_api_key: vec![KeyEntry { api_key: "k-claude".into(), ..Default::default() }],
+            gemini_api_key: vec![KeyEntry { api_key: "k-gemini".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let both_pool = Pool::default();
+        both_pool.reload(&both_cfg);
+        assert_eq!(both_pool.canonical("gpt-5.4", None), "gpt-5.4");
+        assert_eq!(both_pool.canonical("models/gemini-3.5-flash", None), "gemini-3.5-flash");
+        assert_eq!(both_pool.canonical("claude-opus-4.6-1m", None), "claude-opus-4.6-1m");
+        assert!(matches!(
+            both_pool.pick("claude-opus-4.6-1m", &[], &both_cfg, None, None, &HashMap::new()),
+            Pick::None
+        ));
+        assert_eq!(both_pool.canonical("gpt-5.5", Some(&Only::Provider(Provider::Devin))), "gpt-5.5");
+        let devin_acct = both_pool.all().into_iter().find(|a| a.provider == Provider::Devin).unwrap();
+        assert!(devin_acct.resolve("gpt-5.5").is_none());
+        assert!(devin_acct.resolve("gpt-6.3-astra").is_none());
+
+        let mut overflow_cfg = both_cfg;
+        overflow_cfg.extra_models.insert("devin".into(), vec!["gpt-5.5".into()]);
+        let overflow_pool = Pool::default();
+        overflow_pool.reload(&overflow_cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!overflow_pool.knows(Provider::Devin, "gpt-5.5"));
+        let Pick::Ok(first, first_model) =
+            overflow_pool.pick("gpt-5.5", &[], &overflow_cfg, None, None, &HashMap::new())
+        else {
+            panic!("expected Codex for gpt-5.5");
+        };
+        assert_eq!((first.provider, first_model.as_str()), (Provider::Codex, "gpt-5.5"));
+        first.cool(Some("gpt-5.5"), Utc::now() + chrono::Duration::minutes(5), "429");
+        let Pick::Ok(fallback, fallback_model) =
+            overflow_pool.pick("gpt-5.5", &[], &overflow_cfg, None, None, &HashMap::new())
+        else {
+            panic!("expected Devin overflow when Codex is cooling down");
+        };
+        assert_eq!((fallback.provider, fallback_model.as_str()), (Provider::Devin, "gpt-5.5"));
+
+        // Equivalent Devin spellings (`gpt-5-5` and `gpt-5.5`) share cooldowns and rate-limit state.
+        let until = Utc::now() + chrono::Duration::minutes(5);
+        fallback.rate_limit("gpt-5-5", until, "429");
+        assert_eq!(fallback.cooling_until("gpt-5.5"), Some(until));
+        assert!(fallback.paused_by_limit("gpt-5.5"));
+        assert!(matches!(
+            overflow_pool.pick("gpt-5.5", &[], &overflow_cfg, None, None, &HashMap::new()),
+            Pick::Cooling(_)
+        ));
+        fallback.exhaust("gpt-5-5", until, "quota");
+        assert_eq!(fallback.exhausted_until("gpt-5.5"), Some(until));
     }
 
     #[test]

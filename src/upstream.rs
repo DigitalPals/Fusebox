@@ -1805,14 +1805,12 @@ fn vertex(t: &Target, mut body: Value) -> Prepared {
             }
             _ => Default::default(),
         };
-        let base = base.unwrap_or_else(|| crate::vertex::base_url(&location));
         headers.push(("authorization".into(), format!("Bearer {token}")));
-        format!("{base}/v1/projects/{project}/locations/{location}/publishers/google/models/{}:{action}", t.model)
+        crate::vertex::endpoint_url(base.as_deref(), true, &project, &location, t.model, action)
     } else {
         // Express mode: API key, no project.
-        let base = base.unwrap_or_else(|| "https://aiplatform.googleapis.com".into());
         headers.push(("x-goog-api-key".into(), token));
-        format!("{base}/v1/publishers/google/models/{}:{action}", t.model)
+        crate::vertex::endpoint_url(base.as_deref(), false, "", "", t.model, action)
     };
     Prepared { url, headers, body, raw: None, tool_restore: None }
 }
