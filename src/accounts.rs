@@ -91,35 +91,79 @@ const ANTIGRAVITY_RETIRED: &[&str] = &[
 ];
 
 const DEVIN_MODELS: &[&str] = &[
-    "claude-opus-5-5",
+    // Cognition
+    "swe-2-1",
+    "swe-2-1-lightning",
+    "swe-2-1-priority",
+    "swe-2",
+    "swe-2-lightning",
+    "swe-2-flash",
+    "swe-2-flash-lightning",
+    "swe-1-7",
+    "swe-1-6",
+    // Anthropic
+    "claude-fable-5-2",
     "claude-fable-5-1",
+    "claude-5-fable",
+    "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
-    "claude-sonnet-5",
     "claude-opus-5",
+    "claude-sonnet-5",
     "claude-opus-4-8",
     "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-opus-4-6-1m",
     "claude-sonnet-4-6",
+    "claude-sonnet-4-6-1m",
+    // OpenAI
+    "gpt-6-3-astra",
+    "gpt-6-2-astra",
     "gpt-6-astra",
+    "gpt-6-2-sol",
     "gpt-6-1-sol",
+    "gpt-6-1-terra",
     "gpt-6-sol",
     "gpt-6-luna",
     "gpt-5-6-sol",
     "gpt-5-6-terra",
     "gpt-5-6-luna",
+    "gpt-5-5",
+    "gpt-5-4",
+    "gpt-5-4-mini",
+    // Google
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-argon",
     "gemini-3-8-flash",
     "gemini-3-7-flash",
-    "gemini-3-1-pro",
+    "gemini-3-6-flash",
+    "gemini-3-5-flash",
+    // xAI
     "grok-4-7",
     "grok-4-6",
+    // Moonshot
+    "kimi-k3-1-pro",
     "kimi-k3",
+    "kimi-k2-7",
+    "kimi-k2-6",
+    // Zhipu
     "glm-5-3",
     "glm-5-3-flash",
+    "glm-5-2",
+    "glm-5-2-1m",
+    // DeepSeek
     "deepseek-v4-pro",
-    "deepseek-v4-1-flash",
-    "swe-2",
-    "swe-1-7",
-    "swe-1-7-lightning",
+    "deepseek-v4-flash",
+    "deepseek-v4-1-flash-1017",
+    // Nvidia
+    "nemotron-3-5-super",
+    "nemotron-3-5-lightning",
+    "nemotron-3-ultra",
+    // Meta / Devin
+    "muse-wonder-1-0",
+    "ergo-1-0",
 ];
 
 impl Provider {
@@ -4121,7 +4165,23 @@ oauth-model-alias:
             (Provider::Kimi, "kimi-k3.1-pro-highspeed"),
             (Provider::Xai, "grok-imagine-video-1.5-lite"),
             (Provider::Devin, "gpt-6-1-sol"),
+            (Provider::Devin, "gpt-6-3-astra"),
+            (Provider::Devin, "gpt-6-2-astra"),
+            (Provider::Devin, "gpt-6-2-sol"),
+            (Provider::Devin, "gpt-6-1-terra"),
             (Provider::Devin, "claude-haiku-5-5"),
+            (Provider::Devin, "claude-fable-5-2"),
+            (Provider::Devin, "claude-opus-4-6-1m"),
+            (Provider::Devin, "gemini-4-neon"),
+            (Provider::Devin, "gemini-4-carbon"),
+            (Provider::Devin, "kimi-k3-1-pro"),
+            (Provider::Devin, "muse-wonder-1-0"),
+            (Provider::Devin, "ergo-1-0"),
+            (Provider::Devin, "swe-2-1"),
+            (Provider::Devin, "swe-2-1-lightning"),
+            (Provider::Devin, "swe-2-1-priority"),
+            (Provider::Devin, "nemotron-3-5-lightning"),
+            (Provider::Devin, "deepseek-v4-1-flash-1017"),
             (Provider::Antigravity, "gemini-4-argon-high"),
             (Provider::Antigravity, "claude-sonnet-5-5-high"),
             (Provider::Antigravity, "gemini-3.8-flash-low"),
@@ -4132,6 +4192,10 @@ oauth-model-alias:
             assert!(provider.serves(model), "{} serves {model}", provider.as_str());
         }
         assert!(!Provider::Codex.serves("gpt-6-1-sol"));
+        assert!(!Provider::Codex.serves("gpt-6-3-astra"));
+        assert!(!Provider::Kimi.serves("kimi-k3-1-pro"));
+        assert!(!Provider::Meta.serves("muse-wonder-1-0"));
+        assert!(!Provider::Claude.serves("claude-opus-4-6-1m"));
         assert!(!Provider::Codex.serves("gemini-4-argon-high"));
         assert!(!Provider::Gemini.serves("gemini-4-argon-high"));
         assert!(!Provider::Gemini.serves("gemini-4-neon-xhigh"));
@@ -4142,6 +4206,12 @@ oauth-model-alias:
         assert!(!Provider::Antigravity.family("gpt-6.1-terra"));
         assert!(!Provider::Devin.family("gpt-6.1-terra"));
         assert!(!Provider::Devin.first_party("claude-haiku-5-5"));
+        assert!(!Provider::Devin.first_party("claude-fable-5-2"));
+        assert!(!Provider::Devin.first_party("gemini-4-neon"));
+        assert!(Provider::Devin.first_party("swe-2-1"));
+        assert!(Provider::Devin.first_party("ergo-1-0"));
+        assert!(Provider::Devin.first_party("gpt-6-3-astra"));
+        assert!(Provider::Devin.first_party("muse-wonder-1-0"));
     }
 
     #[test]
