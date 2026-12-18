@@ -70,6 +70,64 @@ fn compat_group(group: &Mapping) -> Yaml {
     Yaml::Object(entry)
 }
 
+/// Parses a Go-style duration string (`"6h"`, `"30m"`, `"1h30m"`, `"90s"`, `"0"`, or plain
+/// whole seconds) into whole seconds. Rejects negative values and unknown units.
+pub(crate) fn parse_go_duration_seconds(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    if let Ok(plain) = s.parse::<u64>() {
+        return Some(plain);
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total_secs = 0.0f64;
+    let mut saw_part = false;
+    while i < bytes.len() {
+        let num_start = i;
+        let mut saw_dot = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || (bytes[i] == b'.' && !saw_dot)) {
+            if bytes[i] == b'.' {
+                saw_dot = true;
+            }
+            i += 1;
+        }
+        if i == num_start {
+            return None;
+        }
+        let val: f64 = s[num_start..i].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        let mult = match unit {
+            "ns" => 1e-9,
+            "us" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            "d" => 86_400.0,
+            _ => return None,
+        };
+        total_secs += val * mult;
+        saw_part = true;
+    }
+    if !saw_part || !total_secs.is_finite() || total_secs < 0.0 {
+        return None;
+    }
+    let rounded = total_secs.floor();
+    if rounded > u64::MAX as f64 {
+        return None;
+    }
+    Some(rounded as u64)
+}
+
 /// Rewrites a CLIProxyAPI config into this crate's flat layout, in memory.
 /// Returns the CLIProxyAPI features that have no effect here.
 pub fn normalize(doc: &mut Yaml) -> Vec<String> {
@@ -115,6 +173,15 @@ pub fn normalize(doc: &mut Yaml) -> Vec<String> {
         true,
     );
     lift(doc, &["upstream", "claude", "upstream-request-compression"], "claude-request-compression", true);
+
+    if doc.get("antigravity-tos-pause-seconds").is_none()
+        && let Some(raw) = path(doc, &["oauth", "providers", "antigravity", "tos-pause-window"]).cloned()
+    {
+        let secs = raw.as_u64().or_else(|| raw.as_str().and_then(parse_go_duration_seconds));
+        if let Some(secs) = secs {
+            doc.as_object_mut().unwrap().insert(mkey("antigravity-tos-pause-seconds"), Yaml::from(secs));
+        }
+    }
 
     let disable_cloak = path(doc, &["oauth", "providers", "claude", "disable-claude-cloak-mode"])
         .or_else(|| path(doc, &["disable-claude-cloak-mode"]))
@@ -394,7 +461,8 @@ pub fn translate_args(args: Vec<String>) -> Vec<String> {
             // OpenAI's device-code sign-in, for machines without a browser or callback port.
             "codex-device-login" => login = Some("codex-device".into()),
             "antigravity-login" => login = Some("antigravity".into()),
-            "kimi-login" | "kimi-ai-login" => login = Some("kimi".into()),
+            "kimi-login" => login = Some("kimi".into()),
+            "kimi-ai-login" => login = Some("kimi-global".into()),
             "xai-login" => login = Some("xai".into()),
             "meta-login" => login = Some("meta".into()),
             "devin-login" => login = Some("devin".into()),
@@ -647,5 +715,28 @@ api-keys:
             ["x", "--config", "/c.yaml", "login", "codex-device", "--no-browser"]
         );
         assert_ne!(a(&["x", "-codex-device-login"]), a(&["x", "-codex-login"]));
+    }
+
+    #[test]
+    fn kimi_ai_login_and_antigravity_tos_pause_window_translate() {
+        let a = |v: &[&str]| translate_args(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(a(&["x", "-kimi-login"]), ["x", "login", "kimi"]);
+        assert_eq!(a(&["x", "-kimi-ai-login"]), ["x", "login", "kimi-global"]);
+
+        assert_eq!(parse_go_duration_seconds("6h"), Some(21_600));
+        assert_eq!(parse_go_duration_seconds("1h30m"), Some(5_400));
+        assert_eq!(parse_go_duration_seconds("90s"), Some(90));
+        assert_eq!(parse_go_duration_seconds("0s"), Some(0));
+        assert_eq!(parse_go_duration_seconds("300"), Some(300));
+        assert_eq!(parse_go_duration_seconds("-5m"), None);
+        assert_eq!(parse_go_duration_seconds("5w"), None);
+
+        let yaml = "config-version: 8\noauth:\n  providers:\n    antigravity:\n      tos-pause-window: 6h\n";
+        let cfg = Config::parse(yaml).unwrap();
+        assert_eq!(cfg.antigravity_tos_pause_seconds, 21_600);
+        // Flat setting wins if both are present.
+        let both =
+            "antigravity-tos-pause-seconds: 600\noauth:\n  providers:\n    antigravity:\n      tos-pause-window: 6h\n";
+        assert_eq!(Config::parse(both).unwrap().antigravity_tos_pause_seconds, 600);
     }
 }

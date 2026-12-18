@@ -77,7 +77,11 @@ fn settle(app: &Arc<App>, state: &str, result: &Result<String>) {
     app.broadcast("login", json!({ "state": state }));
 }
 
-pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, Login)> {
+pub async fn start_login_with_domain(
+    app: &Arc<App>,
+    provider: Provider,
+    kimi_domain: Option<&str>,
+) -> Result<(String, Login)> {
     let state = oauth::random_state(provider);
     match provider {
         Provider::Claude | Provider::Codex | Provider::Antigravity => {
@@ -100,7 +104,11 @@ pub async fn start_login(app: &Arc<App>, provider: Provider) -> Result<(String, 
             Ok((state, login))
         }
         Provider::Kimi | Provider::Xai | Provider::Meta => {
-            let dev = crate::device::start(app, provider).await?;
+            let dev = if provider == Provider::Kimi {
+                crate::device::start_kimi(app, kimi_domain.unwrap_or(crate::device::kimi::DOMAIN_COM)).await?
+            } else {
+                crate::device::start(app, provider).await?
+            };
             let login = Login {
                 provider,
                 status: "pending",
@@ -225,12 +233,28 @@ pub async fn start_codex_device_login(app: &Arc<App>) -> Result<(String, Login)>
     Ok((state, login))
 }
 
-/// A sign-in target of the management API or the CLI: a provider, or `codex-device` for
-/// Codex's device-code sign-in. `None` for an unknown name.
-pub fn login_target(target: &str) -> Option<(Provider, bool)> {
+/// A sign-in target of the management API or the CLI: a provider, `codex-device` for
+/// Codex's device-code sign-in, or `kimi-global` (`kimi-ai`) for Kimi's international domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoginTarget {
+    pub provider: Provider,
+    pub codex_device: bool,
+    pub kimi_domain: Option<&'static str>,
+}
+
+pub fn login_target(target: &str) -> Option<LoginTarget> {
     match target.trim().to_ascii_lowercase().as_str() {
-        "codex-device" | "codex_device" => Some((Provider::Codex, true)),
-        other => Provider::parse(other).map(|p| (p, false)),
+        "codex-device" | "codex_device" => {
+            Some(LoginTarget { provider: Provider::Codex, codex_device: true, kimi_domain: None })
+        }
+        "kimi-global" | "kimi_global" | "kimi-ai" | "kimi_ai" => Some(LoginTarget {
+            provider: Provider::Kimi,
+            codex_device: false,
+            kimi_domain: Some(crate::device::kimi::DOMAIN_AI),
+        }),
+        other => {
+            Provider::parse(other).map(|provider| LoginTarget { provider, codex_device: false, kimi_domain: None })
+        }
     }
 }
 
@@ -1988,11 +2012,41 @@ async fn patch_settings(State(app): State<Arc<App>>, Json(body): Json<SettingsBo
     Json(response).into_response()
 }
 
-async fn login_start(State(app): State<Arc<App>>, Path(target): Path<String>) -> Response {
-    let Some((provider, device)) = login_target(&target) else {
+#[derive(Deserialize)]
+struct LoginStartBody {
+    domain: Option<String>,
+}
+
+async fn login_start(State(app): State<Arc<App>>, Path(target): Path<String>, body: axum::body::Bytes) -> Response {
+    let Some(target) = login_target(&target) else {
         return err(StatusCode::BAD_REQUEST, "unknown provider");
     };
-    let started = if device { start_codex_device_login(&app).await } else { start_login(&app, provider).await };
+    let mut kimi_domain = target.kimi_domain;
+    if !body.iter().all(u8::is_ascii_whitespace) {
+        let parsed: LoginStartBody = match serde_json::from_slice(&body) {
+            Ok(b) => b,
+            Err(_) => return err(StatusCode::BAD_REQUEST, "invalid login request body"),
+        };
+        if let Some(raw_domain) = parsed.domain {
+            if target.provider != Provider::Kimi {
+                return err(StatusCode::BAD_REQUEST, "domain is only supported for kimi");
+            }
+            let Some(valid) = crate::device::kimi::validate_domain(&raw_domain) else {
+                return err(StatusCode::BAD_REQUEST, "invalid kimi domain; expected kimi.com or kimi.ai");
+            };
+            if let Some(target_domain) = target.kimi_domain
+                && target_domain != valid
+            {
+                return err(StatusCode::BAD_REQUEST, "domain conflicts with login target");
+            }
+            kimi_domain = Some(valid);
+        }
+    }
+    let started = if target.codex_device {
+        start_codex_device_login(&app).await
+    } else {
+        start_login_with_domain(&app, target.provider, kimi_domain).await
+    };
     match started {
         Ok((state, l)) => Json(json!({
             "state": state, "url": l.url, "callback": l.callback, "kind": l.kind, "user_code": l.user_code,
@@ -3345,5 +3399,59 @@ mod tests {
         assert_eq!(client_label(&cfg, &format!("key:{}", &hash[..12])), "MacBook Pro (before naming)");
         assert_eq!(client_label(&cfg, &other), format!("Shared key {}…", &other[..8]));
         assert_eq!(client_label(&cfg, "key:"), "Shared key …", "an empty prefix names nobody");
+    }
+
+    #[tokio::test]
+    async fn kimi_login_targets_and_strict_domain_validation() {
+        assert_eq!(
+            login_target("kimi"),
+            Some(LoginTarget { provider: Provider::Kimi, codex_device: false, kimi_domain: None })
+        );
+        assert_eq!(
+            login_target("kimi-global"),
+            Some(LoginTarget { provider: Provider::Kimi, codex_device: false, kimi_domain: Some("kimi.ai") })
+        );
+        assert_eq!(
+            login_target("kimi-ai"),
+            Some(LoginTarget { provider: Provider::Kimi, codex_device: false, kimi_domain: Some("kimi.ai") })
+        );
+        assert_eq!(
+            login_target("codex-device"),
+            Some(LoginTarget { provider: Provider::Codex, codex_device: true, kimi_domain: None })
+        );
+
+        let dir = std::env::temp_dir().join(format!("fusebox-kimi-mgmt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let app = App::new(cfg, dir.join("config.yaml"));
+
+        // Invalid domain is strictly rejected with 400.
+        let bad = login_start(
+            State(app.clone()),
+            Path("kimi".into()),
+            axum::body::Bytes::from_static(br#"{"domain":"evil.example"}"#),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Domain passed to a non-Kimi provider is rejected with 400.
+        let wrong_provider = login_start(
+            State(app.clone()),
+            Path("claude".into()),
+            axum::body::Bytes::from_static(br#"{"domain":"kimi.ai"}"#),
+        )
+        .await;
+        assert_eq!(wrong_provider.status(), StatusCode::BAD_REQUEST);
+
+        // Conflicting domain on kimi-global is rejected with 400.
+        let conflict = login_start(
+            State(app),
+            Path("kimi-global".into()),
+            axum::body::Bytes::from_static(br#"{"domain":"kimi.com"}"#),
+        )
+        .await;
+        assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

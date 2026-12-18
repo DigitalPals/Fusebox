@@ -125,6 +125,9 @@ enum Cmd {
         /// Codex: sign in with a code shown here instead of a browser redirect.
         #[arg(long)]
         device: bool,
+        /// Kimi: sign in on the international kimi.ai domain instead of kimi.com.
+        #[arg(long)]
+        global: bool,
         /// Vertex: path to a service account key (JSON).
         #[arg(long)]
         file: Option<PathBuf>,
@@ -272,7 +275,7 @@ async fn run() -> Result<()> {
 
     let app = tokio::task::spawn_blocking(move || App::new(cfg, path)).await?;
     match command {
-        Some(Cmd::Login { provider, account, siwc, no_browser, device, file, location }) => {
+        Some(Cmd::Login { provider, account, siwc, no_browser, device, global, file, location }) => {
             let siwc = match (provider.as_str(), siwc, account) {
                 ("siwc", None, Some(account)) | ("siwc" | "codex", Some(account), None) => Some(account),
                 ("siwc", _, _) => anyhow::bail!("name the Codex sign-in once: fusebox login siwc <account>"),
@@ -283,8 +286,13 @@ async fn run() -> Result<()> {
                 (_, None, None) => None,
             };
             match siwc {
-                Some(account) => login_siwc(app, &account, no_browser, device).await,
-                None => login(app, &provider, no_browser, device, file, &location).await,
+                Some(account) => {
+                    if global {
+                        anyhow::bail!("`--global` is for kimi; Sign in with ChatGPT has no regional sign-in");
+                    }
+                    login_siwc(app, &account, no_browser, device).await
+                }
+                None => login(app, &provider, no_browser, device, global, file, &location).await,
             }
         }
         _ => serve(app).await,
@@ -704,18 +712,23 @@ async fn login(
     provider: &str,
     no_browser: bool,
     device: bool,
+    global: bool,
     file: Option<PathBuf>,
     location: &str,
 ) -> Result<()> {
-    let Some((provider, device_target)) = mgmt::login_target(provider) else {
+    let Some(target) = mgmt::login_target(provider) else {
         anyhow::bail!(
-            "unknown provider `{provider}` (claude, codex, codex-device, antigravity, kimi, xai, meta, devin, vertex)"
+            "unknown provider `{provider}` (claude, codex, codex-device, antigravity, kimi, kimi-global, xai, meta, devin, vertex)"
         )
     };
+    let provider = target.provider;
     // Kimi, xAI and Meta always sign in with a device code.
-    let codex_device = provider == Provider::Codex && (device || device_target);
+    let codex_device = provider == Provider::Codex && (device || target.codex_device);
     if device && !matches!(provider, Provider::Codex | Provider::Kimi | Provider::Xai | Provider::Meta) {
         anyhow::bail!("`--device` is for codex; {} signs in through the browser", provider.as_str());
+    }
+    if global && provider != Provider::Kimi {
+        anyhow::bail!("`--global` is for kimi; {} has no regional sign-in", provider.as_str());
     }
     if provider == Provider::Vertex {
         let Some(path) = file else { anyhow::bail!("pass the service account key with --file key.json") };
@@ -724,10 +737,15 @@ async fn login(
         println!("\n✓ Added Vertex service account {label}");
         return Ok(());
     }
+    let kimi_domain = if provider == Provider::Kimi {
+        Some(if global { device::kimi::DOMAIN_AI } else { target.kimi_domain.unwrap_or(device::kimi::DOMAIN_COM) })
+    } else {
+        None
+    };
     let (state, login) = if codex_device {
         mgmt::start_codex_device_login(&app).await?
     } else {
-        mgmt::start_login(&app, provider).await?
+        mgmt::start_login_with_domain(&app, provider, kimi_domain).await?
     };
     finish_login(app, state, login, no_browser).await
 }

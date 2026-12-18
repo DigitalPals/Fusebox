@@ -523,6 +523,10 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
                     "Provider session inactivity must be between 1 and 86400 seconds"
                 )
             }
+            "antigravity-tos-pause-seconds" => ensure!(
+                value.as_u64().is_some_and(|n| n <= 30 * 86_400),
+                "Antigravity TOS pause must be between 0 (off) and 2592000 seconds"
+            ),
             "prompt-cache" => {
                 let config: crate::cache::Config = serde_json::from_value(value.clone())
                     .context("Prompt cache: choose valid scope and incompatible-hint handling")?;
@@ -1388,5 +1392,19 @@ mod tests {
         assert_eq!(doc["claude-api-key"][0]["models"][0]["vendor-option"].as_str(), Some("two"));
         assert!(doc["claude-api-key"][0]["models"][1]["vendor-option"].is_null());
         assert!(!out.contains("_row"));
+    }
+
+    #[test]
+    fn antigravity_tos_pause_seconds_round_trips_and_validates() {
+        for source in ["port: 8317\n", "config-version: 8\nserver:\n  port: 8317\n"] {
+            let (out, cfg) = edit(source, json!({"antigravity-tos-pause-seconds": 21600}));
+            assert_eq!(cfg.antigravity_tos_pause_seconds, 21600);
+            assert_eq!(values(&out).unwrap()["antigravity-tos-pause-seconds"], 21600);
+            let (_, cfg) = edit(&out, json!({"antigravity-tos-pause-seconds": 0}));
+            assert_eq!(cfg.antigravity_tos_pause_seconds, 0);
+        }
+        for bad in [json!(-1), json!("6h"), json!(31 * 86_400)] {
+            assert!(apply("", json!({"antigravity-tos-pause-seconds": bad}).as_object().unwrap()).is_err(), "{bad}");
+        }
     }
 }

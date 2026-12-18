@@ -52,6 +52,7 @@ signin-with-chatgpt-identifier: Fusebox # how Sign in with ChatGPT names Fusebox
 claude-cloak: true            # present non-Claude-Code clients as Claude Code on OAuth accounts
 claude-subscription-fast-mode: false # send Claude fast mode to subscriptions only with usage credits
 claude-request-compression: false # gzip Claude request bodies of 4 KB or more to api.anthropic.com
+antigravity-tos-pause-seconds: 0 # seconds to pause all direct-proxy Antigravity accounts after a TOS_VIOLATION 403; 0 = off
 banked-resets: false          # show and spend banked Claude/ChatGPT limit resets (unofficial endpoints)
 tls:                          # serve HTTPS directly (or a proxy in front: install.md)
   enable: false
@@ -155,6 +156,8 @@ Output limits are preserved during translation. Manual Claude thinking needs an 
 Chat↔Responses translation retains late system/developer messages in their original positions, with cache boundaries. ChatGPT subscription requests map system roles to developer roles at the OAuth boundary, on HTTP and WebSocket transports. Public OpenAI API requests keep their original roles. Routes to Claude, Gemini or Devin add late instructions to the system prompt in their original order, as before, rather than demoting them to user turns. Translated low-verbosity preferences are retained for supported GPT-5/6 models on the Codex provider. Translated OpenAI service tiers require `translation.allow-service-tier: true`; dropped controls appear in request diagnostics. Native requests keep caller controls. Codex subscription preparation still removes output caps that its backend does not accept, so those caps are not a subscription billing limit.
 
 For a local Chat backend whose template rejects developer roles, multiple system messages or repeated turns, set `strict-chat-template: true` on that `openai-compatibility` entry. Translated requests then collect instructions into one leading system message and merge adjacent user/assistant turns. Tool replies stay separate and explicit cache markers keep their metadata. This changes message endings and the position of late instructions, so enable it only for backends that require that layout. Native Chat requests remain under the caller's control.
+
+Optional `antigravity-tos-pause-seconds` (default `0`, off; also accepts CLIProxyAPI's `oauth.providers.antigravity.tos-pause-window` Go duration such as `"6h"`) arms a pool-wide circuit breaker for direct-proxy Antigravity accounts when any one receives a `TOS_VIOLATION*` 403. During the pause window, direct-proxy Antigravity failover stops and Antigravity-only requests return `503`, without affecting watch-only Antigravity accounts or other providers.
 
 Optional `latency-routing: true` breaks exact Smart quota ties for new HTTP or WebSocket sessions using recent comparable first-response timings. It requires three successful single-attempt samples with explicitly zero cache reads per account, matches model, input-size bucket, reasoning effort, cache intent and transport, and leaves existing session assignments intact. It is off by default.
 

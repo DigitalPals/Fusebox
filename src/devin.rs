@@ -558,6 +558,7 @@ pub fn prepare(t: &Target, body: Value) -> Prepared {
         ],
         body,
         raw: Some(raw),
+        tool_restore: None,
     }
 }
 

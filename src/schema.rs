@@ -95,9 +95,137 @@ pub fn inline_only(schema: &Value) -> Value {
     out
 }
 
+/// Safely inlines local `#/...` `$ref`s without altering schemas that carry nested `$id`,
+/// `$anchor`, `$dynamicRef` or external references. Returns `None` when no `$ref` is present
+/// or the schema cannot be safely rewritten. Removes root `$defs`/`definitions` only when
+/// every `$ref` outside them was resolved.
+pub fn inline_local_refs_safe(schema: &Value) -> Option<Value> {
+    if !contains_ref_outside_defs(schema) || has_schema_resources(schema, true) {
+        return None;
+    }
+    let mut out = inline_refs_preserving_cycles(schema, schema, &mut Vec::new(), true);
+    if !contains_ref_outside_defs(&out)
+        && let Some(o) = out.as_object_mut()
+    {
+        o.remove("$defs");
+        o.remove("definitions");
+    }
+    if out == *schema { None } else { Some(out) }
+}
+
+fn contains_ref(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.contains_key("$ref") || m.values().any(contains_ref),
+        Value::Array(a) => a.iter().any(contains_ref),
+        _ => false,
+    }
+}
+
+fn contains_ref_outside_defs(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => {
+            m.contains_key("$ref")
+                || m.iter()
+                    .filter(|(k, _)| !matches!(k.as_str(), "$defs" | "definitions"))
+                    .any(|(_, val)| contains_ref(val))
+        }
+        other => contains_ref(other),
+    }
+}
+
+/// Skip the whole tool schema rather than duplicating identifiers or changing reference scope.
+/// A root `$id` alone does not introduce a nested resource.
+fn has_schema_resources(v: &Value, is_root: bool) -> bool {
+    match v {
+        Value::Object(m) => {
+            for (k, val) in m {
+                let hit = match k.as_str() {
+                    "$id" => !is_root && val.is_string(),
+                    "$anchor" | "$dynamicAnchor" | "$recursiveAnchor" | "$dynamicRef" | "$recursiveRef" => true,
+                    "$ref" => !val.as_str().is_some_and(|s| s.starts_with("#/")),
+                    _ => false,
+                };
+                if hit || has_schema_resources(val, false) {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(a) => a.iter().any(|x| has_schema_resources(x, false)),
+        _ => false,
+    }
+}
+
+fn resolve_pointer<'a>(schema: &'a Value, reference: &str) -> Option<&'a Value> {
+    let pointer = reference.strip_prefix("#/")?;
+    let mut cur = schema;
+    for raw_segment in pointer.split('/') {
+        let segment = raw_segment.replace("~1", "/").replace("~0", "~");
+        cur = match cur {
+            Value::Object(m) => m.get(&segment)?,
+            Value::Array(a) => a.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
 fn definition<'a>(schema: &'a Value, reference: &str) -> Option<&'a Value> {
     let (section, name) = reference.strip_prefix("#/")?.split_once('/')?;
-    if matches!(section, "$defs" | "definitions") { schema.get(section)?.as_object()?.get(name) } else { None }
+    if matches!(section, "$defs" | "definitions") {
+        schema.get(section)?.as_object()?.get(name).or_else(|| resolve_pointer(schema, reference))
+    } else {
+        resolve_pointer(schema, reference)
+    }
+}
+
+fn inline_refs_preserving_cycles<'a>(
+    v: &'a Value,
+    schema: &'a Value,
+    stack: &mut Vec<&'a str>,
+    is_root: bool,
+) -> Value {
+    match v {
+        Value::Object(m) => {
+            if let Some(r) = m.get("$ref").and_then(Value::as_str)
+                && !stack.contains(&r)
+                && let Some(target) = resolve_pointer(schema, r)
+            {
+                stack.push(r);
+                let mut resolved = inline_refs_preserving_cycles(target, schema, stack, false);
+                stack.pop();
+                if let Value::Object(rm) = &mut resolved {
+                    for (k, sv) in m {
+                        if k != "$ref" {
+                            let next = if is_root && matches!(k.as_str(), "$defs" | "definitions") {
+                                sv.clone()
+                            } else {
+                                inline_refs_preserving_cycles(sv, schema, stack, false)
+                            };
+                            rm.insert(k.clone(), next);
+                        }
+                    }
+                }
+                return resolved;
+            }
+            Value::Object(
+                m.iter()
+                    .map(|(k, val)| {
+                        let next = if is_root && matches!(k.as_str(), "$defs" | "definitions") {
+                            val.clone()
+                        } else {
+                            inline_refs_preserving_cycles(val, schema, stack, false)
+                        };
+                        (k.clone(), next)
+                    })
+                    .collect(),
+            )
+        }
+        Value::Array(a) => {
+            Value::Array(a.iter().map(|x| inline_refs_preserving_cycles(x, schema, stack, false)).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 fn clean_root(schema: &Value, opts: Opts) -> Value {

@@ -52,6 +52,11 @@ pub struct App {
     pub claude_compression_test_origin: Mutex<Option<String>>,
     /// Which Claude account made each advisor tool call, for cross-account failover.
     pub advisor_owners: Arc<AdvisorOwners>,
+    /// Which Antigravity account emitted each `thoughtSignature` (SHA-256 keyed, 8,192 entries, 24h TTL).
+    pub ag_signatures: Arc<SignatureOwners>,
+    /// Pool-wide pause deadline for direct-proxy Antigravity accounts after a `TOS_VIOLATION*`
+    /// 403 when `antigravity-tos-pause-seconds > 0`.
+    pub antigravity_tos_pause_until: Mutex<Option<DateTime<Utc>>>,
     /// Where tests send Claude's account profile reads.
     #[cfg(test)]
     pub claude_profile_test_url: Mutex<Option<String>>,
@@ -175,6 +180,106 @@ impl AdvisorOwners {
     }
 }
 
+/// Which Antigravity account emitted each `thoughtSignature`, keyed by `SHA-256(signature)` so
+/// raw cryptographic signatures are never stored in memory. Bounded LRU with 24h TTL.
+pub struct SignatureOwners {
+    inner: Mutex<SignatureInner>,
+    limit: usize,
+    ttl: Duration,
+}
+
+#[derive(Default)]
+struct SignatureInner {
+    /// SHA-256(signature) -> (owner account id, expiry, position in `order`)
+    entries: HashMap<[u8; 32], (String, std::time::Instant, u64)>,
+    order: std::collections::BTreeMap<u64, [u8; 32]>,
+    next: u64,
+}
+
+impl Default for SignatureOwners {
+    fn default() -> Self {
+        Self::new(8192, Duration::from_secs(24 * 3600))
+    }
+}
+
+impl SignatureOwners {
+    pub fn new(limit: usize, ttl: Duration) -> Self {
+        Self { inner: Mutex::default(), limit: limit.max(1), ttl }
+    }
+
+    fn key(signature: &str) -> Option<[u8; 32]> {
+        let sig = signature.trim();
+        if sig.is_empty() || sig == crate::antigravity::SKIP_THOUGHT_SIGNATURE {
+            return None;
+        }
+        Some(<sha2::Sha256 as sha2::Digest>::digest(sig.as_bytes()).into())
+    }
+
+    /// Returns the account that emitted `signature`, if known; a hit refreshes its TTL and LRU rank.
+    pub fn lookup(&self, signature: &str) -> Option<String> {
+        self.lookup_at(signature, std::time::Instant::now())
+    }
+
+    pub fn lookup_at(&self, signature: &str, now: std::time::Instant) -> Option<String> {
+        let key = Self::key(signature)?;
+        let mut inner = self.inner.lock();
+        let inner = &mut *inner;
+        let (owner, expires, position) = inner.entries.get_mut(&key)?;
+        if now >= *expires {
+            let position = *position;
+            inner.order.remove(&position);
+            inner.entries.remove(&key);
+            return None;
+        }
+        *expires = now + self.ttl;
+        let owner = owner.clone();
+        inner.order.remove(&*position);
+        *position = inner.next;
+        inner.order.insert(inner.next, key);
+        inner.next += 1;
+        Some(owner)
+    }
+
+    /// Records that `owner` emitted `signature`, unless a live entry already recorded an owner.
+    pub fn remember(&self, signature: &str, owner: &str) {
+        self.remember_at(signature, owner, std::time::Instant::now());
+    }
+
+    pub fn remember_at(&self, signature: &str, owner: &str, now: std::time::Instant) {
+        let Some(key) = Self::key(signature) else { return };
+        if owner.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        let inner = &mut *inner;
+        if let Some((_, expires, position)) = inner.entries.get(&key) {
+            if now < *expires {
+                return;
+            }
+            let position = *position;
+            inner.order.remove(&position);
+        }
+        let position = inner.next;
+        inner.next += 1;
+        inner.entries.insert(key, (owner.to_string(), now + self.ttl, position));
+        inner.order.insert(position, key);
+        while inner.entries.len() > self.limit {
+            let Some((_, oldest)) = inner.order.pop_first() else { break };
+            inner.entries.remove(&oldest);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 impl App {
     pub fn new(cfg: Config, cfg_path: PathBuf) -> Arc<Self> {
         let pool = Pool::default();
@@ -246,6 +351,8 @@ impl App {
             #[cfg(test)]
             claude_compression_test_origin: Mutex::new(None),
             advisor_owners: Default::default(),
+            ag_signatures: Default::default(),
+            antigravity_tos_pause_until: Mutex::new(None),
             #[cfg(test)]
             claude_profile_test_url: Mutex::new(None),
             #[cfg(test)]
@@ -274,6 +381,7 @@ impl App {
         let reset_embedding_cache = prev.embeddings != cfg.embeddings;
         let reenable_compression = !prev.codex_request_compression && cfg.codex_request_compression;
         let reenable_claude_compression = !prev.claude_request_compression && cfg.claude_request_compression;
+        let clear_ag_tos_pause = cfg.antigravity_tos_pause_seconds == 0;
         crate::clients::configure(&cfg.client_identities);
         self.http.set_default_proxy(&cfg.proxy_url);
         self.pool.reload(&cfg);
@@ -289,7 +397,38 @@ impl App {
         if reenable_claude_compression {
             self.claude_compression_rejected.lock().clear();
         }
+        if clear_ag_tos_pause {
+            *self.antigravity_tos_pause_until.lock() = None;
+        }
         self.broadcast("accounts", serde_json::Value::Null);
+    }
+
+    /// Arms the pool-wide Antigravity direct-proxy TOS pause until `now + seconds`,
+    /// extending any shorter existing deadline. Returns `None` when disabled (`seconds == 0`).
+    pub fn arm_antigravity_tos_pause(&self, seconds: u64) -> Option<DateTime<Utc>> {
+        if seconds == 0 {
+            return None;
+        }
+        let deadline = Utc::now() + chrono::Duration::seconds(seconds.min(i64::MAX as u64) as i64);
+        let mut guard = self.antigravity_tos_pause_until.lock();
+        let next = guard.map_or(deadline, |prev| prev.max(deadline));
+        *guard = Some(next);
+        Some(next)
+    }
+
+    /// Active pool-wide pause deadline for direct-proxy Antigravity accounts, clearing
+    /// expired deadlines automatically.
+    pub fn antigravity_tos_paused_until(&self) -> Option<DateTime<Utc>> {
+        let now = Utc::now();
+        let mut guard = self.antigravity_tos_pause_until.lock();
+        match *guard {
+            Some(until) if until > now => Some(until),
+            Some(_) => {
+                *guard = None;
+                None
+            }
+            None => None,
+        }
     }
 
     pub fn reload_accounts(&self) {
@@ -1417,5 +1556,29 @@ mod tests {
             assert_eq!((bucket.requests, bucket.failed, bucket.cancelled), (7, 2, 3));
             assert_eq!((bucket.usage_missing, bucket.usage_partial, bucket.tokens), (3, 2, 173));
         }
+    }
+
+    #[test]
+    fn signature_owners_lru_ttl_and_tos_pause_helpers() {
+        let owners = SignatureOwners::new(2, Duration::from_secs(60));
+        assert!(owners.is_empty());
+        let t0 = std::time::Instant::now();
+        // Sentinel and empty signatures are never stored.
+        owners.remember_at("", "ag-a", t0);
+        owners.remember_at(crate::antigravity::SKIP_THOUGHT_SIGNATURE, "ag-a", t0);
+        assert!(owners.is_empty());
+
+        owners.remember_at("sig-1", "ag-a", t0);
+        owners.remember_at("sig-2", "ag-b", t0);
+        assert_eq!(owners.len(), 2);
+        // First owner wins while live; touching sig-1 refreshes LRU so sig-2 is evicted.
+        owners.remember_at("sig-1", "ag-other", t0 + Duration::from_secs(1));
+        assert_eq!(owners.lookup_at("sig-1", t0 + Duration::from_secs(2)).as_deref(), Some("ag-a"));
+        owners.remember_at("sig-3", "ag-c", t0 + Duration::from_secs(3));
+        assert_eq!(owners.len(), 2);
+        assert_eq!(owners.lookup_at("sig-2", t0 + Duration::from_secs(4)), None);
+        assert_eq!(owners.lookup_at("sig-1", t0 + Duration::from_secs(4)).as_deref(), Some("ag-a"));
+        // TTL expiry clears stale entries.
+        assert_eq!(owners.lookup_at("sig-1", t0 + Duration::from_secs(100)), None);
     }
 }

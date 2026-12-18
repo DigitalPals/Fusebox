@@ -25,12 +25,87 @@ pub const CODEX_ORIGINATOR: &str = "codex-tui";
 pub const CODEX_VERSION: &str = "0.177.1";
 pub const CODEX_WS_BETA: &str = "responses_websockets=2026-02-06";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XaiToolOriginal {
+    pub name: String,
+    pub namespace: Option<String>,
+}
+
+/// Reversible tool-name map for xAI Responses requests that flattened `namespace`
+/// tools or aliased a client `function` named `"web_search"`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XaiToolRestore {
+    pub by_upstream: HashMap<String, XaiToolOriginal>,
+}
+
+impl XaiToolRestore {
+    pub fn is_empty(&self) -> bool {
+        self.by_upstream.is_empty()
+    }
+
+    fn restore_item(&self, item: &mut Value) -> bool {
+        let Some(obj) = item.as_object_mut() else { return false };
+        let is_call = matches!(obj.get("type").and_then(Value::as_str), Some("function_call" | "custom_tool_call"));
+        if !is_call {
+            return false;
+        }
+        let Some(name) = obj.get("name").and_then(Value::as_str) else { return false };
+        let Some(orig) = self.by_upstream.get(name) else { return false };
+        obj.insert("name".into(), Value::String(orig.name.clone()));
+        if let Some(ns) = &orig.namespace {
+            obj.insert("namespace".into(), Value::String(ns.clone()));
+        }
+        true
+    }
+
+    /// Rewrites remapped upstream tool names back to the caller's original names (and
+    /// restores `namespace` for flattened namespace tools) in both non-streaming JSON
+    /// responses and streaming SSE event payloads.
+    pub fn restore_value(&self, v: &mut Value) -> bool {
+        if self.by_upstream.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(obj) = v.as_object_mut() {
+            if let Some(item) = obj.get_mut("item") {
+                changed |= self.restore_item(item);
+            }
+            if let Some(output) = obj.get_mut("output").and_then(Value::as_array_mut) {
+                for item in output {
+                    changed |= self.restore_item(item);
+                }
+            }
+            if let Some(output) =
+                obj.get_mut("response").and_then(|r| r.get_mut("output")).and_then(Value::as_array_mut)
+            {
+                for item in output {
+                    changed |= self.restore_item(item);
+                }
+            }
+            if obj.get("type").and_then(Value::as_str).is_some_and(|t| t.starts_with("response.function_call"))
+                && let Some(name) = obj.get("name").and_then(Value::as_str)
+                && let Some(orig) = self.by_upstream.get(name)
+            {
+                obj.insert("name".into(), Value::String(orig.name.clone()));
+                if let Some(ns) = &orig.namespace {
+                    obj.insert("namespace".into(), Value::String(ns.clone()));
+                }
+                changed = true;
+            }
+        }
+        changed |= self.restore_item(v);
+        changed
+    }
+}
+
 pub struct Prepared {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Value,
     /// Pre-encoded body (Devin's protobuf); `body` is then only for logging.
     pub raw: Option<Vec<u8>>,
+    /// Reversible xAI Responses tool-name remapping (`None` when no names were remapped).
+    pub tool_restore: Option<XaiToolRestore>,
 }
 
 pub struct Target<'a> {
@@ -600,7 +675,7 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
     headers.retain(|(k, _)| k != "content-type" && k != "accept");
     headers.push(("content-type".into(), "application/json".into()));
     headers.push(("accept".into(), if t.stream { "text/event-stream" } else { "application/json" }.into()));
-    Prepared { url, headers, body, raw: None }
+    Prepared { url, headers, body, raw: None, tool_restore: None }
 }
 
 /// Why Claude fast mode (`speed: "fast"`) comes off a request to this account, if it does;
@@ -1555,7 +1630,7 @@ fn codex(t: &Target, mut body: Value, (token, base, oauth, account_id): Credenti
     }
     headers.push(("content-type".into(), "application/json".into()));
     headers.push(("accept".into(), if oauth || t.stream { "text/event-stream" } else { "application/json" }.into()));
-    Prepared { url: format!("{base}/responses"), headers, body, raw: None }
+    Prepared { url: format!("{base}/responses"), headers, body, raw: None, tool_restore: None }
 }
 
 /// A Codex OAuth request on the account's Sign in with ChatGPT grant: the public
@@ -1575,7 +1650,7 @@ fn codex_siwc(t: &Target, mut body: Value, route: crate::siwc::Route) -> Prepare
     let mut headers = crate::siwc::headers(t.cfg, &token, &session);
     headers.push(("content-type".into(), "application/json".into()));
     headers.push(("accept".into(), "text/event-stream".into()));
-    Prepared { url: format!("{base}/responses"), headers, body, raw: None }
+    Prepared { url: format!("{base}/responses"), headers, body, raw: None, tool_restore: None }
 }
 
 /// Headers a request on the Sign in with ChatGPT grant must never carry, even from an
@@ -1645,7 +1720,7 @@ fn gemini(t: &Target, mut body: Value) -> Prepared {
         ("content-type".into(), "application/json".into()),
         ("user-agent".into(), format!("Fusebox/{}", env!("CARGO_PKG_VERSION"))),
     ];
-    Prepared { url: format!("{base}/v1beta/models/{}:{action}", t.model), headers, body, raw: None }
+    Prepared { url: format!("{base}/v1beta/models/{}:{action}", t.model), headers, body, raw: None, tool_restore: None }
 }
 
 // ---------------------------------------------------------------------- vertex
@@ -1687,7 +1762,7 @@ fn vertex(t: &Target, mut body: Value) -> Prepared {
         headers.push(("x-goog-api-key".into(), token));
         format!("{base}/v1/publishers/google/models/{}:{action}", t.model)
     };
-    Prepared { url, headers, body, raw: None }
+    Prepared { url, headers, body, raw: None, tool_restore: None }
 }
 
 // ----------------------------------------------------------------- antigravity
@@ -1699,6 +1774,7 @@ fn antigravity(t: &Target, mut body: Value) -> Prepared {
     let project = crate::antigravity::project(t.acct);
     let base = crate::antigravity::request_base(t.acct);
     let path = if t.stream { "streamGenerateContent?alt=sse" } else { "generateContent" };
+    let session_salt = t.provider_session.or(t.cache_key);
     Prepared {
         url: format!("{base}/v1internal:{path}"),
         headers: vec![
@@ -1707,8 +1783,15 @@ fn antigravity(t: &Target, mut body: Value) -> Prepared {
             ("user-agent".into(), crate::antigravity::user_agent()),
             ("accept".into(), if t.stream { "text/event-stream" } else { "application/json" }.into()),
         ],
-        body: crate::antigravity::envelope(body, &crate::antigravity::current_id(t.model), project.as_deref()),
+        body: crate::antigravity::envelope_for(
+            body,
+            &crate::antigravity::current_id(t.model),
+            project.as_deref(),
+            Some(&t.acct.id),
+            session_salt,
+        ),
         raw: None,
+        tool_restore: None,
     }
 }
 
@@ -1730,7 +1813,13 @@ fn normalize_chat_tools(body: &mut Value) {
 
 fn kimi(t: &Target, mut body: Value) -> Prepared {
     let (token, base, oauth, _) = creds(t.acct);
-    let base = base.unwrap_or_else(|| device::kimi::API_BASE.into());
+    let base = base.unwrap_or_else(|| {
+        let domain = match &*t.acct.cred.read() {
+            Credential::OAuth(o) => device::kimi::domain_of(o),
+            _ => device::kimi::DOMAIN_COM,
+        };
+        device::kimi::api_base(domain).into()
+    });
     let root = base.trim_end_matches("/v1").to_string();
     let v1 = format!("{root}/v1");
     body["model"] = t.model.into();
@@ -1756,11 +1845,13 @@ fn kimi(t: &Target, mut body: Value) -> Prepared {
                 headers.push(("anthropic-beta".into(), b));
             }
             strip_foreign_thinking(&mut body);
+            strip_anthropic_billing_header(&mut body);
             format!("{root}/v1/messages")
         }
         Format::Responses => {
             body["stream"] = t.stream.into();
             strip_responses_extras(t.acct.provider, &mut body);
+            reorder_kimi_responses_input(&mut body);
             format!("{v1}/responses")
         }
         _ => {
@@ -1774,6 +1865,9 @@ fn kimi(t: &Target, mut body: Value) -> Prepared {
             }
             // Kimi only accepts its fixed temperatures; let it choose.
             let thinking_off = body["thinking"]["type"] == "disabled";
+            if !thinking_off {
+                backfill_kimi_reasoning_content(&mut body);
+            }
             let temp = body["temperature"].as_f64();
             if temp.is_some_and(|x| (thinking_off && x != 0.6) || (!thinking_off && x != 1.0))
                 && let Some(o) = body.as_object_mut()
@@ -1783,7 +1877,186 @@ fn kimi(t: &Target, mut body: Value) -> Prepared {
             format!("{v1}/chat/completions")
         }
     };
-    Prepared { url, headers, body, raw: None }
+    Prepared { url, headers, body, raw: None, tool_restore: None }
+}
+
+/// Strips Claude Code's `x-anthropic-billing-header:` attribution block from top-level `system`
+/// when a Messages-wire request routes to Kimi so Anthropic metadata never leaks into Kimi prompts.
+fn strip_anthropic_billing_header(body: &mut Value) {
+    let starts_with_billing = |s: &str| {
+        let trimmed = s.trim_start();
+        trimmed.len() >= "x-anthropic-billing-header:".len()
+            && trimmed[.."x-anthropic-billing-header:".len()].eq_ignore_ascii_case("x-anthropic-billing-header:")
+    };
+    let remove_system = match body.get_mut("system") {
+        Some(Value::Array(items)) => {
+            items.retain(|item| !item.get("text").and_then(Value::as_str).is_some_and(starts_with_billing));
+            items.is_empty()
+        }
+        Some(Value::String(s)) if starts_with_billing(s) => {
+            if let Some((_, rest)) = s.split_once('\n') {
+                let rest = rest.trim_start_matches(['\r', '\n']);
+                if rest.is_empty() {
+                    true
+                } else {
+                    *s = rest.to_string();
+                    false
+                }
+            } else {
+                true
+            }
+        }
+        _ => false,
+    };
+    if remove_system && let Some(o) = body.as_object_mut() {
+        o.remove("system");
+    }
+}
+
+/// Reorders Kimi `/v1/responses` `input[]` so every `function_call_output` /
+/// `custom_tool_call_output` matching a contiguous batch of `function_call` / `custom_tool_call`
+/// items immediately follows those calls, deferring intervening non-tool messages after them.
+fn reorder_kimi_responses_input(body: &mut Value) {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else { return };
+    if items.is_empty() {
+        return;
+    }
+    let is_call = |item: &Value| {
+        matches!(item.get("type").and_then(Value::as_str).map(str::trim), Some("function_call" | "custom_tool_call"))
+    };
+    let is_output = |item: &Value| {
+        matches!(
+            item.get("type").and_then(Value::as_str).map(str::trim),
+            Some("function_call_output" | "custom_tool_call_output")
+        )
+    };
+    fn call_id(item: &Value) -> Option<&str> {
+        item.get("call_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    let mut reordered = false;
+    let mut order: Vec<usize> = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        if !is_call(&items[i]) {
+            order.push(i);
+            i += 1;
+            continue;
+        }
+        let start_calls = i;
+        let mut end_calls = i;
+        let mut call_ids: HashMap<String, usize> = HashMap::new();
+        let mut call_id_count = 0usize;
+        while end_calls < items.len() && is_call(&items[end_calls]) {
+            if let Some(cid) = call_id(&items[end_calls]) {
+                *call_ids.entry(cid.to_string()).or_insert(0) += 1;
+                call_id_count += 1;
+            }
+            end_calls += 1;
+        }
+        order.extend(start_calls..end_calls);
+        if call_id_count == 0 {
+            i = end_calls;
+            continue;
+        }
+        let mut needed = call_ids.clone();
+        let mut remaining_needed = call_id_count;
+        let mut last_matching_idx: Option<usize> = None;
+        let mut j = end_calls;
+        while j < items.len() && remaining_needed > 0 {
+            if is_call(&items[j]) {
+                break;
+            }
+            if is_output(&items[j])
+                && let Some(cid) = call_id(&items[j])
+                && let Some(count) = needed.get_mut(cid)
+                && *count > 0
+            {
+                *count -= 1;
+                remaining_needed -= 1;
+                last_matching_idx = Some(j);
+            }
+            j += 1;
+        }
+        if remaining_needed == 0
+            && let Some(last_idx) = last_matching_idx
+        {
+            let mut matching_outputs = Vec::with_capacity(call_id_count);
+            let mut intervening = Vec::new();
+            let mut consumed = call_ids;
+            for (idx, item) in items.iter().enumerate().take(last_idx + 1).skip(end_calls) {
+                if is_output(item)
+                    && let Some(cid) = call_id(item)
+                    && let Some(count) = consumed.get_mut(cid)
+                    && *count > 0
+                {
+                    *count -= 1;
+                    matching_outputs.push(idx);
+                    continue;
+                }
+                intervening.push(idx);
+            }
+            if !intervening.is_empty() {
+                reordered = true;
+            }
+            order.extend(matching_outputs);
+            order.extend(intervening);
+            i = last_idx + 1;
+        } else {
+            i = end_calls;
+        }
+    }
+    if !reordered {
+        return;
+    }
+    let mut old: Vec<Option<Value>> = items.drain(..).map(Some).collect();
+    for idx in order {
+        if let Some(item) = old[idx].take() {
+            items.push(item);
+        }
+    }
+}
+
+/// Moonshot rejects multi-turn Chat tool calls when an assistant message with `tool_calls`
+/// omits `reasoning_content` while thinking is enabled. Preserve any existing reasoning, else
+/// backfill from the assistant message's text content or a short placeholder.
+fn backfill_kimi_reasoning_content(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else { return };
+    for msg in messages {
+        let Some(obj) = msg.as_object_mut() else { continue };
+        if obj.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        if !obj.get("tool_calls").and_then(Value::as_array).is_some_and(|calls| !calls.is_empty()) {
+            continue;
+        }
+        if obj.get("reasoning_content").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+            continue;
+        }
+        let existing_reasoning =
+            obj.get("reasoning").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let fallback = existing_reasoning
+            .or_else(|| {
+                let text = match obj.get("content") {
+                    Some(Value::String(s)) => s.trim().to_string(),
+                    Some(Value::Array(parts)) => parts
+                        .iter()
+                        .filter_map(|p| {
+                            if p.get("type").and_then(Value::as_str).is_none_or(|t| t == "text") {
+                                p.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => String::new(),
+                };
+                (!text.is_empty()).then_some(text)
+            })
+            .unwrap_or_else(|| "[reasoning unavailable]".to_string());
+        obj.insert("reasoning_content".into(), Value::String(fallback));
+    }
 }
 
 /// K3.1 always thinks and accepts only fixed sampling values. The Chat API
@@ -1826,6 +2099,349 @@ fn strip_responses_extras(provider: Provider, body: &mut Value) {
     }
 }
 
+fn normalize_meta_tools(body: &mut Value) {
+    let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else { return };
+    for tool in tools {
+        normalize_meta_tool(tool);
+    }
+}
+
+fn normalize_meta_tool(tool: &mut Value) {
+    let Some(obj) = tool.as_object_mut() else { return };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("web_search") => {
+            // Meta only allows `search_content_types` on `web_search_preview`.
+            obj.remove("search_content_types");
+        }
+        Some("namespace") => {
+            if let Some(nested) = obj.get_mut("tools").and_then(Value::as_array_mut) {
+                for item in nested {
+                    normalize_meta_tool(item);
+                }
+            }
+        }
+        Some("function") | None => {
+            if let Some(params) = obj.get_mut("parameters")
+                && let Some(inlined) = crate::schema::inline_local_refs_safe(params)
+            {
+                *params = inlined;
+            }
+            if let Some(params) = obj.get_mut("function").and_then(|f| f.get_mut("parameters"))
+                && let Some(inlined) = crate::schema::inline_local_refs_safe(params)
+            {
+                *params = inlined;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn pick_unique_tool_name(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn is_xai_codex_app_automation_update(tool_name: &str, namespace: Option<&str>) -> bool {
+    let clean_ns =
+        namespace.unwrap_or_default().trim().strip_prefix("mcp__").unwrap_or(namespace.unwrap_or_default().trim());
+    let clean_tool = tool_name.trim().strip_prefix("mcp__").unwrap_or(tool_name.trim());
+    if clean_tool.eq_ignore_ascii_case("automation_update")
+        && (clean_ns.eq_ignore_ascii_case("codex_app") || clean_ns.eq_ignore_ascii_case("codex_apps"))
+    {
+        return true;
+    }
+    clean_tool.eq_ignore_ascii_case("codex_app__automation_update")
+        || clean_tool.eq_ignore_ascii_case("codex_apps__automation_update")
+        || clean_tool.eq_ignore_ascii_case("codex_app.automation_update")
+        || clean_tool.eq_ignore_ascii_case("codex_apps.automation_update")
+}
+
+fn schema_has_ref(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.contains_key("$ref") || m.values().any(schema_has_ref),
+        Value::Array(a) => a.iter().any(schema_has_ref),
+        _ => false,
+    }
+}
+
+fn schema_type_is_object_only(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.trim().eq_ignore_ascii_case("object"),
+        Value::Array(a) => {
+            !a.is_empty() && a.iter().all(|item| item.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("object")))
+        }
+        _ => false,
+    }
+}
+
+fn normalize_xai_tool_schema(tool: &mut Value, namespace: Option<&str>, orig_name: &str) {
+    let safe_params = || json!({ "type": "object", "additionalProperties": true });
+    let relax_strict = |tool: &mut Value| {
+        if tool.get("strict").and_then(Value::as_bool) == Some(true) {
+            tool["strict"] = Value::Bool(false);
+        }
+    };
+    if is_xai_codex_app_automation_update(orig_name, namespace) {
+        tool["parameters"] = safe_params();
+        relax_strict(tool);
+        return;
+    }
+    let Some(params) = tool.get_mut("parameters") else { return };
+    if !params.is_object() {
+        return;
+    }
+    if schema_has_ref(params) {
+        *params = crate::schema::inline_only(params);
+    }
+    let Some(obj) = params.as_object_mut() else { return };
+    let has_root_union = ["anyOf", "oneOf"].iter().any(|k| obj.get(*k).is_some_and(Value::is_array));
+    if !has_root_union {
+        return;
+    }
+    // Check whether every branch in root `anyOf`/`oneOf` resolves exclusively to objects.
+    // Non-object root unions (or unresolved `$ref` branches) cause xAI SSE hangs/rejections.
+    let mut non_object_union = false;
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(branches)) = obj.get(union_key) {
+            for branch in branches {
+                let Some(bm) = branch.as_object() else {
+                    non_object_union = true;
+                    break;
+                };
+                if bm.contains_key("$ref") {
+                    non_object_union = true;
+                    break;
+                }
+                if let Some(ty) = bm.get("type") {
+                    if !schema_type_is_object_only(ty) {
+                        non_object_union = true;
+                        break;
+                    }
+                } else if bm.contains_key("items") || bm.contains_key("enum") || bm.contains_key("const") {
+                    non_object_union = true;
+                    break;
+                }
+            }
+        }
+        if non_object_union {
+            break;
+        }
+    }
+    if non_object_union {
+        tool["parameters"] = safe_params();
+        relax_strict(tool);
+        return;
+    }
+    // Ensure root `type: "object"` and add `"type": "object"` to untyped object union branches.
+    if obj.get("type").is_none() {
+        obj.insert("type".into(), "object".into());
+    }
+    if obj.get("type").is_some_and(schema_type_is_object_only) {
+        for union_key in ["anyOf", "oneOf"] {
+            if let Some(Value::Array(branches)) = obj.get_mut(union_key) {
+                for branch in branches {
+                    if let Some(bm) = branch.as_object_mut()
+                        && !bm.contains_key("type")
+                        && !bm.contains_key("$ref")
+                    {
+                        bm.insert("type".into(), "object".into());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn xai_tool_dedup_key(tool: &Value) -> Option<String> {
+    let t = tool.get("type").and_then(Value::as_str).unwrap_or_default().trim();
+    if t.is_empty() {
+        return None;
+    }
+    match t {
+        "function" | "custom" | "namespace" => {
+            let name = tool.get("name").and_then(Value::as_str).unwrap_or_default().trim();
+            (!name.is_empty()).then(|| format!("{t}:{name}"))
+        }
+        other => Some(format!("builtin:{other}")),
+    }
+}
+
+/// Normalizes xAI Responses tool declarations and conversation items:
+/// 1. Promotes `input[]` items of `"type": "additional_tools"` into top-level `tools[]`.
+/// 2. Flattens `namespace` tools into collision-safe `function` tools and aliases any
+///    client function named `"web_search"` to `"clientfn_web_search"`.
+/// 3. Inlines local `$ref`s, types untyped root `anyOf`/`oneOf` object unions, and replaces
+///    `codex_app.automation_update` and non-object root unions with a safe object schema.
+/// 4. Rewrites matching `tool_choice` and `input[]` `function_call` names and returns a
+///    `XaiToolRestore` map only when tool names were actually remapped.
+fn normalize_xai_responses_tools(body: &mut Value) -> Option<XaiToolRestore> {
+    // 1. Promote `additional_tools` input items into top-level `tools[]`.
+    let mut promoted: Vec<Value> = Vec::new();
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        let mut keep = Vec::with_capacity(input.len());
+        for mut item in input.drain(..) {
+            if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+                if let Some(Value::Array(extra)) = item.get_mut("tools").map(Value::take) {
+                    promoted.extend(extra);
+                }
+            } else {
+                keep.push(item);
+            }
+        }
+        *input = keep;
+    }
+    if !promoted.is_empty() {
+        let tools = body.as_object_mut().and_then(|o| {
+            let entry = o.entry("tools").or_insert_with(|| Value::Array(Vec::new()));
+            entry.as_array_mut()
+        });
+        if let Some(tools) = tools {
+            let mut seen: HashSet<String> = tools.iter().filter_map(xai_tool_dedup_key).collect();
+            for tool in promoted {
+                if let Some(key) = xai_tool_dedup_key(&tool)
+                    && !seen.insert(key)
+                {
+                    continue;
+                }
+                tools.push(tool);
+            }
+        }
+    }
+
+    // 2. Collect all existing top-level non-namespace tool names to guarantee collision-free renames.
+    let tools_arr = body.get_mut("tools").and_then(Value::as_array_mut)?;
+    let mut used_names: HashSet<String> = HashSet::new();
+    used_names.insert("web_search".to_string());
+    for tool in tools_arr.iter() {
+        let t = tool.get("type").and_then(Value::as_str).unwrap_or_default();
+        if t != "namespace"
+            && let Some(name) = tool.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        {
+            used_names.insert(name.to_string());
+        }
+    }
+
+    // 3. Flatten namespaces, alias client `web_search` functions, and normalize tool schemas.
+    let mut restore = XaiToolRestore::default();
+    let mut ns_forward: HashMap<(String, String), String> = HashMap::new();
+    let mut web_search_alias: Option<String> = None;
+    let mut rebuilt: Vec<Value> = Vec::with_capacity(tools_arr.len());
+
+    for mut tool in tools_arr.drain(..) {
+        let t_type = tool.get("type").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+        if t_type == "namespace" {
+            let ns = tool.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+            let subtools = tool.get_mut("tools").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
+            for mut sub in subtools {
+                let sub_type = sub.get("type").and_then(Value::as_str).unwrap_or("function").trim().to_string();
+                if matches!(sub_type.as_str(), "function" | "custom") {
+                    let orig_name = sub.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+                    normalize_xai_tool_schema(&mut sub, (!ns.is_empty()).then_some(ns.as_str()), &orig_name);
+                    if let Some(obj) = sub.as_object_mut() {
+                        obj.insert("type".into(), "function".into());
+                        obj.remove("namespace");
+                    }
+                    let mut candidate = if ns.is_empty() || orig_name == ns || orig_name.starts_with(&format!("{ns}__"))
+                    {
+                        orig_name.clone()
+                    } else {
+                        format!("{ns}__{orig_name}")
+                    };
+                    if candidate.eq_ignore_ascii_case("web_search") {
+                        candidate = "clientfn_web_search".to_string();
+                    }
+                    let upstream_name = pick_unique_tool_name(&candidate, &mut used_names);
+                    if let Some(obj) = sub.as_object_mut() {
+                        obj.insert("name".into(), Value::String(upstream_name.clone()));
+                    }
+                    if !ns.is_empty() && !orig_name.is_empty() {
+                        ns_forward.insert((ns.clone(), orig_name.clone()), upstream_name.clone());
+                    }
+                    restore.by_upstream.insert(
+                        upstream_name,
+                        XaiToolOriginal { name: orig_name, namespace: (!ns.is_empty()).then_some(ns.clone()) },
+                    );
+                }
+                rebuilt.push(sub);
+            }
+            continue;
+        }
+        if matches!(t_type.as_str(), "function" | "custom") {
+            let orig_name = tool.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+            normalize_xai_tool_schema(&mut tool, None, &orig_name);
+            if orig_name.eq_ignore_ascii_case("web_search") {
+                let alias = pick_unique_tool_name("clientfn_web_search", &mut used_names);
+                if let Some(obj) = tool.as_object_mut() {
+                    obj.insert("name".into(), Value::String(alias.clone()));
+                }
+                restore.by_upstream.insert(alias.clone(), XaiToolOriginal { name: orig_name, namespace: None });
+                web_search_alias = Some(alias);
+            }
+        }
+        rebuilt.push(tool);
+    }
+    *tools_arr = rebuilt;
+
+    if restore.is_empty() {
+        return None;
+    }
+
+    // 4. Rewrite matching `tool_choice` and `input[]` function calls.
+    let rewrite_ref = |obj: &mut serde_json::Map<String, Value>| {
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+        if !matches!(kind, "function" | "custom" | "function_call" | "custom_tool_call") {
+            return;
+        }
+        let name = obj.get("name").and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(ns) = obj.get("namespace").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(mapped) = ns_forward.get(&(ns.to_string(), name)) {
+                obj.insert("name".into(), Value::String(mapped.clone()));
+                obj.remove("namespace");
+            }
+        } else if name.eq_ignore_ascii_case("web_search")
+            && let Some(alias) = &web_search_alias
+        {
+            obj.insert("name".into(), Value::String(alias.clone()));
+        }
+    };
+
+    if let Some(tc) = body.get_mut("tool_choice").and_then(Value::as_object_mut) {
+        if tc.get("type").and_then(Value::as_str) == Some("allowed_tools") {
+            if let Some(allowed) = tc.get_mut("tools").and_then(Value::as_array_mut) {
+                for entry in allowed {
+                    if let Some(obj) = entry.as_object_mut() {
+                        rewrite_ref(obj);
+                    }
+                }
+            }
+        } else {
+            rewrite_ref(tc);
+        }
+    }
+
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input {
+            if let Some(obj) = item.as_object_mut() {
+                rewrite_ref(obj);
+            }
+        }
+    }
+
+    Some(restore)
+}
+
 fn responses_api(t: &Target, mut body: Value) -> Prepared {
     let (token, base, oauth, _) = creds(t.acct);
     body["model"] = t.model.into();
@@ -1836,7 +2452,9 @@ fn responses_api(t: &Target, mut body: Value) -> Prepared {
         ("content-type".into(), "application/json".into()),
         ("accept".into(), if t.stream { "text/event-stream" } else { "application/json" }.into()),
     ];
+    let mut tool_restore = None;
     let base = if t.acct.provider == Provider::Meta {
+        normalize_meta_tools(&mut body);
         if let Some(effort) = body["reasoning"]["effort"].as_str() {
             body["reasoning"]["effort"] = crate::formats::responses::normalize_reasoning_effort(effort, t.model).into();
         }
@@ -1845,6 +2463,7 @@ fn responses_api(t: &Target, mut body: Value) -> Prepared {
         headers.push(("x-tbh-agent-role".into(), "main".into()));
         base.unwrap_or_else(|| device::meta::API_BASE.into())
     } else {
+        tool_restore = normalize_xai_responses_tools(&mut body);
         // xAI routes its prompt cache by conversation id.
         if let Some(key) = body["prompt_cache_key"].as_str().or(t.cache_key) {
             headers.push(("x-grok-conv-id".into(), key.to_string()));
@@ -1876,7 +2495,7 @@ fn responses_api(t: &Target, mut body: Value) -> Prepared {
             base.unwrap_or_else(|| device::xai::API_BASE.into())
         }
     };
-    Prepared { url: format!("{}/responses", base.trim_end_matches('/')), headers, body, raw: None }
+    Prepared { url: format!("{}/responses", base.trim_end_matches('/')), headers, body, raw: None, tool_restore }
 }
 
 // ---------------------------------------------------------------------- compat
@@ -1902,7 +2521,7 @@ fn compat(t: &Target, mut body: Value) -> Prepared {
     if !token.is_empty() {
         headers.push(("authorization".into(), format!("Bearer {token}")));
     }
-    Prepared { url: format!("{base}/chat/completions"), headers, body, raw: None }
+    Prepared { url: format!("{base}/chat/completions"), headers, body, raw: None, tool_restore: None }
 }
 
 #[cfg(test)]
@@ -3768,5 +4387,537 @@ mod tests {
         assert_eq!(strip, AdvisorStrip::default());
         assert!(raw_may_have_advisor_blocks(&advisor_history()["messages"].to_string()));
         assert!(!raw_may_have_advisor_blocks(r#"[{"role":"user","content":"ask the advisor"}]"#));
+    }
+
+    #[test]
+    fn meta_normalizes_local_refs_and_web_search_content_types() {
+        let cfg = Config::parse("auth-dir: /nonexistent\nmeta-api-key:\n  - api-key: meta-k\n").unwrap();
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().remove(0);
+        let headers = HeaderMap::new();
+        let body = json!({
+            "model": "muse-spark-1.3",
+            "input": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "create_item",
+                    "parameters": {
+                        "$id": "https://example.com/root.json",
+                        "type": "object",
+                        "$defs": { "Tag": { "type": "string", "minLength": 1 } },
+                        "properties": { "tag": { "$ref": "#/$defs/Tag", "description": "item tag" } }
+                    }
+                },
+                {
+                    "type": "namespace",
+                    "name": "crm",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "lookup",
+                            "parameters": {
+                                "type": "object",
+                                "definitions": { "Id": { "type": "integer" } },
+                                "properties": { "id": { "$ref": "#/definitions/Id" } }
+                            }
+                        },
+                        { "type": "web_search", "search_content_types": ["text", "image"] }
+                    ]
+                },
+                {
+                    "type": "function",
+                    "name": "nested_id_kept",
+                    "parameters": {
+                        "type": "object",
+                        "$defs": { "Sub": { "$id": "https://example.com/sub.json", "type": "string" } },
+                        "properties": { "x": { "$ref": "#/$defs/Sub" } }
+                    }
+                },
+                {
+                    "type": "function",
+                    "name": "anchor_and_external_kept",
+                    "parameters": {
+                        "type": "object",
+                        "$defs": { "A": { "$anchor": "a", "type": "string" } },
+                        "properties": { "x": { "$ref": "https://example.com/ext.json" }, "d": { "$dynamicRef": "#meta" } }
+                    }
+                },
+                {
+                    "type": "function",
+                    "name": "cycle_keeps_defs",
+                    "parameters": {
+                        "type": "object",
+                        "$defs": { "Node": { "type": "object", "properties": { "next": { "$ref": "#/$defs/Node" } } } },
+                        "properties": { "root": { "$ref": "#/$defs/Node" } }
+                    }
+                },
+                { "type": "web_search", "search_content_types": ["text"] },
+                { "type": "web_search_preview", "search_content_types": ["text"] }
+            ]
+        });
+        let prep = prepare(
+            &Target {
+                acct: &acct,
+                cfg: &cfg,
+                client_headers: &headers,
+                model: "muse-spark-1.3",
+                wire: Format::Responses,
+                passthrough: true,
+                stream: false,
+                count_tokens: false,
+                cache_key: None,
+                cache_defaults: true,
+                provider_session: None,
+                siwc: None,
+            },
+            body,
+        );
+        let tools = prep.body["tools"].as_array().unwrap();
+        // Root $id allowed; local $ref inlined and $defs removed.
+        assert_eq!(tools[0]["parameters"]["properties"]["tag"]["type"], "string");
+        assert_eq!(tools[0]["parameters"]["properties"]["tag"]["description"], "item tag");
+        assert!(tools[0]["parameters"].get("$defs").is_none());
+        // Namespaced function $ref inlined & definitions removed; namespaced web_search stripped.
+        assert_eq!(tools[1]["tools"][0]["parameters"]["properties"]["id"]["type"], "integer");
+        assert!(tools[1]["tools"][0]["parameters"].get("definitions").is_none());
+        assert!(tools[1]["tools"][1].get("search_content_types").is_none());
+        // Nested $id skipped cleanly.
+        assert_eq!(tools[2]["parameters"]["properties"]["x"]["$ref"], "#/$defs/Sub");
+        assert!(tools[2]["parameters"].get("$defs").is_some());
+        // $anchor / $dynamicRef / external $ref skipped cleanly.
+        assert_eq!(tools[3]["parameters"]["properties"]["x"]["$ref"], "https://example.com/ext.json");
+        assert!(tools[3]["parameters"].get("$defs").is_some());
+        // Recursive cycle keeps $defs so remaining $ref stays valid.
+        assert_eq!(tools[4]["parameters"]["properties"]["root"]["properties"]["next"]["$ref"], "#/$defs/Node");
+        assert!(tools[4]["parameters"].get("$defs").is_some());
+        // Top-level web_search stripped; web_search_preview untouched.
+        assert!(tools[5].get("search_content_types").is_none());
+        assert_eq!(tools[6]["search_content_types"], json!(["text"]));
+    }
+
+    #[test]
+    fn kimi_domain_inference_urls_and_request_normalizations() {
+        let dir = std::env::temp_dir().join(format!("fusebox-kimi-wave4b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("kimi-ai-1.json"),
+            json!({
+                "type": "kimi",
+                "access_token": "tok-ai",
+                "refresh_token": "ref-ai",
+                "domain": "kimi.ai",
+                "device_id": "dev-ai"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("kimi-com-1.json"),
+            json!({
+                "type": "kimi",
+                "access_token": "tok-com",
+                "refresh_token": "ref-com",
+                "domain": "kimi.com",
+                "device_id": "dev-com"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("kimi-override.json"),
+            json!({
+                "type": "kimi",
+                "access_token": "tok-custom",
+                "refresh_token": "ref-custom",
+                "domain": "kimi.ai",
+                "base_url": "https://custom.kimi.example/coding"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        let acct_ai = pool.get("file:kimi-ai-1.json").unwrap();
+        let acct_com = pool.get("file:kimi-com-1.json").unwrap();
+        let acct_custom = pool.get("file:kimi-override.json").unwrap();
+        let headers = HeaderMap::new();
+        let run = |acct: &Account, wire: Format, body: Value| {
+            prepare(
+                &Target {
+                    acct,
+                    cfg: &cfg,
+                    client_headers: &headers,
+                    model: "k3",
+                    wire,
+                    passthrough: true,
+                    stream: false,
+                    count_tokens: false,
+                    cache_key: None,
+                    cache_defaults: true,
+                    provider_session: None,
+                    siwc: None,
+                },
+                body,
+            )
+        };
+
+        // 1. Domain inference URLs & untouched X-Msh-Platform header.
+        let p_ai = run(&acct_ai, Format::Chat, json!({"messages": []}));
+        let p_com = run(&acct_com, Format::Chat, json!({"messages": []}));
+        let p_custom = run(&acct_custom, Format::Chat, json!({"messages": []}));
+        assert_eq!(p_ai.url, "https://api.kimi.ai/coding/v1/chat/completions");
+        assert_eq!(p_com.url, "https://api.kimi.com/coding/v1/chat/completions");
+        assert_eq!(p_custom.url, "https://custom.kimi.example/coding/v1/chat/completions");
+        assert!(p_ai.headers.iter().any(|(k, v)| k == "X-Msh-Platform" && v == "CLIProxyAPI"));
+
+        // 2. Strip x-anthropic-billing-header on Claude -> Kimi routes.
+        let claude_arr = run(
+            &acct_ai,
+            Format::Claude,
+            json!({
+                "system": [
+                    {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli"},
+                    {"type": "text", "text": "You are helpful."}
+                ],
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        );
+        assert_eq!(claude_arr.url, "https://api.kimi.ai/coding/v1/messages");
+        assert_eq!(claude_arr.body["system"], json!([{"type": "text", "text": "You are helpful."}]));
+        let claude_str_only = run(
+            &acct_com,
+            Format::Claude,
+            json!({
+                "system": "x-anthropic-billing-header: cc_version=2.1",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        );
+        assert!(claude_str_only.body.get("system").is_none());
+
+        // 3. Reorder parallel Responses function_call_output items immediately after function_call batch.
+        let resp = run(
+            &acct_ai,
+            Format::Responses,
+            json!({
+                "input": [
+                    {"type": "message", "role": "user", "content": "start"},
+                    {"type": "function_call", "call_id": "c1", "name": "a", "arguments": "{}"},
+                    {"type": "function_call", "call_id": "c2", "name": "b", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1", "output": "r1"},
+                    {"type": "message", "role": "developer", "content": "intervening note"},
+                    {"type": "function_call_output", "call_id": "c2", "output": "r2"},
+                    {"type": "message", "role": "user", "content": "continue"}
+                ]
+            }),
+        );
+        assert_eq!(resp.url, "https://api.kimi.ai/coding/v1/responses");
+        let types_and_ids: Vec<(String, String)> = resp.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["type"].as_str().unwrap_or_default().to_string(),
+                    i["call_id"].as_str().or(i["role"].as_str()).unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            types_and_ids,
+            [
+                ("message".into(), "user".into()),
+                ("function_call".into(), "c1".into()),
+                ("function_call".into(), "c2".into()),
+                ("function_call_output".into(), "c1".into()),
+                ("function_call_output".into(), "c2".into()),
+                ("message".into(), "developer".into()),
+                ("message".into(), "user".into()),
+            ]
+        );
+
+        // 4. Chat reasoning_content backfill (when thinking not disabled).
+        let chat = run(
+            &acct_com,
+            Format::Chat,
+            json!({
+                "messages": [
+                    {"role": "user", "content": "run tools"},
+                    {
+                        "role": "assistant",
+                        "content": "Checking files first.",
+                        "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]
+                    },
+                    {"role": "tool", "tool_call_id": "t1", "content": "ok"},
+                    {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "cat", "arguments": "{}"}}]
+                    },
+                    {"role": "tool", "tool_call_id": "t2", "content": "data"},
+                    {
+                        "role": "assistant",
+                        "reasoning_content": "Already reasoned.",
+                        "content": "Done.",
+                        "tool_calls": [{"id": "t3", "type": "function", "function": {"name": "fin", "arguments": "{}"}}]
+                    },
+                    {"role": "assistant", "content": "Final plain reply"}
+                ]
+            }),
+        );
+        let msgs = chat.body["messages"].as_array().unwrap();
+        assert_eq!(msgs[1]["reasoning_content"], "Checking files first.");
+        assert_eq!(msgs[3]["reasoning_content"], "[reasoning unavailable]");
+        assert_eq!(msgs[5]["reasoning_content"], "Already reasoned.");
+        assert!(msgs[6].get("reasoning_content").is_none());
+
+        // Thinking disabled skips backfill.
+        let chat_disabled = run(
+            &acct_com,
+            Format::Chat,
+            json!({
+                "thinking": {"type": "disabled"},
+                "messages": [{
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]
+                }]
+            }),
+        );
+        assert!(chat_disabled.body["messages"][0].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn xai_responses_normalizes_tools_flattens_namespaces_aliases_web_search_and_restores_names() {
+        let cfg = Config::parse("auth-dir: /nonexistent\nxai-api-key:\n  - api-key: xai-k\n").unwrap();
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().remove(0);
+        let headers = HeaderMap::new();
+        let target = Target {
+            acct: &acct,
+            cfg: &cfg,
+            client_headers: &headers,
+            model: "grok-4.7",
+            wire: Format::Responses,
+            passthrough: true,
+            stream: false,
+            count_tokens: false,
+            cache_key: None,
+            cache_defaults: true,
+            provider_session: None,
+            siwc: None,
+        };
+
+        // Ordinary request produces no restore map (zero overhead).
+        let plain = prepare(
+            &target,
+            json!({
+                "input": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}]
+            }),
+        );
+        assert!(plain.tool_restore.is_none());
+
+        // Rich request exercising additional_tools promotion, $ref inlining, untyped root anyOf,
+        // non-object root union, codex_app.automation_update guard, collision-safe namespace flattening,
+        // and web_search function aliasing + tool_choice / input call rewriting.
+        let body = json!({
+            "input": [
+                {"type": "message", "role": "user", "content": "run"},
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "ref_tool",
+                            "parameters": {
+                                "type": "object",
+                                "$defs": { "Q": { "type": "string" } },
+                                "properties": { "q": { "$ref": "#/$defs/Q" } }
+                            }
+                        },
+                        { "type": "function", "name": "github__list", "parameters": { "type": "object", "properties": { "dup": { "type": "boolean" } } } }
+                    ]
+                },
+                { "type": "function_call", "call_id": "c1", "namespace": "github", "name": "list", "arguments": "{}" },
+                { "type": "function_call", "call_id": "c2", "name": "web_search", "arguments": "{\"q\":\"rust\"}" }
+            ],
+            "tools": [
+                { "type": "function", "name": "github__list", "parameters": { "type": "object", "properties": {} } },
+                {
+                    "type": "namespace",
+                    "name": "github",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "list",
+                            "parameters": {
+                                "anyOf": [
+                                    { "properties": { "repo": { "type": "string" } } },
+                                    { "type": "object", "properties": { "org": { "type": "string" } } }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "type": "namespace",
+                    "name": "codex_app",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "automation_update",
+                            "strict": true,
+                            "parameters": { "type": "object", "properties": { "complex": { "anyOf": [{"type": "string"}, {"type": "null"}] } } }
+                        }
+                    ]
+                },
+                {
+                    "type": "function",
+                    "name": "bad_union",
+                    "strict": true,
+                    "parameters": { "oneOf": [{ "type": "object", "properties": {} }, { "type": "string" }] }
+                },
+                { "type": "function", "name": "web_search", "parameters": { "type": "object", "properties": { "q": { "type": "string" } } } },
+                { "type": "web_search" }
+            ],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [
+                    { "type": "function", "namespace": "github", "name": "list" },
+                    { "type": "function", "name": "web_search" },
+                    { "type": "web_search" }
+                ]
+            }
+        });
+
+        let prep = prepare(&target, body);
+        let restore = prep.tool_restore.as_ref().expect("remapped tools produce restore map");
+        // additional_tools removed from input, promoted into tools with first-wins dedup.
+        assert!(prep.body["input"].as_array().unwrap().iter().all(|i| i["type"] != "additional_tools"));
+        let tools = prep.body["tools"].as_array().unwrap();
+        let find = |name: &str| tools.iter().find(|t| t["name"].as_str() == Some(name)).unwrap();
+
+        // Collision-safe namespace flattening: existing top-level github__list stays intact,
+        // namespace github.list becomes github__list_2 and has typed root & branches.
+        assert!(find("github__list")["parameters"]["properties"].get("dup").is_none());
+        let flattened = find("github__list_2");
+        assert_eq!(flattened["type"], "function");
+        assert_eq!(flattened["parameters"]["type"], "object");
+        assert_eq!(flattened["parameters"]["anyOf"][0]["type"], "object");
+
+        // codex_app.automation_update & non-object root union replaced with safe permissive schema.
+        let auto = find("codex_app__automation_update");
+        assert_eq!(auto["parameters"], json!({"type": "object", "additionalProperties": true}));
+        assert_eq!(auto["strict"], false);
+        let bad_union = find("bad_union");
+        assert_eq!(bad_union["parameters"], json!({"type": "object", "additionalProperties": true}));
+        assert_eq!(bad_union["strict"], false);
+
+        // Promoted additional tool had local $ref inlined.
+        let ref_tool = find("ref_tool");
+        assert_eq!(ref_tool["parameters"]["properties"]["q"]["type"], "string");
+        assert!(ref_tool["parameters"].get("$defs").is_none());
+
+        // Client function `web_search` aliased to `clientfn_web_search`; built-in `web_search` untouched.
+        assert_eq!(find("clientfn_web_search")["type"], "function");
+        assert!(tools.iter().any(|t| t["type"] == "web_search" && t.get("name").is_none()));
+
+        // tool_choice & input function_call items rewritten consistently.
+        assert_eq!(prep.body["tool_choice"]["tools"][0], json!({"type": "function", "name": "github__list_2"}));
+        assert_eq!(prep.body["tool_choice"]["tools"][1], json!({"type": "function", "name": "clientfn_web_search"}));
+        assert_eq!(prep.body["tool_choice"]["tools"][2], json!({"type": "web_search"}));
+        assert_eq!(prep.body["input"][1]["name"], "github__list_2");
+        assert!(prep.body["input"][1].get("namespace").is_none());
+        assert_eq!(prep.body["input"][2]["name"], "clientfn_web_search");
+
+        // Reverse-mapping restores both non-streaming JSON responses and SSE events.
+        let mut full = json!({
+            "id": "resp_1",
+            "output": [
+                {"type": "function_call", "call_id": "c1", "name": "github__list_2", "arguments": "{}"},
+                {"type": "function_call", "call_id": "c2", "name": "clientfn_web_search", "arguments": "{}"},
+                {"type": "function_call", "call_id": "c3", "name": "github__list", "arguments": "{}"}
+            ]
+        });
+        assert!(restore.restore_value(&mut full));
+        assert_eq!(full["output"][0]["name"], "list");
+        assert_eq!(full["output"][0]["namespace"], "github");
+        assert_eq!(full["output"][1]["name"], "web_search");
+        assert!(full["output"][1].get("namespace").is_none());
+        assert_eq!(full["output"][2]["name"], "github__list");
+        assert!(full["output"][2].get("namespace").is_none());
+
+        let mut sse_item = json!({
+            "type": "response.output_item.added",
+            "item": {"type": "function_call", "call_id": "c1", "name": "github__list_2", "arguments": ""}
+        });
+        assert!(restore.restore_value(&mut sse_item));
+        assert_eq!(sse_item["item"]["name"], "list");
+        assert_eq!(sse_item["item"]["namespace"], "github");
+    }
+
+    #[test]
+    fn antigravity_prepare_salts_session_id_by_account_and_session() {
+        let dir = std::env::temp_dir().join(format!("fusebox-ag-session-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(
+                dir.join(format!("antigravity-{name}.json")),
+                json!({
+                    "type": "antigravity",
+                    "access_token": format!("tok-{name}"),
+                    "refresh_token": "r",
+                    "project_id": "proj-1"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = pool.get("file:antigravity-a.json").unwrap();
+        let b = pool.get("file:antigravity-b.json").unwrap();
+        let headers = HeaderMap::new();
+        let body = json!({"contents": [{"role": "user", "parts": [{"text": "same conversation"}]}]});
+        let run = |acct: &Account, sess: Option<&str>, cache: Option<&str>| {
+            prepare(
+                &Target {
+                    acct,
+                    cfg: &cfg,
+                    client_headers: &headers,
+                    model: "gemini-4-neon-high",
+                    wire: Format::Gemini,
+                    passthrough: true,
+                    stream: false,
+                    count_tokens: false,
+                    cache_key: cache,
+                    cache_defaults: true,
+                    provider_session: sess,
+                    siwc: None,
+                },
+                body.clone(),
+            )
+            .body["request"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let sid_a1 = run(&a, Some("sess-1"), None);
+        let sid_a1_again = run(&a, Some("sess-1"), None);
+        let sid_b1 = run(&b, Some("sess-1"), None);
+        let sid_a2 = run(&a, Some("sess-2"), None);
+        let sid_a_cache = run(&a, None, Some("cache-1"));
+        assert_eq!(sid_a1, sid_a1_again, "same account & session stays deterministic");
+        assert_ne!(sid_a1, sid_b1, "two Google accounts never share the same sessionId");
+        assert_ne!(sid_a1, sid_a2, "provider_session salt differentiates sessions");
+        assert_ne!(sid_a1, sid_a_cache, "cache_key salt is mixed when provider_session is absent");
     }
 }

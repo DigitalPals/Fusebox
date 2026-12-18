@@ -94,6 +94,11 @@ pub struct Config {
     /// endpoint that refuses a compressed body gets that request again uncompressed, and
     /// only uncompressed ones from then on.
     pub claude_request_compression: bool,
+    /// Seconds to pause all direct-proxy Antigravity accounts after any one receives a
+    /// `TOS_VIOLATION*` 403 (`0` = disabled; CLIProxyAPI's
+    /// `oauth.providers.antigravity.tos-pause-window`). Never affects watch-only accounts
+    /// or other providers.
+    pub antigravity_tos_pause_seconds: u64,
     /// Check Claude and ChatGPT subscriptions for banked rate-limit resets and allow
     /// spending them from the dashboard. Off by default: it uses unofficial endpoints.
     pub banked_resets: bool,
@@ -586,6 +591,7 @@ impl Default for Config {
             claude_cloak: true,
             claude_subscription_fast_mode: false,
             claude_request_compression: false,
+            antigravity_tos_pause_seconds: 0,
             banked_resets: false,
             banked_reset_policy: Default::default(),
             window_starter: Default::default(),

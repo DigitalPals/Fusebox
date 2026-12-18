@@ -1159,12 +1159,22 @@ impl Account {
             .quota
             .exhausted_until(&quota_model)
             .or_else(|| st.quota.exhausted(&quota_model).then(|| Utc::now() + chrono::Duration::minutes(5)));
+        let family_cooldown = (self.provider == Provider::Antigravity && self.watch.is_none())
+            .then(|| {
+                st.quota_cooldowns
+                    .iter()
+                    .filter(|(k, t)| **t > now && crate::antigravity::same_quota_family(&quota_model, k))
+                    .map(|(_, t)| *t)
+                    .max()
+            })
+            .flatten();
         [
             st.cooldowns.get("*"),
             st.cooldowns.get(model),
             st.quota_cooldowns.get("*"),
             st.quota_cooldowns.get(model),
             spent.as_ref(),
+            family_cooldown.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -1176,14 +1186,24 @@ impl Account {
     pub fn exhausted_until(&self, model: &str) -> Option<DateTime<Utc>> {
         let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
         let st = self.state.lock();
+        let now = Utc::now();
         let spent = st
             .quota
             .exhausted_until(&quota_model)
-            .or_else(|| st.quota.exhausted(&quota_model).then(|| Utc::now() + chrono::Duration::minutes(5)));
-        [st.quota_cooldowns.get("*"), st.quota_cooldowns.get(model), spent.as_ref()]
+            .or_else(|| st.quota.exhausted(&quota_model).then(|| now + chrono::Duration::minutes(5)));
+        let family_cooldown = (self.provider == Provider::Antigravity && self.watch.is_none())
+            .then(|| {
+                st.quota_cooldowns
+                    .iter()
+                    .filter(|(k, t)| **t > now && crate::antigravity::same_quota_family(&quota_model, k))
+                    .map(|(_, t)| *t)
+                    .max()
+            })
+            .flatten();
+        [st.quota_cooldowns.get("*"), st.quota_cooldowns.get(model), spent.as_ref(), family_cooldown.as_ref()]
             .into_iter()
             .flatten()
-            .filter(|t| **t > Utc::now())
+            .filter(|t| **t > now)
             .max()
             .copied()
     }
@@ -1220,6 +1240,46 @@ impl Account {
     pub fn exhaust(&self, model: &str, until: DateTime<Utc>, reason: &str) {
         let epoch = self.quota_epoch();
         self.cool_quota(model, until, reason, epoch);
+    }
+
+    /// Cools `model` and every sibling model sharing its Antigravity quota family on this
+    /// direct-proxy account (`gemini-*argon*`, `gemini-*carbon*`, other `gemini-*`, or `3p-*`
+    /// Claude/GPT). Falls back to cooling only `model` when no family applies.
+    pub fn exhaust_antigravity_family(&self, model: &str, until: DateTime<Utc>, reason: &str) {
+        let epoch = self.quota_epoch();
+        if self.provider != Provider::Antigravity
+            || self.watch.is_some()
+            || crate::antigravity::quota_family(model).is_none()
+        {
+            self.cool_quota(model, until, reason, epoch);
+            return;
+        }
+        let mut siblings: Vec<String> = vec![model.to_string()];
+        if let Some(resolved) = self.resolve(model)
+            && !siblings.iter().any(|s| s.eq_ignore_ascii_case(&resolved))
+        {
+            siblings.push(resolved);
+        }
+        for candidate in self
+            .public_models()
+            .into_iter()
+            .chain(self.discovered.read().iter().cloned())
+            .chain(self.provider.builtin_models().iter().map(|s| (*s).to_string()))
+        {
+            if crate::antigravity::same_quota_family(model, &candidate)
+                && !siblings.iter().any(|s| s.eq_ignore_ascii_case(&candidate))
+            {
+                siblings.push(candidate);
+            }
+        }
+        let mut st = self.state.lock();
+        if st.quota_epoch == epoch && !st.quota_refreshing {
+            for sibling in siblings {
+                let slot = st.quota_cooldowns.entry(sibling).or_insert(until);
+                *slot = (*slot).max(until);
+            }
+            st.pause_error(reason, true, model, until);
+        }
     }
 
     /// Pauses the account (or one model) for a problem that stays shown until a

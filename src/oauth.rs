@@ -1141,12 +1141,13 @@ async fn refresh_locked(acct: &Arc<Account>, http: reqwest::Client, old: OAuth) 
         }
         Provider::Kimi => {
             let device_id = old.field("device_id").map(String::from).unwrap_or_else(|| acct.device_id.clone());
+            let token_url = device::kimi::token_url(device::kimi::domain_of(&old));
             let form = [
                 ("client_id", device::kimi::CLIENT_ID),
                 ("grant_type", "refresh_token"),
                 ("refresh_token", old.refresh_token.as_str()),
             ];
-            let mut rb = http.post(device::kimi::TOKEN_URL).header("accept", "application/json").form(&form);
+            let mut rb = http.post(token_url).header("accept", "application/json").form(&form);
             for (k, v) in device::kimi_headers(&device_id) {
                 rb = rb.header(k, v);
             }

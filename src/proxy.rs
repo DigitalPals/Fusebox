@@ -151,6 +151,8 @@ pub(crate) struct WireRequest {
     /// Advisor tool calls in the request no account is known to have made: the account
     /// that accepts it made them (`upstream::strip_foreign_advisor_blocks`).
     pub(crate) advisor_ids: Vec<String>,
+    /// Reversible xAI Responses tool-name remapping (`None` when no names were remapped).
+    pub(crate) tool_restore: Option<upstream::XaiToolRestore>,
 }
 
 const CODEX_ZSTD_LEVEL: i32 = 3;
@@ -413,6 +415,9 @@ fn latch_compression_off(app: &App, acct: &Account, url: &str) {
 /// The Claude account an attempt went to, with the table of who made which advisor call.
 type AdvisorTap = (Arc<crate::state::AdvisorOwners>, Arc<str>);
 
+/// The Antigravity account an attempt went to, with the table of who emitted which `thoughtSignature`.
+type AgSigTap = (Arc<crate::state::SignatureOwners>, Arc<str>);
+
 /// Records the advisor calls a Claude response makes as the answering account's: a
 /// streamed `content_block_start`, or the blocks of a whole message.
 fn observe_advisor((owners, account): &AdvisorTap, value: &Value) {
@@ -434,6 +439,7 @@ struct WireTap {
     usage: Option<crate::usage::capture::Capture>,
     diagnostics: crate::cache::DiagnosticObserver,
     advisor: Option<AdvisorTap>,
+    ag_sig: Option<AgSigTap>,
 }
 
 impl WireTap {
@@ -444,6 +450,11 @@ impl WireTap {
         }
         if let Some(advisor) = &self.advisor {
             observe_advisor(advisor, value);
+        }
+        if let Some((owners, account)) = &self.ag_sig {
+            for sig in crate::antigravity::extract_response_signatures(value) {
+                owners.remember(&sig, account);
+            }
         }
     }
 }
@@ -491,6 +502,8 @@ pub struct Tracker {
     connected: Option<crate::addresses::Guard>,
     /// Set while a Claude account answers: its advisor calls are recorded as its own.
     advisor: Option<AdvisorTap>,
+    /// Set while an Antigravity account answers: its `thoughtSignature`s are recorded as its own.
+    ag_sig: Option<AgSigTap>,
 }
 
 impl Tracker {
@@ -517,6 +530,7 @@ impl Tracker {
             latency_model: None,
             connected: None,
             advisor: None,
+            ag_sig: None,
             started: Instant::now(),
             attempt_started: Instant::now(),
             prepared_ms: None,
@@ -606,6 +620,8 @@ impl Tracker {
         self.log.account_id = acct.id.clone();
         self.advisor = (acct.provider == Provider::Claude)
             .then(|| (self.app.advisor_owners.clone(), Arc::<str>::from(acct.id.as_str())));
+        self.ag_sig = (acct.provider == Provider::Antigravity)
+            .then(|| (self.app.ag_signatures.clone(), Arc::<str>::from(acct.id.as_str())));
         self.acct = Some(acct.clone());
     }
 
@@ -748,7 +764,12 @@ impl Tracker {
         self.analytics.as_ref().and_then(|a| a.tap())
     }
     fn wire_tap(&self) -> WireTap {
-        WireTap { usage: self.usage_tap(), diagnostics: self.cache_diagnostics.clone(), advisor: self.advisor.clone() }
+        WireTap {
+            usage: self.usage_tap(),
+            diagnostics: self.cache_diagnostics.clone(),
+            advisor: self.advisor.clone(),
+            ag_sig: self.ag_sig.clone(),
+        }
     }
     pub(crate) fn observe_wire(&self, value: &Value) {
         self.wire_tap().wire(value);
@@ -1017,8 +1038,16 @@ pub fn error_message(body: &str) -> String {
 /// When the upstream told us its quota resets.
 pub(crate) fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> Option<chrono::DateTime<Utc>> {
     let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string());
-    if let Some(s) = h("retry-after").and_then(|s| s.parse::<i64>().ok()) {
-        return Some(Utc::now() + Duration::seconds(s.clamp(1, 6 * 3600)));
+    if let Some(ra) = h("retry-after") {
+        if let Ok(s) = ra.parse::<i64>() {
+            return Some(Utc::now() + Duration::seconds(s.clamp(1, 6 * 3600)));
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(&ra) {
+            let t = dt.with_timezone(&Utc);
+            if t > Utc::now() {
+                return Some(t.min(Utc::now() + Duration::hours(6)));
+            }
+        }
     }
     // The reset of Claude's representative limit, unless that limit is the paid overage:
     // its reset is the monthly billing boundary, not the subscription window's. A reset
@@ -1033,12 +1062,26 @@ pub(crate) fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> O
         return chrono::DateTime::from_timestamp(ts, 0).map(|t| t.min(Utc::now() + Duration::days(7)));
     }
     let v: Value = serde_json::from_str(body).ok()?;
-    let e = &v["error"];
-    if let Some(s) = e["resets_in_seconds"].as_i64() {
+    let e = if v["error"].is_object() { &v["error"] } else { &v };
+    if let Some(s) = e["resets_in_seconds"].as_i64().or_else(|| v["resets_in_seconds"].as_i64()) {
         return Some(Utc::now() + Duration::seconds(s.max(1)));
     }
-    if let Some(t) = e["resets_at"].as_i64() {
+    if let Some(t) = e["resets_at"]
+        .as_i64()
+        .or_else(|| e["reset_at"].as_i64())
+        .or_else(|| v["resets_at"].as_i64())
+        .or_else(|| v["reset_at"].as_i64())
+    {
         return chrono::DateTime::from_timestamp(t, 0);
+    }
+    if let Some(ts) = e["resets_at"]
+        .as_str()
+        .or_else(|| e["reset_at"].as_str())
+        .or_else(|| v["resets_at"].as_str())
+        .or_else(|| v["reset_at"].as_str())
+        && let Ok(t) = chrono::DateTime::parse_from_rfc3339(ts)
+    {
+        return Some(t.with_timezone(&Utc));
     }
     // Google: {"details": [{"@type": "...RetryInfo", "retryDelay": "3.5s"}]}
     for d in e["details"].as_array().into_iter().flatten() {
@@ -1235,6 +1278,14 @@ fn overload_wait(tries: u32) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_millis(base - jitter + spread))
 }
 
+fn xai_free_usage_exhausted(provider: Provider, body: &str) -> bool {
+    if provider != Provider::Xai {
+        return false;
+    }
+    let b = body.to_ascii_lowercase();
+    b.contains("free-usage-exhausted") || b.contains("included free usage")
+}
+
 /// A 429 is also used for burst limits. Move a pinned task only when quota
 /// headers or an explicit provider error confirm subscription exhaustion.
 pub fn quota_exhausted(acct: &Account, model: &str, status: u16, body: &str) -> bool {
@@ -1243,6 +1294,9 @@ pub fn quota_exhausted(acct: &Account, model: &str, status: u16, body: &str) -> 
     }
     if status != 429 && status != 402 {
         return false;
+    }
+    if status == 429 && xai_free_usage_exhausted(acct.provider, body) {
+        return true;
     }
     let b = body.to_ascii_lowercase();
     [
@@ -1300,6 +1354,13 @@ fn capacity_retry_after(status: u16, headers: &reqwest::header::HeaderMap, body:
 /// Whole seconds until `until`, rounded up, at least one.
 fn seconds_until(until: chrono::DateTime<Utc>) -> u64 {
     ((until - Utc::now()).num_milliseconds().max(1) as u64).div_ceil(1000)
+}
+
+fn antigravity_tos_pause_message(until: chrono::DateTime<Utc>) -> String {
+    format!(
+        "Antigravity direct-proxy accounts are paused for {}s after a Google Terms of Service violation",
+        seconds_until(until)
+    )
 }
 
 /// Which limit refused a Claude request, for the journal: the five-hour or weekly window,
@@ -1719,12 +1780,37 @@ fn log_label(value: &Value) -> &str {
     }
 }
 
+fn xai_free_usage_reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> Option<chrono::DateTime<Utc>> {
+    if let Some(ra) = headers.get("retry-after").and_then(|v| v.to_str().ok()).map(str::trim) {
+        if let Ok(s) = ra.parse::<i64>() {
+            return Some(Utc::now() + Duration::seconds(s.clamp(1, 7 * 86_400)));
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(ra) {
+            let t = dt.with_timezone(&Utc);
+            if t > Utc::now() {
+                return Some(t.min(Utc::now() + Duration::days(7)));
+            }
+        }
+    }
+    reset_after(headers, body)
+}
+
 pub fn mark_quota_exhausted(acct: &Account, model: &str, headers: &reqwest::header::HeaderMap, body: &str) {
+    let xai_free = xai_free_usage_exhausted(acct.provider, body);
+    let default_wait = if xai_free { Duration::hours(24) } else { Duration::minutes(5) };
     let until = acct
         .exhausted_until(model)
-        .or_else(|| reset_after(headers, body))
-        .unwrap_or_else(|| Utc::now() + Duration::minutes(5));
-    acct.exhaust(model, until, &format!("subscription quota exhausted: {}", error_message(body)));
+        .or_else(|| if xai_free { xai_free_usage_reset_after(headers, body) } else { reset_after(headers, body) })
+        .unwrap_or_else(|| Utc::now() + default_wait);
+    let reason = format!("subscription quota exhausted: {}", error_message(body));
+    if acct.provider == Provider::Antigravity
+        && acct.watch.is_none()
+        && body.to_ascii_lowercase().contains("quota_exhausted")
+    {
+        acct.exhaust_antigravity_family(model, until, &reason);
+    } else {
+        acct.exhaust(model, until, &reason);
+    }
 }
 
 fn observe_quota_value(acct: &Account, model: &str, v: &Value) {
@@ -2604,6 +2690,8 @@ pub(crate) struct PlanInput<'a> {
     pub(crate) residency: bool,
     /// Which Claude account made each advisor call, so another account gets none of them.
     pub(crate) advisor_owners: Option<&'a crate::state::AdvisorOwners>,
+    /// Which Antigravity account emitted each `thoughtSignature`, for cross-account scrubbing.
+    pub(crate) ag_signatures: Option<&'a crate::state::SignatureOwners>,
 }
 
 /// Translation work the attempts of one request share.
@@ -2890,6 +2978,19 @@ pub(crate) fn plan_attempt(
         || (cache_downgrade.is_some()
             && cfg.prompt_cache.on_incompatible == crate::cache::Incompatible::Automatic
             && requested.markers);
+    if provider == Provider::Antigravity
+        && let Some(owners) = input.ag_signatures
+    {
+        let scrubbed =
+            crate::antigravity::scrub_foreign_signatures(&mut body, upstream_model, &acct.id, |sig| owners.lookup(sig));
+        if scrubbed > 0 {
+            tracing::info!(
+                account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                scrubbed,
+                "scrubbed foreign Antigravity thought signatures before failover"
+            );
+        }
+    }
     let prepared = upstream::prepare_with_credentials(
         &Target {
             acct,
@@ -2936,6 +3037,11 @@ pub(crate) fn plan_attempt(
         }
         (None, _) => serde_json::to_vec(&prepared.body).unwrap_or_default().into(),
     };
+    if !passthrough && let Some(restore) = &prepared.tool_restore {
+        for (upstream, orig) in &restore.by_upstream {
+            names.entry(upstream.clone()).or_insert_with(|| orig.name.clone());
+        }
+    }
     Ok(Plan {
         shape,
         wire: WireRequest {
@@ -2947,6 +3053,7 @@ pub(crate) fn plan_attempt(
             fast,
             compressed: false,
             advisor_ids,
+            tool_restore: prepared.tool_restore,
         },
         control_downgrades,
     })
@@ -2983,7 +3090,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     let mut corrected_replay: PreparationCache = None;
     let mut memo = PlanMemo::default();
     let mut tried: Vec<String> = Vec::new();
-    let residency_excluded =
+    let mut residency_excluded =
         match ineligible_accounts(&app, call.format, &routing_body, &model, only.as_ref(), residency.is_some()) {
             Ok(ids) => ids,
             Err(message) => {
@@ -2991,6 +3098,29 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 return error_reply(call.format, 400, &message);
             }
         };
+    let ag_tos_pause = app.antigravity_tos_paused_until();
+    let mut ag_tos_blocked = false;
+    if let Some(pause_until) = ag_tos_pause {
+        if let Some(pinned) = &call.pinned_account
+            && pinned.provider == Provider::Antigravity
+            && pinned.watch.is_none()
+        {
+            let msg = antigravity_tos_pause_message(pause_until);
+            let wait = seconds_until(pause_until);
+            tracker.finish(503, &Usage::default(), Some(msg.clone()));
+            return Reply::Error(503, with_retry_after(formats::error_body(call.format, 503, &msg), wait));
+        }
+        for a in app.pool.all() {
+            if a.provider == Provider::Antigravity && a.watch.is_none() {
+                if !a.state.lock().disabled && app.pool.resolve_account(&a, &model, only.as_ref()).is_some() {
+                    ag_tos_blocked = true;
+                }
+                if !residency_excluded.contains(&a.id) {
+                    residency_excluded.push(a.id.clone());
+                }
+            }
+        }
+    }
     let mut refreshed: Vec<String> = budget.recovery.refreshed.iter().cloned().collect();
     let mut last_error: Option<(u16, Value)> = None;
     let mut retry_same: Option<String> = None;
@@ -3111,6 +3241,16 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 if residency.is_some() && status == 404 {
                     status = 400;
                     msg = "Requested Codex residency requires an available Codex subscription route".into();
+                }
+                if last_error.is_none()
+                    && status == 404
+                    && ag_tos_blocked
+                    && let Some(pause_until) = ag_tos_pause
+                {
+                    let msg = antigravity_tos_pause_message(pause_until);
+                    let wait = seconds_until(pause_until);
+                    tracker.finish(503, &Usage::default(), Some(msg.clone()));
+                    return Reply::Error(503, with_retry_after(formats::error_body(call.format, 503, &msg), wait));
                 }
                 // Judged by the accounts this request could reach, including those it tried.
                 let unreachable: Vec<_> = residency_excluded.iter().chain(&budget.skipped).cloned().collect();
@@ -3238,6 +3378,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             cache_scope,
             residency: residency.is_some(),
             advisor_owners: Some(&app.advisor_owners),
+            ag_signatures: Some(&app.ag_signatures),
         };
         let AttemptShape { passthrough, native, upstream_stream, devin } = match attempt_shape(&input, &acct) {
             Ok(shape) => shape,
@@ -3345,6 +3486,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             wire
         };
         let mut names = prepared.names.clone();
+        let tool_restore = prepared.tool_restore.clone();
         tracker.cache_policy(prepared.policy.clone());
         let client = app.http.for_account(&acct);
         let mut rb = client.post(&prepared.url);
@@ -3495,6 +3637,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         fast: prepared.fast,
                         compressed: false,
                         advisor_ids: prepared.advisor_ids.clone(),
+                        tool_restore: prepared.tool_restore.clone(),
                     });
                     let mut fallback_key = preparation_key.clone();
                     fallback_key.4 = false;
@@ -3660,10 +3803,48 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 // asking again only adds refusals. It sits out until its owner acts.
                 403 if google_hold.is_some() => {
                     let hold = google_hold.expect("checked");
+                    let is_tos_suspension = hold.kind == crate::antigravity::HoldKind::Suspended;
                     tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                         reason = ?hold.kind, "Google holds this Antigravity account out; trying another");
                     acct.hold_for_google(hold);
                     app.broadcast("accounts", Value::Null);
+                    if is_tos_suspension
+                        && acct.watch.is_none()
+                        && cfg.antigravity_tos_pause_seconds > 0
+                        && let Some(pause_until) = app.arm_antigravity_tos_pause(cfg.antigravity_tos_pause_seconds)
+                    {
+                        let wait = seconds_until(pause_until);
+                        tracing::warn!(
+                            request_id = tracker.log.id,
+                            pause_seconds = wait,
+                            "Antigravity TOS violation armed pool-wide direct-proxy pause; halting sibling failover"
+                        );
+                        budget.skipped.extend(
+                            app.pool
+                                .all()
+                                .into_iter()
+                                .filter(|a| a.provider == Provider::Antigravity && a.watch.is_none())
+                                .map(|a| a.id.clone()),
+                        );
+                        let next_excluded: Vec<String> = excluded
+                            .iter()
+                            .chain(&tried)
+                            .chain(std::iter::once(&acct.id))
+                            .chain(&budget.skipped)
+                            .cloned()
+                            .collect();
+                        if call.pinned_account.is_some()
+                            || !another_account_free(&app, &model, only.as_ref(), &next_excluded)
+                        {
+                            let pause_msg = antigravity_tos_pause_message(pause_until);
+                            budget.terminal = true;
+                            tracker.finish(503, &Usage::default(), Some(pause_msg.clone()));
+                            return Reply::Error(
+                                503,
+                                with_retry_after(formats::error_body(call.format, 503, &pause_msg), wait),
+                            );
+                        }
+                    }
                 }
                 // Meta refuses this client's tools, not the account: no new key, pause or
                 // account error. Its other accounts would refuse the same, so only another
@@ -3965,19 +4146,21 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             if let Some(body) = body {
                 if call.stream {
                     return Reply::Stream {
-                        frames: passthrough_stream(
+                        frames: passthrough_stream_with_restore(
                             body,
                             native,
                             tracker,
                             unwrap,
                             event_limit,
                             !reads_private_events(&call.headers),
+                            tool_restore,
                         ),
                         account,
                     };
                 }
                 // Codex only streams: rebuild the final response object.
-                return collect_passthrough(body, native, tracker, call.format, event_limit).await;
+                return collect_passthrough_with_restore(body, native, tracker, call.format, event_limit, tool_restore)
+                    .await;
             }
             let resp = resp.take().expect("response");
             let body = match resp.bytes().await {
@@ -3991,6 +4174,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             };
             if status == 200
                 && !unwrap
+                && tool_restore.is_none()
                 && let Some(raw) = native_json_metadata(native, &body, reject_empty_incomplete)
             {
                 // Only the metadata is parsed here; a message with advisor calls is read whole.
@@ -4009,7 +4193,15 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 // An unlabelled stream after all: rebuild the final object from it.
                 Err(text) if text.contains("data:") => {
                     let body = futures::stream::once(async move { Ok(bytes::Bytes::from(text)) });
-                    return collect_passthrough(Box::pin(body), native, tracker, call.format, event_limit).await;
+                    return collect_passthrough_with_restore(
+                        Box::pin(body),
+                        native,
+                        tracker,
+                        call.format,
+                        event_limit,
+                        tool_restore,
+                    )
+                    .await;
                 }
                 Err(_) => {
                     let message = "upstream returned an invalid JSON response";
@@ -4019,6 +4211,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             };
             if unwrap {
                 v = crate::antigravity::unwrap(v);
+            }
+            if let Some(restore) = &tool_restore {
+                restore.restore_value(&mut v);
             }
             tracker.observe_wire(&v);
             // The body goes back as it came: only its usage and error count here, so
@@ -4631,6 +4826,7 @@ fn tracker_rejects_empty_incomplete(tracker: &Tracker) -> bool {
 
 /// Forwards upstream SSE events untouched while tapping usage. With `drop_private`, a
 /// native Responses stream leaves out the private events of `private_event`.
+#[cfg(test)]
 fn passthrough_stream(
     body: ByteStream,
     native: Format,
@@ -4639,12 +4835,25 @@ fn passthrough_stream(
     event_limit: usize,
     drop_private: bool,
 ) -> FrameStream {
+    passthrough_stream_with_restore(body, native, tracker, unwrap, event_limit, drop_private, None)
+}
+
+fn passthrough_stream_with_restore(
+    body: ByteStream,
+    native: Format,
+    tracker: Tracker,
+    unwrap: bool,
+    event_limit: usize,
+    drop_private: bool,
+    tool_restore: Option<upstream::XaiToolRestore>,
+) -> FrameStream {
     let drop_private = drop_private && native == Format::Responses;
     // Once the first token was counted, a plain text delta changes nothing Fusebox
     // records (usage, quota, cache diagnostics, errors, the end), so it is relayed
     // without being parsed. Antigravity rewrites every event, and Meta reads its
     // usage from frames, so their events are always parsed.
     let fast_deltas = !unwrap
+        && tool_restore.is_none()
         && matches!(native, Format::Responses | Format::Claude)
         && !tracker.acct.as_ref().is_some_and(|acct| acct.provider == Provider::Meta);
 
@@ -4653,6 +4862,7 @@ fn passthrough_stream(
         native: Format,
         tracker: Tracker,
         unwrap: bool,
+        tool_restore: Option<upstream::XaiToolRestore>,
         drop_private: bool,
         fast_deltas: bool,
         dec: SseDecoder,
@@ -4741,8 +4951,20 @@ fn passthrough_stream(
                         return Poll::Ready(Some(stream_error_frame(this.native, 502, PREMATURE_END)));
                     }
                     let data = match parsed {
-                        Some(v) if this.unwrap => crate::antigravity::unwrap(v).to_string().into(),
-                        _ => sse.data,
+                        Some(mut v) => {
+                            let mut modified = false;
+                            if this.unwrap {
+                                v = crate::antigravity::unwrap(v);
+                                modified = true;
+                            }
+                            if let Some(restore) = &this.tool_restore
+                                && restore.restore_value(&mut v)
+                            {
+                                modified = true;
+                            }
+                            if modified { v.to_string().into() } else { sse.data }
+                        }
+                        None => sse.data,
                     };
                     return Poll::Ready(Some(Frame::new(sse.event, data)));
                 }
@@ -4830,6 +5052,7 @@ fn passthrough_stream(
         native,
         tracker,
         unwrap,
+        tool_restore,
         drop_private,
         fast_deltas,
         dec: SseDecoder::with_limit(event_limit),
@@ -4849,12 +5072,24 @@ fn passthrough_stream(
 /// Non-streaming client on a stream-only upstream (Codex): return the final response object.
 type ByteStream = Pin<Box<dyn Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>;
 
+#[cfg(test)]
 async fn collect_passthrough(
+    body: ByteStream,
+    native: Format,
+    tracker: Tracker,
+    format: Format,
+    event_limit: usize,
+) -> Reply {
+    collect_passthrough_with_restore(body, native, tracker, format, event_limit, None).await
+}
+
+async fn collect_passthrough_with_restore(
     mut body: ByteStream,
     native: Format,
     mut tracker: Tracker,
     format: Format,
     event_limit: usize,
+    tool_restore: Option<upstream::XaiToolRestore>,
 ) -> Reply {
     let mut dec = SseDecoder::with_limit(event_limit);
     let mut parser = formats::parser(native);
@@ -4919,14 +5154,19 @@ async fn collect_passthrough(
                 let rebuilt = formats::responses::render_full(&agg, obj["model"].as_str().unwrap_or_default(), &req);
                 obj["output"] = rebuilt["output"].clone();
             }
+            if let Some(restore) = &tool_restore {
+                restore.restore_value(&mut obj);
+            }
             Reply::Json(obj)
         }
-        None => Reply::Json(formats::render_full(
-            format,
-            &agg,
-            agg.model.as_deref().unwrap_or_default(),
-            &Request::default(),
-        )),
+        None => {
+            let mut obj =
+                formats::render_full(format, &agg, agg.model.as_deref().unwrap_or_default(), &Request::default());
+            if let Some(restore) = &tool_restore {
+                restore.restore_value(&mut obj);
+            }
+            Reply::Json(obj)
+        }
     }
 }
 
@@ -6625,6 +6865,7 @@ mod fast_relay_tests {
                 cache_scope: "none",
                 residency: false,
                 advisor_owners: Some(&app.advisor_owners),
+                ag_signatures: Some(&app.ag_signatures),
             };
             plan_attempt(
                 input,
@@ -6656,5 +6897,227 @@ mod fast_relay_tests {
         let sent: Value = serde_json::from_slice(&wire.payload).unwrap();
         assert!(sent.get("thinking").is_none(), "{sent}");
         assert!(!beta(&wire).contains(upstream::CLAUDE_THINKING_BINDING_BETA));
+    }
+
+    #[test]
+    fn xai_free_usage_exhausted_uses_upstream_reset_or_24h_fallback() {
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            xai_api_key: vec![crate::config::KeyEntry { api_key: "xai-k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().remove(0);
+
+        let body_code = r#"{"error":{"code":"free-usage-exhausted","message":"Monthly quota spent"}}"#;
+        let body_phrase = r#"{"error":{"message":"You have exhausted your Included Free Usage for Grok"}}"#;
+        assert!(quota_exhausted(&acct, "grok-4.7", 429, body_code));
+        assert!(quota_exhausted(&acct, "grok-4.7", 429, body_phrase));
+        assert!(!quota_exhausted(&acct, "grok-4.7", 500, body_code));
+
+        // Honors upstream Retry-After when present.
+        let mut with_retry = reqwest::header::HeaderMap::new();
+        with_retry.insert("retry-after", "3600".parse().unwrap());
+        mark_quota_exhausted(&acct, "grok-4.7", &with_retry, body_code);
+        let until = acct.exhausted_until("grok-4.7").unwrap();
+        let secs = (until - Utc::now()).num_seconds();
+        assert!((3500..=3610).contains(&secs), "expected ~3600s, got {secs}s");
+
+        // Falls back to 24 hours when no upstream reset timestamp is given.
+        acct.state.lock().quota_cooldowns.clear();
+        mark_quota_exhausted(&acct, "grok-4.7", &reqwest::header::HeaderMap::new(), body_phrase);
+        let until = acct.exhausted_until("grok-4.7").unwrap();
+        let secs = (until - Utc::now()).num_seconds();
+        assert!((86_300..=86_410).contains(&secs), "expected ~24h (86400s), got {secs}s");
+    }
+
+    #[test]
+    fn antigravity_quota_exhausted_cools_whole_quota_family_only() {
+        let dir = std::env::temp_dir().join(format!("fusebox-ag-family-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("antigravity-a.json"),
+            json!({
+                "type": "antigravity",
+                "access_token": "tok",
+                "refresh_token": "r",
+                "project_id": "p"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        let acct = pool.all().remove(0);
+
+        let body = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"QUOTA_EXHAUSTED"}}"#;
+        assert!(quota_exhausted(&acct, "gemini-4-neon-high", 429, body));
+        mark_quota_exhausted(&acct, "gemini-4-neon-high", &reqwest::header::HeaderMap::new(), body);
+
+        // Every sibling in GeminiOther is cooled, while Argon, Carbon, and 3p Claude/GPT stay free.
+        assert!(acct.cooling_until("gemini-4-neon-high").is_some());
+        assert!(acct.cooling_until("gemini-4-neon-medium").is_some());
+        assert!(acct.cooling_until("gemini-4-hydrogen-high").is_some());
+        assert!(acct.cooling_until("gemini-3.8-flash-high").is_some());
+        assert!(acct.cooling_until("gemini-4-unlisted-future").is_some());
+        assert!(acct.cooling_until("gemini-4-argon-high").is_none());
+        assert!(acct.cooling_until("gemini-4-carbon-high").is_none());
+        assert!(acct.cooling_until("claude-opus-5-5").is_none());
+
+        // Cooling Argon cools sibling Argon models without cooling Carbon or 3p.
+        mark_quota_exhausted(&acct, "gemini-4-argon-high", &reqwest::header::HeaderMap::new(), body);
+        assert!(acct.cooling_until("gemini-4-argon-low").is_some());
+        assert!(acct.cooling_until("gemini-4-carbon-high").is_none());
+        assert!(acct.cooling_until("claude-opus-5-5").is_none());
+
+        // Cooling 3p Claude cools sibling Claude & GPT models without cooling Carbon.
+        mark_quota_exhausted(&acct, "claude-opus-5-5", &reqwest::header::HeaderMap::new(), body);
+        assert!(acct.cooling_until("claude-sonnet-5-5").is_some());
+        assert!(acct.cooling_until("gpt-oss-120b-medium").is_some());
+        assert!(acct.cooling_until("gemini-4-carbon-high").is_none());
+    }
+
+    #[tokio::test]
+    async fn xai_passthrough_restores_flattened_and_aliased_tool_names_in_json_and_sse() {
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+
+        let seen: Arc<parking_lot::Mutex<Vec<Value>>> = Arc::default();
+        let seen2 = seen.clone();
+        let app_mock = axum::Router::new().route(
+            "/v1/responses",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let seen = seen2.clone();
+                async move {
+                    let streaming = req["stream"].as_bool().unwrap_or(false);
+                    seen.lock().push(req);
+                    if streaming {
+                        let ev1 = json!({
+                            "type": "response.output_item.added",
+                            "item": {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "github__list_2", "arguments": ""}
+                        });
+                        let ev2 = json!({
+                            "type": "response.output_item.done",
+                            "item": {"type": "function_call", "id": "fc_2", "call_id": "c2", "name": "clientfn_web_search", "arguments": "{\"q\":\"hi\"}"}
+                        });
+                        let ev3 = json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": "resp_sse",
+                                "status": "completed",
+                                "output": [
+                                    {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "github__list_2", "arguments": "{}"},
+                                    {"type": "function_call", "id": "fc_2", "call_id": "c2", "name": "clientfn_web_search", "arguments": "{\"q\":\"hi\"}"}
+                                ],
+                                "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}
+                            }
+                        });
+                        let sse = format!(
+                            "event: response.output_item.added\ndata: {ev1}\n\nevent: response.output_item.done\ndata: {ev2}\n\nevent: response.completed\ndata: {ev3}\n\n"
+                        );
+                        ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                    } else {
+                        axum::Json(json!({
+                            "id": "resp_json",
+                            "status": "completed",
+                            "output": [
+                                {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "github__list_2", "arguments": "{}"},
+                                {"type": "function_call", "id": "fc_2", "call_id": "c2", "name": "clientfn_web_search", "arguments": "{\"q\":\"hi\"}"}
+                            ],
+                            "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app_mock).await.unwrap() });
+
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            xai_api_key: vec![crate::config::KeyEntry {
+                api_key: "xai-k".into(),
+                base_url: Some(format!("http://{addr}/v1")),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        let make_body = |stream: bool| {
+            json!({
+                "model": "grok-4.7",
+                "stream": stream,
+                "input": [{"role": "user", "content": "hi"}],
+                "tools": [
+                    {"type": "function", "name": "github__list", "parameters": {"type": "object", "properties": {}}},
+                    {"type": "namespace", "name": "github", "tools": [{"type": "function", "name": "list", "parameters": {"type": "object", "properties": {}}}]},
+                    {"type": "function", "name": "web_search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}
+                ]
+            })
+        };
+
+        // 1. Non-streaming JSON round-trip.
+        let reply = execute(
+            app.clone(),
+            Call {
+                format: Format::Responses,
+                body: make_body(false),
+                raw_body: None,
+                headers: HeaderMap::new(),
+                stream: false,
+                path_model: None,
+                session: None,
+                session_source: None,
+                transport: "http",
+                pinned_account: None,
+                routing_selection: None,
+            },
+        )
+        .await;
+        let Reply::Json(v) = reply else { panic!("expected Reply::Json") };
+        assert_eq!(v["output"][0]["name"], "list");
+        assert_eq!(v["output"][0]["namespace"], "github");
+        assert_eq!(v["output"][1]["name"], "web_search");
+        assert!(v["output"][1].get("namespace").is_none());
+
+        // 2. Streaming SSE round-trip.
+        let reply = execute(
+            app,
+            Call {
+                format: Format::Responses,
+                body: make_body(true),
+                raw_body: None,
+                headers: HeaderMap::new(),
+                stream: true,
+                path_model: None,
+                session: None,
+                session_source: None,
+                transport: "http",
+                pinned_account: None,
+                routing_selection: None,
+            },
+        )
+        .await;
+        let Reply::Stream { mut frames, .. } = reply else { panic!("expected Reply::Stream") };
+        let mut parsed = Vec::new();
+        while let Some(frame) = frames.next().await {
+            if let Ok(v) = serde_json::from_slice::<Value>(&frame.data) {
+                parsed.push(v);
+            }
+        }
+        assert_eq!(parsed[0]["item"]["name"], "list");
+        assert_eq!(parsed[0]["item"]["namespace"], "github");
+        assert_eq!(parsed[1]["item"]["name"], "web_search");
+        assert!(parsed[1]["item"].get("namespace").is_none());
+        assert_eq!(parsed[2]["response"]["output"][0]["name"], "list");
+        assert_eq!(parsed[2]["response"]["output"][0]["namespace"], "github");
+        assert_eq!(parsed[2]["response"]["output"][1]["name"], "web_search");
+
+        server.abort();
     }
 }

@@ -339,6 +339,7 @@ fn inspect_model(app: &App, cfg: &crate::config::Config, call: &Call, mut out: V
         cache_scope,
         residency,
         advisor_owners: Some(&app.advisor_owners),
+        ag_signatures: Some(&app.ag_signatures),
     };
     let planned = crate::upstream::inspecting(|| {
         crate::proxy::plan_attempt(input.clone(), &acct, &step.upstream, PLACEHOLDER_SESSION, &mut PlanMemo::default())

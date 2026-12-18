@@ -2794,3 +2794,182 @@ async fn antigravity_accounts_learn_their_own_models_for_their_project() {
     let b = s.account("b");
     assert_eq!(*b.discovered.read(), ["gemini-3-flash", "gemini-4-neon-high"]);
 }
+
+#[tokio::test]
+async fn antigravity_tos_pause_breaker_halts_sibling_failover_without_affecting_other_providers() {
+    let mut tos = crate::antigravity::tests::tos_violation();
+    tos["error"]["details"][0]["reason"] = "TOS_VIOLATION_CONTACT_SUPPORT".into();
+    let s = antigravity_pair((StatusCode::FORBIDDEN, tos)).await;
+
+    // Add a watch-only Antigravity file and a Gemini API-key provider serving gemini-3.8-flash.
+    std::fs::write(
+        s.dir.join("antigravity-watch.json"),
+        json!({
+            "type": "antigravity",
+            "email": "watch@example.invalid",
+            "watch": {"collector": "mac"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let gemini_calls: Arc<Mutex<usize>> = Arc::default();
+    let gemini_calls2 = gemini_calls.clone();
+    let gemini_mock = serve(axum::Router::new().fallback(post(move || {
+        let calls = gemini_calls2.clone();
+        async move {
+            *calls.lock() += 1;
+            let chunk = json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "from gemini key"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 2, "totalTokenCount": 4}
+            });
+            ([("content-type", "text/event-stream")], format!("data: {chunk}\n\n")).into_response()
+        }
+    })))
+    .await;
+    let mut cfg = (*s.app.cfg()).clone();
+    cfg.antigravity_tos_pause_seconds = 3600;
+    cfg.gemini_api_key = vec![crate::config::KeyEntry {
+        api_key: "gem-k".into(),
+        base_url: Some(gemini_mock.url.clone()),
+        ..Default::default()
+    }];
+    s.app.set_config(cfg);
+
+    // 1. First Antigravity-only request hits `ag-a` -> TOS_VIOLATION_CONTACT_SUPPORT arms the
+    // pool-wide breaker, immediately returns 503, and NEVER calls sibling `ag-b`.
+    let (status, body) = s.chat("gemini-4-neon-high").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("Antigravity direct-proxy accounts are paused"), "{body}");
+    assert_eq!(s.calls(), ["ag-a"], "sibling ag-b must never be retried during TOS pause");
+    assert!(s.app.antigravity_tos_paused_until().is_some());
+
+    // 2. Subsequent Antigravity request during the pause window returns 503 with zero upstream calls.
+    let (status, body) = s.chat("antigravity/gemini-3-flash").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(s.calls(), ["ag-a"]);
+
+    // 3. Watch-only account is untouched, and another provider (Gemini API key) still serves cleanly.
+    let watch = s.app.pool.get("file:antigravity-watch.json").unwrap();
+    assert!(watch.google_hold().is_none());
+    let (status, body) = s.chat("gemini-3.8-flash").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("from gemini key"), "{body}");
+    assert_eq!(*gemini_calls.lock(), 1);
+}
+
+#[tokio::test]
+async fn antigravity_observes_and_scrubs_foreign_thought_signatures_on_cross_account_failover() {
+    let seen_bodies: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let seen2 = seen_bodies.clone();
+    let upstream = serve(axum::Router::new().fallback(post(move |headers: HeaderMap, body: String| {
+        let seen = seen2.clone();
+        async move {
+            let token = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .trim_start_matches("Bearer ")
+                .to_string();
+            let parsed: Value = serde_json::from_str(&body).unwrap_or_default();
+            seen.lock().push((token.clone(), parsed));
+            let chunk = json!({
+                "response": {
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"thought": true, "text": "chain", "thoughtSignature": format!("sig-of-{token}")},
+                                {"text": format!("reply from {token}")}
+                            ]
+                        },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2, "totalTokenCount": 5}
+                }
+            });
+            ([("content-type", "text/event-stream")], format!("data: {chunk}\n\n")).into_response()
+        }
+    })))
+    .await;
+
+    let dir = std::env::temp_dir().join(format!("fusebox-ag-sig-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, priority) in [("a", 10), ("b", 0)] {
+        let file = json!({
+            "type": "antigravity",
+            "access_token": format!("ag-{name}"),
+            "refresh_token": "r",
+            "expired": "2099-01-01T00:00:00Z",
+            "email": format!("{name}@example.invalid"),
+            "project_id": "p",
+            "base_url": upstream.url,
+            "priority": priority
+        });
+        std::fs::write(dir.join(format!("antigravity-{name}.json")), file.to_string()).unwrap();
+    }
+    let cfg = Config { auth_dir: dir.to_string_lossy().into(), api_keys: vec!["client".into()], ..Default::default() };
+    let app = App::new(cfg, dir.join("config.yaml"));
+    let proxy = serve(crate::server::router(app.clone())).await;
+
+    // 1. First Gemini call lands on `ag-a` and records `sig-of-ag-a` as owned by `file:antigravity-a.json`.
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1beta/models/gemini-4-neon-high:generateContent", proxy.url))
+        .header("x-goog-api-key", "client")
+        .json(&json!({"contents": [{"role": "user", "parts": [{"text": "turn 1"}]}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(app.ag_signatures.lookup("sig-of-ag-a").as_deref(), Some("file:antigravity-a.json"));
+
+    // 2. Disable `ag-a` to force failover to `ag-b`, replaying `sig-of-ag-a` plus an unknown signature.
+    app.pool.get("file:antigravity-a.json").unwrap().state.lock().disabled = true;
+    let replay = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "turn 1"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"thought": true, "text": "chain", "thoughtSignature": "sig-of-ag-a"},
+                    {"functionCall": {"name": "lookup", "args": {}}, "thoughtSignature": "sig-of-ag-a"},
+                    {"functionCall": {"name": "other", "args": {}}, "thoughtSignature": "untracked-client-sig"}
+                ]
+            },
+            {"role": "user", "parts": [{"text": "turn 2"}]}
+        ]
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1beta/models/gemini-4-neon-high:generateContent", proxy.url))
+        .header("x-goog-api-key", "client")
+        .json(&replay)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let sent = seen_bodies.lock().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].0, "ag-b");
+    let parts = sent[1].1["request"]["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "foreign thought dropped, two functionCalls kept: {parts:?}");
+    assert_eq!(parts[0]["thoughtSignature"], crate::antigravity::SKIP_THOUGHT_SIGNATURE);
+    assert_eq!(parts[1]["thoughtSignature"], "untracked-client-sig");
+    // And two accounts sent distinct account-salted sessionIds.
+    assert_ne!(sent[0].1["request"]["sessionId"], sent[1].1["request"]["sessionId"]);
+
+    // 3. Claude-on-Antigravity failover scrubs foreign signature WITHOUT injecting Gemini sentinel.
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1beta/models/claude-opus-5-5:generateContent", proxy.url))
+        .header("x-goog-api-key", "client")
+        .json(&replay)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let sent_claude = seen_bodies.lock().last().unwrap().1.clone();
+    let cparts = sent_claude["request"]["contents"][1]["parts"].as_array().unwrap();
+    assert!(cparts[0].get("thoughtSignature").is_none());
+    assert!(!sent_claude.to_string().contains(crate::antigravity::SKIP_THOUGHT_SIGNATURE));
+    assert_eq!(cparts[1]["thoughtSignature"], "untracked-client-sig");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

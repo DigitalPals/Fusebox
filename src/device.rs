@@ -14,9 +14,50 @@ use crate::state::App;
 
 pub mod kimi {
     pub const CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
+    pub const DOMAIN_COM: &str = "kimi.com";
+    pub const DOMAIN_AI: &str = "kimi.ai";
     pub const DEVICE_URL: &str = "https://auth.kimi.com/api/oauth/device_authorization";
     pub const TOKEN_URL: &str = "https://auth.kimi.com/api/oauth/token";
     pub const API_BASE: &str = "https://api.kimi.com/coding";
+    pub const AI_DEVICE_URL: &str = "https://auth.kimi.ai/api/oauth/device_authorization";
+    pub const AI_TOKEN_URL: &str = "https://auth.kimi.ai/api/oauth/token";
+    pub const AI_API_BASE: &str = "https://api.kimi.ai/coding";
+
+    /// Strictly validates a user-supplied Kimi domain (`kimi.com` or `kimi.ai`).
+    pub fn validate_domain(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "kimi.com" => Some(DOMAIN_COM),
+            "kimi.ai" => Some(DOMAIN_AI),
+            _ => None,
+        }
+    }
+
+    /// Resolves the Kimi domain from saved OAuth credential metadata (`domain`, `type`, or
+    /// `base_url`), defaulting to `kimi.com`.
+    pub fn domain_of(o: &crate::accounts::OAuth) -> &'static str {
+        if let Some(d) = o.field("domain").and_then(validate_domain) {
+            return d;
+        }
+        if o.field("type").is_some_and(|t| t.eq_ignore_ascii_case("kimi-ai")) {
+            return DOMAIN_AI;
+        }
+        if o.base_url.as_deref().is_some_and(|u| u.to_ascii_lowercase().contains("kimi.ai")) {
+            return DOMAIN_AI;
+        }
+        DOMAIN_COM
+    }
+
+    pub fn device_url(domain: &str) -> &'static str {
+        if domain.eq_ignore_ascii_case(DOMAIN_AI) { AI_DEVICE_URL } else { DEVICE_URL }
+    }
+
+    pub fn token_url(domain: &str) -> &'static str {
+        if domain.eq_ignore_ascii_case(DOMAIN_AI) { AI_TOKEN_URL } else { TOKEN_URL }
+    }
+
+    pub fn api_base(domain: &str) -> &'static str {
+        if domain.eq_ignore_ascii_case(DOMAIN_AI) { AI_API_BASE } else { API_BASE }
+    }
 }
 
 pub mod xai {
@@ -68,6 +109,8 @@ pub struct Device {
     pub token_endpoint: String,
     /// Kimi binds tokens to a device id sent in headers.
     pub device_id: String,
+    /// Kimi regional domain (`kimi.com` or `kimi.ai`), empty for other providers.
+    pub domain: String,
 }
 
 fn hostname() -> String {
@@ -117,13 +160,32 @@ pub async fn xai_token_endpoint(http: &reqwest::Client) -> Result<String> {
 }
 
 pub async fn start(app: &App, provider: Provider) -> Result<Device> {
+    start_with_domain(app, provider, None).await
+}
+
+pub async fn start_kimi(app: &App, domain: &str) -> Result<Device> {
+    let valid = kimi::validate_domain(domain)
+        .ok_or_else(|| anyhow!("invalid Kimi domain `{domain}` (expected kimi.com or kimi.ai)"))?;
+    start_with_domain(app, Provider::Kimi, Some(valid)).await
+}
+
+async fn start_with_domain(app: &App, provider: Provider, kimi_domain: Option<&str>) -> Result<Device> {
     let http = app.http.control(None);
     let device_id = uuid::Uuid::new_v4().to_string();
+    let domain = match provider {
+        Provider::Kimi => {
+            let raw = kimi_domain.unwrap_or(kimi::DOMAIN_COM);
+            kimi::validate_domain(raw)
+                .ok_or_else(|| anyhow!("invalid Kimi domain `{raw}` (expected kimi.com or kimi.ai)"))?
+                .to_string()
+        }
+        _ => String::new(),
+    };
     type Headers = Vec<(String, String)>;
     let (url, token_endpoint, form, headers): (String, String, Vec<(&str, &str)>, Headers) = match provider {
         Provider::Kimi => (
-            kimi::DEVICE_URL.into(),
-            kimi::TOKEN_URL.into(),
+            kimi::device_url(&domain).into(),
+            kimi::token_url(&domain).into(),
             vec![("client_id", kimi::CLIENT_ID)],
             kimi_headers(&device_id),
         ),
@@ -158,6 +220,7 @@ pub async fn start(app: &App, provider: Provider) -> Result<Device> {
         expires_in: v["expires_in"].as_u64().unwrap_or(900),
         token_endpoint,
         device_id,
+        domain,
     })
 }
 
@@ -234,10 +297,15 @@ async fn finish(app: &App, provider: Provider, d: &Device, access: &str, v: &Val
     let mut extra: Vec<(&'static str, Value)> = vec![("auth_kind", "oauth".into())];
     let file = match provider {
         Provider::Kimi => {
-            o.base_url = Some(kimi::API_BASE.into());
+            let domain = kimi::validate_domain(&d.domain).unwrap_or(kimi::DOMAIN_COM);
+            o.base_url = Some(kimi::api_base(domain).into());
             extra.push(("device_id", d.device_id.clone().into()));
-            extra.push(("domain", "kimi.com".into()));
-            format!("kimi-{}.json", Utc::now().timestamp_millis())
+            extra.push(("domain", domain.into()));
+            if domain == kimi::DOMAIN_AI {
+                format!("kimi-ai-{}.json", Utc::now().timestamp_millis())
+            } else {
+                format!("kimi-{}.json", Utc::now().timestamp_millis())
+            }
         }
         Provider::Xai => {
             let id_token = v["id_token"].as_str().unwrap_or_default();
@@ -582,5 +650,37 @@ mod tests {
         let error = codex_request_user_code(&http, &pending.url("missing")).await.err().unwrap();
         let text = format!("{error:#}");
         assert!(text.contains("HTTP 404") && !text.contains("127.0.0.1"), "{text}");
+    }
+
+    #[test]
+    fn kimi_domains_validate_strictly_and_keep_msh_platform_header() {
+        assert_eq!(kimi::validate_domain("kimi.com"), Some("kimi.com"));
+        assert_eq!(kimi::validate_domain(" KIMI.AI "), Some("kimi.ai"));
+        for bad in ["", "evil.com", "https://kimi.ai", "kimi.ai.evil.com", "moonshot.cn"] {
+            assert_eq!(kimi::validate_domain(bad), None, "{bad}");
+        }
+        assert_eq!(kimi::device_url("kimi.com"), "https://auth.kimi.com/api/oauth/device_authorization");
+        assert_eq!(kimi::device_url("kimi.ai"), "https://auth.kimi.ai/api/oauth/device_authorization");
+        assert_eq!(kimi::token_url("kimi.com"), "https://auth.kimi.com/api/oauth/token");
+        assert_eq!(kimi::token_url("kimi.ai"), "https://auth.kimi.ai/api/oauth/token");
+        assert_eq!(kimi::api_base("kimi.com"), "https://api.kimi.com/coding");
+        assert_eq!(kimi::api_base("kimi.ai"), "https://api.kimi.ai/coding");
+
+        let mut ai_oauth = OAuth::default();
+        ai_oauth.raw.insert("domain".into(), "kimi.ai".into());
+        assert_eq!(kimi::domain_of(&ai_oauth), "kimi.ai");
+        assert_eq!(kimi::token_url(kimi::domain_of(&ai_oauth)), "https://auth.kimi.ai/api/oauth/token");
+
+        let mut com_oauth = OAuth::default();
+        com_oauth.raw.insert("domain".into(), "kimi.com".into());
+        assert_eq!(kimi::domain_of(&com_oauth), "kimi.com");
+        assert_eq!(kimi::token_url(kimi::domain_of(&com_oauth)), "https://auth.kimi.com/api/oauth/token");
+
+        let mut legacy_ai = OAuth::default();
+        legacy_ai.raw.insert("type".into(), "kimi-ai".into());
+        assert_eq!(kimi::domain_of(&legacy_ai), "kimi.ai");
+
+        let hdrs = kimi_headers("dev-1");
+        assert!(hdrs.iter().any(|(k, v)| k == "X-Msh-Platform" && v == "CLIProxyAPI"));
     }
 }
