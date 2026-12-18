@@ -160,6 +160,9 @@ fn setting_path(doc: &Yaml, field: &str) -> (Vec<Value>, bool) {
         "request-retry" => &["routing", "retry", "request-retry"],
         "force-model-prefix" => &["routing", "force-model-prefix"],
         "session-affinity" => &["routing", "session-affinity"],
+        "session-affinity-subagents" => &["routing", "session-affinity-subagents"],
+        "session-affinity-rebind-on" => &["routing", "session-affinity-rebind-on"],
+        "session-affinity-rebind-on-models" => &["routing", "session-affinity-rebind-on-models"],
         "banked-reset-policy" => &["routing", "banked-reset-policy"],
         "window-starter" => &["routing", "window-starter"],
         "five-hour-reserve-percent" => &["routing", "five-hour-reserve-percent"],
@@ -491,6 +494,22 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
             "session-affinity-idle-seconds" => {
                 ensure!(value.as_u64().is_some_and(|n| n >= 60), "Forget idle sessions after at least 60 seconds")
             }
+            "session-affinity-rebind-on" => ensure!(
+                matches!(value.as_str(), Some("any" | "quota" | "never")),
+                "Session moves: choose any, quota or never"
+            ),
+            "session-affinity-rebind-on-models" => ensure!(
+                value.as_array().is_some_and(|a| a.iter().all(|m| m.as_str().is_some_and(|m| !m.trim().is_empty()))),
+                "Models that never move: a list of model names"
+            ),
+            "max-concurrent-per-account" => ensure!(
+                value.as_u64().is_some_and(|n| n <= 10_000),
+                "Requests per account at once must be 0 (unlimited) or a whole number"
+            ),
+            "account-concurrency-wait-seconds" => ensure!(
+                value.as_u64().is_some_and(|n| n <= 600),
+                "Wait for a busy account must be between 0 and 600 seconds"
+            ),
             "provider-session-idle-seconds" => {
                 ensure!(
                     value.as_u64().is_some_and(|n| (1..=86400).contains(&n)),
@@ -537,6 +556,7 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
             | "claude-subscription-fast-mode"
             | "banked-resets"
             | "session-affinity"
+            | "session-affinity-subagents"
             | "force-model-prefix"
             | "debug"
             | "latency-routing" => {
@@ -955,6 +975,39 @@ mod tests {
         assert!(!cfg.session_affinity);
         assert_eq!(yaml(&out).unwrap()["routing"]["session-affinity"].as_bool(), Some(false));
         assert!(apply("", json!({"session-affinity-idle-seconds": 5}).as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn subagent_rebind_and_concurrency_settings_land_where_each_layout_keeps_them() {
+        let changes = json!({
+            "session-affinity-subagents": false,
+            "session-affinity-rebind-on": "never",
+            "session-affinity-rebind-on-models": ["claude-opus-*"],
+            "max-concurrent-per-account": 4,
+            "account-concurrency-wait-seconds": 10,
+        });
+        let (out, cfg) = edit("config-version: 8\nrouting:\n  strategy: fill-first\n", changes.clone());
+        let doc = yaml(&out).unwrap();
+        assert_eq!(doc["routing"]["session-affinity-subagents"].as_bool(), Some(false));
+        assert_eq!(doc["routing"]["session-affinity-rebind-on"].as_str(), Some("never"));
+        assert_eq!(doc["routing"]["session-affinity-rebind-on-models"][0].as_str(), Some("claude-opus-*"));
+        assert_eq!(doc["max-concurrent-per-account"].as_u64(), Some(4));
+        assert!(!cfg.session_affinity_subagents);
+        assert_eq!(cfg.session_affinity_rebind_on, crate::config::RebindOn::Never);
+        assert_eq!((cfg.max_concurrent_per_account, cfg.account_concurrency_wait_seconds), (4, 10));
+        let (out, cfg) = edit("port: 8317\n", changes);
+        assert_eq!(yaml(&out).unwrap()["session-affinity-rebind-on"].as_str(), Some("never"));
+        assert_eq!(cfg.session_affinity_rebind_on_models, vec!["claude-opus-*"]);
+        for bad in [
+            json!({"session-affinity-rebind-on": "sometimes"}),
+            json!({"session-affinity-rebind-on-models": [""]}),
+            json!({"session-affinity-rebind-on-models": "opus"}),
+            json!({"max-concurrent-per-account": 10001}),
+            json!({"account-concurrency-wait-seconds": 601}),
+            json!({"session-affinity-subagents": "yes"}),
+        ] {
+            assert!(apply("", bad.as_object().unwrap()).is_err(), "{bad}");
+        }
     }
 
     #[test]

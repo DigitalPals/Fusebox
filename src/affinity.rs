@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::accounts::{Account, Only, PROVIDERS, Pick, Pool, Provider};
-use crate::config::{Config, Routing};
+use crate::config::{Config, RebindOn, Routing};
 use crate::ir::Format;
 
 mod persistence;
@@ -119,6 +119,70 @@ pub fn session_identity(headers: &HeaderMap, body: &Value) -> Option<SessionIden
     .or_else(|| identifier(&body["conversation"]).map(|id| (id, "conversation")))
     .or_else(|| identifier(&body["prompt_cache_key"]).map(|id| (id, "prompt_cache_key")))?;
     Some(SessionIdentity { key: digest(&[&client_scope(headers), "session", id]), source })
+}
+
+/// The session a subagent, fork or Codex Guardian review was started from, for its first
+/// request to join that session's account (`session-affinity-subagents`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParentSession {
+    /// The parent's session key, as [`session_identity`] gives it for the parent's own
+    /// requests: scoped to the same client, so no client ever finds another's sessions.
+    pub key: Option<String>,
+    /// Codex's approval reviewer (`x-openai-subagent: guardian`), which may ask a model of
+    /// its own: it may join the parent's latest account whatever that served.
+    pub guardian: bool,
+}
+
+/// Headers naming a parent session or thread, most specific first.
+const PARENT_HEADERS: &[&str] = &[
+    "x-fusebox-parent-session-id",
+    "x-codex-parent-thread-id",
+    "x-claude-code-parent-session-id",
+    "x-parent-session-id",
+    "x-parent-thread-id",
+    "parent-session-id",
+    "parent-thread-id",
+];
+
+/// Body fields naming a parent session, at the top level, in `metadata` or `client_metadata`.
+const PARENT_FIELDS: &[&str] = &[
+    "parent_session_id",
+    "parentSessionId",
+    "parent_thread_id",
+    "parentThreadId",
+    "forked_from_thread_id",
+    "forked_from_id",
+];
+
+/// Whether a top-level body field is one [`parent_session`] reads (with `metadata`).
+pub fn names_parent(key: &str) -> bool {
+    key == "client_metadata" || PARENT_FIELDS.contains(&key)
+}
+
+/// Read a child session's link to its parent from the original client request, as
+/// CLIProxyAPI does: explicit parent headers, Codex's turn metadata and its root
+/// `session_id` beside a spawned thread's own `thread-id`, then body metadata.
+pub fn parent_session(headers: &HeaderMap, body: &Value) -> Option<ParentSession> {
+    let guardian = header(headers, "x-openai-subagent").is_some_and(|v| v.eq_ignore_ascii_case("guardian"));
+    let turn: Value =
+        header(headers, "x-codex-turn-metadata").and_then(|m| serde_json::from_str(m).ok()).unwrap_or(Value::Null);
+    let claude: Value =
+        body["metadata"]["user_id"].as_str().and_then(|u| serde_json::from_str(u).ok()).unwrap_or_default();
+    let field = |object: &Value| PARENT_FIELDS.iter().find_map(|name| identifier(&object[*name]).map(str::to_string));
+    let id = PARENT_HEADERS
+        .iter()
+        .find_map(|name| header(headers, name).filter(|s| s.len() <= 1024).map(str::to_string))
+        .or_else(|| field(&turn))
+        .or_else(|| identifier(&claude["parent_session_id"]).map(str::to_string))
+        .or_else(|| [&body["metadata"], &body["client_metadata"], body].into_iter().find_map(field))
+        .or_else(|| {
+            // Codex names a spawned thread in `thread-id`, its root session in `session_id`.
+            let thread = header(headers, "thread-id").or_else(|| header(headers, "x-codex-thread-id"))?;
+            let root = header(headers, "session_id").or_else(|| header(headers, "session-id"))?;
+            (thread != root && root.len() <= 1024).then(|| root.to_string())
+        });
+    let key = id.map(|id| digest(&[&client_scope(headers), "session", &id]));
+    (key.is_some() || guardian).then_some(ParentSession { key, guardian })
 }
 
 /// Identify a request without a session id by the start of its conversation. Every turn
@@ -698,6 +762,32 @@ fn paused_until(acct: &Account, model: &str, exclude: &[String]) -> Option<chron
     (!exclude.contains(&acct.id)).then(|| acct.cooling_until(model)).flatten()
 }
 
+/// Why a session kept on its account (`never`) can't be served by it now.
+fn kept_away(acct: &Account, model: &str, status: u16, why: &str) -> (u16, String) {
+    (
+        status,
+        format!(
+            "this session's account {} {why}, and session-affinity-rebind-on: never keeps the session on it ({model})",
+            acct.label
+        ),
+    )
+}
+
+/// The answer for a session kept on its account (`never`) while that account sits out:
+/// a 429 saying when it is back, or, for an account this request already tried, its error.
+fn pinned_wait(acct: &Account, model: &str, exclude: &[String]) -> (u16, String) {
+    match paused_until(acct, model, exclude) {
+        Some(until) => (
+            429,
+            format!(
+                "this session's account for {model} is rate limited; session-affinity-rebind-on: never keeps the session on it; next available in {}s",
+                (until - Utc::now()).num_seconds().max(1)
+            ),
+        ),
+        None => kept_away(acct, model, 503, "can't take this request now"),
+    }
+}
+
 /// A session leaving its paused account with no other account free waits for that
 /// account (a 429 with the wait), rather than hearing that nothing serves the model.
 fn or_paused(pick: Pick, paused: Option<chrono::DateTime<Utc>>) -> Pick {
@@ -807,7 +897,7 @@ impl Sessions {
         exclude: &[String],
         only: Option<&Only>,
     ) -> Result<Selected, (u16, String)> {
-        self.pick_session_with_context(pool, cfg, model, session, inferred, exclude, only, None)
+        self.pick_session_with_context(pool, cfg, model, session, inferred, exclude, only, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -821,6 +911,7 @@ impl Sessions {
         exclude: &[String],
         only: Option<&Only>,
         context: Option<&crate::latency::Context>,
+        parent: Option<&ParentSession>,
     ) -> Result<Selected, (u16, String)> {
         let Some(session) = session.filter(|_| cfg.session_affinity) else {
             let (account, model) = selection(self.pick_unbound(pool, cfg, model, exclude, None, only), model)?;
@@ -848,12 +939,28 @@ impl Sessions {
             binding.last_seen = Utc::now().timestamp();
             let assigned = pool.get(&binding.account);
             let upstream = assigned.as_ref().and_then(|acct| pool.resolve_account(acct, model, only));
+            // `never` keeps the session on its account: what keeps that account away is the
+            // answer, and the binding stays. Only a removed account lets the session go.
+            let never = cfg.rebind_on(model, upstream.as_deref()) == RebindOn::Never;
             match (&assigned, upstream) {
                 (None, _) => moving = Some("account_removed"),
                 // Waiting for a sign-in is out of rotation the way disabled is.
-                (Some(acct), _) if acct.state.lock().disabled || acct.held_out() => moving = Some("account_disabled"),
-                (Some(_), None) => moving = Some("model_unavailable"),
+                (Some(acct), _) if acct.state.lock().disabled || acct.held_out() => {
+                    if never {
+                        return Err(kept_away(acct, model, 503, "is switched off or waiting for a sign-in"));
+                    }
+                    moving = Some("account_disabled")
+                }
+                (Some(acct), None) => {
+                    if never {
+                        return Err(kept_away(acct, model, 404, "doesn't serve this model"));
+                    }
+                    moving = Some("model_unavailable")
+                }
                 (Some(acct), Some(_)) if acct.exhausted_until(model).is_some() => {
+                    if never {
+                        return Err(pinned_wait(acct, model, exclude));
+                    }
                     moving = Some("quota_exhausted");
                     paused = paused_until(acct, model, exclude);
                 }
@@ -868,23 +975,32 @@ impl Sessions {
                             previous_account: None,
                         });
                     }
-                    // A rate limit or failed attempt is temporary: serve this request from
-                    // another account but keep the assignment, so the session comes back
-                    // (and finds its prompt cache) once its subscription recovers.
+                    if never {
+                        return Err(pinned_wait(acct, model, exclude));
+                    }
                     let assigned_id = acct.id.clone();
-                    let paused = paused_until(acct, model, exclude);
+                    let paused_here = paused_until(acct, model, exclude);
                     if !excluded.contains(&assigned_id) {
                         excluded.push(assigned_id.clone());
                     }
-                    let pick = pool.pick(model, &excluded, cfg, None, only, &registry.account_load(cfg));
-                    let (account, model) = selection(or_paused(pick, paused), model)?;
-                    return Ok(Selected {
-                        account,
-                        model,
-                        strategy: cfg.routing,
-                        reason: "temporary_detour",
-                        previous_account: Some(assigned_id),
-                    });
+                    if cfg.rebind_on(model, Some(&upstream)) == RebindOn::Any {
+                        // `any`: the account that answers instead keeps the session.
+                        moving = Some("account_unavailable");
+                        paused = paused_here;
+                    } else {
+                        // A rate limit or failed attempt is temporary: serve this request from
+                        // another account but keep the assignment, so the session comes back
+                        // (and finds its prompt cache) once its subscription recovers.
+                        let pick = pool.pick(model, &excluded, cfg, None, only, &registry.account_load(cfg));
+                        let (account, model) = selection(or_paused(pick, paused_here), model)?;
+                        return Ok(Selected {
+                            account,
+                            model,
+                            strategy: cfg.routing,
+                            reason: "temporary_detour",
+                            previous_account: Some(assigned_id),
+                        });
+                    }
                 }
             }
             if let Some(acct) = &assigned
@@ -919,16 +1035,28 @@ impl Sessions {
                 }
             }
         }
-        let pick = pool.pick_with_context(
-            model,
-            &excluded,
-            cfg,
-            None,
-            only,
-            &registry.account_load(cfg),
-            context.filter(|_| moving.is_none() && exclude.is_empty()),
-        );
-        let (acct, upstream) = selection(or_paused(pick, paused), model)?;
+        // A new subagent starts where its parent is, for the parent's prompt cache.
+        let inherited = parent
+            .filter(|_| moving.is_none() && cfg.session_affinity_subagents)
+            .and_then(|parent| Self::parent_account(&mut registry, pool, cfg, model, only, &excluded, session, parent));
+        let (acct, upstream) = match inherited.clone() {
+            Some(found) => found,
+            None => {
+                let pick = pool.pick_with_context(
+                    model,
+                    &excluded,
+                    cfg,
+                    None,
+                    only,
+                    &registry.account_load(cfg),
+                    context.filter(|_| moving.is_none() && exclude.is_empty()),
+                );
+                selection(or_paused(pick, paused), model)?
+            }
+        };
+        if inherited.is_some() {
+            tracing::info!(account = %acct.id, "subagent session joined its parent session's account");
+        }
         let previous = registry.insert_binding(
             key,
             Binding {
@@ -948,13 +1076,68 @@ impl Sessions {
         } else {
             "new_session"
         };
+        let reason = match (&previous, &inherited) {
+            (Some(_), _) => moving.unwrap_or("quota_exhausted"),
+            (None, Some(_)) => "parent_session",
+            (None, None) => new_reason,
+        };
         Ok(Selected {
             account: acct,
             model: upstream,
             strategy: cfg.routing,
-            reason: if previous.is_some() { moving.unwrap_or("quota_exhausted") } else { new_reason },
+            reason,
             previous_account: previous.map(|binding| binding.account),
         })
+    }
+
+    /// The account a new child session joins: its parent's, when that serves `model`
+    /// and could take the request now. A Guardian review may follow the parent's latest
+    /// account under any model it serves. Read-only: the parent's assignment is neither
+    /// refreshed nor changed.
+    #[allow(clippy::too_many_arguments)]
+    fn parent_account(
+        registry: &mut Registry,
+        pool: &Pool,
+        cfg: &Config,
+        model: &str,
+        only: Option<&Only>,
+        excluded: &[String],
+        session: &str,
+        parent: &ParentSession,
+    ) -> Option<(Arc<Account>, String)> {
+        // A Guardian review sent under its parent's own session id follows that session.
+        let parent_key = parent.key.as_deref().or(parent.guardian.then_some(session))?;
+        let idle = cfg.session_affinity_idle_seconds;
+        let usable = |registry: &Registry, binding: &Binding| -> Option<(Arc<Account>, String)> {
+            if Self::expired(registry, binding, idle) {
+                return None;
+            }
+            let acct = pool.get(&binding.account)?;
+            if excluded.contains(&acct.id)
+                || acct.state.lock().disabled
+                || acct.held_out()
+                || acct.cooling_until(model).is_some()
+                || acct.at_capacity(cfg)
+            {
+                return None;
+            }
+            let upstream = pool.resolve_account(&acct, model, only)?;
+            Some((acct, upstream))
+        };
+        if parent_key != session {
+            let same_route = digest(&[parent_key, &route_scope(pool, model, only)]);
+            if let Some(found) = registry.bindings.get(&same_route).and_then(|b| usable(registry, b)) {
+                return Some(found);
+            }
+        }
+        if !parent.guardian {
+            return None;
+        }
+        let owner = owner_of(parent_key);
+        let mut bindings: Vec<Binding> =
+            registry.session_keys(&owner).iter().filter_map(|k| registry.bindings.get(k).cloned()).collect();
+        bindings.sort_by_key(|b| std::cmp::Reverse(b.last_seen));
+        bindings.iter().find_map(|b| usable(registry, b))
     }
 
     pub fn prune(&self, idle: u64) {
@@ -1109,7 +1292,13 @@ impl Sessions {
         let writer = self.persistence.as_ref()?;
         if matches!(
             selected.reason,
-            "new_session" | "quota_exhausted" | "account_removed" | "account_disabled" | "model_unavailable"
+            "new_session"
+                | "quota_exhausted"
+                | "account_removed"
+                | "account_disabled"
+                | "model_unavailable"
+                | "account_unavailable"
+                | "parent_session"
         ) {
             Some(writer.flush())
         } else if matches!(selected.reason, "session_reused" | "temporary_detour") {
@@ -2167,6 +2356,283 @@ mod tests {
         assert_ne!(a.id, b.id);
         a.state.lock().quota = Default::default();
         assert_eq!(sessions.pick(&pool, &cfg, "coding", Some("task"), &[], None).unwrap().0.id, b.id);
+    }
+
+    fn client(token: &str, pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        for (name, value) in pairs {
+            headers.insert(*name, value.parse().unwrap());
+        }
+        headers
+    }
+
+    fn pick_child(
+        sessions: &Sessions,
+        pool: &Pool,
+        cfg: &Config,
+        model: &str,
+        session: &str,
+        parent: Option<&ParentSession>,
+    ) -> Result<Selected, (u16, String)> {
+        sessions.pick_session_with_context(pool, cfg, model, Some(session), false, &[], None, None, parent)
+    }
+
+    #[test]
+    fn parent_links_are_read_from_headers_turn_metadata_and_bodies() {
+        let first = client("first", &[]);
+        let root = |headers: &HeaderMap| Some(digest(&[&client_scope(headers), "session", "root"]));
+        for headers in [
+            client("first", &[("x-codex-parent-thread-id", "root")]),
+            client("first", &[("x-parent-session-id", "root")]),
+            client("first", &[("x-codex-turn-metadata", r#"{"parent_thread_id":"root","turn_id":"t"}"#)]),
+            // Codex names a spawned thread in `thread-id` and its root session in `session_id`.
+            client("first", &[("thread-id", "child"), ("session_id", "root")]),
+        ] {
+            assert_eq!(
+                parent_session(&headers, &json!({})),
+                Some(ParentSession { key: root(&headers), guardian: false })
+            );
+        }
+        let claude = json!({"session_id": "child", "parent_session_id": "root"}).to_string();
+        for body in [
+            json!({"metadata": {"user_id": claude}}),
+            json!({"metadata": {"parent_session_id": "root"}}),
+            json!({"client_metadata": {"forked_from_thread_id": "root"}}),
+            json!({"parent_thread_id": "root"}),
+        ] {
+            assert_eq!(parent_session(&first, &body).unwrap().key, root(&first), "{body}");
+        }
+        // A header names the parent before the body does.
+        let both = client("first", &[("x-parent-session-id", "root")]);
+        assert_eq!(parent_session(&both, &json!({"parent_session_id": "other"})).unwrap().key, root(&both));
+        // The same parent id from another client is another session.
+        let second = client("second", &[("x-parent-session-id", "root")]);
+        assert_ne!(parent_session(&second, &json!({})).unwrap().key, root(&first));
+        // Codex's approval reviewer is marked whatever else it sends.
+        let guardian = client("first", &[("x-openai-subagent", "Guardian")]);
+        assert_eq!(parent_session(&guardian, &json!({})), Some(ParentSession { key: None, guardian: true }));
+        // Ordinary sessions name no parent.
+        assert_eq!(parent_session(&first, &json!({"metadata": {"user_id": "user_x"}})), None);
+        assert_eq!(parent_session(&client("first", &[("thread-id", "a"), ("session_id", "a")]), &json!({})), None);
+        assert_eq!(parent_session(&client("first", &[("x-openai-subagent", "memory")]), &json!({})), None);
+        assert!(names_parent("parent_thread_id") && names_parent("client_metadata") && !names_parent("input"));
+    }
+
+    #[test]
+    fn subagents_join_their_parents_account_without_refreshing_it() {
+        let cfg = config(Routing::RoundRobin);
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let sessions = Sessions::memory();
+        let model = "gpt-6.1-sol";
+        let parent_key = session_key(&client("first", &[("thread-id", "root")]), &json!({})).unwrap();
+        let parent = pick_child(&sessions, &pool, &cfg, model, &parent_key, None).unwrap();
+        // Age the parent's assignment, to see that a child's lookup leaves it alone.
+        let aged = Utc::now().timestamp() - 100;
+        sessions.registry.lock().bindings.values_mut().for_each(|b| b.last_seen = aged);
+        let parent_seen = || {
+            let registry = sessions.registry.lock();
+            registry
+                .bindings
+                .values()
+                .filter(|b| b.session == owner_of(&parent_key))
+                .map(|b| b.last_seen)
+                .collect::<Vec<_>>()
+        };
+
+        let headers = client("first", &[("thread-id", "child"), ("session_id", "root")]);
+        let link = parent_session(&headers, &json!({})).unwrap();
+        let child_key = session_key(&headers, &json!({})).unwrap();
+        assert_ne!(child_key, parent_key, "the child keeps its own conversation");
+        let child = pick_child(&sessions, &pool, &cfg, model, &child_key, Some(&link)).unwrap();
+        assert_eq!((child.account.id.as_str(), child.reason), (parent.account.id.as_str(), "parent_session"));
+        assert_eq!(child.previous_account, None);
+        assert_eq!(parent_seen(), vec![aged], "the parent's assignment is neither refreshed nor moved");
+        let again = pick_child(&sessions, &pool, &cfg, model, &child_key, Some(&link)).unwrap();
+        assert_eq!((again.account.id.as_str(), again.reason), (parent.account.id.as_str(), "session_reused"));
+        // The upstream sees the child as a conversation of its own.
+        let idle = cfg.session_affinity_idle_seconds;
+        assert_ne!(
+            sessions.provider_session(Some(&child_key), &child.account, idle),
+            sessions.provider_session(Some(&parent_key), &parent.account, idle)
+        );
+
+        // Another client naming the same parent id finds nothing of the first client's.
+        let stranger = client("second", &[("thread-id", "child"), ("session_id", "root")]);
+        let stranger_link = parent_session(&stranger, &json!({})).unwrap();
+        let stranger_key = session_key(&stranger, &json!({})).unwrap();
+        assert_eq!(
+            pick_child(&sessions, &pool, &cfg, model, &stranger_key, Some(&stranger_link)).unwrap().reason,
+            "new_session"
+        );
+        // A parent's account that can't take the request now isn't joined.
+        parent.account.cool(None, Utc::now() + Duration::seconds(60), "temporary");
+        let late = pick_child(&sessions, &pool, &cfg, model, "late-child", Some(&link)).unwrap();
+        assert_eq!(late.reason, "new_session");
+        assert_ne!(late.account.id, parent.account.id);
+        parent.account.state.lock().cooldowns.clear();
+        // Switched off, children route on their own.
+        let off = Config { session_affinity_subagents: false, ..cfg.clone() };
+        let alone = pick_child(&sessions, &pool, &off, model, "unlinked-child", Some(&link)).unwrap();
+        assert_eq!(alone.reason, "new_session");
+        assert_eq!(parent_seen(), vec![aged]);
+    }
+
+    #[test]
+    fn a_guardian_review_follows_its_parents_latest_account_under_another_model() {
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            routing: Routing::RoundRobin,
+            openai_compatibility: vec![crate::config::CompatEntry {
+                name: "local".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                api_keys: vec!["k1".into(), "k2".into()],
+                models: ["alpha", "beta"]
+                    .map(|name| crate::config::ModelAlias { name: name.into(), alias: None })
+                    .to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        assert_eq!(pool.all().len(), 2);
+        let sessions = Sessions::memory();
+        let root = session_key(&client("first", &[("thread-id", "root")]), &json!({})).unwrap();
+        let parent = pick_child(&sessions, &pool, &cfg, "alpha", &root, None).unwrap();
+
+        // Each model has its own assignment, so a spawned agent asking another model
+        // routes on its own...
+        let worker = client("first", &[("x-codex-parent-thread-id", "root"), ("thread-id", "worker")]);
+        let link = parent_session(&worker, &json!({})).unwrap();
+        let worker_key = session_key(&worker, &json!({})).unwrap();
+        assert_eq!(pick_child(&sessions, &pool, &cfg, "beta", &worker_key, Some(&link)).unwrap().reason, "new_session");
+        // ...but Codex's approval reviewer follows the parent's latest account.
+        let review = client(
+            "first",
+            &[("x-codex-parent-thread-id", "root"), ("thread-id", "review"), ("x-openai-subagent", "guardian")],
+        );
+        let link = parent_session(&review, &json!({})).unwrap();
+        let review_key = session_key(&review, &json!({})).unwrap();
+        let picked = pick_child(&sessions, &pool, &cfg, "beta", &review_key, Some(&link)).unwrap();
+        assert_eq!((picked.account.id.as_str(), picked.reason), (parent.account.id.as_str(), "parent_session"));
+        // So does one sent under the parent's own session id.
+        let own = client("first", &[("thread-id", "root"), ("x-openai-subagent", "guardian")]);
+        let link = parent_session(&own, &json!({})).unwrap();
+        assert_eq!(link, ParentSession { key: None, guardian: true });
+        let picked = pick_child(&sessions, &pool, &cfg, "beta", &root, Some(&link)).unwrap();
+        assert_eq!((picked.account.id.as_str(), picked.reason), (parent.account.id.as_str(), "parent_session"));
+    }
+
+    #[test]
+    fn rebind_never_keeps_the_session_any_moves_it_and_quota_detours() {
+        let model = "gpt-6.1-sol";
+        let never = Config { session_affinity_rebind_on: RebindOn::Never, ..config(Routing::RoundRobin) };
+        let pool = Pool::default();
+        pool.reload(&never);
+        let sessions = Sessions::memory();
+        let pick = |cfg: &Config, exclude: &[String]| {
+            sessions.pick_with_reason(&pool, cfg, model, Some("task"), exclude, None)
+        };
+        let refused = |result: Result<Selected, (u16, String)>| match result {
+            Err(refusal) => refusal,
+            Ok(selected) => panic!("expected a refusal, got {} ({})", selected.account.id, selected.reason),
+        };
+        let a = pick(&never, &[]).unwrap().account;
+        // A rate limit: the session waits for its account instead of detouring.
+        a.cool(None, Utc::now() + Duration::seconds(60), "temporary");
+        let (status, message) = refused(pick(&never, &[]));
+        assert_eq!(status, 429);
+        assert!(message.contains("next available in"), "{message}");
+        a.state.lock().cooldowns.clear();
+        // An attempt that failed in this request is the answer, not another account.
+        assert_eq!(refused(pick(&never, std::slice::from_ref(&a.id))).0, 503);
+        // A spent quota and a switched-off account keep the session too.
+        a.exhaust(model, Utc::now() + Duration::hours(1), "spent");
+        assert_eq!(refused(pick(&never, &[])).0, 429);
+        a.state.lock().quota_cooldowns.clear();
+        a.state.lock().disabled = true;
+        assert_eq!(refused(pick(&never, &[])).0, 503);
+        a.state.lock().disabled = false;
+        let back = pick(&never, &[]).unwrap();
+        assert_eq!((back.account.id.as_str(), back.reason), (a.id.as_str(), "session_reused"));
+
+        // `quota` (the default) serves the request elsewhere and keeps the assignment.
+        let quota = config(Routing::RoundRobin);
+        assert_eq!(quota.session_affinity_rebind_on, RebindOn::Quota);
+        a.cool(None, Utc::now() + Duration::seconds(60), "temporary");
+        assert_eq!(pick(&quota, &[]).unwrap().reason, "temporary_detour");
+        // A listed model is `never` whatever the setting says.
+        let listed = Config { session_affinity_rebind_on_models: vec!["GPT-6.1-*".into()], ..quota.clone() };
+        assert_eq!(refused(pick(&listed, &[])).0, 429);
+        assert_eq!(listed.rebind_on("gpt-6.1-sol(high)", None), RebindOn::Never);
+        assert_eq!(listed.rebind_on("gpt-6-astra", None), RebindOn::Quota);
+        let exact = Config { session_affinity_rebind_on_models: vec!["gpt-6.1-sol".into()], ..quota.clone() };
+        assert_eq!(exact.rebind_on("GPT-6.1-SOL(xhigh)", None), RebindOn::Never);
+        assert_eq!(exact.rebind_on("coding", Some("gpt-6.1-sol")), RebindOn::Never, "an alias's upstream counts");
+        // `any`: the account that answers instead keeps the session.
+        let any = Config { session_affinity_rebind_on: RebindOn::Any, ..quota.clone() };
+        let moved = pick(&any, &[]).unwrap();
+        assert_eq!(moved.reason, "account_unavailable");
+        assert_ne!(moved.account.id, a.id);
+        assert_eq!(moved.previous_account.as_deref(), Some(a.id.as_str()));
+        a.state.lock().cooldowns.clear();
+        assert_eq!(pick(&any, &[]).unwrap().account.id, moved.account.id, "the session stays moved");
+
+        // A removed account can never serve the session again: even `never` lets it go.
+        let gone = moved.account.id.clone();
+        let kept: Vec<KeyEntry> = never
+            .codex_api_key
+            .iter()
+            .filter(|key| {
+                let probe = Pool::default();
+                probe.reload(&Config { codex_api_key: vec![(*key).clone()], ..config(Routing::RoundRobin) });
+                probe.all()[0].id != gone
+            })
+            .cloned()
+            .collect();
+        assert_eq!(kept.len(), 1);
+        pool.reload(&Config { codex_api_key: kept, ..never.clone() });
+        let rebound = pick(&never, &[]).unwrap();
+        assert_eq!((rebound.reason, rebound.previous_account.as_deref()), ("account_removed", Some(gone.as_str())));
+    }
+
+    #[test]
+    fn new_sessions_prefer_accounts_with_a_free_slot_and_slots_survive_a_reload() {
+        let mut cfg = config(Routing::RoundRobin);
+        cfg.codex_api_key[0].max_concurrent = Some(1);
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let limited = pool.all().into_iter().find(|a| a.max_concurrent == Some(1)).unwrap();
+        let other = pool.all().into_iter().find(|a| a.id != limited.id).unwrap();
+        assert_eq!((limited.concurrency_limit(&cfg), other.concurrency_limit(&cfg)), (1, 0));
+        cfg.max_concurrent_per_account = 3;
+        assert_eq!(
+            (limited.concurrency_limit(&cfg), other.concurrency_limit(&cfg)),
+            (1, 3),
+            "an account's own limit wins"
+        );
+        let held = limited.concurrency().try_acquire(1).unwrap();
+        assert!(limited.at_capacity(&cfg) && !other.at_capacity(&cfg));
+        let sessions = Sessions::memory();
+        for i in 0..4 {
+            let picked = sessions.pick_with_reason(&pool, &cfg, "gpt-6.1-sol", Some(&format!("s{i}")), &[], None);
+            assert_eq!(picked.unwrap().account.id, other.id, "a full account is passed over");
+        }
+        // A child doesn't join a parent whose account is full.
+        let parent = ParentSession { key: Some("s0".into()), guardian: false };
+        sessions.registry.lock().bindings.values_mut().for_each(|b| b.account = limited.id.clone());
+        let child = pick_child(&sessions, &pool, &cfg, "gpt-6.1-sol", "child", Some(&parent)).unwrap();
+        assert_eq!((child.account.id.as_str(), child.reason), (other.id.as_str(), "new_session"));
+        // A reload, even one changing the limit, keeps the requests in flight.
+        cfg.codex_api_key[0].max_concurrent = Some(2);
+        pool.reload(&cfg);
+        let reloaded = pool.get(&limited.id).unwrap();
+        assert_eq!(reloaded.concurrency().active(), 1);
+        assert!(!reloaded.at_capacity(&cfg));
+        drop(held);
+        assert_eq!(reloaded.concurrency().active(), 0);
     }
 }
 

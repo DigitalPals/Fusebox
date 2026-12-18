@@ -40,6 +40,11 @@ first-token-timeout-seconds: 120 # a stream silent this long moves to the next a
 routing: least-used           # new sessions: most quota left; or smart-quota, round-robin, fill-first
 session-affinity: true        # keep each coding session on one account, for prompt caching
 session-affinity-idle-seconds: 86400 # forget assignments after a day without requests
+session-affinity-subagents: true # a subagent's first request joins its parent session's account
+session-affinity-rebind-on: quota # when a session leaves its account: quota | any | never
+session-affinity-rebind-on-models: [] # models whose sessions never leave their account (wildcards work)
+max-concurrent-per-account: 0 # requests in flight per account; 0 = unlimited (`max_concurrent` in a sign-in file, `max-concurrent` on a key)
+account-concurrency-wait-seconds: 30 # how long a request waits for a free slot (at most 600) before a 429
 provider-session-idle-seconds: 1800 # fresh provider identity after 30 minutes idle; 1–86400
 codex-websockets: true        # native WebSocket relay to ChatGPT
 codex-request-compression: true # zstd-compress ChatGPT Codex OAuth HTTP `/responses` bodies

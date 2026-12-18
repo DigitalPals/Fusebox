@@ -53,6 +53,20 @@ pub struct Config {
     pub session_affinity: bool,
     /// Forget inactive sessions after this many seconds (default one day).
     pub session_affinity_idle_seconds: u64,
+    /// A subagent's first request goes to the account its parent session is on, so the
+    /// two share a prompt cache (CLIProxyAPI's `routing.session-affinity-subagents`).
+    pub session_affinity_subagents: bool,
+    /// Which failures move an established session to another account: `quota` (default),
+    /// `any` or `never` (CLIProxyAPI's `routing.session-affinity-rebind-on`).
+    pub session_affinity_rebind_on: RebindOn,
+    /// Models whose sessions never leave their account, whatever `session-affinity-rebind-on`
+    /// says. Matched without case or a reasoning suffix (`claude-fable-5-2(high)`); `*` works.
+    pub session_affinity_rebind_on_models: Vec<String>,
+    /// Requests one account may have in flight at once; 0 is unlimited. A credential file's
+    /// `max_concurrent` or an API key's `max-concurrent` overrides it for that account.
+    pub max_concurrent_per_account: usize,
+    /// How long a request waits for a slot on a full account before a 429.
+    pub account_concurrency_wait_seconds: u64,
     /// Rotate generated provider sessions after inactivity, independently of routing.
     pub provider_session_idle_seconds: u64,
     /// Derived cache-key scope and handling of incompatible explicit cache hints.
@@ -223,6 +237,59 @@ impl<'de> Deserialize<'de> for Routing {
             "round-robin" | "weighted-round-robin" => Routing::RoundRobin,
             _ => Routing::LeastUsed,
         })
+    }
+}
+
+/// When an established session may leave its account for another.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RebindOn {
+    /// Every failure that sends a request to another account moves the session there.
+    Any,
+    /// Only spent quota, or an account that is switched off, gone or can't serve the model,
+    /// moves the session. A rate limit or failed attempt sends one request elsewhere.
+    #[default]
+    Quota,
+    /// The session stays on its account: its errors are the answer, and no request of it goes
+    /// to another account. Only an account removed from the config lets the session go.
+    Never,
+}
+
+/// `any`, `quota` or `never`, in any case; empty is the default.
+impl<'de> Deserialize<'de> for RebindOn {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = Option::<String>::deserialize(d)?.unwrap_or_default();
+        match s.trim().to_ascii_lowercase().as_str() {
+            "any" => Ok(RebindOn::Any),
+            "" | "quota" => Ok(RebindOn::Quota),
+            "never" => Ok(RebindOn::Never),
+            other => Err(serde::de::Error::custom(format!(
+                "session-affinity-rebind-on must be any, quota or never, not \"{other}\""
+            ))),
+        }
+    }
+}
+
+/// A model name as `session-affinity-rebind-on-models` compares it: no reasoning suffix, no case.
+fn rebind_model_key(model: &str) -> String {
+    crate::ir::split_model_suffix(model.trim()).0.to_ascii_lowercase()
+}
+
+impl Config {
+    /// The rebind policy for a session's request for `model`, served on its account as
+    /// `upstream` when that is known.
+    pub fn rebind_on(&self, model: &str, upstream: Option<&str>) -> RebindOn {
+        if !self.session_affinity_rebind_on_models.is_empty() {
+            let names: Vec<String> = std::iter::once(model).chain(upstream).map(rebind_model_key).collect();
+            let listed = self.session_affinity_rebind_on_models.iter().any(|pattern| {
+                let pattern = rebind_model_key(pattern);
+                names.iter().any(|name| crate::accounts::wildcard(&pattern, name))
+            });
+            if listed {
+                return RebindOn::Never;
+            }
+        }
+        self.session_affinity_rebind_on
     }
 }
 
@@ -404,6 +471,10 @@ pub struct KeyEntry {
     /// Higher goes first: accounts below the highest ready priority only take over.
     #[serde(skip_serializing_if = "is_zero")]
     pub priority: i32,
+    /// Requests this key may have in flight at once, instead of `max-concurrent-per-account`;
+    /// 0 is unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<usize>,
 }
 
 fn is_zero(n: &i32) -> bool {
@@ -437,6 +508,10 @@ pub struct CompatEntry {
     pub disabled: bool,
     #[serde(skip_serializing_if = "is_zero")]
     pub priority: i32,
+    /// Requests each of its keys may have in flight at once, instead of
+    /// `max-concurrent-per-account`; 0 is unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -476,6 +551,11 @@ impl Default for Config {
             five_hour_reserve_percent: 30,
             session_affinity: true,
             session_affinity_idle_seconds: 86_400,
+            session_affinity_subagents: true,
+            session_affinity_rebind_on: RebindOn::Quota,
+            session_affinity_rebind_on_models: vec![],
+            max_concurrent_per_account: 0,
+            account_concurrency_wait_seconds: 30,
             provider_session_idle_seconds: 1800,
             prompt_cache: Default::default(),
             translation: Default::default(),
@@ -551,6 +631,11 @@ latency-routing: false     # break exact smart-quota ties for new sessions using
 five-hour-reserve-percent: 30 # smart-quota: keep this 5-hour share for sessions already on an account
 session-affinity: true      # keep a session on its subscription until quota is exhausted
 session-affinity-idle-seconds: 86400 # expire assignments after a day without requests
+# session-affinity-subagents: true   # a subagent's first request joins its parent session's account
+# session-affinity-rebind-on: quota   # when a session leaves its account: quota | any | never
+# session-affinity-rebind-on-models: [] # models whose sessions never leave their account
+# max-concurrent-per-account: 0       # requests in flight per account; 0 is unlimited
+# account-concurrency-wait-seconds: 30 # how long a request waits for a free slot
 prompt-cache:
   scope: session           # session | client | workspace (x-fusebox-cache-workspace)
   namespace: ""            # optional shared prompt/tool version
@@ -830,6 +915,14 @@ impl Config {
             (1..=86_400).contains(&cfg.provider_session_idle_seconds),
             "provider-session-idle-seconds must be between 1 and 86400"
         );
+        anyhow::ensure!(
+            cfg.session_affinity_rebind_on_models.iter().all(|m| !m.trim().is_empty()),
+            "session-affinity-rebind-on-models has an empty model name"
+        );
+        anyhow::ensure!(
+            cfg.account_concurrency_wait_seconds <= 600,
+            "account-concurrency-wait-seconds must be between 0 and 600"
+        );
         for (provider, names) in &cfg.upstream_header_allowlist {
             anyhow::ensure!(
                 matches!(provider.as_str(), "claude" | "codex"),
@@ -1093,6 +1186,41 @@ mod tests {
         let cfg = Config::parse("port: 8317\n").unwrap();
         assert_eq!(cfg.auth_dir, default_auth_dir());
         assert_eq!(cfg.legacy_auth_dir, default_auth_dir() == LEGACY_AUTH_DIR);
+    }
+
+    #[test]
+    fn session_and_concurrency_settings_default_parse_and_reject_bad_values() {
+        let cfg = Config::parse("port: 8317\n").unwrap();
+        assert!(cfg.session_affinity_subagents);
+        assert_eq!(cfg.session_affinity_rebind_on, RebindOn::Quota);
+        assert!(cfg.session_affinity_rebind_on_models.is_empty());
+        assert_eq!((cfg.max_concurrent_per_account, cfg.account_concurrency_wait_seconds), (0, 30));
+        assert_eq!(cfg.rebind_on("claude-opus-5-5", None), RebindOn::Quota);
+        for (text, expected) in [("ANY", RebindOn::Any), ("never", RebindOn::Never), ("\"\"", RebindOn::Quota)] {
+            let cfg = Config::parse(&format!("session-affinity-rebind-on: {text}\n")).unwrap();
+            assert_eq!(cfg.session_affinity_rebind_on, expected, "{text}");
+        }
+        let text = "claude-api-key:\n  - api-key: k\n    max-concurrent: 3\nopenai-compatibility:\n  - name: local\n    base-url: http://127.0.0.1:9/v1\n    api-keys: [k]\n    max-concurrent: 2\n";
+        let cfg = Config::parse(text).unwrap();
+        assert_eq!(
+            (cfg.claude_api_key[0].max_concurrent, cfg.openai_compatibility[0].max_concurrent),
+            (Some(3), Some(2))
+        );
+        for bad in [
+            "session-affinity-rebind-on: sometimes\n",
+            "session-affinity-rebind-on-models: [\"\"]\n",
+            "account-concurrency-wait-seconds: 601\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        // The settings round-trip through the saved form.
+        let cfg = Config::parse("session-affinity-rebind-on: any\nsession-affinity-rebind-on-models: [x]\n").unwrap();
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(saved["session-affinity-rebind-on"], "any");
+        assert_eq!(saved["session-affinity-rebind-on-models"], serde_json::json!(["x"]));
+        assert_eq!(saved["max-concurrent-per-account"], 0);
+        assert_eq!(saved["session-affinity-subagents"], true);
+        assert!(saved["claude-api-key"].as_array().unwrap().is_empty());
     }
 
     #[test]

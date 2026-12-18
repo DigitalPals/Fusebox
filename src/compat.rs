@@ -39,7 +39,8 @@ const GROUPS: &[(&str, &str)] = &[
     ("meta", "meta-api-key"),
 ];
 
-const SHARED: &[&str] = &["base-url", "proxy-url", "headers", "models", "excluded-models", "prefix", "label"];
+const SHARED: &[&str] =
+    &["base-url", "proxy-url", "headers", "models", "excluded-models", "prefix", "label", "max-concurrent"];
 
 /// A v8 group (`{name, base-url, ..., keys: [{api-key, ...}]}`) as flat key entries.
 fn flatten_group(group: &Mapping) -> Vec<Yaml> {
@@ -93,6 +94,9 @@ pub fn normalize(doc: &mut Yaml) -> Vec<String> {
     lift(doc, &["routing", "retry", "request-retry"], "request-retry", true);
     lift(doc, &["routing", "force-model-prefix"], "force-model-prefix", true);
     lift(doc, &["routing", "session-affinity"], "session-affinity", true);
+    lift(doc, &["routing", "session-affinity-subagents"], "session-affinity-subagents", true);
+    lift(doc, &["routing", "session-affinity-rebind-on"], "session-affinity-rebind-on", true);
+    lift(doc, &["routing", "session-affinity-rebind-on-models"], "session-affinity-rebind-on-models", true);
     lift(doc, &["routing", "banked-reset-policy"], "banked-reset-policy", true);
     lift(doc, &["routing", "window-starter"], "window-starter", true);
     // Preserve even an explicit null here so the percentage validator rejects it.
@@ -503,6 +507,35 @@ disable-claude-cloak-mode: true
         assert_eq!(cfg.openai_compatibility[0].api_keys, vec!["sk-or-1"]);
         assert_eq!(cfg.openai_compatibility[0].models[0].public(), "kimi-k3");
         assert!(cfg.ignored.iter().any(|i| i == "payload rules"));
+    }
+
+    #[test]
+    fn reads_v8_session_affinity_and_concurrency_settings() {
+        let v8 = r#"
+config-version: 8
+routing:
+  strategy: fill-first
+  session-affinity-subagents: false
+  session-affinity-rebind-on: never
+  session-affinity-rebind-on-models: ["claude-opus-*"]
+max-concurrent-per-account: 4
+account-concurrency-wait-seconds: 10
+api-keys:
+  codex:
+    - name: c
+      max-concurrent: 2
+      keys:
+        - api-key: "sk-1"
+        - api-key: "sk-2"
+          max-concurrent: 5
+"#;
+        let cfg = Config::parse(v8).unwrap();
+        assert!(!cfg.session_affinity_subagents);
+        assert_eq!(cfg.session_affinity_rebind_on, crate::config::RebindOn::Never);
+        assert_eq!(cfg.session_affinity_rebind_on_models, vec!["claude-opus-*"]);
+        assert_eq!((cfg.max_concurrent_per_account, cfg.account_concurrency_wait_seconds), (4, 10));
+        let limits: Vec<_> = cfg.codex_api_key.iter().map(|k| k.max_concurrent).collect();
+        assert_eq!(limits, vec![Some(2), Some(5)], "a key's own limit wins over its group's");
     }
 
     #[test]

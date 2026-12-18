@@ -535,6 +535,9 @@ pub struct AccountState {
     pub latency: HashMap<(String, crate::latency::Context), crate::latency::Sample>,
     /// Shared across account reloads so in-flight requests remain counted.
     pub active_requests: Arc<AtomicUsize>,
+    /// Slots for `max-concurrent-per-account`; shared across reloads like `active_requests`,
+    /// so a changed limit applies to the requests already running.
+    pub concurrency: Arc<ConcurrencyGate>,
     /// Codex's `x-models-etag` from the latest response: a changed value means its model list changed.
     pub models_etag: Option<String>,
     pub disabled: bool,
@@ -806,6 +809,70 @@ impl Drop for RequestLoad {
     }
 }
 
+/// The requests in flight on one account, over HTTP and WebSocket, for
+/// `max-concurrent-per-account`. Every request takes a slot, limited or not, so a limit
+/// set later counts the requests already running.
+#[derive(Default)]
+pub struct ConcurrencyGate {
+    active: AtomicUsize,
+    freed: tokio::sync::Notify,
+}
+
+impl std::fmt::Debug for ConcurrencyGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConcurrencyGate").field("active", &self.active()).finish()
+    }
+}
+
+impl ConcurrencyGate {
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// A slot now, if fewer than `limit` are taken (0 is unlimited).
+    pub fn try_acquire(self: &Arc<Self>, limit: usize) -> Option<ConcurrencyPermit> {
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            if limit > 0 && current >= limit {
+                return None;
+            }
+            match self.active.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(ConcurrencyPermit(self.clone())),
+                Err(now) => current = now,
+            }
+        }
+    }
+
+    /// A slot as soon as one is free, or `None` after `wait`. Dropping the future (the
+    /// client left) gives up its place without taking a slot.
+    pub async fn acquire(self: &Arc<Self>, limit: usize, wait: std::time::Duration) -> Option<ConcurrencyPermit> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            // Registered before the check, so a slot freed in between still wakes it.
+            freed.as_mut().enable();
+            if let Some(permit) = self.try_acquire(limit) {
+                return Some(permit);
+            }
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return self.try_acquire(limit);
+            }
+        }
+    }
+}
+
+/// One request's slot on an account, given back when dropped: when the request ends,
+/// fails, is cancelled or its stream is dropped.
+pub struct ConcurrencyPermit(Arc<ConcurrencyGate>);
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+        self.0.freed.notify_waiters();
+    }
+}
+
 pub struct Account {
     pub id: String,
     pub provider: Provider,
@@ -853,6 +920,9 @@ pub struct Account {
     /// Optional per-instance account key within the watch collector (`quota_account`, e.g.
     /// `"antigravity_<uuid>"` from T3 Code). `None` and `"antigravity"` denote the default instance.
     pub watch_account: Option<String>,
+    /// Requests it may have in flight at once (the file's `max_concurrent`, a key's
+    /// `max-concurrent`), instead of `max-concurrent-per-account`; 0 is unlimited.
+    pub max_concurrent: Option<usize>,
 }
 
 /// `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-6-1-sol` -> `gpt-6.1-sol`
@@ -908,6 +978,22 @@ pub fn wildcard(pattern: &str, s: &str) -> bool {
 impl Account {
     pub fn first_party(&self, model: &str) -> bool {
         !self.models.is_empty() || self.provider.first_party(model)
+    }
+
+    /// Requests it may have in flight at once; 0 is unlimited.
+    pub fn concurrency_limit(&self, cfg: &Config) -> usize {
+        self.max_concurrent.unwrap_or(cfg.max_concurrent_per_account)
+    }
+
+    /// Its slots for in-flight requests.
+    pub fn concurrency(&self) -> Arc<ConcurrencyGate> {
+        self.state.lock().concurrency.clone()
+    }
+
+    /// Every slot is taken: another request would wait for one.
+    pub fn at_capacity(&self, cfg: &Config) -> bool {
+        let limit = self.concurrency_limit(cfg);
+        limit > 0 && self.state.lock().concurrency.active() >= limit
     }
 
     pub fn is_oauth(&self) -> bool {
@@ -1684,6 +1770,7 @@ struct Spec {
     /// The collector a watch-only account takes its quota from.
     watch: Option<String>,
     watch_account: Option<String>,
+    max_concurrent: Option<usize>,
 }
 
 /// Config sections keyed by provider name (`claude`, `codex`, `aistudio`, ...).
@@ -1754,8 +1841,11 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
         let problem = problem.or(watch_problem);
         let priority =
             map.get("priority").and_then(Value::as_i64).map(|p| p.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        let max_concurrent =
+            map.get("max_concurrent").and_then(Value::as_u64).map(|n| n.min(usize::MAX as u64) as usize);
         let is_watch = watch.is_some();
         specs.push(Spec {
+            max_concurrent,
             prefix,
             excluded,
             aliases,
@@ -1825,6 +1915,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 problem: None,
                 watch: None,
                 watch_account: None,
+                max_concurrent: e.max_concurrent,
             });
         }
     }
@@ -1851,6 +1942,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 problem: None,
                 watch: None,
                 watch_account: None,
+                max_concurrent: c.max_concurrent,
             });
         }
         // Keyless local endpoints (Ollama, LM Studio, ...)
@@ -1876,6 +1968,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 problem: None,
                 watch: None,
                 watch_account: None,
+                max_concurrent: c.max_concurrent,
             });
         }
     }
@@ -2102,7 +2195,8 @@ impl Pool {
                     && prev.priority == s.priority
                     && prev.billing == s.billing
                     && prev.watch == s.watch
-                    && prev.watch_account == s.watch_account;
+                    && prev.watch_account == s.watch_account
+                    && prev.max_concurrent == s.max_concurrent;
                 if same_shape {
                     let mut st = prev.state.lock();
                     // Watch-only accounts never route: out of rotation like a disabled one.
@@ -2124,6 +2218,7 @@ impl Pool {
                     let st = p.state.lock();
                     AccountState {
                         active_requests: st.active_requests.clone(),
+                        concurrency: st.concurrency.clone(),
                         cooldowns: st.cooldowns.clone(),
                         quota_cooldowns: st.quota_cooldowns.clone(),
                         quota_epoch: st.quota_epoch,
@@ -2211,6 +2306,7 @@ impl Pool {
                 billing: s.billing,
                 watch: s.watch,
                 watch_account: s.watch_account,
+                max_concurrent: s.max_concurrent,
             }));
         }
         // Another program (CLIProxyAPI itself) may be rewriting a credential file
@@ -2393,6 +2489,15 @@ impl Pool {
             && let Some((a, m)) = candidates.iter().find(|(a, _)| a.id == pin)
         {
             return Pick::Ok((*a).clone(), m.clone());
+        }
+        // An account with every request slot taken would make this request wait: another
+        // with a free slot goes first, whatever its priority. With all full, it waits.
+        if candidates.len() > 1 {
+            let full: Vec<bool> = candidates.iter().map(|(a, _)| a.at_capacity(cfg)).collect();
+            if full.contains(&true) && full.contains(&false) {
+                let mut full = full.into_iter();
+                candidates.retain(|_| !full.next().unwrap_or(false));
+            }
         }
         // Higher priorities go first; lower ones only take over when none of them is ready.
         let top = candidates.iter().map(|(a, _)| a.priority).max().unwrap_or(0);
@@ -2792,6 +2897,84 @@ fn least_used_score(a: &Account, model: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrency_slots_queue_release_when_dropped_and_time_out() {
+        use std::time::Duration;
+        let gate = Arc::new(ConcurrencyGate::default());
+        let first = gate.try_acquire(2).unwrap();
+        let second = gate.try_acquire(2).unwrap();
+        assert!(gate.try_acquire(2).is_none());
+        // Unlimited still counts, so a limit set later sees the requests already running.
+        let unlimited = gate.try_acquire(0).unwrap();
+        assert_eq!(gate.active(), 3);
+        drop(unlimited);
+        // A waiting request takes the first slot given back.
+        let waiter = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.acquire(2, Duration::from_secs(10)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        drop(first);
+        let third = tokio::time::timeout(Duration::from_secs(5), waiter).await.unwrap().unwrap().expect("a slot");
+        assert_eq!(gate.active(), 2);
+        // With none given back, the wait ends without one.
+        let started = tokio::time::Instant::now();
+        assert!(gate.acquire(2, Duration::from_millis(50)).await.is_none());
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        // A client that leaves gives up its place and takes nothing.
+        let abandoned = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.acquire(2, Duration::from_secs(30)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        abandoned.abort();
+        assert!(matches!(abandoned.await, Err(e) if e.is_cancelled()));
+        assert_eq!(gate.active(), 2);
+        drop((second, third));
+        assert_eq!(gate.active(), 0);
+        // Many waiters for one slot each get it in turn.
+        let held = gate.try_acquire(1).unwrap();
+        let waiters: Vec<_> = (0..4)
+            .map(|_| {
+                let gate = gate.clone();
+                tokio::spawn(async move {
+                    let slot = gate.acquire(1, Duration::from_secs(10)).await.expect("a slot");
+                    assert_eq!(gate.active(), 1);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    drop(slot);
+                })
+            })
+            .collect();
+        drop(held);
+        for waiter in waiters {
+            tokio::time::timeout(Duration::from_secs(5), waiter).await.unwrap().unwrap();
+        }
+        assert_eq!(gate.active(), 0);
+    }
+
+    #[test]
+    fn credential_files_set_their_own_concurrency_limit() {
+        let dir = std::env::temp_dir().join(format!("fusebox-max-concurrent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |limit: Option<u64>| {
+            let mut value = serde_json::json!({"type": "codex", "access_token": "t", "email": "c@example.invalid"});
+            if let Some(limit) = limit {
+                value["max_concurrent"] = limit.into();
+            }
+            value.to_string()
+        };
+        std::fs::write(dir.join("codex-a.json"), file(Some(2))).unwrap();
+        std::fs::write(dir.join("codex-b.json"), file(None)).unwrap();
+        let cfg =
+            Config { auth_dir: dir.to_string_lossy().into(), max_concurrent_per_account: 6, ..Default::default() };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        let limit = |id: &str| pool.get(id).unwrap().concurrency_limit(&cfg);
+        assert_eq!((limit("file:codex-a.json"), limit("file:codex-b.json")), (2, 6));
+    }
 
     struct AuthDirectory(PathBuf);
 
@@ -3774,6 +3957,7 @@ claude-api-key:
             billing: None,
             watch: None,
             watch_account: None,
+            max_concurrent: None,
         };
         let renamed = acct(vec![a(false)]);
         assert_eq!(renamed.resolve("opus").as_deref(), Some("claude-opus-5-5"));

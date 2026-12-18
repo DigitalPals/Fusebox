@@ -74,6 +74,7 @@ impl Call {
         match &self.raw_body {
             Some(raw) => Cow::Owned(raw.project(|key| {
                 matches!(key, "metadata" | "conversation" | "prompt_cache_key" | "previous_response_id")
+                    || crate::affinity::names_parent(key)
             })),
             None => Cow::Borrowed(&self.body),
         }
@@ -286,6 +287,8 @@ pub struct Tracker {
     /// for the tracker to use when it replays them.
     held_reasoning_at: Option<Instant>,
     load: Option<crate::accounts::RequestLoad>,
+    /// The attempt's slot on its account (`max-concurrent-per-account`), until it ends.
+    pub(crate) slot: Option<crate::accounts::ConcurrencyPermit>,
     done: bool,
     analytics: Option<crate::usage::capture::RequestUsage>,
     downstream: crate::diagnostics::Downstream,
@@ -328,6 +331,7 @@ impl Tracker {
             start_unknown: false,
             held_reasoning_at: None,
             load: None,
+            slot: None,
             done: false,
             log: RequestLog {
                 id: app.stats.next_id(),
@@ -685,6 +689,7 @@ impl Tracker {
             failure.as_ref().map(|f| f.kind).or_else(|| crate::diagnostics::failure_kind(status, error.as_deref()))
         };
         self.load = None;
+        self.slot = None;
         self.connected = None;
         self.app.stats.active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         let usage = if self.log.chunks > 0 { &self.stream_usage } else { usage };
@@ -1036,7 +1041,7 @@ const RETRY_AFTER_KEY: &str = "__fusebox_retry_after";
 /// What every such key starts with.
 const PRIVATE_KEYS: &str = "__fusebox_";
 
-fn with_retry_after(mut body: Value, seconds: u64) -> Value {
+pub(crate) fn with_retry_after(mut body: Value, seconds: u64) -> Value {
     if let Some(object) = body.as_object_mut() {
         object.insert(RETRY_AFTER_KEY.into(), seconds.into());
     }
@@ -1191,6 +1196,28 @@ fn another_account_free(app: &App, model: &str, only: Option<&crate::accounts::O
             && a.cooling_until(model).is_none()
     })
 }
+
+/// Whether an account outside `exclude` could take `model` right now with a request slot free.
+fn another_slot_free(
+    app: &App,
+    cfg: &crate::config::Config,
+    model: &str,
+    only: Option<&crate::accounts::Only>,
+    exclude: &[String],
+) -> bool {
+    app.pool.all().into_iter().any(|a| {
+        let disabled = a.state.lock().disabled;
+        !exclude.contains(&a.id)
+            && !disabled
+            && !a.held_out()
+            && app.pool.resolve_account(&a, model, only).is_some()
+            && a.cooling_until(model).is_none()
+            && !a.at_capacity(cfg)
+    })
+}
+
+/// The Retry-After for a request that found its account's request slots all taken.
+const BUSY_RETRY_AFTER: u64 = 5;
 
 /// How long a stalled account sits out the model, when another account can take it.
 const STALL_PAUSE_MINUTES: i64 = 2;
@@ -2548,6 +2575,10 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         Cow::Owned(fields) => Some(fields),
         Cow::Borrowed(_) => None,
     };
+    // A subagent's first request may join its parent session's account.
+    let parent = (cfg.session_affinity && cfg.session_affinity_subagents)
+        .then(|| crate::affinity::parent_session(&call.headers, &call.identity_fields()))
+        .flatten();
 
     while tried.len() < attempts {
         let excluded: Vec<_> = tried.iter().chain(&residency_excluded).chain(&budget.skipped).cloned().collect();
@@ -2599,6 +2630,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 &excluded,
                 only.as_ref(),
                 tracker.latency_context.as_ref(),
+                parent.as_ref(),
             )
         } else {
             match app.sessions.pick_unbound(&app.pool, &cfg, &model, &excluded, pin.as_deref(), only.as_ref()) {
@@ -2652,7 +2684,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         if let Some(pending) = pending_selection.take()
             && selected.reason == "session_reused"
             && selected.account.id == pending.account.id
-            && matches!(pending.reason, "new_session" | "quota_exhausted")
+            && matches!(pending.reason, "new_session" | "quota_exhausted" | "parent_session" | "account_unavailable")
         {
             selected.reason = pending.reason;
             selected.strategy = pending.strategy;
@@ -2662,6 +2694,41 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             break;
         }
         tracker.selected(&selected);
+        // A slot on the account (`max-concurrent-per-account`). A retry gives its last one
+        // back first, so it never waits for itself.
+        tracker.slot = None;
+        let limit = selected.account.concurrency_limit(&cfg);
+        let gate = selected.account.concurrency();
+        let slot = match gate.try_acquire(limit) {
+            Some(slot) => Some(slot),
+            None => {
+                let wait = std::time::Duration::from_secs(cfg.account_concurrency_wait_seconds)
+                    .min(RETRY_BUDGET.saturating_sub(budget.started.elapsed()));
+                tracing::info!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&selected.account.id)),
+                    limit, wait_seconds = wait.as_secs(), "account has every request slot taken; waiting for one");
+                gate.acquire(limit, wait).await
+            }
+        };
+        let Some(slot) = slot else {
+            let msg = format!(
+                "account {} is busy: {limit} requests are already in flight on it, and none finished in time",
+                selected.account.label
+            );
+            let body = with_retry_after(formats::error_body(call.format, 429, &msg), BUSY_RETRY_AFTER);
+            tried.push(selected.account.id.clone());
+            // Another account with a free slot may take it, if the session's policy lets it
+            // go there; otherwise waiting again would only stack waits.
+            let others: Vec<String> = excluded.iter().chain(&tried).cloned().collect();
+            if call.pinned_account.is_none() && another_slot_free(&app, &cfg, &model, only.as_ref(), &others) {
+                last_error = Some((429, body));
+                continue;
+            }
+            // Its own limit turned the request away, not a failure of the account.
+            tracker.acct = None;
+            tracker.finish(429, &Usage::default(), Some(msg));
+            return Reply::Error(429, body);
+        };
+        tracker.slot = Some(slot);
         // An inferred assignment is a best guess: it is written in the background, so
         // requests without a session id never wait for the disk. Other new assignments
         // are written while the provider is contacted, and are durable before the
@@ -2786,7 +2853,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             preparation_cache = Some((preparation_key.clone(), wire.clone()));
             wire
         };
-        let names = prepared.names.clone();
+        let mut names = prepared.names.clone();
         tracker.cache_policy(prepared.policy.clone());
         let client = app.http.for_account(&acct);
         let mut rb = client.post(&prepared.url);
@@ -3259,6 +3326,37 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 }
             }
         }
+        // Devin's frames are decoded here, not by `bootstrap`. Its first event comes with
+        // its first content, so waiting for it holds nothing back; a confirmed empty
+        // completion comes first instead, before the client saw anything, and another
+        // account answers. The account is fine: it isn't paused or marked.
+        let mut devin_events: Option<EventStream> = None;
+        if devin {
+            let mut events = crate::devin::event_stream(resp.take().expect("response"), std::mem::take(&mut names));
+            let first_event = first_token
+                .into_iter()
+                .chain(absolute_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now())))
+                .min();
+            let first = match first_event {
+                Some(limit) => tokio::time::timeout(limit, events.next()).await.ok(),
+                None => Some(events.next().await),
+            };
+            match first {
+                Some(Some(Event::Error { status, message })) if message == crate::devin::EMPTY_COMPLETION => {
+                    tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                        status, "Devin returned an empty completion before any content; trying another account");
+                    tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_empty_completion"));
+                    tried.push(acct.id.clone());
+                    last_error = Some((status, formats::error_body(call.format, status, &message)));
+                    continue;
+                }
+                Some(Some(event)) => {
+                    devin_events = Some(Box::pin(futures::stream::once(async move { event }).chain(events)));
+                }
+                // Ended without an event, or slower than the first-token deadline: as it is.
+                Some(None) | None => devin_events = Some(events),
+            }
+        }
         acct.record_ok();
         let account = acct.label.clone();
         let req = Arc::new(memo.parsed.take().unwrap_or_default());
@@ -3338,8 +3436,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             return Reply::Json(v);
         }
 
-        let events = if devin {
-            crate::devin::event_stream(resp.take().expect("response"), names)
+        let events = if let Some(events) = devin_events {
+            events
         } else if let Some(body) = body {
             sse_events(
                 body,
@@ -4969,6 +5067,45 @@ mod fast_relay_tests {
             routing_selection: None,
             pinned_account: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_full_account_queues_requests_and_answers_429_when_none_finish_in_time() {
+        let router = axum::Router::new().route("/responses", axum::routing::post(|| async { codex_sse_ok() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let app = mock_codex_app(&origin, false, false, None).await;
+        let mut cfg = (*app.cfg()).clone();
+        cfg.max_concurrent_per_account = 1;
+        cfg.account_concurrency_wait_seconds = 1;
+        app.set_config(cfg);
+        let acct = app.pool.all()[0].clone();
+        let body = json!({"model": "gpt-6.1-sol", "stream": true, "input": "hi"});
+
+        // Every slot taken and none given back in time: a 429 that says when to come back.
+        let held = acct.concurrency().try_acquire(1).unwrap();
+        let started = std::time::Instant::now();
+        match execute(app.clone(), codex_call(body.clone())).await {
+            Reply::Error(status, body) => {
+                assert_eq!(status, 429, "{body}");
+                assert_eq!(retry_after_of(&body), Some(BUSY_RETRY_AFTER));
+            }
+            other => panic!("expected a 429, got {}", drain_reply_status(other).await),
+        }
+        assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+        assert!(acct.cooling_until("gpt-6.1-sol").is_none(), "its own limit is no failure of the account");
+        assert_eq!(acct.concurrency().active(), 1);
+
+        // A slot given back while the request waits lets it through.
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(held);
+        });
+        assert_eq!(drain_reply_status(execute(app.clone(), codex_call(body)).await).await, 200);
+        release.await.unwrap();
+        assert_eq!(acct.concurrency().active(), 0, "the slot is given back when the answer ends");
+        server.abort();
     }
 
     #[tokio::test]

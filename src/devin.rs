@@ -860,10 +860,7 @@ impl Decoder {
             && self.usage.output == 0
             && self.stop != 11
         {
-            out.push(Event::Error {
-                status: 502,
-                message: "Devin returned an empty completion (0 output tokens)".into(),
-            });
+            out.push(Event::Error { status: 502, message: EMPTY_COMPLETION.into() });
             return;
         }
         self.start(out);
@@ -893,6 +890,10 @@ fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
     flate2::read::GzDecoder::new(b).take(64 << 20).read_to_end(&mut out).ok()?;
     Some(out)
 }
+
+/// The error a confirmed empty completion ends with, before any content: nothing reached
+/// the client, so another account may answer.
+pub const EMPTY_COMPLETION: &str = "Devin returned an empty completion (0 output tokens)";
 
 pub fn event_stream(
     resp: reqwest::Response,
@@ -1352,6 +1353,78 @@ mod tests {
         assert_eq!(aggregate(&decode(&[tool, empty.clone()]).await).finish, Some(Finish::ToolCalls));
         put_uint(&mut empty, 5, 11);
         assert_eq!(aggregate(&decode(&[empty]).await).finish, Some(Finish::Filter));
+    }
+
+    #[tokio::test]
+    async fn an_empty_completion_before_any_content_is_answered_by_another_account() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut usage = Vec::new();
+        put_uint(&mut usage, 2, 10);
+        put_uint(&mut usage, 3, 0);
+        let mut empty = Vec::new();
+        put_bytes(&mut empty, 7, &usage);
+        put_bytes(&mut empty, 6, &[]);
+        put_uint(&mut empty, 5, 2);
+        let mut text = Vec::new();
+        put_str(&mut text, 3, "hello from the second account");
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let router = axum::Router::new().route(
+            CHAT_PATH,
+            axum::routing::post({
+                let calls = calls.clone();
+                move || {
+                    // The first account answers with nothing; the next one with text.
+                    let message = if calls.fetch_add(1, Ordering::SeqCst) == 0 { empty.clone() } else { text.clone() };
+                    async move {
+                        let mut wire = frame(0, &message);
+                        wire.extend(frame(2, b"{}"));
+                        axum::response::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/connect+proto")
+                            .body(axum::body::Body::from(wire))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = std::env::temp_dir().join(format!("fusebox-devin-empty-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b"] {
+            let cred = json!({"type": "devin", "session_token": format!("test-only-{name}"), "base_url": base,
+                "email": format!("{name}@example.invalid")});
+            std::fs::write(dir.join(format!("devin-{name}.json")), cred.to_string()).unwrap();
+        }
+        let cfg = crate::config::Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let app = App::new(cfg, dir.join("config.yaml"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let model = "claude-opus-5-5";
+        let call = crate::proxy::Call {
+            format: crate::ir::Format::Chat,
+            body: json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
+            raw_body: None,
+            headers: Default::default(),
+            stream: false,
+            transport: "http",
+            path_model: None,
+            session: None,
+            session_source: None,
+            routing_selection: None,
+            pinned_account: None,
+        };
+        let body = match crate::proxy::execute(app.clone(), call).await {
+            crate::proxy::Reply::Error(status, body) => panic!("expected an answer, got {status}: {body}"),
+            reply => reply.into_json_value().expect("a JSON answer"),
+        };
+        assert_eq!(body["choices"][0]["message"]["content"], "hello from the second account", "{body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one more account was asked");
+        for acct in app.pool.all() {
+            assert!(acct.cooling_until(model).is_none(), "an empty completion pauses no account");
+            assert!(acct.exhausted_until(model).is_none());
+        }
+        server.abort();
     }
 
     #[tokio::test]

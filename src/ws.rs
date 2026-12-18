@@ -697,6 +697,9 @@ async fn native_turn(
 
     // Refresh the shared assignment every turn, including on an existing socket.
     let latency_context = cfg.latency_routing.then(|| crate::latency::Context::new(body, "ws"));
+    let parent = (cfg.session_affinity && cfg.session_affinity_subagents)
+        .then(|| crate::affinity::parent_session(headers, body))
+        .flatten();
     let selected = match app.sessions.pick_session_with_context(
         &app.pool,
         &cfg,
@@ -706,6 +709,7 @@ async fn native_turn(
         &[],
         only.as_ref(),
         latency_context.as_ref(),
+        parent.as_ref(),
     ) {
         Ok(pair) => pair,
         Err((status, message)) => {
@@ -720,6 +724,28 @@ async fn native_turn(
     if acct.provider != Provider::Codex || !acct.is_oauth() || acct.proxy_url.is_some() {
         return Native::Fallback("account_ineligible");
     }
+    // A slot on the account (`max-concurrent-per-account`), held until the turn ends. A
+    // session waits for its own account rather than spilling onto another one.
+    let limit = acct.concurrency_limit(&cfg);
+    let gate = acct.concurrency();
+    let slot = match gate.try_acquire(limit) {
+        Some(slot) => slot,
+        None => match gate.acquire(limit, Duration::from_secs(cfg.account_concurrency_wait_seconds)).await {
+            Some(slot) => slot,
+            None => {
+                let message = format!(
+                    "account {} is busy: {limit} requests are already in flight on it, and none finished in time",
+                    acct.label
+                );
+                let body = proxy::with_retry_after(
+                    json!({"error":{"message":message,"type":"rate_limit_error","code":"rate_limit_exceeded"}}),
+                    5,
+                );
+                let result = send(tx, error_event(429, &body)).await;
+                return if result.is_ok() { Native::Done } else { Native::Gone };
+            }
+        },
+    };
     let (cache_key, cache_scope) =
         crate::cache::key(headers, body, sess.key.as_deref(), sess.source, &cfg.prompt_cache);
     let identity_epoch = acct.state.lock().identity_epoch;
@@ -794,6 +820,7 @@ async fn native_turn(
     tracker.session(sess.key.as_deref(), sess.source, &cfg);
     tracker.latency_context(latency_context);
     tracker.selected(&selected);
+    tracker.slot = Some(slot);
     tracker.cache_policy(crate::cache::Policy::for_request(
         &cache_request,
         &payload,
