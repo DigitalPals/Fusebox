@@ -713,7 +713,7 @@ pub fn error_message(body: &str) -> String {
 }
 
 /// When the upstream told us its quota resets.
-fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> Option<chrono::DateTime<Utc>> {
+pub(crate) fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> Option<chrono::DateTime<Utc>> {
     let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string());
     if let Some(s) = h("retry-after").and_then(|s| s.parse::<i64>().ok()) {
         return Some(Utc::now() + Duration::seconds(s.clamp(1, 6 * 3600)));

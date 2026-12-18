@@ -27,6 +27,7 @@ fn reset(v: &Value) -> Option<DateTime<Utc>> {
         }
     }
     number(field(v, "reset_after_seconds", "resetAfterSeconds"))
+        .or_else(|| number(field(v, "resets_in_seconds", "resetsInSeconds")))
         .filter(|n| *n >= 0.0 && *n < 366.0 * 86_400.0)
         .and_then(|n| Utc::now().checked_add_signed(chrono::Duration::seconds(n as i64)))
 }
@@ -64,14 +65,18 @@ fn rate(v: &Value, id: &str, name: &str, scope: Scope, out: &mut Reading) {
     let account = scope == Scope::Account;
     let mut exhausted_resets = Vec::new();
     let mut exhausted = false;
-    for (snake, camel) in [("primary_window", "primaryWindow"), ("secondary_window", "secondaryWindow")] {
-        let w = field(v, snake, camel);
+    for (snake, camel, short) in [
+        ("primary_window", "primaryWindow", "primary"),
+        ("secondary_window", "secondaryWindow", "secondary"),
+    ] {
+        let w = v.get(snake).or_else(|| v.get(camel)).or_else(|| v.get(short)).unwrap_or(&Value::Null);
         if !w.is_object() {
             continue;
         }
         let used = number(field(w, "used_percent", "usedPercent")).or_else(|| reached.then_some(100.0));
         let Some(used) = used else { continue };
         let secs = number(field(w, "limit_window_seconds", "limitWindowSeconds"))
+            .or_else(|| number(field(w, "window_minutes", "windowMinutes")).map(|m| m * 60.0))
             .filter(|s| *s >= 1.0 && s.fract() == 0.0 && *s < 366.0 * 86_400.0)
             .map(|s| s as i64);
         let used = if reached && used >= 99.0 { 100.0 } else { used.clamp(0.0, 100.0) };
@@ -126,6 +131,64 @@ pub(super) fn codex_no_five_hour(v: &Value) -> bool {
     windows > 0
 }
 
+fn codex_rate_object(v: &Value) -> Option<&Value> {
+    [
+        v.get("rate_limit"),
+        v.get("rateLimit"),
+        v.get("rate_limits"),
+        v.get("rateLimits"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|candidate| candidate.is_object())
+}
+
+fn codex_model_candidate(candidate: &str) -> bool {
+    let lower = candidate.to_ascii_lowercase();
+    (lower.starts_with("gpt-") || lower.starts_with("codex-")) && crate::discovery::valid_model_id(candidate)
+}
+
+fn codex_additional_limit(item: &Value, fallback_name: Option<&str>, index: usize, out: &mut Reading) {
+    if !item.is_object() {
+        return;
+    }
+    let feature = text(field(item, "metered_feature", "meteredFeature"))
+        .or_else(|| text(field(item, "metered_limit_name", "meteredLimitName")));
+    let name = text(field(item, "limit_name", "limitName"))
+        .or_else(|| text(field(item, "metered_limit_name", "meteredLimitName")))
+        .or_else(|| fallback_name.map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+        .or_else(|| feature.clone())
+        .unwrap_or_else(|| format!("Additional allowance {}", index + 1));
+    let scope = text(field(item, "model_id", "modelId"))
+        .or_else(|| feature.as_ref().filter(|f| codex_model_candidate(f)).map(|f| f.to_ascii_lowercase()))
+        .or_else(|| (feature.is_none() && codex_model_candidate(&name)).then(|| name.to_ascii_lowercase()))
+        .map(Scope::Model)
+        .unwrap_or_else(|| Scope::Feature(feature.clone().unwrap_or_else(|| name.clone())));
+    let rate_obj = codex_rate_object(item).unwrap_or(item);
+    rate(rate_obj, &format!("additional:{}", feature.as_deref().unwrap_or(&name)), &name, scope, out);
+}
+
+fn codex_additional_limits(v: &Value, out: &mut Reading) {
+    let additional = field(v, "additional_rate_limits", "additionalRateLimits");
+    if let Some(items) = additional.as_array() {
+        for (i, item) in items.iter().enumerate() {
+            codex_additional_limit(item, None, i, out);
+        }
+    } else if let Some(map) = additional.as_object() {
+        for (i, (key, item)) in map.iter().enumerate() {
+            codex_additional_limit(item, Some(key), i, out);
+        }
+    }
+}
+
+fn codex_credits(v: &Value, out: &mut Reading) {
+    if v.is_object() {
+        let mut l = limit("credits", "Account credits", Scope::Credits, v);
+        l.remaining = number(&v["balance"]);
+        out.limits.push(l);
+    }
+}
+
 pub(super) fn codex(v: &Value) -> Reading {
     let mut out = Reading {
         plan: text(field(v, "plan_type", "planType")),
@@ -140,40 +203,51 @@ pub(super) fn codex(v: &Value) -> Reading {
         Scope::Feature("code_review".into()),
         &mut out,
     );
-    for (i, item) in
-        field(v, "additional_rate_limits", "additionalRateLimits").as_array().into_iter().flatten().enumerate()
-    {
-        let feature = text(field(item, "metered_feature", "meteredFeature"));
-        let name = text(field(item, "limit_name", "limitName"))
-            .or_else(|| feature.clone())
-            .unwrap_or_else(|| format!("Additional allowance {}", i + 1));
-        let scope = text(field(item, "model_id", "modelId"))
-            .or_else(|| {
-                feature
-                    .as_ref()
-                    .filter(|f| {
-                        (f.starts_with("gpt-") || f.starts_with("codex-")) && crate::discovery::valid_model_id(f)
-                    })
-                    .cloned()
-            })
-            .map(Scope::Model)
-            .unwrap_or_else(|| Scope::Feature(feature.clone().unwrap_or_else(|| name.clone())));
-        rate(
-            field(item, "rate_limit", "rateLimit"),
-            &format!("additional:{}", feature.as_deref().unwrap_or(&name)),
-            &name,
-            scope,
-            &mut out,
-        );
-    }
+    codex_additional_limits(v, &mut out);
     let spend = field(field(v, "spend_control", "spendControl"), "individual_limit", "individualLimit");
     if spend.is_object() {
         out.limits.push(limit("individual_spending", "Individual spending limit", Scope::Account, spend));
     }
-    if v["credits"].is_object() {
-        let mut l = limit("credits", "Account credits", Scope::Credits, &v["credits"]);
-        l.remaining = number(&v["credits"]["balance"]);
-        out.limits.push(l);
+    codex_credits(&v["credits"], &mut out);
+    out
+}
+
+/// Parses a WebSocket `codex.rate_limits` event using the same canonical window
+/// and limit IDs as `/wham/usage`, without treating partial events as a full refresh.
+pub(super) fn codex_event(v: &Value) -> Reading {
+    let rl = codex_rate_object(v).unwrap_or(v);
+    let mut out = Reading {
+        plan: text(field(v, "plan_type", "planType")).or_else(|| text(field(rl, "plan_type", "planType"))),
+        ..Default::default()
+    };
+    let metered_name = text(field(v, "metered_limit_name", "meteredLimitName"))
+        .or_else(|| text(field(v, "limit_name", "limitName")))
+        .or_else(|| text(field(rl, "metered_limit_name", "meteredLimitName")))
+        .or_else(|| text(field(rl, "limit_name", "limitName")));
+    let is_account = metered_name
+        .as_deref()
+        .is_none_or(|name| name.trim().to_ascii_lowercase().replace('-', "_") == "codex");
+    if is_account {
+        rate(rl, "codex", "Account allowance", Scope::Account, &mut out);
+    } else {
+        codex_additional_limit(v, metered_name.as_deref(), 0, &mut out);
+    }
+    let code_review = [
+        v.get("code_review_rate_limits"),
+        v.get("codeReviewRateLimits"),
+        v.get("code_review_rate_limit"),
+        v.get("codeReviewRateLimit"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|candidate| candidate.is_object());
+    if let Some(cr) = code_review {
+        rate(cr, "code_review", "Code review", Scope::Feature("code_review".into()), &mut out);
+    }
+    codex_additional_limits(v, &mut out);
+    let credits = v.get("credits").filter(|c| c.is_object()).or_else(|| rl.get("credits").filter(|c| c.is_object()));
+    if let Some(c) = credits {
+        codex_credits(c, &mut out);
     }
     out
 }

@@ -676,27 +676,18 @@ pub fn observe_codex_event(acct: &Account, v: &Value, epoch: u64) {
     if v["type"] != "codex.rate_limits" {
         return;
     }
-    let rl = if v["rate_limits"].is_object() { &v["rate_limits"] } else { v };
-    let windows = ["primary", "secondary"]
-        .iter()
-        .filter_map(|which| {
-            let w = &rl[*which];
-            let minutes = w["window_minutes"].as_i64().filter(|m| *m > 0)?;
-            let reset = w["reset_at"]
-                .as_i64()
-                .and_then(ts)
-                .or_else(|| w["reset_after_seconds"].as_i64().map(|s| Utc::now() + chrono::Duration::seconds(s)));
-            Some(Window {
-                name: label(minutes * 60),
-                used: w["used_percent"].as_f64()?.clamp(0.0, 100.0),
-                resets_at: reset,
-                model: None,
-            })
-        })
-        .collect();
+    let reading = readings::codex_event(v);
     let mut st = acct.state.lock();
     if st.quota_epoch == epoch && !st.quota_refreshing {
-        st.set_quota(windows, v["plan_type"].as_str().map(String::from));
+        let has_limits = !reading.limits.is_empty();
+        st.set_quota(reading.windows, reading.plan);
+        for limit in reading.limits {
+            st.quota.limits.retain(|old| old.id != limit.id || old.scope != limit.scope);
+            st.quota.limits.push(limit);
+        }
+        if has_limits {
+            st.quota.updated_at = Some(Utc::now());
+        }
     }
 }
 
@@ -2070,5 +2061,162 @@ mod tests {
         assert!(q.needs_refresh(later, []));
         assert_eq!(serde_json::to_value(&q).unwrap()["usage_wait_until"], serde_json::json!(until));
         assert!(serde_json::to_value(Quota::default()).unwrap().get("usage_wait_until").is_none());
+    }
+
+    #[test]
+    fn codex_rate_limit_event_for_metered_model_does_not_overwrite_account_windows() {
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "a".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let acct = &pool.all()[0];
+        let epoch = acct.quota_epoch();
+
+        // Seed account-wide 5h and weekly windows.
+        observe_codex_event(
+            acct,
+            &json!({
+                "type": "codex.rate_limits",
+                "limit_name": "CODEX",
+                "rate_limits": {
+                    "primary": { "window_minutes": 300, "used_percent": 10.0, "reset_at": 4102444800i64 },
+                    "secondary": { "window_minutes": 10080, "used_percent": 20.0, "reset_at": 4102444800i64 }
+                }
+            }),
+            epoch,
+        );
+
+        // A metered model event at 100% must leave account windows untouched and only mark that model.
+        observe_codex_event(
+            acct,
+            &json!({
+                "type": "codex.rate_limits",
+                "metered_limit_name": "gpt-5.3-codex-spark",
+                "rate_limits": {
+                    "primary": { "window_minutes": 300, "used_percent": 100.0, "reset_at": 4102444800i64 }
+                }
+            }),
+            epoch,
+        );
+
+        let st = acct.state.lock();
+        assert_eq!(st.quota.five_hour_remaining("gpt-6-astra"), Some(90.0));
+        assert_eq!(st.quota.weekly_remaining("gpt-6-astra"), Some(80.0));
+        assert!(!st.quota.exhausted("gpt-6-astra"));
+        assert!(st.quota.exhausted("gpt-5.3-codex-spark"));
+    }
+
+    #[test]
+    fn codex_rate_limit_event_merges_additional_limits_without_duplicates_or_refresh_drift() {
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "a".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let acct = &pool.all()[0];
+        let epoch = acct.quota_epoch();
+
+        let wham = json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": { "limit_window_seconds": 18000, "used_percent": 15, "reset_at": 4102444800i64 },
+                "secondary_window": { "limit_window_seconds": 604800, "used_percent": 25, "reset_at": 4102444800i64 }
+            },
+            "code_review_rate_limit": {
+                "primary_window": { "limit_window_seconds": 604800, "used_percent": 10, "reset_at": 4102444800i64 }
+            },
+            "additional_rate_limits": [{
+                "limit_name": "GPT-5.3-Codex-Spark",
+                "metered_feature": "codex_bengalfox",
+                "rate_limit": {
+                    "primary_window": { "limit_window_seconds": 18000, "used_percent": 30, "reset_at": 4102444800i64 }
+                }
+            }],
+            "spend_control": {
+                "individual_limit": { "used": 12.0, "limit": 100.0 }
+            },
+            "credits": { "has_credits": true, "unlimited": false, "balance": "4.5" }
+        });
+        let refreshed = {
+            let mut st = acct.state.lock();
+            usage(&mut st, Provider::Codex, &wham);
+            st.quota.refreshed_at.unwrap()
+        };
+
+        // Interleave a WS event carrying resets_in_seconds, updated code_review, additional map, and zero credits.
+        observe_codex_event(
+            acct,
+            &json!({
+                "type": "codex.rate_limits",
+                "plan_type": "plus",
+                "rate_limits": {
+                    "primary": { "window_minutes": 300, "used_percent": 40, "resets_in_seconds": 1200 }
+                },
+                "code_review_rate_limits": {
+                    "primary": { "window_minutes": 10080, "used_percent": 60, "resets_in_seconds": 3600 }
+                },
+                "additional_rate_limits": {
+                    "codex_bengalfox": {
+                        "limit_name": "GPT-5.3-Codex-Spark",
+                        "metered_feature": "codex_bengalfox",
+                        "rate_limits": {
+                            "primary": { "window_minutes": 300, "used_percent": 75, "resets_in_seconds": 900 }
+                        }
+                    }
+                },
+                "credits": { "has_credits": false, "unlimited": false, "balance": "0" }
+            }),
+            epoch,
+        );
+
+        {
+            let st = acct.state.lock();
+            assert_eq!(st.quota.refreshed_at, Some(refreshed), "WS events must not advance refreshed_at");
+            assert_eq!(st.quota.five_hour_remaining("gpt-6-astra"), Some(60.0));
+            assert!(
+                st.quota.windows.iter().find(|w| w.name == "5h").and_then(|w| w.resets_at).is_some(),
+                "resets_in_seconds should populate resets_at"
+            );
+            assert!(
+                st.quota.limits.iter().any(|l| l.id == "individual_spending"),
+                "partial WS update must keep limits learned from /wham/usage"
+            );
+            assert_eq!(
+                st.quota.limits.iter().filter(|l| l.id == "code_review:primary_window").count(),
+                1
+            );
+            assert_eq!(
+                st.quota.limits.iter().find(|l| l.id == "code_review:primary_window").unwrap().used_percent,
+                Some(60.0)
+            );
+            assert_eq!(
+                st.quota.limits.iter().filter(|l| l.id == "additional:codex_bengalfox:primary_window").count(),
+                1
+            );
+            assert_eq!(
+                st.quota
+                    .limits
+                    .iter()
+                    .find(|l| l.id == "additional:codex_bengalfox:primary_window")
+                    .unwrap()
+                    .used_percent,
+                Some(75.0)
+            );
+            assert_eq!(st.quota.limits.iter().filter(|l| l.id == "credits").count(), 1);
+            assert_eq!(st.quota.limits.iter().find(|l| l.id == "credits").unwrap().remaining, Some(0.0));
+            assert!(!st.quota.exhausted("gpt-6-astra"), "zero credits must never block chat routing");
+        }
+
+        // A follow-up /wham/usage refresh still produces zero duplicate limit rows.
+        let mut st = acct.state.lock();
+        usage(&mut st, Provider::Codex, &wham);
+        assert_eq!(st.quota.limits.iter().filter(|l| l.id == "code_review:primary_window").count(), 1);
+        assert_eq!(st.quota.limits.iter().filter(|l| l.id == "additional:codex_bengalfox:primary_window").count(), 1);
+        assert_eq!(st.quota.limits.iter().filter(|l| l.id == "credits").count(), 1);
     }
 }
