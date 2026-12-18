@@ -304,7 +304,6 @@ impl Provider {
                 "gemini-3.1-flash-lite-image",
                 "gemini-nano-banana-3",
                 "gemini-nano-banana-2.1",
-                "gemini-omni-1.2-flash",
                 "gemini-2.5-pro",
                 "gemini-2.5-flash",
             ],
@@ -319,7 +318,6 @@ impl Provider {
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-image",
                 "gemini-nano-banana-3",
-                "gemini-omni-1.2-flash",
                 "gemini-2.5-pro",
                 "gemini-2.5-flash",
                 "imagen-4.0-generate-001",
@@ -1046,17 +1044,41 @@ pub struct Account {
     pub max_concurrent: Option<usize>,
 }
 
-/// `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-6-1-sol` -> `gpt-6.1-sol`
-/// (single digits joined by a hyphen are a version number).
+/// `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-6-1-sol` -> `gpt-6.1-sol`,
+/// `kimi-k3-1-pro` -> `kimi-k3.1-pro` (single digits joined by a hyphen are a version number).
 fn dot_versions(m: &str) -> String {
     let b = m.as_bytes();
     let mut out = String::with_capacity(m.len());
     for (i, c) in m.char_indices() {
         let digit = |j: usize| b.get(j).is_some_and(|c| c.is_ascii_digit());
-        let lone = |j: usize| digit(j) && !digit(j.wrapping_sub(1)) && !digit(j + 1);
-        // Only between two single digits, so dates (20251001) are left alone.
-        if c == '-' && i > 0 && lone(i - 1) && lone(i + 1) && (i < 2 || b[i - 2] == b'-') {
+        let major_ok = i > 0
+            && digit(i - 1)
+            && !digit(i.wrapping_sub(2))
+            && (i < 2 || b[i - 2] == b'-' || (i >= 3 && b[i - 3] == b'-' && b[i - 2].is_ascii_alphabetic()));
+        let minor_ok = digit(i + 1) && b.get(i + 2).is_none_or(|c| *c == b'-');
+        // Only between two single digits, so dates (20251001) and `1m` suffixes are left alone.
+        if c == '-' && major_ok && minor_ok {
             out.push('.');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Inverse of [`dot_versions`]: `gpt-5.5` -> `gpt-5-5`, `kimi-k3.1-pro` -> `kimi-k3-1-pro`.
+fn hyphen_versions(m: &str) -> String {
+    let b = m.as_bytes();
+    let mut out = String::with_capacity(m.len());
+    for (i, c) in m.char_indices() {
+        let digit = |j: usize| b.get(j).is_some_and(|c| c.is_ascii_digit());
+        let major_ok = i > 0
+            && digit(i - 1)
+            && !digit(i.wrapping_sub(2))
+            && (i < 2 || b[i - 2] == b'-' || (i >= 3 && b[i - 3] == b'-' && b[i - 2].is_ascii_alphabetic()));
+        let minor_ok = digit(i + 1) && b.get(i + 2).is_none_or(|c| *c == b'-');
+        if c == '.' && major_ok && minor_ok {
+            out.push('-');
         } else {
             out.push(c);
         }
@@ -2680,9 +2702,14 @@ impl Pool {
                 bases.push(rest.to_string());
             }
         }
-        for b in bases.clone() {
-            bases.push(dot_versions(&b));
+        let mut dotted = Vec::new();
+        for b in &bases {
+            let d = dot_versions(b);
+            if d != *b {
+                dotted.push(d);
+            }
         }
+        bases.extend(dotted);
         for b in bases.clone() {
             if let Some(rest) = b.strip_suffix("-preview") {
                 bases.push(rest.to_string());
@@ -2693,10 +2720,38 @@ impl Pool {
         if let Some(c) = candidates.iter().find(|c| known(c)) {
             return c.clone();
         }
+        // Check first-party vendor hyphenated listings (`claude-opus-4.6` -> `claude-opus-4-6`),
+        // and any forced provider's own listings (`devin/gpt-5.5` -> `gpt-5-5`), before family/forced
+        // wildcard matching — without letting aggregators steal dotted names on automatic routing.
+        for b in &bases {
+            let h = hyphen_versions(b);
+            if h != *b
+                && usable
+                    .iter()
+                    .any(|a| (forced || !matches!(a.provider, Provider::Antigravity | Provider::Devin)) && a.lists(&h))
+            {
+                return h;
+            }
+        }
         if served(model) {
             return model.to_string();
         }
-        candidates.into_iter().find(|c| served(c)).unwrap_or_else(|| model.to_string())
+        // Reverse canonicalization (`gpt-5.5` -> `gpt-5-5`, `kimi-k3.1-pro` -> `kimi-k3-1-pro`)
+        // against listed models (including Devin), so Devin-only pools serve dotted spellings
+        // after `extra-models` pruning without stealing dotted models from first-party vendors.
+        for b in &bases {
+            let h = hyphen_versions(b);
+            if h != *b && known(&h) {
+                return h;
+            }
+        }
+        // Family-only fallback never synthesizes effort suffixes (`-high`/`-medium`/`-low`)
+        // and never dot-rewrites Claude names (Anthropic uses hyphenated IDs).
+        let orig_lower = model.to_ascii_lowercase();
+        bases
+            .into_iter()
+            .find(|c| !(c != &orig_lower && c.starts_with("claude-") && c.contains('.')) && served(c))
+            .unwrap_or_else(|| model.to_string())
     }
 
     pub fn all(&self) -> Vec<Arc<Account>> {
@@ -4099,7 +4154,15 @@ oauth-model-alias:
         assert_eq!(dot_versions("gemini-3-8-flash"), "gemini-3.8-flash");
         assert_eq!(dot_versions("gpt-6-1-sol"), "gpt-6.1-sol");
         assert_eq!(dot_versions("claude-haiku-4-5-20251001"), "claude-haiku-4.5-20251001");
+        assert_eq!(dot_versions("claude-opus-4-6-1m"), "claude-opus-4.6-1m");
+        assert_eq!(dot_versions("kimi-k3-1-pro"), "kimi-k3.1-pro");
+        assert_eq!(dot_versions("kimi-k2-6"), "kimi-k2.6");
+        assert_eq!(dot_versions("deepseek-v4-1-flash-1017"), "deepseek-v4.1-flash-1017");
         assert_eq!(dot_versions("gpt-5.5"), "gpt-5.5");
+        assert_eq!(hyphen_versions("gpt-5.5"), "gpt-5-5");
+        assert_eq!(hyphen_versions("kimi-k3.1-pro"), "kimi-k3-1-pro");
+        assert_eq!(hyphen_versions("claude-opus-4.6"), "claude-opus-4-6");
+        assert_eq!(hyphen_versions("muse-wonder-1.0"), "muse-wonder-1-0");
         let cfg = Config {
             auth_dir: "/nonexistent".into(),
             codex_api_key: vec![crate::config::KeyEntry { api_key: "k".into(), ..Default::default() }],
@@ -4168,8 +4231,6 @@ oauth-model-alias:
             (Provider::Vertex, "gemini-4-hydrogen"),
             (Provider::Gemini, "gemini-nano-banana-3"),
             (Provider::Vertex, "gemini-nano-banana-3"),
-            (Provider::Gemini, "gemini-omni-1.2-flash"),
-            (Provider::Vertex, "gemini-omni-1.2-flash"),
             (Provider::Meta, "muse-ember-1.1"),
             (Provider::Kimi, "kimi-k3.1-pro"),
             (Provider::Kimi, "kimi-k3.1-pro-highspeed"),
@@ -4222,6 +4283,80 @@ oauth-model-alias:
         assert!(Provider::Devin.first_party("ergo-1-0"));
         assert!(Provider::Devin.first_party("gpt-6-3-astra"));
         assert!(Provider::Devin.first_party("muse-wonder-1-0"));
+        assert!(!Provider::Gemini.builtin_models().contains(&"gemini-omni-1.2-flash"));
+        assert!(!Provider::Vertex.builtin_models().contains(&"gemini-omni-1.2-flash"));
+    }
+
+    #[test]
+    fn canonical_handles_devin_dotted_spellings_kimi_hyphens_and_never_invents_effort_suffixes() {
+        use crate::config::KeyEntry;
+        // 1. Codex-only pool: hyphenated `gpt-5-4` maps to `gpt-5.4`, never `gpt-5-4-high`.
+        let codex_cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let codex_pool = Pool::default();
+        codex_pool.reload(&codex_cfg);
+        assert_eq!(codex_pool.canonical("gpt-5-4", None), "gpt-5.4");
+        assert_eq!(codex_pool.canonical("gpt-5-4-mini", None), "gpt-5.4-mini");
+
+        // 2. Kimi-only pool: hyphenated Kimi IDs canonicalize to dotted Kimi listings.
+        let kimi_cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            kimi_api_key: vec![KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let kimi_pool = Pool::default();
+        kimi_pool.reload(&kimi_cfg);
+        assert_eq!(kimi_pool.canonical("kimi-k3-1-pro", None), "kimi-k3.1-pro");
+        assert_eq!(kimi_pool.canonical("kimi-k3-1-pro", Some(&Only::Provider(Provider::Kimi))), "kimi-k3.1-pro");
+        assert_eq!(kimi_pool.canonical("kimi-k2-6", None), "kimi-k2.6");
+        assert!(kimi_pool.knows(Provider::Kimi, "kimi-k3-1-pro"));
+
+        // 3. Claude-only pool: Devin-only `claude-opus-4-6-1m` stays unroutable (no `-high` or `.6`),
+        // while dotted `claude-opus-4.6` canonicalizes to listed `claude-opus-4-6`.
+        let claude_cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            claude_api_key: vec![KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let claude_pool = Pool::default();
+        claude_pool.reload(&claude_cfg);
+        assert_eq!(claude_pool.canonical("claude-opus-4-6-1m", None), "claude-opus-4-6-1m");
+        assert!(claude_pool.all()[0].resolve("claude-opus-4-6-1m").is_none());
+        assert_eq!(claude_pool.canonical("claude-opus-4.6", None), "claude-opus-4-6");
+
+        // 4. Devin-only pool: dotted spellings reverse-canonicalize after `extra-models` pruning.
+        let dir = std::env::temp_dir().join(format!("fusebox-devin-canon-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("devin-a.json"),
+            r#"{"type":"devin","session_token":"tok","email":"a@example.invalid"}"#,
+        )
+        .unwrap();
+        let devin_cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let devin_pool = Pool::default();
+        devin_pool.reload(&devin_cfg);
+        assert!(devin_pool.knows(Provider::Devin, "gpt-5.5"));
+        assert!(devin_pool.knows(Provider::Devin, "kimi-k3.1-pro"));
+        assert_eq!(devin_pool.canonical("gpt-5.5", None), "gpt-5-5");
+        assert_eq!(devin_pool.canonical("gpt-6.3-astra", None), "gpt-6-3-astra");
+        assert_eq!(devin_pool.canonical("kimi-k3.1-pro", None), "kimi-k3-1-pro");
+        assert_eq!(devin_pool.canonical("muse-wonder-1.0", None), "muse-wonder-1-0");
+
+        // 5. Codex + Devin pool: dotted `gpt-5.4` still routes to Codex, not Devin;
+        // explicit `devin/gpt-5.5` still canonicalizes to Devin's `gpt-5-5`.
+        let both_cfg = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            codex_api_key: vec![KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let both_pool = Pool::default();
+        both_pool.reload(&both_cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(both_pool.canonical("gpt-5.4", None), "gpt-5.4");
+        assert_eq!(both_pool.canonical("gpt-5.5", Some(&Only::Provider(Provider::Devin))), "gpt-5-5");
     }
 
     #[test]

@@ -107,10 +107,38 @@ fn is_official_xai_base(base: &str) -> bool {
     if url.scheme() != "https" || !matches!(url.port(), None | Some(443)) {
         return false;
     }
-    matches!(
-        url.host_str().map(str::to_ascii_lowercase).as_deref(),
-        Some("api.x.ai" | "api.grok.com" | "cli-chat-proxy.grok.com")
-    )
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    host == "api.x.ai"
+        || host == "api.grok.com"
+        || host == "cli-chat-proxy.grok.com"
+        || host
+            .strip_suffix(".api.x.ai")
+            .is_some_and(|prefix| !prefix.is_empty() && !prefix.starts_with('.') && !prefix.ends_with('.'))
+}
+
+fn xai_aspect_ratio(size: &str) -> Option<&'static str> {
+    let (w, h) = parse_dimensions(size)?;
+    let r = w / h;
+    [
+        (1.0, "1:1"),
+        (16.0 / 9.0, "16:9"),
+        (9.0 / 16.0, "9:16"),
+        (4.0 / 3.0, "4:3"),
+        (3.0 / 4.0, "3:4"),
+        (3.0 / 2.0, "3:2"),
+        (2.0 / 3.0, "2:3"),
+        (2.0, "2:1"),
+        (0.5, "1:2"),
+        (19.5 / 9.0, "19.5:9"),
+        (9.0 / 19.5, "9:19.5"),
+        (20.0 / 9.0, "20:9"),
+        (9.0 / 20.0, "9:20"),
+    ]
+    .iter()
+    .min_by(|a, b| (a.0 - r).abs().total_cmp(&(b.0 - r).abs()))
+    .map(|(_, s)| *s)
 }
 
 fn xai_image_size_fields(size: &str) -> (Option<&'static str>, Option<&'static str>) {
@@ -125,14 +153,12 @@ fn xai_image_size_fields(size: &str) -> (Option<&'static str>, Option<&'static s
         "3:4" => Some("3:4"),
         "9:20" => Some("9:20"),
         "20:9" => Some("20:9"),
-        "21:9" => Some("21:9"),
-        "5:2" => Some("5:2"),
         "2:1" => Some("2:1"),
         "1:2" => Some("1:2"),
         "19.5:9" => Some("19.5:9"),
         "9:19.5" => Some("9:19.5"),
         "auto" => Some("auto"),
-        _ => aspect_ratio(&lower),
+        _ => xai_aspect_ratio(&lower),
     };
     let resolution = match lower.as_str() {
         "1k" => Some("1k"),
@@ -506,7 +532,7 @@ async fn imagen(app: &App, acct: &Account, headers: &HeaderMap, model: &str, bod
     Ok(images_response(images, body, json!({})))
 }
 
-async fn gemini_image(app: &App, acct: &Account, headers: &HeaderMap, model: &str, body: &Value) -> MediaOutcome {
+fn build_gemini_image_request(model: &str, body: &Value, reasoning: Option<&crate::ir::Reasoning>) -> Value {
     let mut parts = vec![json!({ "text": body["prompt"].as_str().unwrap_or_default() })];
     for img in image_inputs(body) {
         match crate::ir::Image::from_url(&img) {
@@ -520,7 +546,45 @@ async fn gemini_image(app: &App, acct: &Account, headers: &HeaderMap, model: &st
     if let Some(r) = body["size"].as_str().and_then(aspect_ratio) {
         gc["imageConfig"] = json!({ "aspectRatio": r });
     }
-    let req = json!({ "contents": [{ "role": "user", "parts": parts }], "generationConfig": gc });
+    if let Some(r) = reasoning
+        && crate::formats::gemini::is_nano_banana_3(model)
+    {
+        let mut tc = crate::formats::gemini::thinking_config(Some(r), model);
+        if let Some(obj) = tc.as_object_mut() {
+            obj.remove("includeThoughts");
+        }
+        gc["thinkingConfig"] = tc;
+    }
+    json!({ "contents": [{ "role": "user", "parts": parts }], "generationConfig": gc })
+}
+
+fn extract_gemini_images(v: &Value) -> Vec<(String, String)> {
+    let mut images = Vec::new();
+    for part in v["candidates"][0]["content"]["parts"].as_array().into_iter().flatten() {
+        if part["thought"].as_bool() == Some(true) {
+            continue;
+        }
+        let inline = part.get("inlineData").or_else(|| part.get("inline_data"));
+        if let Some(d) = inline.and_then(|i| i["data"].as_str()).filter(|d| !d.is_empty()) {
+            let mime = inline
+                .and_then(|i| i["mimeType"].as_str().or_else(|| i["mime_type"].as_str()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("image/png");
+            images.push((mime.to_string(), d.to_string()));
+        }
+    }
+    images
+}
+
+async fn gemini_image(
+    app: &App,
+    acct: &Account,
+    headers: &HeaderMap,
+    model: &str,
+    body: &Value,
+    reasoning: Option<&crate::ir::Reasoning>,
+) -> MediaOutcome {
+    let req = build_gemini_image_request(model, body, reasoning);
     let cfg = app.cfg();
     let t = Target {
         acct,
@@ -543,19 +607,7 @@ async fn gemini_image(app: &App, acct: &Account, headers: &HeaderMap, model: &st
         let v = crate::antigravity::unwrap(
             read_json_checked(send_checked(app, acct, &p.url, &p.headers, &p.body).await?).await?,
         );
-        for part in v["candidates"][0]["content"]["parts"].as_array().into_iter().flatten() {
-            if part["thought"].as_bool() == Some(true) {
-                continue;
-            }
-            let inline = part.get("inlineData").or_else(|| part.get("inline_data"));
-            if let Some(d) = inline.and_then(|i| i["data"].as_str()).filter(|d| !d.is_empty()) {
-                let mime = inline
-                    .and_then(|i| i["mimeType"].as_str().or_else(|| i["mime_type"].as_str()))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("image/png");
-                images.push((mime.to_string(), d.to_string()));
-            }
-        }
+        images.extend(extract_gemini_images(&v));
     }
     if images.is_empty() {
         return Err(MediaError::from(fail(502, "the model answered without an image")));
@@ -570,6 +622,7 @@ async fn image_once(
     model: &str,
     body: &Value,
     edit: bool,
+    reasoning: Option<&crate::ir::Reasoning>,
 ) -> MediaOutcome {
     let (_, oauth) = creds(acct);
     match acct.provider {
@@ -582,7 +635,7 @@ async fn image_once(
         }
         Provider::Vertex if model.starts_with("imagen-") => imagen(app, acct, headers, model, body).await,
         Provider::Gemini | Provider::Vertex | Provider::Antigravity => {
-            gemini_image(app, acct, headers, model, body).await
+            gemini_image(app, acct, headers, model, body, reasoning).await
         }
         p => Err(MediaError::from(fail(400, format!("{} accounts can't generate images", p.as_str())))),
     }
@@ -751,13 +804,14 @@ pub async fn images(app: Arc<App>, headers: HeaderMap, body: Value, edit: bool) 
     if edit && image_inputs(&body).is_empty() {
         return Err(fail(400, "an `image` to edit is required"));
     }
-    let model = body["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(DEFAULT_IMAGE_MODEL).to_string();
+    let raw_model = body["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(DEFAULT_IMAGE_MODEL);
+    let (model, reasoning) = crate::ir::split_model_suffix(raw_model);
     let app2 = app.clone();
     let session = crate::affinity::session_identity(&headers, &body);
     let client_headers = headers.clone();
     with_accounts(&app, &model, "images", session, &client_headers, move |acct, upstream_model| {
-        let (app, headers, body) = (app2.clone(), headers.clone(), body.clone());
-        async move { image_once(&app, &acct, &headers, &upstream_model, &body, edit).await }
+        let (app, headers, body, reasoning) = (app2.clone(), headers.clone(), body.clone(), reasoning.clone());
+        async move { image_once(&app, &acct, &headers, &upstream_model, &body, edit, reasoning.as_ref()).await }
     })
     .await
 }
@@ -931,7 +985,9 @@ mod tests {
             ("1080x1920", Some("9:16"), Some("2k")),
             ("2048x2048", Some("1:1"), Some("2k")),
             ("2048x1152", Some("16:9"), Some("2k")),
-            ("21:9", Some("21:9"), None),
+            ("2048x1024", Some("2:1"), Some("2k")),
+            ("1024x2048", Some("1:2"), Some("2k")),
+            ("20:9", Some("20:9"), None),
             ("auto", Some("auto"), None),
             ("2k", None, Some("2k")),
             ("1k", None, Some("1k")),
@@ -947,6 +1003,10 @@ mod tests {
             assert!(out.get("size").is_none(), "{size}: mapped size should be removed");
             assert!(out.get("stream").is_none());
         }
+        assert!(is_official_xai_base("https://us.api.x.ai/v1"));
+        assert!(is_official_xai_base("https://us-east-1.api.x.ai/v1"));
+        assert!(!is_official_xai_base("https://api.x.ai.attacker.invalid/v1"));
+        assert!(!is_official_xai_base("https://.api.x.ai/v1"));
 
         // Caller-supplied aspect_ratio and resolution are never overwritten.
         let keep_aspect = prepare_openai_image_request(
@@ -1001,6 +1061,40 @@ mod tests {
             assert!(out.get("aspect_ratio").is_none());
             assert!(out.get("resolution").is_none());
         }
+    }
+
+    #[test]
+    fn gemini_image_splits_reasoning_suffix_and_skips_thought_drafts() {
+        let (model, reasoning) = crate::ir::split_model_suffix("gemini-nano-banana-3(high)");
+        assert_eq!(model, "gemini-nano-banana-3");
+        assert!(crate::vertex::requires_global_location(&model));
+        let req = build_gemini_image_request(
+            &model,
+            &json!({ "prompt": "a mountain", "size": "1024x1024" }),
+            reasoning.as_ref(),
+        );
+        assert_eq!(req["generationConfig"]["imageConfig"]["aspectRatio"], "1:1");
+        assert_eq!(req["generationConfig"]["thinkingConfig"], json!({ "thinkingLevel": "high" }));
+
+        let nb21 = build_gemini_image_request(
+            "gemini-nano-banana-2.1",
+            &json!({ "prompt": "a mountain" }),
+            reasoning.as_ref(),
+        );
+        assert!(nb21["generationConfig"].get("thinkingConfig").is_none());
+
+        let extracted = extract_gemini_images(&json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "inlineData": { "mimeType": "image/png", "data": "RFJBRlQ=" } },
+                        { "inline_data": { "mime_type": "image/png", "data": "" } },
+                        { "inline_data": { "mime_type": "image/webp", "data": "RklOQUw=" } }
+                    ]
+                }
+            }]
+        }));
+        assert_eq!(extracted, vec![("image/webp".to_string(), "RklOQUw=".to_string())]);
     }
 
     #[test]

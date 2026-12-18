@@ -86,6 +86,12 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
             }
             let inline = g(p, "inlineData", "inline_data");
             if inline.is_object() {
+                if p["thought"].as_bool() == Some(true) {
+                    if let Some(sig) = sig {
+                        parts.push(Part::Reasoning { text: String::new(), sig: Some(sig) });
+                    }
+                    continue;
+                }
                 let mime = g(inline, "mimeType", "mime_type")
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -285,10 +291,13 @@ fn strip_schema(v: &Value) -> Value {
     }
 }
 
-fn is_nano_banana_3(model: &str) -> bool {
-    let m = model.trim();
-    let m = m.strip_prefix("models/").unwrap_or(m);
-    m.eq_ignore_ascii_case("gemini-nano-banana-3")
+fn normalize_model_name(model: &str) -> String {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.strip_prefix("models/").unwrap_or(&lower).to_string()
+}
+
+pub(crate) fn is_nano_banana_3(model: &str) -> bool {
+    normalize_model_name(model) == "gemini-nano-banana-3"
 }
 
 /// Share effort and budget normalization between translated requests and native
@@ -353,7 +362,8 @@ pub fn drop_empty_system_parts(body: &mut Value) {
 }
 
 fn image_model(model: &str) -> bool {
-    model.contains("-image") || model.starts_with("gemini-nano-banana-")
+    let m = normalize_model_name(model);
+    m.contains("-image") || m.starts_with("gemini-nano-banana-")
 }
 
 pub fn apply_native_reasoning(body: &mut Value, reasoning: &Reasoning, model: &str) {
@@ -533,11 +543,13 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     if let Some(m) = req.max_tokens {
         gc.insert("maxOutputTokens".into(), m.into());
     }
-    if let Some(t) = req.temperature {
-        gc.insert("temperature".into(), t.into());
-    }
-    if let Some(t) = req.top_p {
-        gc.insert("topP".into(), t.into());
+    if !is_nano_banana_3(model) {
+        if let Some(t) = req.temperature {
+            gc.insert("temperature".into(), t.into());
+        }
+        if let Some(t) = req.top_p {
+            gc.insert("topP".into(), t.into());
+        }
     }
     if !req.stop.is_empty() {
         gc.insert("stopSequences".into(), req.stop.clone().into());
@@ -616,7 +628,10 @@ impl Parser {
         }
         let cand = &v["candidates"][0];
         for p in cand["content"]["parts"].as_array().into_iter().flatten() {
-            let sig = p["thoughtSignature"].as_str().filter(|s| !s.is_empty()).map(|s| Sig::Gemini(s.to_string()));
+            let sig = g(p, "thoughtSignature", "thought_signature")
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| Sig::Gemini(s.to_string()));
             if let Some(fc) = p.get("functionCall") {
                 let key = self.tools;
                 self.tools += 1;
@@ -1008,9 +1023,17 @@ mod tests {
 
     #[test]
     fn nano_banana_3_supports_thinking_levels_and_skips_thought_draft_images() {
-        let bare = build_request(&Request::default(), "gemini-nano-banana-3");
-        assert_eq!(bare["generationConfig"]["responseModalities"], json!(["TEXT", "IMAGE"]));
-        assert!(bare["generationConfig"].get("thinkingConfig").is_none());
+        for model in ["gemini-nano-banana-3", "GEMINI-NANO-BANANA-3", "models/gemini-nano-banana-3"] {
+            let bare =
+                build_request(&Request { temperature: Some(0.7), top_p: Some(0.9), ..Default::default() }, model);
+            assert_eq!(bare["generationConfig"]["responseModalities"], json!(["TEXT", "IMAGE"]), "{model}");
+            assert!(bare["generationConfig"].get("thinkingConfig").is_none(), "{model}");
+            assert!(bare["generationConfig"].get("temperature").is_none(), "{model}");
+            assert!(bare["generationConfig"].get("topP").is_none(), "{model}");
+        }
+        let mut nb21 = json!({ "generationConfig": { "thinkingConfig": { "thinkingLevel": "high" } } });
+        apply_native_reasoning(&mut nb21, &Reasoning::default(), "GEMINI-NANO-BANANA-2.1");
+        assert!(nb21["generationConfig"].get("thinkingConfig").is_none());
 
         for (reasoning, expected) in [
             (Reasoning { disabled: true, ..Default::default() }, "minimal"),
@@ -1029,7 +1052,8 @@ mod tests {
             assert_eq!(native["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected);
         }
 
-        // Draft thought images must be skipped while final images are emitted.
+        // Draft thought images must be skipped (supporting both camelCase and snake_case signatures)
+        // while final images are emitted.
         let mut parser = Parser::default();
         let mut out = Vec::new();
         let chunk = json!({
@@ -1037,7 +1061,7 @@ mod tests {
                 "content": {
                     "role": "model",
                     "parts": [
-                        { "thought": true, "thoughtSignature": "sig-draft", "inlineData": { "mimeType": "image/png", "data": "RFJBRlQ=" } },
+                        { "thought": true, "thought_signature": "sig-draft", "inline_data": { "mime_type": "image/png", "data": "RFJBRlQ=" } },
                         { "inlineData": { "mimeType": "image/png", "data": "RklOQUw=" } }
                     ]
                 },
@@ -1054,5 +1078,25 @@ mod tests {
             })
             .collect();
         assert_eq!(images, ["RklOQUw="]);
+
+        // Replaying Gemini history with a draft thought image omits the draft image from IR parts.
+        let replayed = parse_request(&json!({
+            "contents": [{
+                "role": "model",
+                "parts": [
+                    { "thought": true, "thoughtSignature": "sig-hist", "inlineData": { "mimeType": "image/png", "data": "RFJBRlQ=" } },
+                    { "inlineData": { "mimeType": "image/png", "data": "RklOQUw=" } }
+                ]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(replayed.messages[0].parts.len(), 2);
+        assert!(matches!(
+            &replayed.messages[0].parts[0],
+            Part::Reasoning { text, sig: Some(Sig::Gemini(s)) } if text.is_empty() && s == "sig-hist"
+        ));
+        assert!(
+            matches!(&replayed.messages[0].parts[1], Part::Image(Image::Base64 { data, .. }) if data == "RklOQUw=")
+        );
     }
 }

@@ -69,7 +69,6 @@ const LEVELS: &[(&str, &[&str])] = &[
     ("gemini-3-7-flash", &["low", "medium", "high"]),
     ("gemini-3-6-flash", &["minimal", "low", "medium", "high"]),
     ("gemini-3-5-flash", &["minimal", "low", "medium", "high"]),
-    ("gemini-3-1-pro", &["low", "high"]),
     ("grok-4-7", &["low", "medium", "high", "xhigh"]),
     ("grok-4-6", &["low", "medium", "high", "xhigh"]),
     ("grok-4-5", &["low", "medium", "high"]),
@@ -79,7 +78,6 @@ const LEVELS: &[(&str, &[&str])] = &[
     ("glm-5-3-flash", &["low", "high", "max"]),
     ("deepseek-v4-pro", &["high", "max"]),
     ("deepseek-v4-flash", &["high", "max"]),
-    ("deepseek-v4-1-flash", &["high", "max"]),
     ("deepseek-v4-1-flash-1017", &["none", "low", "high", "max"]),
     ("swe-2-1", &["low", "medium", "high", "xhigh", "max"]),
     ("swe-2-1-lightning", &["low", "medium", "high", "xhigh", "max"]),
@@ -87,7 +85,6 @@ const LEVELS: &[(&str, &[&str])] = &[
     ("swe-2-lightning", &["medium", "high", "max"]),
     ("swe-2-flash", &["medium", "high", "max"]),
     ("swe-2-flash-lightning", &["medium", "high", "max"]),
-    ("swe-1-7-lightning", &["medium"]),
     ("inkling", &["none", "low", "medium", "high", "xhigh", "max"]),
     ("nemotron-3-5-super", &["none", "medium", "high"]),
     ("nemotron-3-5-lightning", &["none", "high"]),
@@ -104,6 +101,7 @@ const FAST: &[&str] = &["claude-opus-5-5", "claude-opus-5"];
 fn has_effort_suffix(m: &str) -> bool {
     [
         "-none",
+        "-minimal",
         "-low",
         "-medium",
         "-high",
@@ -141,7 +139,7 @@ fn clamp(requested: Option<&str>, allowed: &[&str], default: &str) -> String {
     if let Some(a) = allowed.iter().find(|a| a.eq_ignore_ascii_case(req)) {
         return a.to_string();
     }
-    let Some(ri) = ORDER.iter().position(|o| *o == req) else { return default.into() };
+    let Some(ri) = ORDER.iter().position(|o| o.eq_ignore_ascii_case(req)) else { return default.into() };
     allowed
         .iter()
         .filter_map(|a| ORDER.iter().position(|o| o == a).map(|i| (a, i)))
@@ -180,7 +178,8 @@ pub fn model_uid(model: &str, effort: Option<&str>) -> String {
     if has_effort_suffix(&base) {
         return base;
     }
-    let effort = effort.map(|e| match e {
+    let effort_owned = effort.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
+    let effort = effort_owned.as_deref().map(|e| match e {
         "off" | "disabled" => "none",
         "auto" | "adaptive" => "high",
         other => other,
@@ -216,7 +215,14 @@ pub fn model_uid(model: &str, effort: Option<&str>) -> String {
             .into();
         }
         "swe-1-7" => return if effort == Some("medium") { "swe-1-7-medium" } else { "swe-1-7" }.into(),
-        "swe-1-6" => return if effort == Some("fast") { "swe-1-6-fast" } else { "swe-1-6" }.into(),
+        "swe-1-6" => {
+            return match effort {
+                Some("fast") => "swe-1-6-fast",
+                Some("slow") => "swe-1-6-slow",
+                _ => "swe-1-6",
+            }
+            .into();
+        }
         _ => {}
     }
     let base = if base == "gemini-3-flash" { "gemini-3-8-flash".to_string() } else { base };
@@ -1410,7 +1416,18 @@ mod tests {
         assert_eq!(model_uid("swe-2.1-priority", None), "swe-2-1-priority");
         assert_eq!(model_uid("swe-1-6", None), "swe-1-6");
         assert_eq!(model_uid("swe-1-6", Some("fast")), "swe-1-6-fast");
+        assert_eq!(model_uid("swe-1-6", Some("slow")), "swe-1-6-slow");
         assert_eq!(model_uid("swe-1-6-slow", Some("high")), "swe-1-6-slow");
+        assert_eq!(model_uid("muse-wonder-1-0-minimal", Some("high")), "muse-wonder-1-0-minimal");
+        // Mixed-case and whitespace efforts normalize cleanly across all branches.
+        assert_eq!(model_uid("claude-opus-4-6-1m", Some(" NONE ")), "claude-opus-4-6-1m");
+        assert_eq!(model_uid("claude-opus-4-6-1m", Some("OFF")), "claude-opus-4-6-1m");
+        assert_eq!(model_uid("glm-5-2-1m", Some("MAX")), "glm-5-2-max-1m");
+        assert_eq!(model_uid("glm-5-2", Some("DISABLED")), "glm-5-2-none");
+        assert_eq!(model_uid("swe-1-6", Some("FAST")), "swe-1-6-fast");
+        assert_eq!(model_uid("swe-1-6", Some("SLOW")), "swe-1-6-slow");
+        assert_eq!(model_uid("swe-2-1-lightning", Some("MINIMAL")), "swe-2-1-low-lightning");
+        assert_eq!(model_uid("claude-opus-5-5", Some(" HIGH-FAST ")), "claude-opus-5-5-high-fast");
         for model in crate::accounts::Provider::Devin.builtin_models() {
             for effort in [
                 None,

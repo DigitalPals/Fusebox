@@ -28,9 +28,8 @@ pub fn base_url(location: &str) -> String {
 /// Models served only on Vertex AI's `global` endpoint (`locations/global`);
 /// regional endpoints return 404.
 pub fn requires_global_location(model: &str) -> bool {
-    let norm = model.trim();
-    let norm = norm.strip_prefix("models/").unwrap_or(norm);
-    norm.eq_ignore_ascii_case("gemini-nano-banana-3")
+    let lower = model.trim().to_ascii_lowercase();
+    lower.strip_prefix("models/").unwrap_or(&lower) == "gemini-nano-banana-3"
 }
 
 fn is_google_vertex_host(host: &str) -> bool {
@@ -42,17 +41,11 @@ fn is_google_vertex_host(host: &str) -> bool {
             && h.len() > "aiplatform..rep.googleapis.com".len())
 }
 
-/// Rewrites a Google Vertex regional/REP host and any Vertex
-/// `/projects/<project>/locations/<loc>` path segment in `base` to `location`,
-/// while keeping custom relay hosts and unrelated path prefixes intact.
-pub fn rewrite_location_url(base: &str, location: &str) -> String {
+fn rewrite_url_for_location(url: &mut url::Url, location: &str) {
     let loc = location.trim();
     if loc.is_empty() {
-        return base.to_string();
+        return;
     }
-    let Ok(mut url) = url::Url::parse(base.trim()) else {
-        return base.to_string();
-    };
     let mut segs: Vec<String> = url.path().split('/').map(str::to_string).collect();
     let mut changed = false;
     for i in 0..segs.len().saturating_sub(3) {
@@ -67,13 +60,106 @@ pub fn rewrite_location_url(base: &str, location: &str) -> String {
     if changed {
         url.set_path(&segs.join("/"));
     }
-    if url.host_str().is_some_and(is_google_vertex_host)
+    if url.scheme() == "https"
+        && matches!(url.port(), None | Some(443))
+        && url.host_str().is_some_and(is_google_vertex_host)
         && let Ok(target) = url::Url::parse(&base_url(loc))
         && let Some(host) = target.host_str()
     {
         let _ = url.set_host(Some(host));
     }
-    url.as_str().trim_end_matches('/').to_string()
+}
+
+#[cfg(test)]
+fn rewrite_location_url(base: &str, location: &str) -> String {
+    let Ok(mut url) = url::Url::parse(base.trim()) else {
+        return base.to_string();
+    };
+    rewrite_url_for_location(&mut url, location);
+    if url.query().is_none() && url.fragment().is_none() {
+        url.as_str().trim_end_matches('/').to_string()
+    } else {
+        url.to_string()
+    }
+}
+
+/// Builds a Vertex AI model endpoint URL using URL components so configured paths
+/// (including pre-configured `/projects/.../locations/...` or `/publishers/...` prefixes)
+/// and query parameters compose cleanly with actions like `streamGenerateContent?alt=sse`.
+pub fn endpoint_url(
+    base: Option<&str>,
+    oauth: bool,
+    project: &str,
+    location: &str,
+    model: &str,
+    action: &str,
+) -> String {
+    let global_only = requires_global_location(model);
+    let effective_location = if global_only {
+        if !location.trim().is_empty() && !location.trim().eq_ignore_ascii_case("global") {
+            tracing::debug!(
+                model,
+                configured_location = location,
+                "vertex model requires the global endpoint; routing via locations/global"
+            );
+        }
+        "global"
+    } else {
+        location
+    };
+    let raw_base = match base {
+        Some(b) => b.trim().to_string(),
+        None if oauth => base_url(effective_location),
+        None => "https://aiplatform.googleapis.com".to_string(),
+    };
+    let (action_name, action_query) = match action.split_once('?') {
+        Some((name, query)) => (name, Some(query)),
+        None => (action, None),
+    };
+    let Ok(mut url) = url::Url::parse(&raw_base) else {
+        let trimmed = raw_base.trim_end_matches('/');
+        return if oauth {
+            format!(
+                "{trimmed}/v1/projects/{project}/locations/{effective_location}/publishers/google/models/{model}:{action}"
+            )
+        } else {
+            format!("{trimmed}/v1/publishers/google/models/{model}:{action}")
+        };
+    };
+    if global_only {
+        rewrite_url_for_location(&mut url, "global");
+    }
+    let existing = url.path().trim_end_matches('/');
+    let full_path = if existing.contains("/publishers/") {
+        if existing.ends_with("/models") {
+            format!("{existing}/{model}:{action_name}")
+        } else {
+            format!("{existing}/models/{model}:{action_name}")
+        }
+    } else if existing.contains("/projects/") && existing.contains("/locations/") {
+        format!("{existing}/publishers/google/models/{model}:{action_name}")
+    } else if oauth {
+        format!(
+            "{existing}/v1/projects/{project}/locations/{effective_location}/publishers/google/models/{model}:{action_name}"
+        )
+    } else {
+        format!("{existing}/v1/publishers/google/models/{model}:{action_name}")
+    };
+    url.set_path(&full_path);
+    if let Some(query) = action_query {
+        let mut pairs = url.query_pairs_mut();
+        for pair in query.split('&').filter(|s| !s.is_empty()) {
+            match pair.split_once('=') {
+                Some((k, v)) => {
+                    pairs.append_pair(k, v);
+                }
+                None => {
+                    pairs.append_key_only(pair);
+                }
+            }
+        }
+    }
+    url.to_string()
 }
 
 fn pem_der(pem: &str) -> Result<(Vec<u8>, bool)> {
@@ -256,6 +342,46 @@ mod tests {
         assert_eq!(
             rewrite_location_url("https://us-central1-aiplatform.googleapis.com.attacker.invalid", "global"),
             "https://us-central1-aiplatform.googleapis.com.attacker.invalid"
+        );
+        assert_eq!(
+            rewrite_location_url("http://us-central1-aiplatform.googleapis.com:8080", "global"),
+            "http://us-central1-aiplatform.googleapis.com:8080"
+        );
+        // Composed endpoint URLs avoid duplicating project/location segments and preserve queries.
+        assert_eq!(
+            endpoint_url(
+                Some("https://europe-west4-aiplatform.googleapis.com/v1/projects/p/locations/europe-west4"),
+                true,
+                "p",
+                "europe-west4",
+                "gemini-nano-banana-3",
+                "generateContent",
+            ),
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/gemini-nano-banana-3:generateContent"
+        );
+        assert_eq!(
+            endpoint_url(
+                Some("https://relay.example.invalid/vertex?tenant=a"),
+                true,
+                "p",
+                "us-central1",
+                "gemini-nano-banana-3",
+                "streamGenerateContent?alt=sse",
+            ),
+            "https://relay.example.invalid/vertex/v1/projects/p/locations/global/publishers/google/models/gemini-nano-banana-3:streamGenerateContent?tenant=a&alt=sse"
+        );
+        assert_eq!(
+            endpoint_url(
+                Some(
+                    "https://relay.example.invalid/v1/projects/p/locations/us-central1/publishers/google/models?tenant=a"
+                ),
+                false,
+                "",
+                "",
+                "gemini-nano-banana-3",
+                "generateContent",
+            ),
+            "https://relay.example.invalid/v1/projects/p/locations/global/publishers/google/models/gemini-nano-banana-3:generateContent?tenant=a"
         );
 
         let dir = std::env::temp_dir().join(format!("fusebox-vertex-global-{}", uuid::Uuid::new_v4()));
