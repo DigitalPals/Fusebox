@@ -271,6 +271,17 @@ extension Account {
         watch == nil && kind != "api-key" && Provider.signIn.contains(provider)
     }
 
+    /// Where the provider lets you change or cancel the plan (signed-in accounts, "Subscription")
+    /// or see billing (API keys and the Vertex service account, "Billing"). Kept in step with
+    /// ui/app.js `MANAGE`/`manageOf`/`manageRowHTML`. Nil for OpenAI-compatible groups and keys of
+    /// providers without an api-key page.
+    public var manageLink: ManageLink? {
+        let hit = ManageLink.table["\(provider):\(kind)"] ?? (kind == "api-key" ? nil : ManageLink.table[provider])
+        guard let hit, let url = URL(string: hit.0) else { return nil }
+        let label = kind == "api-key" || kind == "service-account" ? "Billing" : "Subscription"
+        return ManageLink(label: label, url: url, text: hit.1)
+    }
+
     /// Subscriptions that can report limits get meters; API keys have none.
     public var metered: Bool {
         (kind == "oauth" && ["claude", "codex", "meta"].contains(provider))
@@ -581,4 +592,30 @@ extension RequestLog {
         let chunkText = (chunks ?? 0) > 0 ? " It used \(chunks!) embedding chunks." : ""
         return base + tries + chunkText + end
     }
+}
+
+/// The account page's link to the provider's own subscription or billing page.
+public struct ManageLink: Equatable, Sendable {
+    public var label: String
+    public var url: URL
+    public var text: String
+
+    /// `"<provider>:<kind>"` first, else `<provider>` unless the kind is api-key.
+    /// Copy of ui/app.js `MANAGE`: change both together.
+    static let table: [String: (String, String)] = [
+        "claude": ("https://claude.ai/settings/billing", "Manage on claude.ai"),
+        "claude:api-key": ("https://platform.claude.com/settings/billing", "platform.claude.com"),
+        "codex": ("https://chatgpt.com/#settings/Account", "Manage on chatgpt.com"),
+        "codex:api-key": ("https://platform.openai.com/settings/organization/billing/overview", "platform.openai.com"),
+        "antigravity": ("https://one.google.com/settings", "Manage on Google One"),
+        "gemini": ("https://one.google.com/settings", "Manage on Google One"),
+        "gemini:api-key": ("https://aistudio.google.com/apikey", "Google AI Studio"),
+        "vertex": ("https://console.cloud.google.com/billing", "Google Cloud"),
+        "xai": ("https://grok.com/plans", "Manage on grok.com"),
+        "xai:api-key": ("https://console.x.ai/", "console.x.ai"),
+        "kimi": ("https://www.kimi.com/code/console", "Manage on kimi.com"),
+        "meta": ("https://www.meta.ai/", "Manage on meta.ai"),
+        "meta:api-key": ("https://dev.meta.ai/", "dev.meta.ai"),
+        "devin": ("https://windsurf.com/subscription/manage-plan", "Manage on windsurf.com"),
+    ]
 }

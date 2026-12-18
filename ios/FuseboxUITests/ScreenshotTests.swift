@@ -224,6 +224,24 @@ final class ScreenshotTests: XCTestCase {
         shot("signin-02-dashboard")
     }
 
+    /// A Claude subscription's page, scrolled to its Sign-in card with the "Subscription" row that
+    /// links to claude.ai. Looks only: it never opens the link.
+    func testManageLink() throws {
+        app.launch()
+        waitForData()
+        tab("Accounts")
+        XCTAssertTrue(app.descendants(matching: .any)["accounts"].waitForExistence(timeout: 10))
+        let rows = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'account-row-'"))
+        let row = rows.matching(NSPredicate(format: "label CONTAINS 'Claude'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "no Claude account in Accounts")
+        row.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["account-detail"].waitForExistence(timeout: 10))
+        sleep(2)
+        app.swipeUp(); app.swipeUp(); app.swipeUp()
+        sleep(1)
+        shot("manage-01-signin-card")
+    }
+
     /// The watch-only account's row (`subscription-…` or `account-row-…`), else the first
     /// Antigravity one: an app without watch support doesn't say "Watch only".
     private func antigravityRow(_ prefix: String) -> XCUIElement {
