@@ -2526,7 +2526,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     let mut last_error: Option<(u16, Value)> = None;
     let mut retry_same: Option<String> = None;
     let mut uncompressed_fallback = false;
-    let mut pending_compression_latch = false;
+    let mut pending_compression_latch: Option<(String, u16)> = None;
     // Same-account retries for blips (capacity errors, soft rate limits).
     let mut soft_tries: HashMap<String, u32> = HashMap::new();
     // A pinned call (the dashboard's account test) gets exactly one account:
@@ -2668,6 +2668,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         // client sees any of the answer.
         let mut durable = if inferred { None } else { app.sessions.begin_persist(&selected) };
         let (acct, upstream_model) = (selected.account, selected.model);
+        // Consumed on this attempt only so refresh/connect/timeout failovers never leak it.
+        let compression_latch = pending_compression_latch.take().filter(|(id, _)| id == &acct.id);
 
         if let Err(e) = crate::oauth::ensure_ready(&app, &acct).await {
             let failure = crate::diagnostics::Failure {
@@ -2891,13 +2893,18 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             } else {
                 formats::translated_error_body(call.format, native, status, &msg)
             };
-            if pending_compression_latch {
-                pending_compression_latch = false;
-                if !compression_rejected(status, &text) {
+            if let Some((_, initial_status)) = compression_latch {
+                let confirmed = if initial_status == 415 {
+                    !compression_rejected(status, &text) && !matches!(status, 429 | 500..=599)
+                } else {
+                    matches!(status, 400 | 422) && !compression_rejected(status, &text)
+                };
+                if confirmed {
                     app.codex_compression_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
                     tracing::warn!(
                         request_id = tracker.log.id,
                         account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                        initial_status,
                         status,
                         "confirmed ChatGPT Codex rejected zstd compression; disabling request compression until reload or restart"
                     );
@@ -2905,7 +2912,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             }
             if prepared.compressed && !uncompressed_fallback && compression_rejected(status, &text) {
                 uncompressed_fallback = true;
-                pending_compression_latch = true;
+                pending_compression_latch = Some((acct.id.clone(), status));
                 tracing::warn!(
                     request_id = tracker.log.id,
                     account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
@@ -3107,8 +3114,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             continue;
         }
 
-        if pending_compression_latch {
-            pending_compression_latch = false;
+        if compression_latch.is_some() {
             app.codex_compression_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(
                 request_id = tracker.log.id,
@@ -5081,6 +5087,14 @@ mod fast_relay_tests {
                             .status(400)
                             .body(axum::body::Body::from(r#"{"error":{"message":"tool decompress failed"}}"#))
                             .unwrap(),
+                        "400-then-504" if enc.is_some() => axum::response::Response::builder()
+                            .status(400)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"invalid Content-Encoding: zstd"}}"#))
+                            .unwrap(),
+                        "400-then-504" => axum::response::Response::builder()
+                            .status(504)
+                            .body(axum::body::Body::from(r#"{"error":{"message":"gateway timeout"}}"#))
+                            .unwrap(),
                         "400-param" => axum::response::Response::builder()
                             .status(400)
                             .body(axum::body::Body::from(
@@ -5150,6 +5164,14 @@ mod fast_relay_tests {
         assert_eq!(drain_reply_status(execute(app_400_both.clone(), codex_call(sample())).await).await, 400);
         assert_eq!(*requests.lock(), vec![Some("zstd".into()), None]);
         assert!(!app_400_both.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
+
+        // D2. A 400 followed by a transient 5xx on the uncompressed retry must NOT disable compression.
+        *mode.lock() = "400-then-504";
+        requests.lock().clear();
+        let app_400_5xx = mock_codex_app(&origin, true, true, Some(&origin)).await;
+        assert_eq!(drain_reply_status(execute(app_400_5xx.clone(), codex_call(sample())).await).await, 504);
+        assert_eq!(*requests.lock(), vec![Some("zstd".into()), None]);
+        assert!(!app_400_5xx.codex_compression_disabled.load(std::sync::atomic::Ordering::Relaxed));
 
         // E. Ordinary 400 is never retried and never disables compression.
         *mode.lock() = "400-plain";

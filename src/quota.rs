@@ -2146,6 +2146,89 @@ mod tests {
             .expect("normalized feature limit");
         assert_eq!(bengalfox.scope, Scope::Feature("codex_bengalfox".into()));
         assert_eq!(bengalfox.used_percent, Some(100.0));
+        drop(st);
+
+        // Canonical IDs inside `rate_limits` take precedence over an outer display `limit_name`.
+        observe_codex_event(
+            acct,
+            &json!({
+                "type": "codex.rate_limits",
+                "limit_name": "Codex",
+                "rate_limits": {
+                    "metered_limit_name": "CODEX-BENGALFOX",
+                    "primary": { "window_minutes": 300, "used_percent": 55.0, "reset_at": 4102444800i64 }
+                }
+            }),
+            epoch,
+        );
+        {
+            let st = acct.state.lock();
+            assert_eq!(st.quota.five_hour_remaining("gpt-6-astra"), Some(90.0));
+            assert_eq!(
+                st.quota
+                    .limits
+                    .iter()
+                    .find(|l| l.id == "additional:codex_bengalfox:primary_window")
+                    .unwrap()
+                    .used_percent,
+                Some(55.0)
+            );
+        }
+        observe_codex_event(
+            acct,
+            &json!({
+                "type": "codex.rate_limits",
+                "limit_name": "ChatGPT Plus",
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "primary": { "window_minutes": 300, "used_percent": 15.0, "reset_at": 4102444800i64 }
+                }
+            }),
+            epoch,
+        );
+        {
+            let st = acct.state.lock();
+            assert_eq!(st.quota.five_hour_remaining("gpt-6-astra"), Some(85.0));
+            assert!(!st.quota.limits.iter().any(|l| l.id.starts_with("additional:codex:")));
+        }
+
+        // `allowed: false` alongside an untimed primary window must still exhaust `codex:gate`
+        // with the window's reset time, without creating a sticky `codex:primary_window` limit,
+        // and a subsequent `/wham/usage` with `allowed: true` clears it.
+        observe_codex_event(
+            acct,
+            &json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "allowed": false,
+                    "primary": { "reset_at": 4102444800i64 }
+                }
+            }),
+            epoch,
+        );
+        {
+            let st = acct.state.lock();
+            assert!(st.quota.exhausted("gpt-6-astra"));
+            assert!(!st.quota.limits.iter().any(|l| l.id == "codex:primary_window"));
+            let gate = st.quota.limits.iter().find(|l| l.id == "codex:gate").expect("codex gate");
+            assert_eq!(gate.used_percent, Some(100.0));
+            assert!(gate.resets_at.is_some());
+        }
+        {
+            let mut st = acct.state.lock();
+            usage(
+                &mut st,
+                Provider::Codex,
+                &json!({
+                    "rate_limit": {
+                        "allowed": true,
+                        "limit_reached": false,
+                        "primary_window": { "limit_window_seconds": 18000, "used_percent": 15, "reset_at": 4102444800i64 }
+                    }
+                }),
+            );
+            assert!(!st.quota.exhausted("gpt-6-astra"));
+        }
     }
 
     #[test]

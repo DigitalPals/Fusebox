@@ -79,8 +79,11 @@ fn rate(v: &Value, id: &str, name: &str, scope: Scope, skip_untimed_account: boo
             .filter(|s| *s >= 1.0 && s.fract() == 0.0 && *s < 366.0 * 86_400.0)
             .map(|s| s as i64);
         let used = if reached && used >= 99.0 { 100.0 } else { used.clamp(0.0, 100.0) };
+        let recorded = !account || secs.is_some() || !skip_untimed_account;
         if used >= 100.0 {
-            exhausted = true;
+            if recorded {
+                exhausted = true;
+            }
             exhausted_resets.extend(reset(w));
         }
         if account {
@@ -253,10 +256,10 @@ pub(super) fn codex_event(v: &Value) -> Reading {
     let metered_name = text(field(v, "metered_limit_name", "meteredLimitName"))
         .or_else(|| text(field(v, "metered_feature", "meteredFeature")))
         .or_else(|| text(field(v, "limit_id", "limitId")))
-        .or_else(|| text(field(v, "limit_name", "limitName")))
         .or_else(|| text(field(rl, "metered_limit_name", "meteredLimitName")))
         .or_else(|| text(field(rl, "metered_feature", "meteredFeature")))
         .or_else(|| text(field(rl, "limit_id", "limitId")))
+        .or_else(|| text(field(v, "limit_name", "limitName")))
         .or_else(|| text(field(rl, "limit_name", "limitName")));
     let is_account = metered_name.as_deref().is_none_or(|name| codex_normalize_limit_id(name, false) == "codex");
     if is_account {
