@@ -1154,38 +1154,45 @@ fn cloak_body(body: &mut Value, count_tokens: bool, cache_defaults: bool) {
 /// blocks after it, so any later `scope: "global"` would fail with HTTP 400. Drop `scope`
 /// from later global blocks while leaving valid global-first prefixes intact.
 fn normalize_claude_cache_scope(body: &mut Value) {
+    fn visit(block: &mut Value, seen_narrower: &mut bool) {
+        if let Some(cc) = block.get_mut("cache_control").and_then(Value::as_object_mut)
+            && cc.get("type").is_some_and(Value::is_string)
+        {
+            if cc.get("scope").and_then(Value::as_str) != Some("global") {
+                *seen_narrower = true;
+            } else if *seen_narrower {
+                cc.remove("scope");
+            }
+        }
+        // Recurse into nested `tool_result.content` arrays so inner breakpoints
+        // participate in evaluation order (`tools` -> `system` -> `messages`).
+        if let Some(nested) = block.get_mut("content").and_then(Value::as_array_mut) {
+            for child in nested {
+                visit(child, seen_narrower);
+            }
+        }
+    }
     let mut seen_narrower = false;
-    let mut visit = |block: &mut Value| {
-        let Some(cc) = block.get_mut("cache_control").and_then(Value::as_object_mut) else { return };
-        if !cc.get("type").is_some_and(Value::is_string) {
-            return;
-        }
-        if cc.get("scope").and_then(Value::as_str) != Some("global") {
-            seen_narrower = true;
-        } else if seen_narrower {
-            cc.remove("scope");
-        }
-    };
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools {
-            visit(tool);
+            visit(tool, &mut seen_narrower);
         }
     }
     if let Some(system) = body.get_mut("system").and_then(Value::as_array_mut) {
         for block in system {
-            visit(block);
+            visit(block, &mut seen_narrower);
         }
     }
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
         for message in messages {
             if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
                 for block in content {
-                    visit(block);
+                    visit(block, &mut seen_narrower);
                 }
             }
         }
     }
-    visit(body);
+    visit(body, &mut seen_narrower);
 }
 
 /// The caller's own system blocks as `<system-reminder>` text blocks: without Claude
@@ -5064,5 +5071,26 @@ mod tests {
         });
         cloak_body(&mut after_identity, false, true);
         assert!(after_identity["messages"][0]["content"][0]["cache_control"].get("scope").is_none());
+
+        // A leading `tool_result` with a nested unscoped breakpoint inside `tool_result.content`
+        // precedes relocated system reminders and must strip their `scope: "global"`.
+        let mut nested = json!({
+            "system": [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral", "scope": "global"}}],
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [{"type": "text", "text": "out", "cache_control": {"type": "ephemeral"}}]
+                    },
+                    {"type": "text", "text": "next"}
+                ]
+            }]
+        });
+        cloak_body(&mut nested, false, true);
+        let relocated = &nested["messages"][0]["content"][1]["cache_control"];
+        assert_eq!(relocated["type"], "ephemeral");
+        assert!(relocated.get("scope").is_none(), "nested tool_result breakpoint must trigger scope drop: {nested}");
     }
 }
