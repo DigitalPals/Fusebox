@@ -472,6 +472,43 @@ private fun Account.watchState(now: Instant): AccountState {
 val Account.canSignInAgain: Boolean
     get() = watch == null && kind != "api-key" && provider in ProviderInfo.signIn
 
+/** A provider page where the plan or billing is managed: [url] and the link's [text]. */
+data class ManageLink(val label: String, val url: String, val text: String)
+
+/**
+ * Where the provider lets you change or cancel the plan (subscriptions) or see billing (API
+ * keys). Keep in step with ui/app.js `MANAGE`. OpenAI-compatible groups have no known page.
+ */
+private val MANAGE: Map<String, Pair<String, String>> = mapOf(
+    "claude" to ("https://claude.ai/settings/billing" to "Manage on claude.ai"),
+    "claude:api-key" to ("https://platform.claude.com/settings/billing" to "platform.claude.com"),
+    "codex" to ("https://chatgpt.com/#settings/Account" to "Manage on chatgpt.com"),
+    "codex:api-key" to ("https://platform.openai.com/settings/organization/billing/overview" to "platform.openai.com"),
+    "antigravity" to ("https://one.google.com/settings" to "Manage on Google One"),
+    "gemini" to ("https://one.google.com/settings" to "Manage on Google One"),
+    "gemini:api-key" to ("https://aistudio.google.com/apikey" to "Google AI Studio"),
+    "vertex" to ("https://console.cloud.google.com/billing" to "Google Cloud"),
+    "xai" to ("https://grok.com/plans" to "Manage on grok.com"),
+    "xai:api-key" to ("https://console.x.ai/" to "console.x.ai"),
+    "kimi" to ("https://www.kimi.com/code/console" to "Manage on kimi.com"),
+    "meta" to ("https://www.meta.ai/" to "Manage on meta.ai"),
+    "meta:api-key" to ("https://dev.meta.ai/" to "dev.meta.ai"),
+    "devin" to ("https://windsurf.com/subscription/manage-plan" to "Manage on windsurf.com"),
+)
+
+/**
+ * The Sign-in card's Subscription or Billing row (ui/app.js `manageOf`/`manageRowHTML`):
+ * `"<provider>:<kind>"` first, then the provider alone unless this is an API key.
+ */
+val Account.manageLink: ManageLink?
+    get() {
+        val (url, text) = MANAGE["$provider:$kind"]
+            ?: (if (kind == "api-key") null else MANAGE[provider])
+            ?: return null
+        val label = if (kind == "api-key" || kind == "service-account") "Billing" else "Subscription"
+        return ManageLink(label, url, text)
+    }
+
 /** Whether the account page offers Refresh: subscriptions whose quota Fusebox reads itself. */
 val Account.canRefreshQuota: Boolean
     get() = watch == null && kind == "oauth" && provider in setOf("claude", "codex", "meta")

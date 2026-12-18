@@ -3,6 +3,12 @@ package com.digitalpals.fusebox.ui.screens
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import com.digitalpals.fusebox.data.ManageLink
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.outlined.PersonOff
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material3.AlertDialog
@@ -70,6 +77,7 @@ import com.digitalpals.fusebox.data.hasBankedResets
 import com.digitalpals.fusebox.data.isHealthyReady
 import com.digitalpals.fusebox.data.isWatch
 import com.digitalpals.fusebox.data.logo
+import com.digitalpals.fusebox.data.manageLink
 import com.digitalpals.fusebox.data.metered
 import com.digitalpals.fusebox.data.noShortLimit
 import com.digitalpals.fusebox.data.planName
@@ -989,6 +997,10 @@ private fun SignInCard(account: Account, serverUrl: String?, now: Instant) {
             Hairline()
             KeyValueRow("Plan", "${account.providerName} $plan")
         }
+        account.manageLink?.let { link ->
+            Hairline()
+            ManageLinkRow(link)
+        }
         account.renewalRow(now)?.let { (k, v) ->
             Hairline()
             KeyValueRow(k, v)
@@ -1024,6 +1036,42 @@ private fun SignInCard(account: Account, serverUrl: String?, now: Instant) {
                 style = Typeface.meta,
                 color = colors.fg2,
                 modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+    }
+}
+
+/** The Subscription/Billing row: the provider's own page, opened in a browser tab. */
+@Composable
+private fun ManageLinkRow(link: ManageLink) {
+    val colors = LocalFuseboxColors.current
+    val context = LocalContext.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(link.label, style = Typeface.row, color = colors.fg3)
+        Spacer(Modifier.weight(1f))
+        Row(
+            modifier = Modifier
+                .defaultMinSize(minHeight = 36.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(role = Role.Button, onClickLabel = "Open ${link.url}") {
+                    runCatching { CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(link.url)) }
+                }
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(link.text, style = Typeface.row, color = colors.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                contentDescription = null,
+                tint = colors.fg2,
+                modifier = Modifier.size(14.dp),
             )
         }
     }
