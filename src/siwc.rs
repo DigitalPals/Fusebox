@@ -1053,11 +1053,20 @@ async fn renew(
 /// renewal didn't fix: non-Codex callers move on until the grant changes. Nothing about
 /// the outer sign-in changes, and the account is not cooled.
 pub fn refuse_access(acct: &Account, sent: Option<&str>) {
-    let sent = match sent {
-        Some(token) => token.to_string(),
-        None => current(acct).map(|t| t.access_token).unwrap_or_default(),
-    };
     let mut st = acct.state.lock();
+    let current_token = current(acct).map(|t| t.access_token).unwrap_or_default();
+    let sent = match sent.filter(|s| !s.is_empty()) {
+        Some(token) => {
+            if !current_token.is_empty()
+                && crate::accounts::token_digest(token) != crate::accounts::token_digest(&current_token)
+            {
+                // A newer grant token is already installed; ignore the stale 401.
+                return;
+            }
+            token.to_string()
+        }
+        None => current_token,
+    };
     st.siwc.access_refused = Some(crate::accounts::token_digest(&sent));
     st.siwc.error = Some("OpenAI refused the Sign in with ChatGPT access token".into());
 }

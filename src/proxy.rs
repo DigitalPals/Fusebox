@@ -830,7 +830,12 @@ impl Tracker {
     pub(crate) fn observe_stream_event(&mut self, event: &Event) {
         match event {
             Event::Usage(usage) => self.stream_usage.merge(usage),
-            Event::Error { status, message } => self.stream_error = Some((*status, message.clone())),
+            Event::Error { status, message } => {
+                if *status == 403 && crate::devin::is_request_permission_denied(message) {
+                    self.not_the_accounts_failure();
+                }
+                self.stream_error = Some((*status, message.clone()));
+            }
             // A client may stop reading immediately after the terminal event. Keep
             // consuming while it reads, since Chat can send usage after its finish reason.
             Event::Finish(_) => self.stream_finished = true,
@@ -997,7 +1002,11 @@ pub fn client_app(headers: &HeaderMap) -> Option<&'static str> {
     let has = |s: &str| agent.contains(s);
     Some(if has("claude-cli") || has("claude-code") {
         "Claude Code"
-    } else if originator.starts_with("codex") || agent.starts_with("codex") {
+    } else if originator.starts_with("codex")
+        || agent.starts_with("codex")
+        || originator == "@agentclientprotocol/codex-acp"
+        || agent.starts_with("@agentclientprotocol/codex-acp/")
+    {
         "Codex"
     } else if has("geminicli") || has("gemini-cli") {
         "Gemini CLI"
@@ -1887,6 +1896,13 @@ pub(crate) async fn read_bounded_error_body(mut resp: reqwest::Response) -> Resu
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Request-scoped HTTP status codes that must fail immediately without cooling or
+/// failing over across accounts. Google uses HTTP 409 for retryable `ABORTED` conflicts,
+/// so 409 stays retryable on Google providers.
+pub(crate) fn request_scoped_status(provider: Provider, status: u16) -> bool {
+    status == 405 || (status == 409 && !matches!(provider, Provider::Gemini | Provider::Vertex | Provider::Antigravity))
+}
+
 /// Cloudflare's plain-text HTTP 403 browser-signature rejection (`error code: 1010`).
 /// Caused by client headers rather than account credentials, so it must not refresh,
 /// cool down, or fail over to other accounts.
@@ -1930,6 +1946,25 @@ pub(crate) fn log_codex_401(acct: &Account, sent: Option<&str>, request_id: u64)
         .or_else(|| o.expires_at.filter(|_| token == o.access_token).map(|t| (t - now).num_hours()));
     tracing::info!(request_id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
         token_age_hours = %hours(age), expires_in_hours = %hours(left), "Codex refused its access token");
+}
+
+/// The access token a prepared request carries (Bearer token, or Basic username for Devin).
+fn sent_access_token(provider: Provider, headers: &[(String, String)]) -> Option<String> {
+    if let Some(tok) = bearer(headers) {
+        return Some(tok.to_string());
+    }
+    if provider == Provider::Devin {
+        use base64::Engine;
+        let (_, value) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization"))?;
+        let encoded = value.strip_prefix("Basic ")?;
+        let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
+        let text = String::from_utf8(decoded).ok()?;
+        let token = text.split_once(':').map(|(u, _)| u).unwrap_or(&text);
+        if !token.is_empty() {
+            return Some(token.to_string());
+        }
+    }
+    None
 }
 
 /// The bearer token a prepared request carries.
@@ -3857,6 +3892,25 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 tracker.finish(status, &Usage::default(), Some(msg));
                 return Reply::Error(status, client_body);
             }
+            // Request-scoped refusals (Cloudflare 1010, Devin content-policy/MCP 403, HTTP 405,
+            // and non-Google HTTP 409) must stop before quota_exhausted checks so a concurrent
+            // exhaustion cannot turn a request fault into a pool failover.
+            if cloudflare_signature_block(status, &text)
+                || devin_request_refusal(provider, status, &text)
+                || request_scoped_status(provider, status)
+            {
+                let mut body = client_body;
+                if call.format == Format::Responses
+                    && status == 403
+                    && let Some(err) = body.get_mut("error").and_then(Value::as_object_mut)
+                {
+                    err.insert("code".into(), "unauthorized_client".into());
+                }
+                budget.terminal = true;
+                tracker.not_the_accounts_failure();
+                tracker.finish(status, &Usage::default(), Some(msg));
+                return Reply::Error(status, body);
+            }
             if quota_exhausted(&acct, &model, status, &text) {
                 mark_quota_exhausted(&acct, &model, &headers, &text);
                 if let (Some((claim, resets)), Some(until)) =
@@ -3997,21 +4051,6 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         }
                     }
                 }
-                // Cloudflare's plain-text 403 "error code: 1010" and Devin's content-policy /
-                // MCP-filter 403 reject the request itself, not the account: no refresh, no
-                // cooldown, no account error, and no failover.
-                403 if cloudflare_signature_block(status, &text) || devin_request_refusal(provider, status, &text) => {
-                    let mut body = client_body;
-                    if call.format == Format::Responses
-                        && let Some(err) = body.get_mut("error").and_then(Value::as_object_mut)
-                    {
-                        err.insert("code".into(), "unauthorized_client".into());
-                    }
-                    budget.terminal = true;
-                    tracker.not_the_accounts_failure();
-                    tracker.finish(status, &Usage::default(), Some(msg));
-                    return Reply::Error(status, body);
-                }
                 // Meta refuses this client's tools, not the account: no new key, pause or
                 // account error. Its other accounts would refuse the same, so only another
                 // provider's route for this model may serve it; otherwise Meta's 403 answers.
@@ -4050,14 +4089,16 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     app.broadcast("accounts", Value::Null);
                 }
                 401 | 403 if acct.is_oauth() && !refreshed.contains(&acct.id) && !forbidden_for_good(&text) => {
-                    let sent = bearer(&prepared.headers);
+                    let sent = sent_access_token(provider, &prepared.headers);
                     if status == 401 && provider == Provider::Codex {
-                        log_codex_401(&acct, sent, tracker.log.id);
+                        log_codex_401(&acct, sent.as_deref(), tracker.log.id);
                     }
                     refreshed.push(acct.id.clone());
                     // The failed attempt's slot isn't held through the refresh.
                     tracker.slot = None;
-                    match crate::oauth::ensure_fresh_for_token(&app, &acct, Duration::minutes(5), true, sent).await {
+                    match crate::oauth::ensure_fresh_for_token(&app, &acct, Duration::minutes(5), true, sent.as_deref())
+                        .await
+                    {
                         Ok(()) => {
                             // Retry the same account with the new token.
                             retry_same = Some(acct.id.clone());
@@ -4068,27 +4109,30 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                             // Another process is refreshing this file; leave the account uncooled.
                         }
                         Err(_) => {
-                            // A 401 refused the access token too, and its refresh token was refused
-                            // for good: it is out until a sign-in, which a cooldown would only hide.
-                            // A 403 can be a permission for this model alone, so the token may still
-                            // serve others; it cools as before. Never cool or hold out if a newer
-                            // token was already installed while this stale 401 was in flight.
-                            if status == 401 && acct.access_token_rotated(sent) {
-                                // Newer token already present; leave it uncooled.
-                            } else if status != 401 || !acct.refuse_access_for(sent) {
-                                acct.cool(None, Utc::now() + Duration::minutes(10), &format!("{status}: {msg}"));
-                            }
+                            // Atomically check rotation, refuse-hold, or cool under one lock so
+                            // a concurrent rotation cannot have its replacement token cooled.
+                            acct.handle_auth_failure(
+                                status,
+                                sent.as_deref(),
+                                Utc::now() + Duration::minutes(10),
+                                &format!("{status}: {msg}"),
+                                true,
+                            );
                         }
                     }
                 }
                 401 | 403 => {
-                    let sent = bearer(&prepared.headers);
+                    let sent = sent_access_token(provider, &prepared.headers);
                     if status == 401 && provider == Provider::Codex && acct.is_oauth() {
-                        log_codex_401(&acct, sent, tracker.log.id);
+                        log_codex_401(&acct, sent.as_deref(), tracker.log.id);
                     }
-                    if !(status == 401 && acct.is_oauth() && acct.access_token_rotated(sent)) {
-                        acct.cool(None, Utc::now() + Duration::minutes(10), &format!("{status}: {msg}"));
-                    }
+                    acct.handle_auth_failure(
+                        status,
+                        sent.as_deref(),
+                        Utc::now() + Duration::minutes(10),
+                        &format!("{status}: {msg}"),
+                        false,
+                    );
                 }
                 // Google offers each Antigravity account its own models and answers 404 for
                 // the rest ("Requested entity was not found"): another account may have it.
@@ -4102,14 +4146,6 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     tracing::info!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                         model = %upstream_model, "Antigravity does not offer this model to the account; trying another");
                     app.broadcast("accounts", Value::Null);
-                }
-                // Unsupported method / conflict is a request-scoped fault: stop without
-                // marking an account error or failing over across the pool.
-                405 | 409 => {
-                    budget.terminal = true;
-                    tracker.not_the_accounts_failure();
-                    tracker.finish(status, &Usage::default(), Some(msg));
-                    return Reply::Error(status, client_body);
                 }
                 // A gateway timeout may still be generating upstream: answer, don't repeat.
                 400 | 404 | 413 | 422 | 504 => {
@@ -4320,6 +4356,18 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     last_error = Some((status, formats::error_body(call.format, status, &message)));
                     continue;
                 }
+                Some(Some(Event::Error { status, message })) if devin_request_refusal(provider, status, &message) => {
+                    let mut body = formats::error_body(call.format, status, &message);
+                    if call.format == Format::Responses
+                        && let Some(err) = body.get_mut("error").and_then(Value::as_object_mut)
+                    {
+                        err.insert("code".into(), "unauthorized_client".into());
+                    }
+                    budget.terminal = true;
+                    tracker.not_the_accounts_failure();
+                    tracker.finish(status, &Usage::default(), Some(message));
+                    return Reply::Error(status, body);
+                }
                 Some(Some(event)) => {
                     devin_events = Some(Box::pin(futures::stream::once(async move { event }).chain(events)));
                 }
@@ -4481,7 +4529,14 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             let frames = render_stream(events, call.format, client_model, req, tracker);
             return Reply::Stream { frames, account };
         }
-        return collect(events, call.format, &client_model, &req, tracker).await;
+        let reply = collect(events, call.format, &client_model, &req, tracker).await;
+        if matches!(
+            &reply,
+            Reply::Error(403, body) if provider == Provider::Devin && crate::devin::is_request_permission_denied(&body.to_string())
+        ) {
+            budget.terminal = true;
+        }
+        return reply;
     }
 
     let (status, body) = last_error.unwrap_or_else(|| {
@@ -4996,8 +5051,17 @@ async fn collect(events: EventStream, format: Format, model: &str, req: &Request
         agg.push(&ev);
     }
     if let Some((status, msg)) = agg.error.clone() {
-        tracker.finish(status, &agg.usage, Some(msg.clone()));
-        return error_reply(format, status, &msg);
+        let mut body = formats::error_body(format, status, &msg);
+        if status == 403 && crate::devin::is_request_permission_denied(&msg) {
+            tracker.not_the_accounts_failure();
+            if format == Format::Responses
+                && let Some(err) = body.get_mut("error").and_then(Value::as_object_mut)
+            {
+                err.insert("code".into(), "unauthorized_client".into());
+            }
+        }
+        tracker.finish(status, &agg.usage, Some(msg));
+        return Reply::Error(status, body);
     }
     tracker.finish(200, &agg.usage, None);
     Reply::Json(formats::render_full(format, &agg, model, req))
@@ -5358,8 +5422,17 @@ async fn collect_passthrough_with_restore(
         agg.error.get_or_insert_with(|| (502, crate::sse::LIMIT_ERROR.into()));
     }
     if let Some((status, msg)) = agg.error.clone() {
-        tracker.finish(status, &agg.usage, Some(msg.clone()));
-        return error_reply(format, status, &msg);
+        let mut body = formats::error_body(format, status, &msg);
+        if status == 403 && crate::devin::is_request_permission_denied(&msg) {
+            tracker.not_the_accounts_failure();
+            if format == Format::Responses
+                && let Some(err) = body.get_mut("error").and_then(Value::as_object_mut)
+            {
+                err.insert("code".into(), "unauthorized_client".into());
+            }
+        }
+        tracker.finish(status, &agg.usage, Some(msg));
+        return Reply::Error(status, body);
     }
     if agg.finish.is_none() {
         tracker.finish(502, &agg.usage, Some(PREMATURE_END.into()));
@@ -7656,6 +7729,119 @@ mod fast_relay_tests {
         let text = read_bounded_error_body(resp).await.unwrap();
         assert_eq!(text.len(), MAX_ERROR_BODY_BYTES);
 
+        // `@agentclientprotocol/codex-acp` is labeled "Codex" in client_app.
+        let mut acp_headers = HeaderMap::new();
+        acp_headers.insert(
+            "user-agent",
+            "@agentclientprotocol/codex-acp/0.166.0 (Mac OS 26.5.2; arm64) unknown (@agentclientprotocol/codex-acp; 2.6.0)"
+                .parse()
+                .unwrap(),
+        );
+        acp_headers.insert("originator", "@agentclientprotocol/codex-acp".parse().unwrap());
+        assert_eq!(client_app(&acp_headers), Some("Codex"));
+
+        // Google 409 ABORTED stays retryable, while non-Google 409 is request-scoped.
+        assert!(!request_scoped_status(Provider::Gemini, 409));
+        assert!(!request_scoped_status(Provider::Vertex, 409));
+        assert!(!request_scoped_status(Provider::Antigravity, 409));
+        assert!(request_scoped_status(Provider::Codex, 409));
+        assert!(request_scoped_status(Provider::Gemini, 405));
+
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_http_401_retries_on_rotated_token_without_cooling_or_holding_account() {
+        use crate::accounts::Credential;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("fusebox-http-stale-401-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh_exp = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        std::fs::write(
+            dir.join("codex-a.json"),
+            serde_json::to_vec(&json!({
+                "type": "codex",
+                "email": "a@example.com",
+                "access_token": "tok-old",
+                "refresh_token": "ref-old",
+                "expired": fresh_exp,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg = Config { auth_dir: dir.display().to_string(), ..Default::default() };
+        let app = App::new(cfg, dir.join("config.yaml"));
+        let acct = app.pool.all().into_iter().next().unwrap();
+
+        // Simulate a concurrent rotation that replaces `tok-old` with `tok-new` while the
+        // first request carrying `tok-old` is in flight and receives a 401.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let acct_ref = acct.clone();
+        let fresh_exp_ref = fresh_exp.clone();
+        let app_mock = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
+                let calls = calls_ref.clone();
+                let acct = acct_ref.clone();
+                let fresh_exp = fresh_exp_ref.clone();
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if n == 0 {
+                        assert_eq!(auth, "Bearer tok-old");
+                        if let Credential::OAuth(ref mut o) = *acct.cred.write() {
+                            o.access_token = "tok-new".into();
+                            o.refresh_token = "ref-new".into();
+                            o.expires_at = chrono::DateTime::parse_from_rfc3339(&fresh_exp)
+                                .ok()
+                                .map(|d| d.with_timezone(&Utc));
+                        }
+                        return (axum::http::StatusCode::UNAUTHORIZED, "stale token").into_response();
+                    }
+                    assert_eq!(auth, "Bearer tok-new");
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n",
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app_mock).await.unwrap() });
+        if let Credential::OAuth(ref mut o) = *acct.cred.write() {
+            o.base_url = Some(format!("http://{addr}"));
+        }
+        acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+
+        let reply = execute(
+            app.clone(),
+            Call {
+                format: Format::Responses,
+                body: json!({"model": "gpt-6-astra", "stream": false, "input": [{"role": "user", "content": "hi"}]}),
+                raw_body: None,
+                headers: HeaderMap::new(),
+                stream: false,
+                path_model: None,
+                session: None,
+                session_source: None,
+                transport: "http",
+                pinned_account: None,
+                routing_selection: None,
+            },
+        )
+        .await;
+        assert_eq!(drain_reply_status(reply).await, 200, "expected retry on rotated token to succeed");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(acct.cooling_until("gpt-6-astra").is_none());
+        assert!(!acct.held_out());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

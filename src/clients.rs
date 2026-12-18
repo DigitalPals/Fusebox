@@ -742,11 +742,6 @@ mod tests {
                 "@agentclientprotocol/codex-acp",
             ),
         ] {
-            let h = headers(&[("user-agent", agent), ("originator", originator), ("version", "0.164.0")]);
-            if agent.contains("/0.164.0") {
-                assert!(is_codex(&h), "{agent} / {originator}");
-                assert_eq!(h["user-agent"], agent, "classification preserves attribution");
-            }
             let ver = if agent.contains("/0.166.0") { "0.166.0" } else { "0.164.0" };
             let h = headers(&[("user-agent", agent), ("originator", originator), ("version", ver)]);
             assert!(is_codex(&h), "{agent} / {originator}");

@@ -958,9 +958,13 @@ pub async fn ensure_fresh_for_token(
     }
     // Another process is refreshing this file: its new token is read on the next try, and
     // until then the current one serves if it still can.
+    let still_forced = match &*acct.cred.read() {
+        Credential::OAuth(o) => force && !rotated(o),
+        _ => force,
+    };
     if let Err(e) = &result
         && lock_busy(e)
-        && !force
+        && !still_forced
         && matches!(&*acct.cred.read(), Credential::OAuth(o)
             if !o.access_token.is_empty() && o.expires_at.is_none_or(|t| t > Utc::now()))
     {
@@ -969,7 +973,7 @@ pub async fn ensure_fresh_for_token(
     }
     // A final answer still leaves the access token to serve with until it expires.
     if result.is_err()
-        && let Some(answer) = refresh_gate(acct, force)
+        && let Some(answer) = refresh_gate(acct, still_forced)
     {
         return answer;
     }

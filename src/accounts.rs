@@ -1485,10 +1485,51 @@ impl Account {
 
     /// True when `sent` is a non-empty token that no longer matches the account's current
     /// OAuth access token (another request or reload already rotated it).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn access_token_rotated(&self, sent: Option<&str>) -> bool {
         let Some(sent) = sent.filter(|s| !s.is_empty()) else { return false };
         matches!(&*self.cred.read(), Credential::OAuth(o)
             if !o.access_token.is_empty() && token_digest(sent) != token_digest(&o.access_token))
+    }
+
+    /// Atomically applies a 401/403 refusal against the current credential under one lock
+    /// acquisition: ignores stale 401s for an already-replaced OAuth token, marks a matching
+    /// held token refused (when `allow_refuse` is true) instead of cooling, and otherwise
+    /// cools the account until `cool_until`.
+    pub fn handle_auth_failure(
+        &self,
+        status: u16,
+        sent: Option<&str>,
+        cool_until: DateTime<Utc>,
+        reason: &str,
+        allow_refuse: bool,
+    ) -> bool {
+        let mut st = self.state.lock();
+        let cred = self.cred.read();
+        if status == 401
+            && let Credential::OAuth(o) = &*cred
+        {
+            if let Some(sent) = sent.filter(|s| !s.is_empty())
+                && !o.access_token.is_empty()
+                && token_digest(sent) != token_digest(&o.access_token)
+            {
+                return false;
+            }
+            if allow_refuse
+                && let Some(hold) = st.refresh_hold.as_mut()
+                && hold.applies(o)
+            {
+                hold.access_refused = Some(token_digest(&o.access_token));
+                drop(cred);
+                st.report_held_out();
+                return true;
+            }
+        }
+        drop(cred);
+        st.cooldowns.insert("*".to_string(), cool_until);
+        st.limit_pauses.remove("*");
+        st.set_error(reason);
+        true
     }
 
     pub fn snapshot(&self) -> Value {
