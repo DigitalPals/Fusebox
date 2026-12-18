@@ -283,8 +283,12 @@ fn ws_error_headers(v: &Value) -> reqwest::header::HeaderMap {
     const MAX_HEADERS: usize = 64;
     const MAX_VALUE_LEN: usize = 1024;
     let mut out = reqwest::header::HeaderMap::new();
-    let candidates =
-        [v.get("error").and_then(|e| e.get("headers")), v.get("body").and_then(|b| b.get("headers")), v.get("headers")];
+    let candidates = [
+        v.get("response").and_then(|r| r.get("error")).and_then(|e| e.get("headers")),
+        v.get("error").and_then(|e| e.get("headers")),
+        v.get("body").and_then(|b| b.get("headers")),
+        v.get("headers"),
+    ];
     for map in candidates.into_iter().flatten().filter_map(Value::as_object) {
         for (key, value) in map {
             if out.len() >= MAX_HEADERS {
@@ -1167,7 +1171,11 @@ async fn native_turn(
         let mut v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         tracker.observe_wire(&v);
         let kind = v["type"].as_str().unwrap_or_default();
-        let err_headers = if kind == "error" { ws_error_headers(&v) } else { reqwest::header::HeaderMap::new() };
+        let err_headers = if matches!(kind, "error" | "response.failed") {
+            ws_error_headers(&v)
+        } else {
+            reqwest::header::HeaderMap::new()
+        };
         if !err_headers.is_empty() {
             crate::quota::observe(&acct, &err_headers, quota_epoch);
         }
@@ -1236,6 +1244,10 @@ async fn native_turn(
                     recovery.skip = Some(acct.id.clone());
                     fallback = Some("siwc_unsupported");
                 }
+            } else if proxy::cloudflare_signature_block(status, &msg)
+                || proxy::cloudflare_signature_block(status, &text)
+            {
+                tracker.not_the_accounts_failure();
             } else if siwc && matches!(status, 401 | 403) {
                 // The grant was refused: renew it (never the outer sign-in) and try again
                 // once. The account isn't cooled: Codex clients still use the outer one.
@@ -1364,7 +1376,17 @@ async fn native_turn(
         {
             capture(app, headers, sess, response, full, &aggregate);
         }
-        if handshake.forward(tx, text, hold).await.is_err() {
+        let out_frame = if kind == "error"
+            && v.get("error").and_then(|e| e.get("code")).is_some_and(|c| !c.is_string() && !c.is_null())
+        {
+            if let Some(code_val) = v.get_mut("error").and_then(|e| e.get_mut("code")) {
+                *code_val = Value::String(code_val.to_string());
+            }
+            v.to_string().into()
+        } else {
+            text
+        };
+        if handshake.forward(tx, out_frame, hold).await.is_err() {
             sess.discard_upstream();
             tracker.finish(499, &usage, Some("client disconnected".into()));
             return Native::Gone;
@@ -1573,6 +1595,17 @@ mod tests {
         assert!(headers.get("x-too-long").is_none());
         assert!(headers.get("x-object").is_none());
         assert_eq!(headers.len(), 64);
+
+        let failed = json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": "rate_limit_exceeded",
+                    "headers": { "retry-after": "42" }
+                }
+            }
+        });
+        assert_eq!(ws_error_headers(&failed).get("retry-after").and_then(|v| v.to_str().ok()), Some("42"));
 
         // Smaller map verifies body + top-level fallback when error.headers does not fill the cap.
         let layered = ws_error_headers(&json!({

@@ -1867,6 +1867,39 @@ fn native_custom_tools(p: Provider) -> bool {
     matches!(p, Provider::Codex | Provider::Compat)
 }
 
+/// Upper bound on non-2xx upstream error bodies read into memory before classification.
+/// Legitimate 2xx responses (such as image generations) are unaffected.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 512 * 1024;
+
+pub(crate) async fn read_bounded_error_body(mut resp: reqwest::Response) -> Result<String, reqwest::Error> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Cloudflare's plain-text HTTP 403 browser-signature rejection (`error code: 1010`).
+/// Caused by client headers rather than account credentials, so it must not refresh,
+/// cool down, or fail over to other accounts.
+pub(crate) fn cloudflare_signature_block(status: u16, body: &str) -> bool {
+    status == 403 && body.trim().eq_ignore_ascii_case("error code: 1010")
+}
+
+/// Devin HTTP 403 responses caused deterministically by the request payload (content policy
+/// or MCP tool configuration filter), not account credentials.
+pub(crate) fn devin_request_refusal(provider: Provider, status: u16, body: &str) -> bool {
+    provider == Provider::Devin && status == 403 && crate::devin::is_request_permission_denied(body)
+}
+
 /// 403s that a token refresh won't fix (region / plan / ToS blocks).
 pub(crate) fn forbidden_for_good(body: &str) -> bool {
     let b = body.to_ascii_lowercase();
@@ -3681,7 +3714,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         crate::quota::observe(&acct, resp.headers(), quota_epoch);
         if !resp.status().is_success() {
             let headers = resp.headers().clone();
-            let text = match resp.text().await {
+            let text = match read_bounded_error_body(resp).await {
                 Ok(text) => text,
                 Err(error) => {
                     tracker.diagnostic_failure(crate::diagnostics::Failure::http("upstream_body_read", &error));
@@ -3954,6 +3987,21 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         }
                     }
                 }
+                // Cloudflare's plain-text 403 "error code: 1010" and Devin's content-policy /
+                // MCP-filter 403 reject the request itself, not the account: no refresh, no
+                // cooldown, no account error, and no failover.
+                403 if cloudflare_signature_block(status, &text) || devin_request_refusal(provider, status, &text) => {
+                    let mut body = client_body;
+                    if call.format == Format::Responses
+                        && let Some(err) = body.get_mut("error").and_then(Value::as_object_mut)
+                    {
+                        err.insert("code".into(), "unauthorized_client".into());
+                    }
+                    budget.terminal = true;
+                    tracker.not_the_accounts_failure();
+                    tracker.finish(status, &Usage::default(), Some(msg));
+                    return Reply::Error(status, body);
+                }
                 // Meta refuses this client's tools, not the account: no new key, pause or
                 // account error. Its other accounts would refuse the same, so only another
                 // provider's route for this model may serve it; otherwise Meta's 403 answers.
@@ -4033,6 +4081,14 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     tracing::info!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                         model = %upstream_model, "Antigravity does not offer this model to the account; trying another");
                     app.broadcast("accounts", Value::Null);
+                }
+                // Unsupported method / conflict is a request-scoped fault: stop without
+                // marking an account error or failing over across the pool.
+                405 | 409 => {
+                    budget.terminal = true;
+                    tracker.not_the_accounts_failure();
+                    tracker.finish(status, &Usage::default(), Some(msg));
+                    return Reply::Error(status, client_body);
                 }
                 // A gateway timeout may still be generating upstream: answer, don't repeat.
                 400 | 404 | 413 | 422 | 504 => {
@@ -7447,6 +7503,137 @@ mod fast_relay_tests {
         assert_eq!(parsed[2]["response"]["output"][0]["name"], "list");
         assert_eq!(parsed[2]["response"]["output"][0]["namespace"], "github");
         assert_eq!(parsed[2]["response"]["output"][1]["name"], "web_search");
+
+        server.abort();
+    }
+
+    #[test]
+    fn cloudflare_1010_and_devin_request_refusal_match_strictly() {
+        assert!(cloudflare_signature_block(403, "error code: 1010"));
+        assert!(cloudflare_signature_block(403, "  ERROR CODE: 1010 \n"));
+        assert!(!cloudflare_signature_block(403, "error code: 10101"));
+        assert!(!cloudflare_signature_block(403, r#"{"error":{"message":"error code: 1010"}}"#));
+        assert!(!cloudflare_signature_block(401, "error code: 1010"));
+
+        assert!(devin_request_refusal(
+            Provider::Devin,
+            403,
+            "permission_denied: Your prompt was blocked by our content policy."
+        ));
+        assert!(devin_request_refusal(
+            Provider::Devin,
+            403,
+            "permission_denied: Unable to process request due to an MCP configuration issue."
+        ));
+        assert!(!devin_request_refusal(Provider::Devin, 403, "permission_denied: subscription expired"));
+        assert!(!devin_request_refusal(Provider::Claude, 403, "permission_denied: blocked by our content policy"));
+    }
+
+    #[tokio::test]
+    async fn request_scoped_405_409_cloudflare_1010_and_policy_sse_do_not_fail_over_or_cool() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mode = Arc::new(parking_lot::Mutex::new("405"));
+        let calls_ref = calls.clone();
+        let mode_ref = mode.clone();
+        let app_mock = axum::Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move || {
+                let calls = calls_ref.clone();
+                let mode = mode_ref.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    match *mode.lock() {
+                        "405" => (axum::http::StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response(),
+                        "409" => (axum::http::StatusCode::CONFLICT, "conflict").into_response(),
+                        "cf1010" => (axum::http::StatusCode::FORBIDDEN, "error code: 1010").into_response(),
+                        "policy_sse" => (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"cyber_policy_violation\",\"message\":\"flagged\"}}}\n\n",
+                        )
+                            .into_response(),
+                        _ => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "x".repeat(MAX_ERROR_BODY_BYTES + 128 * 1024))
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app_mock).await.unwrap() });
+
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![
+                crate::config::KeyEntry {
+                    api_key: "k1".into(),
+                    base_url: Some(format!("http://{addr}/v1")),
+                    ..Default::default()
+                },
+                crate::config::KeyEntry {
+                    api_key: "k2".into(),
+                    base_url: Some(format!("http://{addr}/v1")),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        let call = |stream: bool| Call {
+            format: Format::Responses,
+            body: json!({"model": "gpt-6-astra", "stream": stream, "input": [{"role": "user", "content": "hi"}]}),
+            raw_body: None,
+            headers: HeaderMap::new(),
+            stream,
+            path_model: None,
+            session: None,
+            session_source: None,
+            transport: "http",
+            pinned_account: None,
+            routing_selection: None,
+        };
+
+        for (case, want_status) in [("405", 405), ("409", 409), ("cf1010", 403)] {
+            calls.store(0, Ordering::SeqCst);
+            *mode.lock() = case;
+            let reply = execute(app.clone(), call(false)).await;
+            let Reply::Error(status, body) = reply else { panic!("{case}: expected Reply::Error") };
+            assert_eq!(status, want_status, "{case}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{case} must not fail over across accounts");
+            if case == "cf1010" {
+                assert_eq!(body["error"]["code"], "unauthorized_client");
+            }
+            for acct in app.pool.all() {
+                assert!(acct.cooling_until("gpt-6-astra").is_none(), "{case} must not cool account");
+                assert!(acct.state.lock().last_error.is_none(), "{case} must not mark account error");
+            }
+        }
+
+        // In-stream policy block delivers directly to the client with zero failover and zero cooldown.
+        calls.store(0, Ordering::SeqCst);
+        *mode.lock() = "policy_sse";
+        let reply = execute(app.clone(), call(true)).await;
+        let Reply::Stream { mut frames, .. } = reply else { panic!("expected Reply::Stream") };
+        let mut saw_policy = false;
+        while let Some(frame) = frames.next().await {
+            if frame.data.windows(b"cyber_policy_violation".len()).any(|w| w == b"cyber_policy_violation") {
+                saw_policy = true;
+            }
+        }
+        assert!(saw_policy);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "policy SSE must not fail over");
+        for acct in app.pool.all() {
+            assert!(acct.cooling_until("gpt-6-astra").is_none());
+            assert!(acct.state.lock().last_error.is_none());
+        }
+
+        // Oversized error bodies are truncated to MAX_ERROR_BODY_BYTES.
+        *mode.lock() = "huge";
+        let resp = reqwest::Client::new().post(format!("http://{addr}/v1/responses")).send().await.unwrap();
+        let text = read_bounded_error_body(resp).await.unwrap();
+        assert_eq!(text.len(), MAX_ERROR_BODY_BYTES);
 
         server.abort();
     }

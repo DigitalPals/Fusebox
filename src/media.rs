@@ -29,6 +29,12 @@ const CODEX_IMAGE_HOST_MODEL: &str = "gpt-5.4-mini";
 
 pub type Outcome = Result<Value, (u16, Value)>;
 
+const REQUEST_FAULT_KEY: &str = "_fusebox_request_fault";
+
+fn take_request_fault(body: &mut Value) -> bool {
+    body.as_object_mut().and_then(|o| o.remove(REQUEST_FAULT_KEY)).is_some()
+}
+
 pub(crate) fn fail(status: u16, msg: impl Into<String>) -> (u16, Value) {
     (status, formats::error_body(Format::Chat, status, &msg.into()))
 }
@@ -154,7 +160,7 @@ pub(crate) async fn send(
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let response_headers = resp.headers().clone();
-        let text = resp.text().await.unwrap_or_default();
+        let text = crate::proxy::read_bounded_error_body(resp).await.unwrap_or_default();
         if crate::proxy::quota_exhausted(acct, body["model"].as_str().unwrap_or_default(), status, &text) {
             crate::proxy::mark_quota_exhausted(
                 acct,
@@ -163,10 +169,18 @@ pub(crate) async fn send(
                 &text,
             );
         }
-        let error = serde_json::from_str::<Value>(&text)
+        let mut error = serde_json::from_str::<Value>(&text)
             .ok()
             .filter(|v| v["error"].is_object())
             .unwrap_or_else(|| formats::error_body(Format::Chat, status, &error_message(&text)));
+        if crate::proxy::cloudflare_signature_block(status, &text) {
+            if let Some(err) = error.get_mut("error").and_then(Value::as_object_mut) {
+                err.insert("code".into(), "unauthorized_client".into());
+            }
+            if let Some(o) = error.as_object_mut() {
+                o.insert(REQUEST_FAULT_KEY.into(), Value::Bool(true));
+            }
+        }
         return Err((status, error));
     }
     Ok(resp)
@@ -174,10 +188,20 @@ pub(crate) async fn send(
 
 pub(crate) async fn read_json(resp: reqwest::Response) -> Outcome {
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
     if status >= 400 {
-        return Err((status, formats::error_body(Format::Chat, status, &error_message(&text))));
+        let text = crate::proxy::read_bounded_error_body(resp).await.unwrap_or_default();
+        let mut error = formats::error_body(Format::Chat, status, &error_message(&text));
+        if crate::proxy::cloudflare_signature_block(status, &text) {
+            if let Some(err) = error.get_mut("error").and_then(Value::as_object_mut) {
+                err.insert("code".into(), "unauthorized_client".into());
+            }
+            if let Some(o) = error.as_object_mut() {
+                o.insert(REQUEST_FAULT_KEY.into(), Value::Bool(true));
+            }
+        }
+        return Err((status, error));
     }
+    let text = resp.text().await.unwrap_or_default();
     serde_json::from_str(&text).map_err(|_| fail(502, "upstream returned invalid JSON"))
 }
 
@@ -507,12 +531,18 @@ where
                 tracker.finish(200, &usage, None);
                 return Ok(v);
             }
-            Err((status, body)) => {
+            Err((status, mut body)) => {
+                let request_fault = take_request_fault(&mut body);
                 tracker.observe_wire(&body);
                 if let Some(c) = tracker.usage_tap() {
                     c.headers(&HeaderMap::new(), status);
                 }
                 let msg = error_message(&body.to_string());
+                if request_fault || matches!(status, 405 | 409) {
+                    tracker.not_the_accounts_failure();
+                    tracker.finish(status, &Usage::default(), Some(msg));
+                    return Err((status, body));
+                }
                 if crate::proxy::quota_exhausted(&acct, &model, status, &body.to_string()) {
                     crate::proxy::mark_quota_exhausted(
                         &acct,
@@ -667,7 +697,13 @@ pub async fn video_status(app: Arc<App>, headers: HeaderMap, id: String) -> Outc
         match rb.send().await {
             Ok(r) => match read_json(r).await {
                 Ok(v) => return Ok(v),
-                Err(e) => last = e,
+                Err((status, mut body)) => {
+                    let request_fault = take_request_fault(&mut body);
+                    if request_fault || matches!(status, 405 | 409) {
+                        return Err((status, body));
+                    }
+                    last = (status, body);
+                }
             },
             Err(e) => last = fail(502, format!("upstream connection failed: {e}")),
         }
