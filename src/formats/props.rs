@@ -161,6 +161,36 @@ proptest! {
             for target in [Format::Chat, Format::Responses, Format::Claude, Format::Gemini] {
                 let _ = build(target, &req);
             }
+            // Exercise the allowlisted mid-session system path and verify Anthropic's
+            // placement invariants across arbitrary generated inputs.
+            let built = super::claude::build_request(&req, "claude-opus-5-5");
+            let msgs = built["messages"].as_array().unwrap();
+            let mut last_non_sys: Option<&str> = None;
+            for (i, m) in msgs.iter().enumerate() {
+                let role = m["role"].as_str().unwrap_or_default();
+                if role == "system" {
+                    prop_assert!(i > 0, "system turn must never be messages[0]: {}", built);
+                    prop_assert_eq!(last_non_sys, Some("user"), "system turn must follow a user turn: {}", built);
+                    let next_non_sys = msgs[i + 1..]
+                        .iter()
+                        .filter_map(|n| n["role"].as_str())
+                        .find(|r| *r != "system");
+                    prop_assert!(
+                        matches!(next_non_sys, None | Some("assistant")),
+                        "system turn must be last or precede assistant: {}",
+                        built
+                    );
+                    let blocks = m["content"].as_array().unwrap();
+                    prop_assert!(!blocks.is_empty(), "system turn content must be non-empty: {}", built);
+                    for b in blocks {
+                        prop_assert_eq!(b["type"].as_str(), Some("text"));
+                        prop_assert!(b["text"].as_str().is_some_and(|t| !t.trim().is_empty()));
+                    }
+                } else {
+                    prop_assert_ne!(last_non_sys, Some(role), "adjacent same-role turns must merge: {}", built);
+                    last_non_sys = Some(role);
+                }
+            }
         }
     }
 

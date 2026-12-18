@@ -448,6 +448,9 @@ pub struct RefreshHold {
     refresh: [u8; 32],
     /// SHA-256 of an access token the provider refused too, which ends serving early.
     access_refused: Option<[u8; 32]>,
+    /// Anthropic Trust & Safety account hold / restriction: hold out of rotation at once
+    /// without waiting for the access token to expire, and avoid misleading "sign in again" wording.
+    pub account_on_hold: bool,
     /// The token endpoint's answer, as safe to show as `OAuthResponseFailure`'s text.
     pub reason: String,
     /// The account error that says to sign in again; lifting the hold clears only that one.
@@ -463,7 +466,25 @@ pub(crate) fn token_digest(token: &str) -> [u8; 32] {
 
 impl RefreshHold {
     pub fn new(refresh_token: &str, reason: String) -> Self {
-        Self { refresh: token_digest(refresh_token), access_refused: None, reason, error_id: None, out_reported: false }
+        Self {
+            refresh: token_digest(refresh_token),
+            access_refused: None,
+            account_on_hold: false,
+            reason,
+            error_id: None,
+            out_reported: false,
+        }
+    }
+
+    pub fn new_account_on_hold(refresh_token: &str, access_token: &str, reason: String) -> Self {
+        Self {
+            refresh: token_digest(refresh_token),
+            access_refused: (!access_token.is_empty()).then(|| token_digest(access_token)),
+            account_on_hold: true,
+            reason,
+            error_id: None,
+            out_reported: true,
+        }
     }
 
     /// The hold is for this credential's refresh token; any other token lifts it.
@@ -471,17 +492,34 @@ impl RefreshHold {
         self.refresh == token_digest(&o.refresh_token)
     }
 
-    /// The access token can't serve either: missing, expired or refused.
+    /// The access token can't serve either: restricted account hold, missing, expired or refused.
     pub fn out(&self, o: &OAuth, now: DateTime<Utc>) -> bool {
-        o.access_token.is_empty()
+        self.account_on_hold
+            || o.access_token.is_empty()
             || o.expires_at.is_some_and(|t| t <= now)
             || self.access_refused == Some(token_digest(&o.access_token))
     }
 
     /// The account error. "sign in again" is what the dashboard, notifications and the
-    /// app read as an expired sign-in.
+    /// app read as an expired sign-in; `account_on_hold` keeps a distinct restriction message.
     pub fn error_text(&self) -> String {
-        format!("refresh failed: {}; sign in again", self.reason)
+        if self.account_on_hold {
+            format!(
+                "refresh failed: Claude account is on hold ({}); check claude.ai and reconnect once cleared",
+                self.reason
+            )
+        } else {
+            format!("refresh failed: {}; sign in again", self.reason)
+        }
+    }
+
+    /// The error returned by `refresh_gate` when the account is out of rotation.
+    pub fn gate_message(&self) -> String {
+        if self.account_on_hold {
+            format!("Claude account is on hold ({}); check claude.ai and reconnect once cleared", self.reason)
+        } else {
+            format!("{}; sign in again", self.reason)
+        }
     }
 
     /// What `.cooldowns.state` keeps of it: digests, never tokens.
@@ -489,6 +527,7 @@ impl RefreshHold {
         SavedHold {
             refresh: hex::encode(self.refresh),
             access_refused: self.access_refused.map(hex::encode),
+            account_on_hold: self.account_on_hold,
             reason: self.reason.clone(),
         }
     }
@@ -500,9 +539,10 @@ impl RefreshHold {
         (refresh == token_digest(&o.refresh_token)).then(|| Self {
             refresh,
             access_refused: saved.access_refused.as_deref().and_then(digest),
+            account_on_hold: saved.account_on_hold,
             reason: saved.reason.clone(),
             error_id: None,
-            out_reported: false,
+            out_reported: saved.account_on_hold,
         })
     }
 }
@@ -515,6 +555,8 @@ struct SavedHold {
     refresh: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     access_refused: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    account_on_hold: bool,
     reason: String,
 }
 
@@ -670,10 +712,10 @@ impl AccountState {
     }
 
     /// Records a problem that stays until a request succeeds or the account is reset.
-    /// While Google holds the account out, its hold is the error shown: what to do
-    /// matters more than a passing failure, and dismissing it must stay possible.
+    /// While Google or Anthropic (`account_on_hold`) holds the account out, that hold is
+    /// the error shown: what to do matters more than a passing failure.
     pub fn set_error(&mut self, message: impl Into<String>) {
-        if self.google_hold.is_some() {
+        if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
             return;
         }
         self.last_error = Some(AccountError {
@@ -686,7 +728,7 @@ impl AccountState {
 
     /// A recent upstream failure, without requiring another inference to clear it.
     pub fn set_temporary_error(&mut self, message: impl Into<String>, until: DateTime<Utc>) {
-        if self.google_hold.is_some() {
+        if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
             return;
         }
         self.last_error = Some(AccountError {
@@ -763,6 +805,9 @@ impl AccountState {
     }
 
     fn pause_error(&mut self, message: &str, quota: bool, model: &str, until: DateTime<Utc>) {
+        if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
+            return;
+        }
         let pause = Some(ErrorPause { quota, model: model.to_string() });
         self.last_error = Some(AccountError {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1283,6 +1328,9 @@ impl Account {
             }
         }
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         if st.quota_epoch == epoch && !st.quota_refreshing {
             for sibling in siblings {
                 let slot = st.quota_cooldowns.entry(sibling).or_insert(until);
@@ -1296,6 +1344,9 @@ impl Account {
     /// request succeeds, such as a sign-in or permission problem (stalls use `stall`).
     pub fn cool(&self, model: Option<&str>, until: DateTime<Utc>, reason: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         let key = model.unwrap_or("*");
         st.cooldowns.insert(key.to_string(), until);
         st.limit_pauses.remove(key);
@@ -1324,6 +1375,9 @@ impl Account {
     /// next requests go to another account. The error stays until a request succeeds.
     pub fn stall(&self, model: &str, until: DateTime<Utc>, reason: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         let now = Utc::now();
         st.stall_pauses.retain(|_, t| *t > now);
         st.cooldowns.insert(model.to_string(), until);
@@ -1335,6 +1389,9 @@ impl Account {
     /// Pauses a model for a rate limit; the error ends with the pause.
     pub fn rate_limit(&self, model: &str, until: DateTime<Utc>, reason: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         let now = Utc::now();
         st.limit_pauses.retain(|_, t| *t > now);
         st.cooldowns.insert(model.to_string(), until);
@@ -1348,6 +1405,9 @@ impl Account {
     /// error ends with the pause.
     pub fn refuse(&self, until: DateTime<Utc>, reason: &str, status: u16, message: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         st.cooldowns.insert("*".into(), until);
         st.limit_pauses.remove("*");
         st.refusal = Some(Refusal { until, status, message: message.to_string(), reason: reason.to_string() });
@@ -1391,6 +1451,9 @@ impl Account {
 
     pub fn cool_quota(&self, model: &str, until: DateTime<Utc>, reason: &str, epoch: u64) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         if st.quota_epoch == epoch && !st.quota_refreshing {
             st.quota_cooldowns.insert(model.to_string(), until);
             st.pause_error(reason, true, model, until);
@@ -1439,6 +1502,17 @@ impl Account {
             return self.state.lock().google_hold.is_some();
         }
         self.held_out()
+    }
+
+    fn account_on_hold_locked(&self, st: &AccountState) -> bool {
+        let Some(hold) = st.refresh_hold.as_ref().filter(|h| h.account_on_hold) else { return false };
+        matches!(&*self.cred.read(), Credential::OAuth(o) if hold.applies(o))
+    }
+
+    /// Anthropic put this Claude OAuth account on hold / restricted it on refresh.
+    pub fn is_account_on_hold(&self) -> bool {
+        let st = self.state.lock();
+        self.account_on_hold_locked(&st)
     }
 
     /// Out of rotation until its owner acts: its refresh token was refused for good and its
@@ -1506,23 +1580,31 @@ impl Account {
     ) -> bool {
         let mut st = self.state.lock();
         let cred = self.cred.read();
-        if status == 401
-            && let Credential::OAuth(o) = &*cred
-        {
-            if let Some(sent) = sent.filter(|s| !s.is_empty())
-                && !o.access_token.is_empty()
-                && token_digest(sent) != token_digest(&o.access_token)
-            {
-                return false;
-            }
-            if allow_refuse
-                && let Some(hold) = st.refresh_hold.as_mut()
+        if let Credential::OAuth(o) = &*cred {
+            // An active `account_on_hold` already keeps the account out of rotation;
+            // neither 401 nor 403 may overwrite its restriction error with a cooldown.
+            if let Some(hold) = st.refresh_hold.as_ref()
+                && hold.account_on_hold
                 && hold.applies(o)
             {
-                hold.access_refused = Some(token_digest(&o.access_token));
-                drop(cred);
-                st.report_held_out();
                 return true;
+            }
+            if status == 401 {
+                if let Some(sent) = sent.filter(|s| !s.is_empty())
+                    && !o.access_token.is_empty()
+                    && token_digest(sent) != token_digest(&o.access_token)
+                {
+                    return false;
+                }
+                if allow_refuse
+                    && let Some(hold) = st.refresh_hold.as_mut()
+                    && hold.applies(o)
+                {
+                    hold.access_refused = Some(token_digest(&o.access_token));
+                    drop(cred);
+                    st.report_held_out();
+                    return true;
+                }
             }
         }
         drop(cred);
@@ -1538,10 +1620,17 @@ impl Account {
         let pauses = st.pauses(now);
         let cooldowns: BTreeMap<&str, String> = pauses.iter().map(|(k, (t, _))| (k.as_str(), t.to_rfc3339())).collect();
         let kinds: BTreeMap<&str, &str> = pauses.iter().map(|(k, (_, kind))| (k.as_str(), *kind)).collect();
-        let (kind, expires, email) = match &*self.cred.read() {
-            Credential::OAuth(o) if o.raw.contains_key("service_account") => ("service-account", None, o.email.clone()),
-            Credential::OAuth(o) => ("oauth", o.expires_at.map(|t| t.to_rfc3339()), o.email.clone()),
-            Credential::ApiKey { .. } => ("api-key", None, None),
+        let (kind, expires, email, account_on_hold) = match &*self.cred.read() {
+            Credential::OAuth(o) if o.raw.contains_key("service_account") => {
+                ("service-account", None, o.email.clone(), false)
+            }
+            Credential::OAuth(o) => (
+                "oauth",
+                o.expires_at.map(|t| t.to_rfc3339()),
+                o.email.clone(),
+                st.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold && h.applies(o)),
+            ),
+            Credential::ApiKey { .. } => ("api-key", None, None, false),
         };
         let mut out = serde_json::json!({
             "id": self.id,
@@ -1568,6 +1657,7 @@ impl Account {
             "quota": st.quota,
             "banked_resets": st.banked_resets,
             "google_hold": st.google_hold,
+            "account_on_hold": account_on_hold,
             "window_starter": st.window_starter,
             "models": self.public_models(),
             "takes_billing": self.takes_billing(),
@@ -2345,17 +2435,25 @@ impl Pool {
                 let identity = s.cred.identity(s.provider);
                 identity_changed = current_identity != identity || prev.state.lock().credential_identity != identity;
                 if !identity_changed && ((guard.is_ok() && pending.is_none()) || s.watch.is_some()) {
+                    let mut st = prev.state.lock();
                     // A renewed Sign in with ChatGPT grant not saved yet is newer than the file's.
-                    let siwc_pending = prev.state.lock().siwc.pending_save.is_some();
+                    let siwc_pending = st.siwc.pending_save.is_some();
                     let mut cred = prev.cred.write();
                     if let Credential::OAuth(o) = &mut s.cred {
                         crate::siwc::carry(&cred, o, false, siwc_pending);
                     }
                     let siwc_changed = crate::siwc::differs(&cred, &s.cred);
                     *cred = s.cred.clone();
+                    if st.refresh_hold.as_ref().is_some_and(|h| match &*cred {
+                        Credential::OAuth(o) => !h.applies(o),
+                        Credential::ApiKey { .. } => true,
+                    }) && let Some(id) = st.refresh_hold.take().and_then(|h| h.error_id)
+                    {
+                        st.clear_error_if(&id);
+                    }
                     drop(cred);
                     if siwc_changed {
-                        prev.state.lock().siwc_generation += 1;
+                        st.siwc_generation += 1;
                     }
                 }
                 if identity_changed {
@@ -2834,6 +2932,8 @@ impl Pool {
                 rest.push(RouteStep::new(a, upstream, "disabled", None));
             } else if a.google_hold().is_some() {
                 rest.push(RouteStep::new(a, upstream, "held", None));
+            } else if a.is_account_on_hold() {
+                rest.push(RouteStep::new(a, upstream, "account_on_hold", None));
             } else if a.held_out_for(codex_client) {
                 rest.push(RouteStep::new(a, upstream, "signin", None));
             } else if let Some(until) = a.cooling_until(model) {
@@ -2892,7 +2992,9 @@ impl Pool {
             step.fallback = true;
             steps.push(step);
         }
-        rest.sort_by_key(|s| (s.state == "disabled", s.state == "signin" || s.state == "held", s.until));
+        rest.sort_by_key(|s| {
+            (s.state == "disabled", matches!(s.state, "signin" | "held" | "account_on_hold"), s.until)
+        });
         steps.extend(rest);
         steps
     }
@@ -3048,8 +3150,8 @@ impl Pool {
 pub struct RouteStep {
     pub account: String,
     pub upstream: String,
-    /// "ready", "cooling", "signin" (held out until a sign-in), "held" (Google holds the
-    /// account out) or "disabled".
+    /// "ready", "cooling", "signin" (held out until a sign-in), "account_on_hold" (Anthropic
+    /// holds the account out), "held" (Google holds the account out) or "disabled".
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,
@@ -4245,5 +4347,82 @@ claude-api-key:
         *api.cred.write() = Credential::ApiKey { key: "k".into(), base_url: None };
         api.handle_auth_failure(401, None, until, "401: bad key", true);
         assert!(api.cooling_until("gpt-6-astra").is_some());
+
+        // 6. Active `account_on_hold`: concurrent errors (403, quota exhaust, rate limit,
+        //    refusal, stall, streaming errors) neither cool nor overwrite the restriction error.
+        let held = make_oauth("tok-cur", "ref-1");
+        let hold = RefreshHold::new_account_on_hold(
+            "ref-1",
+            "tok-cur",
+            "OAuth endpoint returned HTTP 400 (account_on_hold)".into(),
+        );
+        let original_err = hold.error_text();
+        {
+            let mut st = held.state.lock();
+            st.set_error(original_err.clone());
+            st.refresh_hold = Some(hold);
+        }
+        held.handle_auth_failure(403, Some("tok-cur"), until, "403: permission_error", true);
+        held.exhaust("claude-fable-5-2", until, "Fable weekly limit reached");
+        held.rate_limit("claude-opus-5-5", until, "429: limited");
+        held.cool(Some("claude-opus-5-5"), until, "500: error");
+        held.stall("claude-opus-5-5", until, "stalled");
+        held.refuse(until, "credit", 402, "credit");
+        held.state.lock().set_temporary_error("502: stream failed", until);
+        held.state.lock().set_error("500: stream failed");
+        assert!(held.is_account_on_hold());
+        assert!(held.held_out());
+        assert!(held.cooling_until("claude-opus-5-5").is_none());
+        assert!(held.cooling_until("claude-fable-5-2").is_none());
+        assert!(held.refusal().is_none());
+        assert_eq!(held.state.lock().last_error(Utc::now()), Some(original_err.as_str()));
+
+        // 7. Same-account file reload with a rotated refresh token clears the stale hold
+        //    and its error atomically, allowing subsequent errors (like an invalid proxy URL) to show.
+        let dir = std::env::temp_dir().join(format!("fusebox-reload-hold-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("claude-reload.json");
+        let write = |refresh: &str, proxy: Option<&str>| {
+            let mut body = serde_json::json!({
+                "type": "claude",
+                "email": "reload@example.com",
+                "access_token": "tok-1",
+                "refresh_token": refresh,
+                "expired": (Utc::now() + chrono::Duration::hours(2)).to_rfc3339()
+            });
+            if let Some(p) = proxy {
+                body["proxy_url"] = p.into();
+            }
+            std::fs::write(&file, body.to_string()).unwrap();
+        };
+        write("ref-1", None);
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().pop().unwrap();
+        let mut hold = RefreshHold::new_account_on_hold(
+            "ref-1",
+            "tok-1",
+            "OAuth endpoint returned HTTP 400 (account_on_hold)".into(),
+        );
+        {
+            let mut st = acct.state.lock();
+            st.set_error(hold.error_text());
+            hold.error_id = st.last_error_id(Utc::now()).map(String::from);
+            st.refresh_hold = Some(hold);
+        }
+        assert!(acct.is_account_on_hold());
+        // Rotate refresh token on disk (same email/identity) with an invalid proxy_url.
+        write("ref-2", Some("not a valid proxy url"));
+        pool.reload(&cfg);
+        let reloaded = pool.all().pop().unwrap();
+        assert!(!reloaded.is_account_on_hold(), "reload must clear stale hold");
+        assert!(reloaded.state.lock().refresh_hold.is_none());
+        assert!(
+            reloaded.state.lock().last_error(Utc::now()).is_some_and(|e| !e.contains("account_on_hold")),
+            "reload must allow new config/proxy errors to be displayed: {:?}",
+            reloaded.state.lock().last_error(Utc::now())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

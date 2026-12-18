@@ -355,8 +355,14 @@ async fn save_sign_in(
         if siwc_changed {
             st.siwc_generation += 1;
         }
-        // Signing in again is the owner's answer to Google's hold too.
+        // Signing in again is the owner's answer to Google's hold and Anthropic's account_on_hold too.
         st.end_google_hold();
+        if st.refresh_hold.as_ref().is_some_and(|h| match &*a.cred.read() {
+            Credential::OAuth(o) => !h.applies(o),
+            Credential::ApiKey { .. } => true,
+        }) {
+            st.refresh_hold = None;
+        }
         if st
             .last_error(chrono::Utc::now())
             .is_some_and(|e| crate::push::signin_error(e) || crate::oauth::refresh_failure(e))
@@ -883,15 +889,17 @@ async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
     for a in &accounts {
         *providers.entry(a.provider.as_str()).or_default() += 1;
         let held = a.held_out();
-        // Google's hold isn't a sign-in to redo: the account sits out like a paused one.
+        // Google's hold and Anthropic's account_on_hold aren't an expired sign-in: the
+        // account sits out like a paused one until cleared.
         let google = a.google_hold().is_some();
+        let on_hold = a.is_account_on_hold();
         let is_disabled = {
             let st = a.state.lock();
             if st.disabled {
                 disabled += 1;
                 true
             } else {
-                if google {
+                if google || on_hold {
                     cooling += 1;
                 } else if held {
                     // Out of rotation until a sign-in.
@@ -1537,6 +1545,13 @@ async fn test_account(
             crate::antigravity::HoldKind::Verify => "Google asks to verify this account",
         };
         return not_now(403, format!("{why}; nothing was sent"));
+    }
+    if acct.is_account_on_hold() {
+        return not_now(
+            403,
+            "this Claude account is on hold or restricted; check claude.ai and reconnect once cleared; nothing was sent"
+                .into(),
+        );
     }
     if acct.held_out() {
         return not_now(401, "this account is waiting for a sign-in; nothing was sent".into());
@@ -3465,6 +3480,87 @@ mod tests {
         )
         .await;
         assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sole_account_on_hold_reports_hold_across_overview_route_test_and_reset() {
+        let dir = std::env::temp_dir().join(format!("fusebox-hold-mgmt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("claude-held.json"),
+            json!({
+                "type": "claude",
+                "email": "held@example.com",
+                "access_token": "tok-1",
+                "refresh_token": "ref-1",
+                "expired": (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let app = App::new(cfg.clone(), dir.join("config.yaml"));
+        let acct = app.pool.all().pop().unwrap();
+        let hold = crate::accounts::RefreshHold::new_account_on_hold(
+            "ref-1",
+            "tok-1",
+            "OAuth endpoint returned HTTP 400 (account_on_hold)".into(),
+        );
+        {
+            let mut st = acct.state.lock();
+            st.set_error(hold.error_text());
+            st.refresh_hold = Some(hold);
+        }
+
+        // Route order reports `account_on_hold` (not `signin`).
+        let steps = app.pool.route_order("claude-opus-5-5", &cfg, None, &Default::default());
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].state, "account_on_hold");
+
+        // Overview counts it under `cooling` (like google_hold), never under `signin`.
+        let Json(ov) = overview(State(app.clone())).await;
+        assert_eq!(ov["accounts"]["signin"], 0);
+        assert_eq!(ov["accounts"]["cooling"], 1);
+        assert_eq!(acct.snapshot()["account_on_hold"], true);
+
+        // Account test refuses with 403 account-on-hold message (not 401 waiting for sign-in).
+        let resp = test_account(State(app.clone()), Path(acct.id.clone()), axum::http::HeaderMap::new()).await;
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["status"], 403);
+        assert_eq!(body["sent"], false);
+        let msg = body["error"].as_str().unwrap();
+        assert!(msg.contains("on hold") && !msg.contains("waiting for a sign-in"), "{msg}");
+
+        // Resetting/clearing error keeps `account_on_hold` true in snapshot & route order.
+        let _ = reset_account(State(app.clone()), Path(acct.id.clone())).await;
+        assert_eq!(acct.snapshot()["account_on_hold"], true);
+        assert!(acct.held_out());
+        let steps_after = app.pool.route_order("claude-opus-5-5", &cfg, None, &Default::default());
+        assert_eq!(steps_after[0].state, "account_on_hold");
+
+        // Temporarily cooling accounts sort ahead of indefinitely held `account_on_hold` accounts.
+        let cfg2 = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![crate::config::KeyEntry { api_key: "sk-cooling".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app2 = App::new(cfg2.clone(), dir.join("config.yaml"));
+        for a in app2.pool.all() {
+            if a.is_oauth() {
+                a.state.lock().refresh_hold = Some(crate::accounts::RefreshHold::new_account_on_hold(
+                    "ref-1",
+                    "tok-1",
+                    "OAuth endpoint returned HTTP 400 (account_on_hold)".into(),
+                ));
+            } else {
+                a.cool(Some("claude-opus-5-5"), chrono::Utc::now() + chrono::Duration::minutes(5), "429");
+            }
+        }
+        let ordered = app2.pool.route_order("claude-opus-5-5", &cfg2, None, &Default::default());
+        assert_eq!(ordered.iter().map(|s| s.state).collect::<Vec<_>>(), vec!["cooling", "account_on_hold"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

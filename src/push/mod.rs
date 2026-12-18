@@ -616,6 +616,10 @@ fn views(app: &App) -> Vec<AccountView> {
                 renewal: a.renewal(&st.quota).and_then(|r| r.next(now)),
                 usage_refused: st.quota.refusal_fault(now),
                 google_hold: st.google_hold.as_ref().map(|h| h.kind),
+                account_on_hold: st.refresh_hold.as_ref().is_some_and(|h| {
+                    h.account_on_hold
+                        && matches!(&*a.cred.read(), crate::accounts::Credential::OAuth(o) if h.applies(o))
+                }),
             }
         })
         .collect()

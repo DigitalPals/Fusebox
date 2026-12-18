@@ -86,38 +86,63 @@ pub struct SessionIdentity {
     pub source: &'static str,
 }
 
+/// Explicit client-specific session headers, most specific first.
+const PRIMARY_SESSION_HEADERS: &[&str] = &[
+    "x-fusebox-session-id",
+    // The same header before the rename to Fusebox.
+    "x-cliproxy-session-id",
+    "thread-id",
+    "x-codex-thread-id",
+    "session_id",
+    "session-id",
+    "x-claude-code-session-id",
+    // OpenCode child sessions carry their own ID here and their parent's ID in
+    // `x-session-id` / `x-session-affinity`, so this must rank above both.
+    "x-opencode-session-id",
+];
+
+/// Generic HTTP session headers read after Claude's `metadata.user_id` and before
+/// generic body fields. `x-client-request-id` is intentionally excluded because
+/// Claude Code rotates it on every request.
+const GENERIC_SESSION_HEADERS: &[&str] = &[
+    "x-http-session-id",
+    "x-session-id",
+    "x-session-affinity",
+    "x-slot-session-id",
+    "x-conversation-id",
+    "x-thread-id",
+];
+
 /// Read the original client request before provider translation or Claude cloaking.
 /// The source identifies a field; the raw client identifier is never returned.
 pub fn session_identity(headers: &HeaderMap, body: &Value) -> Option<SessionIdentity> {
     let claude_user = body["metadata"]["user_id"].as_str().unwrap_or_default();
     let claude_json: Value = serde_json::from_str(claude_user).unwrap_or(Value::Null);
-    let (id, source) = [
-        "x-fusebox-session-id",
-        // The same header before the rename to Fusebox.
-        "x-cliproxy-session-id",
-        "thread-id",
-        "x-codex-thread-id",
-        "session_id",
-        "session-id",
-        "x-claude-code-session-id",
-    ]
-    .into_iter()
-    .find_map(|name| header(headers, name).filter(|s| s.len() <= 1024).map(|id| (id, name)))
-    .or_else(|| identifier(&claude_json["session_id"]).map(|id| (id, "metadata.user_id.session_id")))
-    .or_else(|| {
-        claude_user
-            .strip_prefix("user_")
-            .filter(|s| s.contains("_account_"))?
-            .rsplit_once("_session_")
-            .map(|(_, s)| s)
-            .filter(|s| !s.is_empty() && s.len() <= 1024)
-            .map(|id| (id, "metadata.user_id"))
-    })
-    .or_else(|| identifier(&body["metadata"]["session_id"]).map(|id| (id, "metadata.session_id")))
-    .or_else(|| identifier(&body["metadata"]["thread_id"]).map(|id| (id, "metadata.thread_id")))
-    .or_else(|| identifier(&body["conversation"]["id"]).map(|id| (id, "conversation.id")))
-    .or_else(|| identifier(&body["conversation"]).map(|id| (id, "conversation")))
-    .or_else(|| identifier(&body["prompt_cache_key"]).map(|id| (id, "prompt_cache_key")))?;
+    let (id, source) = PRIMARY_SESSION_HEADERS
+        .iter()
+        .copied()
+        .find_map(|name| header(headers, name).filter(|s| s.len() <= 1024).map(|id| (id, name)))
+        .or_else(|| identifier(&claude_json["session_id"]).map(|id| (id, "metadata.user_id.session_id")))
+        .or_else(|| {
+            claude_user
+                .strip_prefix("user_")
+                .filter(|s| s.contains("_account_"))?
+                .rsplit_once("_session_")
+                .map(|(_, s)| s)
+                .filter(|s| !s.is_empty() && s.len() <= 1024)
+                .map(|id| (id, "metadata.user_id"))
+        })
+        .or_else(|| {
+            GENERIC_SESSION_HEADERS
+                .iter()
+                .copied()
+                .find_map(|name| header(headers, name).filter(|s| s.len() <= 1024).map(|id| (id, name)))
+        })
+        .or_else(|| identifier(&body["metadata"]["session_id"]).map(|id| (id, "metadata.session_id")))
+        .or_else(|| identifier(&body["metadata"]["thread_id"]).map(|id| (id, "metadata.thread_id")))
+        .or_else(|| identifier(&body["conversation"]["id"]).map(|id| (id, "conversation.id")))
+        .or_else(|| identifier(&body["conversation"]).map(|id| (id, "conversation")))
+        .or_else(|| identifier(&body["prompt_cache_key"]).map(|id| (id, "prompt_cache_key")))?;
     Some(SessionIdentity { key: digest(&[&client_scope(headers), "session", id]), source })
 }
 
@@ -180,6 +205,23 @@ pub fn parent_session(headers: &HeaderMap, body: &Value) -> Option<ParentSession
             let thread = header(headers, "thread-id").or_else(|| header(headers, "x-codex-thread-id"))?;
             let root = header(headers, "session_id").or_else(|| header(headers, "session-id"))?;
             (thread != root && root.len() <= 1024).then(|| root.to_string())
+        })
+        .or_else(|| {
+            // OpenCode child sessions send their own id in `x-opencode-session-id` and
+            // their parent's id in `x-session-id` or `x-session-affinity`.
+            let overridden = PRIMARY_SESSION_HEADERS
+                .iter()
+                .copied()
+                .take_while(|name| *name != "x-opencode-session-id")
+                .any(|name| header(headers, name).is_some_and(|s| s.len() <= 1024));
+            if overridden {
+                return None;
+            }
+            let child = header(headers, "x-opencode-session-id").filter(|s| s.len() <= 1024)?;
+            let parent = ["x-session-id", "x-session-affinity"]
+                .into_iter()
+                .find_map(|name| header(headers, name).filter(|s| s.len() <= 1024 && *s != child))?;
+            Some(parent.to_string())
         });
     let key = id.map(|id| digest(&[&client_scope(headers), "session", &id]));
     (key.is_some() || guardian).then_some(ParentSession { key, guardian })
@@ -2427,6 +2469,67 @@ mod tests {
         assert_eq!(parent_session(&client("first", &[("thread-id", "a"), ("session_id", "a")]), &json!({})), None);
         assert_eq!(parent_session(&client("first", &[("x-openai-subagent", "memory")]), &json!({})), None);
         assert!(names_parent("parent_thread_id") && names_parent("client_metadata") && !names_parent("input"));
+
+        // OpenCode child sessions isolate their own `x-opencode-session-id` while linking
+        // to the parent carried in `x-session-id` or `x-session-affinity`.
+        for parent_hdr in ["x-session-id", "x-session-affinity"] {
+            let parent_req = client("first", &[(parent_hdr, "root")]);
+            let child_req = client("first", &[("x-opencode-session-id", "child"), (parent_hdr, "root")]);
+            let resumed_child = client("first", &[("x-opencode-session-id", "child")]);
+            let parent_id = session_identity(&parent_req, &json!({})).unwrap();
+            let child_id = session_identity(&child_req, &json!({})).unwrap();
+            let resumed_id = session_identity(&resumed_child, &json!({})).unwrap();
+            assert_eq!(parent_id.source, parent_hdr);
+            assert_eq!(child_id.source, "x-opencode-session-id");
+            assert_ne!(child_id.key, parent_id.key, "child must not merge into parent session");
+            assert_eq!(child_id.key, resumed_id.key, "resumed child keeps identical key");
+            assert_eq!(
+                parent_session(&child_req, &json!({})),
+                Some(ParentSession { key: Some(parent_id.key), guardian: false })
+            );
+            assert_eq!(parent_session(&parent_req, &json!({})), None);
+        }
+        // Matching `x-opencode-session-id` and `x-session-id` (root session) has no parent.
+        let oc_root = client("first", &[("x-opencode-session-id", "root"), ("x-session-id", "root")]);
+        assert_eq!(parent_session(&oc_root, &json!({})), None);
+        assert_eq!(session_identity(&oc_root, &json!({})).unwrap().key, root(&oc_root).unwrap());
+        // If a proxy mirrors the child id into `x-session-id` while carrying the parent in
+        // `x-session-affinity`, fall through to `x-session-affinity`.
+        let oc_mirrored = client(
+            "first",
+            &[("x-opencode-session-id", "child"), ("x-session-id", "child"), ("x-session-affinity", "root")],
+        );
+        assert_eq!(
+            parent_session(&oc_mirrored, &json!({})),
+            Some(ParentSession { key: root(&oc_mirrored), guardian: false })
+        );
+        // Higher-priority session headers suppress OpenCode fallback parent linking.
+        let overridden = client(
+            "first",
+            &[("x-claude-code-session-id", "cc-1"), ("x-opencode-session-id", "child"), ("x-session-id", "root")],
+        );
+        assert_eq!(session_identity(&overridden, &json!({})).unwrap().source, "x-claude-code-session-id");
+        assert_eq!(parent_session(&overridden, &json!({})), None);
+        // Generic session headers work, stay below Claude metadata.user_id, and never read x-client-request-id.
+        for hdr in [
+            "x-http-session-id",
+            "x-session-id",
+            "x-session-affinity",
+            "x-slot-session-id",
+            "x-conversation-id",
+            "x-thread-id",
+        ] {
+            let id = session_identity(&client("first", &[(hdr, "s1")]), &json!({})).unwrap();
+            assert_eq!(id.source, hdr);
+        }
+        let cc_body = json!({"metadata": {"user_id": json!({"session_id": "cc-sess"}).to_string()}});
+        assert_eq!(
+            session_identity(&client("first", &[("x-session-id", "proxy-sess")]), &cc_body).unwrap().source,
+            "metadata.user_id.session_id"
+        );
+        assert!(
+            session_identity(&client("first", &[("x-client-request-id", "per-request-uuid")]), &json!({})).is_none()
+        );
     }
 
     #[test]

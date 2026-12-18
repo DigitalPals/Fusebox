@@ -5131,4 +5131,36 @@ mod tests {
             "global"
         );
     }
+
+    #[test]
+    fn cloaked_mid_session_system_keeps_turn_one_prefix_identical() {
+        let turn1_req = crate::formats::chat::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "system", "content": "stable system prompt"},
+                {"role": "user", "content": "hello world"}
+            ]
+        }))
+        .unwrap();
+        let turn2_req = crate::formats::chat::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "system", "content": "stable system prompt"},
+                {"role": "user", "content": "hello world"},
+                {"role": "assistant", "content": "hi there"},
+                {"role": "developer", "content": "new mid-session instruction"},
+                {"role": "user", "content": "follow up"}
+            ]
+        }))
+        .unwrap();
+        let mut body1 = crate::formats::claude::build_request(&turn1_req, "claude-opus-5-5");
+        let mut body2 = crate::formats::claude::build_request(&turn2_req, "claude-opus-5-5");
+        cloak_body(&mut body1, false, true);
+        cloak_body(&mut body2, false, true);
+
+        assert_eq!(body1["system"], body2["system"], "cloaked top-level system prefix must stay identical");
+        assert_eq!(body1["messages"][0], body2["messages"][0], "cloaked first user turn must stay byte-identical");
+        assert_eq!(body2["messages"][3]["role"], "system");
+        assert_eq!(body2["messages"][3]["content"][0]["text"], "new mid-session instruction");
+    }
 }
