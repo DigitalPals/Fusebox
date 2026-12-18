@@ -635,8 +635,10 @@ async fn connect(
     acct: &Arc<Account>,
     client_headers: &HeaderMap,
     session: &str,
+    model: &str,
+    service_tier: Option<&str>,
 ) -> Result<Upstream, UpstreamFailure> {
-    let (url, mut headers) = crate::upstream::codex_ws_url(acct, &app.cfg(), client_headers);
+    let (url, mut headers) = crate::upstream::codex_ws_url(acct, &app.cfg(), client_headers, model, service_tier);
     crate::upstream::bind_codex_session(&mut headers, session);
     let mut req = tungstenite::client::IntoClientRequest::into_client_request(url.as_str())
         .map_err(|e| UpstreamFailure::socket("handshake", &e))?;
@@ -737,7 +739,7 @@ async fn native_turn(
             crate::accounts::Credential::OAuth(o) => Some(o.access_token.clone()),
             crate::accounts::Credential::ApiKey { .. } => None,
         };
-        match connect(app, &acct, headers, &provider_session).await {
+        match connect(app, &acct, headers, &provider_session, &upstream_model, body["service_tier"].as_str()).await {
             Ok(ws) => {
                 sess.upstream_token = token;
                 sess.upstream_quota_epoch = acct.quota_epoch();
@@ -1323,6 +1325,95 @@ mod tests {
         assert!(wait > 120, "retry-after header should drive cooldown (>120s), got {wait}s");
         drop(st);
 
+        proxy_task.abort();
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_ws_handshake_sends_routing_hint_and_reuses_socket_across_model_changes() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let seen_hint = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let seen_hint_cb = seen_hint.clone();
+        let upstream_task = tokio::spawn(async move {
+            let (socket, _) = upstream_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                socket,
+                move |req: &tungstenite::handshake::server::Request,
+                      resp: tungstenite::handshake::server::Response| {
+                    *seen_hint_cb.lock() =
+                        req.headers().get("x-codex-routing-hint").and_then(|v| v.to_str().ok()).map(String::from);
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            for id in ["resp_1", "resp_2"] {
+                let _ = ws.next().await;
+                ws.send(tungstenite::Message::Text(
+                    json!({
+                        "type": "response.completed",
+                        "response": { "id": id, "status": "completed", "output": [], "usage": { "input_tokens": 1, "output_tokens": 1 } }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry {
+                api_key: "loopback-only".into(),
+                base_url: Some(upstream_base.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        {
+            let acct = &app.pool.all()[0];
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-only".into(),
+                base_url: Some(upstream_base),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = app.clone();
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                crate::server::router(proxy_app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/v1/responses")).await.unwrap();
+        for (model, tier, expected_id) in [
+            ("gpt-6.1-sol", Some("priority"), "resp_1"),
+            ("gpt-6-astra", None, "resp_2"),
+        ] {
+            let mut turn = json!({ "type": "response.create", "model": model, "input": "hi" });
+            if let Some(tier) = tier {
+                turn["service_tier"] = tier.into();
+            }
+            client.send(tungstenite::Message::Text(turn.to_string().into())).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap().unwrap();
+            let tungstenite::Message::Text(reply_text) = reply else { panic!("expected text frame") };
+            let reply_json: Value = serde_json::from_str(&reply_text).unwrap();
+            assert_eq!(reply_json["type"], "response.completed");
+            assert_eq!(reply_json["response"]["id"], expected_id);
+        }
+
+        assert_eq!(seen_hint.lock().as_deref(), Some("model=gpt-6.1-sol;tier=priority"));
         proxy_task.abort();
         upstream_task.await.unwrap();
     }

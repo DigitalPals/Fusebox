@@ -126,7 +126,11 @@ pub(crate) fn openai_base(
         provider_session: Some(&session),
         cache_defaults: true,
     };
-    let p = upstream::prepare(&t, json!({}));
+    let mut seed = json!({});
+    if let Some(tier) = body["service_tier"].as_str() {
+        seed["service_tier"] = tier.into();
+    }
+    let p = upstream::prepare(&t, seed);
     let base = p.url.trim_end_matches("/chat/completions").trim_end_matches("/responses").to_string();
     let headers = p.headers.into_iter().filter(|(k, _)| k != "accept" && k != "x-grok-conv-id").collect();
     (base, headers)

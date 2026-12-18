@@ -166,8 +166,10 @@ fn reserved_header(name: &str) -> bool {
             | "anthropic-beta"
             | "openai-beta"
             | "content-type"
+            | "content-encoding"
             | "accept"
             | "x-client-request-id"
+            | "x-codex-routing-hint"
             | "x-app"
     )
 }
@@ -237,7 +239,11 @@ fn note_dropped(provider: Provider, recorded_as: Option<&'static str>, nominated
     if INSPECTING.with(std::cell::Cell::get) {
         return;
     }
-    if nominated.contains(name) || !forwardable(name) || matches!(name, "content-type" | "accept") {
+    if nominated.contains(name)
+        || !forwardable(name)
+        || matches!(name, "content-type" | "content-encoding" | "accept")
+        || (provider == Provider::Codex && name == "x-codex-routing-hint")
+    {
         return;
     }
     if crate::clients::note_dropped_header(recorded_as, name) {
@@ -873,6 +879,7 @@ const CODEX_FIELD_ORDER: &[&str] = &[
     "stream_options",
     "include",
     "prompt_cache_key",
+    "prompt_cache_options",
     "text",
     "generate",
     "client_metadata",
@@ -944,6 +951,32 @@ pub fn bind_codex_session(headers: &mut Vec<(String, String)>, session: &str) {
     headers.push(("session-id".into(), session.into()));
 }
 
+/// Builds ChatGPT Codex's `x-codex-routing-hint` header from the final upstream
+/// model and optional `service_tier`, omitting it for Guardian reviewer requests
+/// (`x-codex-guardian: reviewer`) to match `openai/codex`.
+pub fn codex_routing_hint(client: &HeaderMap, model: &str, service_tier: Option<&str>) -> Option<String> {
+    if !connection_headers(client).contains("x-codex-guardian")
+        && client
+            .get_all("x-codex-guardian")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.trim().eq_ignore_ascii_case("reviewer"))
+    {
+        return None;
+    }
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let tier = service_tier.map(str::trim).filter(|t| !t.is_empty());
+    let hint = match tier {
+        Some(tier) => format!("model={model};tier={tier}"),
+        None => format!("model={model}"),
+    };
+    axum::http::HeaderValue::from_str(&hint).ok()?;
+    Some(hint)
+}
+
 /// Native Responses skip the translation step. Apply the same effort floor
 /// after any model suffix, without adding an effort to requests that omit it.
 pub fn codex_effort(body: &mut Value, model: &str) {
@@ -978,6 +1011,15 @@ fn codex(t: &Target, mut body: Value, (token, base, oauth, account_id): Credenti
         order_codex_body(&mut body);
     }
     let mut headers = codex_headers_with_config(t.client_headers, &token, account_id.as_deref(), oauth, Some(t.cfg));
+    if oauth
+        && let Some(hint) = codex_routing_hint(
+            t.client_headers,
+            body["model"].as_str().unwrap_or(t.model),
+            body["service_tier"].as_str(),
+        )
+    {
+        set_header(&mut headers, "x-codex-routing-hint", hint);
+    }
     if let Some(session) = t.provider_session {
         bind_codex_session(&mut headers, session);
     } else if oauth && !headers.iter().any(|(k, _)| k == "session_id" || k == "session-id") {
@@ -989,11 +1031,20 @@ fn codex(t: &Target, mut body: Value, (token, base, oauth, account_id): Credenti
     Prepared { url: format!("{base}/responses"), headers, body, raw: None }
 }
 
-pub fn codex_ws_url(acct: &Account, cfg: &Config, client_headers: &HeaderMap) -> (String, Vec<(String, String)>) {
+pub fn codex_ws_url(
+    acct: &Account,
+    cfg: &Config,
+    client_headers: &HeaderMap,
+    model: &str,
+    service_tier: Option<&str>,
+) -> (String, Vec<(String, String)>) {
     let (token, base, oauth, account_id) = creds(acct);
     let base = base.unwrap_or_else(|| if oauth { CODEX_BACKEND.into() } else { OPENAI_API.into() });
     let ws = base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
     let mut h = codex_headers_with_config(client_headers, &token, account_id.as_deref(), oauth, Some(cfg));
+    if oauth && let Some(hint) = codex_routing_hint(client_headers, model, service_tier) {
+        set_header(&mut h, "x-codex-routing-hint", hint);
+    }
     h.push(("openai-beta".into(), CODEX_WS_BETA.into()));
     push_custom(acct, client_headers, &mut h);
     (format!("{ws}/responses"), h)
@@ -1868,6 +1919,8 @@ mod tests {
             ("x-provider-feature", "operator-feature"),
             ("x-provider-nominated", "operator-nominated"),
             ("openai-beta", "operator-beta"),
+            ("x-codex-routing-hint", "model=operator-spoof"),
+            ("content-encoding", "gzip"),
             (CODEX_RESIDENCY, "eu"),
             ("x-bad-value", "not\na header"),
         ]
@@ -1875,8 +1928,15 @@ mod tests {
         .map(|(name, value)| (name.into(), value.into()))
         .collect();
         let mut cfg = Config::default();
-        cfg.upstream_header_allowlist
-            .insert("codex".into(), vec!["x-client-feature".into(), "chatgpt-account-id".into()]);
+        cfg.upstream_header_allowlist.insert(
+            "codex".into(),
+            vec![
+                "x-client-feature".into(),
+                "chatgpt-account-id".into(),
+                "x-codex-routing-hint".into(),
+                "content-encoding".into(),
+            ],
+        );
         let headers = request_headers(&[
             ("user-agent", CODEX_USER_AGENT),
             ("originator", CODEX_ORIGINATOR),
@@ -1887,6 +1947,8 @@ mod tests {
             ("session-id", "caller-session-A"),
             (CODEX_RESIDENCY, "us"),
             ("x-client-feature", "approved-extension"),
+            ("x-codex-routing-hint", "model=caller-spoof;tier=fast"),
+            ("content-encoding", "br"),
             ("thread-id", "native-thread"),
             ("x-codex-window-id", "native-window"),
             ("x-codex-turn-metadata", "native-turn"),
@@ -1896,7 +1958,7 @@ mod tests {
         ]);
         let target = test_target(&acct, &cfg, &headers);
         let prepared = prepare(&target, json!({"input":[],"prompt_cache_key":"unrelated-cache-key"}));
-        let (url, mut websocket) = codex_ws_url(&acct, &cfg, &headers);
+        let (url, mut websocket) = codex_ws_url(&acct, &cfg, &headers, target.model, None);
         bind_codex_session(&mut websocket, target.provider_session.unwrap());
         assert_eq!(url, "wss://chatgpt.com/backend-api/codex/responses");
         for outbound in [&prepared.headers, &websocket] {
@@ -1904,6 +1966,7 @@ mod tests {
                 ("authorization", "Bearer synthetic-selected-token-B"),
                 ("chatgpt-account-id", "selected-account-B"),
                 ("session-id", "11111111-2222-4333-8444-555555555555"),
+                ("x-codex-routing-hint", "model=gpt-6.1-sol"),
                 (CODEX_RESIDENCY, "us"),
                 ("user-agent", CODEX_USER_AGENT),
                 ("originator", CODEX_ORIGINATOR),
@@ -1919,6 +1982,7 @@ mod tests {
             }
             for name in [
                 "session_id",
+                "content-encoding",
                 "x-api-key",
                 "x-gateway-key",
                 "x-forwarded-user",
@@ -1952,11 +2016,12 @@ mod tests {
             (CODEX_RESIDENCY, "us"),
         ]);
         let prepared = prepare(&test_target(&acct, &cfg, &headers), json!({"input":[]}));
-        let (_, websocket) = codex_ws_url(&acct, &cfg, &headers);
+        let (_, websocket) = codex_ws_url(&acct, &cfg, &headers, "gpt-6.1-sol", None);
         for outbound in [&prepared.headers, &websocket] {
             assert_eq!(get_header(outbound, "authorization"), Some("Bearer synthetic-selected-api-key-B"));
             assert_eq!(get_header(outbound, "x-api-key"), None);
             assert_eq!(get_header(outbound, "chatgpt-account-id"), None);
+            assert_eq!(get_header(outbound, "x-codex-routing-hint"), None);
             assert_eq!(get_header(outbound, "x-codex-turn-state"), Some("preserved"));
             assert_eq!(get_header(outbound, CODEX_RESIDENCY), Some("us"));
         }
@@ -1979,7 +2044,7 @@ mod tests {
                 headers.insert("version", version.parse().unwrap());
             }
             let prepared = prepare(&test_target(&acct, &cfg, &headers), json!({"input":[]}));
-            let (_, websocket) = codex_ws_url(&acct, &cfg, &headers);
+            let (_, websocket) = codex_ws_url(&acct, &cfg, &headers, "gpt-6.1-sol", None);
             for outbound in [&prepared.headers, &websocket] {
                 assert_eq!(get_header(outbound, "user-agent"), Some(agent));
                 assert_eq!(get_header(outbound, "originator"), Some(originator));
@@ -1993,7 +2058,7 @@ mod tests {
             ("connection", "USER-AGENT"),
         ]);
         let prepared = prepare(&test_target(&acct, &cfg, &headers), json!({"input":[]}));
-        let (_, websocket) = codex_ws_url(&acct, &cfg, &headers);
+        let (_, websocket) = codex_ws_url(&acct, &cfg, &headers, "gpt-6.1-sol", None);
         for outbound in [&prepared.headers, &websocket] {
             assert_eq!(get_header(outbound, "user-agent"), Some(CODEX_USER_AGENT));
             assert_eq!(get_header(outbound, "originator"), Some(CODEX_ORIGINATOR));
@@ -2017,7 +2082,7 @@ mod tests {
                 HeaderMap::new()
             };
             let prepared = prepare(&test_target(&acct, &cfg, &headers), json!({"input":[]}));
-            let (_, websocket) = codex_ws_url(&acct, &cfg, &headers);
+            let (_, websocket) = codex_ws_url(&acct, &cfg, &headers, "gpt-6.1-sol", None);
             for outbound in [&prepared.headers, &websocket] {
                 assert_eq!(get_header(outbound, CODEX_RESIDENCY), if nominated { None } else { Some("us") });
                 assert_eq!(get_header(outbound, "x-codex-turn-state"), None);
@@ -2592,7 +2657,8 @@ mod tests {
 
     #[test]
     fn codex_bodies_follow_codex_field_order_and_keep_websocket_fields() {
-        let mut body = json!({"input": [], "instructions": "", "prompt_cache_key": "k", "x-extra": 1, "stream": true,
+        let mut body = json!({"input": [], "instructions": "", "text": {"format": {"type": "text"}},
+            "prompt_cache_options": {"retention": "24h"}, "prompt_cache_key": "k", "x-extra": 1, "stream": true,
             "model": "m", "type": "response.create", "store": false, "generate": false, "previous_response_id": "r"});
         sanitize_codex_body(&mut body, "gpt-6.1-sol", true);
         order_codex_body(&mut body);
@@ -2607,6 +2673,8 @@ mod tests {
                 "input",
                 "store",
                 "prompt_cache_key",
+                "prompt_cache_options",
+                "text",
                 "generate",
                 "x-extra"
             ]
@@ -2614,6 +2682,44 @@ mod tests {
         let mut http = json!({"generate": false, "previous_response_id": "r", "input": []});
         sanitize_codex_body(&mut http, "gpt-6.1-sol", false);
         assert!(http.get("generate").is_none() && http.get("previous_response_id").is_none());
+    }
+
+    #[test]
+    fn codex_routing_hint_matches_model_tier_guardian_and_transport_rules() {
+        let acct = oauth_account(Provider::Codex);
+        let cfg = Config::default();
+
+        // Upstream model (not caller alias) and non-empty service_tier drive the hint.
+        let headers = HeaderMap::new();
+        let mut target = test_target(&acct, &cfg, &headers);
+        target.model = "gpt-6-astra";
+        target.passthrough = false;
+        let prepared = prepare(&target, json!({"model": "alias-name", "service_tier": "priority", "input": []}));
+        assert_eq!(get_header(&prepared.headers, "x-codex-routing-hint"), Some("model=gpt-6-astra;tier=priority"));
+
+        // Empty or missing service_tier omits `;tier=`.
+        let prepared_empty_tier = prepare(&target, json!({"model": "alias-name", "service_tier": "  ", "input": []}));
+        assert_eq!(get_header(&prepared_empty_tier.headers, "x-codex-routing-hint"), Some("model=gpt-6-astra"));
+
+        // Guardian reviewer requests omit the hint and never forward x-codex-guardian.
+        let guardian = request_headers(&[("x-codex-guardian", "reviewer")]);
+        let prepared_guardian = prepare(
+            &test_target(&acct, &cfg, &guardian),
+            json!({"model": "gpt-6.1-sol", "service_tier": "priority", "input": []}),
+        );
+        let (_, ws_guardian) = codex_ws_url(&acct, &cfg, &guardian, "gpt-6.1-sol", Some("priority"));
+        for outbound in [&prepared_guardian.headers, &ws_guardian] {
+            assert_eq!(get_header(outbound, "x-codex-routing-hint"), None);
+            assert_eq!(get_header(outbound, "x-codex-guardian"), None);
+        }
+
+        // WebSocket handshake carries tier when present.
+        let (_, ws_tiered) = codex_ws_url(&acct, &cfg, &headers, "gpt-6-astra", Some("flex"));
+        assert_eq!(get_header(&ws_tiered, "x-codex-routing-hint"), Some("model=gpt-6-astra;tier=flex"));
+
+        // Invalid header values omit the header instead of failing.
+        assert_eq!(codex_routing_hint(&headers, "bad\nmodel", None), None);
+        assert_eq!(codex_routing_hint(&headers, "   ", Some("priority")), None);
     }
 
     #[test]
