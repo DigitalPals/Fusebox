@@ -1145,6 +1145,47 @@ fn cloak_body(body: &mut Value, count_tokens: bool, cache_defaults: bool) {
     } else if first_user.is_none() {
         body["system"] = cloaked_system_in_original_order(&original, &body["system"], caller);
     }
+    normalize_claude_cache_scope(body);
+}
+
+/// Anthropic requires `cache_control.scope: "global"` only when every earlier breakpoint
+/// in evaluation order (`tools` -> `system` -> `messages` -> top-level) is also global.
+/// Cloaking adds an unscoped breakpoint on the identity block and relocates caller system
+/// blocks after it, so any later `scope: "global"` would fail with HTTP 400. Drop `scope`
+/// from later global blocks while leaving valid global-first prefixes intact.
+fn normalize_claude_cache_scope(body: &mut Value) {
+    let mut seen_narrower = false;
+    let mut visit = |block: &mut Value| {
+        let Some(cc) = block.get_mut("cache_control").and_then(Value::as_object_mut) else { return };
+        if !cc.get("type").is_some_and(Value::is_string) {
+            return;
+        }
+        if cc.get("scope").and_then(Value::as_str) != Some("global") {
+            seen_narrower = true;
+        } else if seen_narrower {
+            cc.remove("scope");
+        }
+    };
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools {
+            visit(tool);
+        }
+    }
+    if let Some(system) = body.get_mut("system").and_then(Value::as_array_mut) {
+        for block in system {
+            visit(block);
+        }
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
+                for block in content {
+                    visit(block);
+                }
+            }
+        }
+    }
+    visit(body);
 }
 
 /// The caller's own system blocks as `<system-reminder>` text blocks: without Claude
@@ -1204,6 +1245,7 @@ fn relocate_count_tokens_system(body: &mut Value) {
             body["system"] = Value::Array(kept);
         }
     }
+    normalize_claude_cache_scope(body);
 }
 
 fn cloaked_system_in_original_order(original: &[Value], identity: &Value, caller: Vec<Value>) -> Value {
@@ -4983,5 +5025,44 @@ mod tests {
         assert_ne!(sid_a1, sid_b1, "two Google accounts never share the same sessionId");
         assert_ne!(sid_a1, sid_a2, "provider_session salt differentiates sessions");
         assert_ne!(sid_a1, sid_a_cache, "cache_key salt is mixed when provider_session is absent");
+    }
+
+    #[test]
+    fn cloaking_drops_global_cache_scope_after_narrower_breakpoints() {
+        // Unscoped tool breakpoint precedes relocated global system block -> drop scope.
+        let mut body = json!({
+            "tools": [{"name": "read", "cache_control": {"type": "ephemeral"}}],
+            "system": [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral", "ttl": "1h", "scope": "global"}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        cloak_body(&mut body, false, true);
+        let moved = &body["messages"][0]["content"][0]["cache_control"];
+        assert_eq!(moved["type"], "ephemeral");
+        assert_eq!(moved["ttl"], "1h");
+        assert!(moved.get("scope").is_none(), "scope must drop after narrower breakpoint: {body}");
+
+        // Valid global-first prefix on tools stays global until a narrower breakpoint appears.
+        let mut valid = json!({
+            "tools": [{"name": "read", "cache_control": {"type": "ephemeral", "scope": "global"}}],
+            "system": [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral", "scope": "global"}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        cloak_body(&mut valid, false, true);
+        assert_eq!(valid["tools"][0]["cache_control"]["scope"], "global");
+        // No earlier narrower breakpoint in `tools` or `system` (configured_cache is true),
+        // so moved reminder keeps global scope too.
+        assert_eq!(valid["messages"][0]["content"][0]["cache_control"]["scope"], "global");
+
+        // When cloak inserts its own unscoped breakpoint on system[1] (cache_defaults: true,
+        // no caller breakpoints on identity), a later global message block drops scope.
+        let mut after_identity = json!({
+            "system": [
+                {"type": "text", "text": CC_IDENTITY, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "caller rules", "cache_control": {"type": "ephemeral", "scope": "global"}}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        cloak_body(&mut after_identity, false, true);
+        assert!(after_identity["messages"][0]["content"][0]["cache_control"].get("scope").is_none());
     }
 }
