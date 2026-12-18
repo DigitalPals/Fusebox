@@ -191,16 +191,29 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn attribution(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value.trim() == value
-        && value.bytes().all(|b| (b' '..=b'~').contains(&b) && !b"/();,".contains(&b))
+    if value.is_empty() || value.len() > 128 || value.trim() != value {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else { return false };
+        let ok = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        return ok(scope) && ok(pkg);
+    }
+    value.bytes().all(|b| (b' '..=b'~').contains(&b) && !b"/();,".contains(&b))
 }
 
 fn codex_product(name: &str) -> bool {
     matches!(
         name,
-        "codex_cli_rs" | "codex-tui" | "codex_exec" | "codex_vscode" | "codex_atlas" | "codex_chatgpt_desktop"
+        "codex_cli_rs"
+            | "codex-tui"
+            | "codex_exec"
+            | "codex_vscode"
+            | "codex_atlas"
+            | "codex_chatgpt_desktop"
+            | "codex-acp"
+            | "codex_acp"
+            | "@agentclientprotocol/codex-acp"
     ) || name.starts_with("Codex ")
 }
 
@@ -248,8 +261,15 @@ fn version_of(headers: &HeaderMap) -> Option<(&'static str, String)> {
     if agent.len() > 1024 || agent.trim() != agent || !agent.bytes().all(|b| (b' '..=b'~').contains(&b)) {
         return None;
     }
-    let (name, rest) = agent.split_once('/')?;
-    let (version, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+    let (name, version, tail) = if agent.starts_with('@') {
+        let (head, tail) = agent.split_once(' ').unwrap_or((agent, ""));
+        let (name, version) = head.rsplit_once('/')?;
+        (name, version, tail)
+    } else {
+        let (name, rest) = agent.split_once('/')?;
+        let (version, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+        (name, version, tail)
+    };
     parse(version)?;
     if !valid_tail(tail) {
         return None;
@@ -715,11 +735,31 @@ mod tests {
             ("My Editor/0.164.0 (Linux 6.12; x64) xterm (My Editor; 1.2.3)", "Project Agent"),
             ("codex-tui/0.164.0 (Linux 6.12; x64) xterm (codex-tui; 0.164.0)", "Project Agent"),
             ("codex_vscode/0.164.0", "codex_vscode"),
+            ("codex-acp/0.166.0 (Linux 6.12; x64) xterm", "codex-acp"),
+            ("codex_acp/0.166.0 (Linux 6.12; x64) xterm", "codex_acp"),
+            (
+                "@agentclientprotocol/codex-acp/0.166.0 (Mac OS 26.5.2; arm64) unknown (@agentclientprotocol/codex-acp; 2.6.0)",
+                "@agentclientprotocol/codex-acp",
+            ),
         ] {
             let h = headers(&[("user-agent", agent), ("originator", originator), ("version", "0.164.0")]);
+            if agent.contains("/0.164.0") {
+                assert!(is_codex(&h), "{agent} / {originator}");
+                assert_eq!(h["user-agent"], agent, "classification preserves attribution");
+            }
+            let ver = if agent.contains("/0.166.0") { "0.166.0" } else { "0.164.0" };
+            let h = headers(&[("user-agent", agent), ("originator", originator), ("version", ver)]);
             assert!(is_codex(&h), "{agent} / {originator}");
             assert_eq!(h["user-agent"], agent, "classification preserves attribution");
         }
+        // Scoped ACP clients work even without a `version` header.
+        assert!(is_codex(&headers(&[
+            (
+                "user-agent",
+                "@agentclientprotocol/codex-acp/0.166.0 (Mac OS 26.5.2; arm64) unknown (@agentclientprotocol/codex-acp; 2.6.0)",
+            ),
+            ("originator", "@agentclientprotocol/codex-acp"),
+        ])));
         // Custom app-server suffixes establish the same shape without a version header.
         assert!(is_codex(&headers(&[
             ("user-agent", "My Editor/0.164.0 (Linux 6.12; x64) xterm (My Editor; 1.2.3)"),
@@ -739,6 +779,10 @@ mod tests {
             "codex-tui/0.164.0 (Linux; x64) xterm (codex-tui; 0.165.0)",
             "codex-tui/0.164.0 (Linux; x64) xterm (codex-tui; not-a-version)",
             "codex-tui/0.164.0 (Linux; x64) xterm (codex-tui;0.164.0)",
+            "@/codex-acp/0.166.0",
+            "@scope/extra/codex-acp/0.166.0",
+            "@scope/codex-acp/0.166.0(no-space)",
+            "foo/bar/0.166.0",
         ] {
             assert!(!is_codex(&headers(&[("user-agent", agent), ("originator", "codex-tui")])), "{agent}");
         }
