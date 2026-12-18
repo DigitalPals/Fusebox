@@ -484,15 +484,8 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     }
     o.insert("messages".into(), Value::Array(messages));
 
-    let permitted = req.permitted_tools();
+    let mut permitted = req.permitted_tools();
     if !permitted.is_empty() {
-        o.insert(
-            "tools".into(),
-            permitted
-                .iter()
-                .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.parameters }))
-                .collect(),
-        );
         let mut tc = match &req.tool_choice {
             ToolChoice::Required | ToolChoice::Allowed { required: true, .. } => json!({ "type": "any" }),
             ToolChoice::Tool(n) => json!({ "type": "tool", "name": n }),
@@ -501,12 +494,25 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         // Haiku 5.5 supports forced tools with adaptive thinking (the response
         // starts with the tool call). Other thinking models still require auto.
         if tc["type"] != "auto" && ((thinking_on && !model.contains("haiku-5-5")) || rejects_forced_tool_use(model)) {
+            // Keep a single-tool restriction when weakening forced tool choice to auto.
+            if let ToolChoice::Tool(n) = &req.tool_choice {
+                permitted.retain(|t| t.name == *n);
+            }
             tc = json!({ "type": "auto" });
         }
-        if req.parallel_tool_calls == Some(false) {
-            tc["disable_parallel_tool_use"] = true.into();
+        if !permitted.is_empty() {
+            o.insert(
+                "tools".into(),
+                permitted
+                    .iter()
+                    .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.parameters }))
+                    .collect(),
+            );
+            if req.parallel_tool_calls == Some(false) {
+                tc["disable_parallel_tool_use"] = true.into();
+            }
+            o.insert("tool_choice".into(), tc);
         }
-        o.insert("tool_choice".into(), tc);
     }
     if !thinking_on && !rejects_sampling(model) {
         if let Some(t) = req.temperature {

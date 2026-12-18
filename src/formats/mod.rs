@@ -1458,5 +1458,66 @@ mod tests {
         let g_empty = gemini::build_request(&empty_ir, "gemini-4-neon");
         assert!(g_empty.get("tools").is_none());
         assert_eq!(g_empty["toolConfig"]["functionCallingConfig"], json!({"mode": "NONE"}));
+
+        // Gemini proto3 empty `allowedFunctionNames: []` means unrestricted (same as omitted).
+        let g_unrestricted = gemini::parse_request(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "read", "parameters": {"type": "object"}}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": []}}
+        }))
+        .unwrap();
+        assert_eq!(g_unrestricted.tool_choice, ToolChoice::Required);
+
+        // Chat Completions nested `allowed_tools` parses cleanly and preserves restrictions.
+        let chat_allowed = chat::parse_request(&json!({
+            "model": "gpt-6-astra",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}},
+                {"type": "function", "function": {"name": "delete", "parameters": {"type": "object"}}}
+            ],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "auto",
+                    "tools": [{"type": "function", "function": {"name": "read"}}]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(chat_allowed.tool_choice, ToolChoice::Allowed { required: false, tools: vec!["read".into()] });
+
+        // Devin restricts declared tools for both Allowed and single Tool choices, while leaving None intact.
+        let devin_allowed = crate::devin::build_request(&chat_allowed, "swe-2");
+        assert_eq!(devin_allowed["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(devin_allowed["tools"][0][0], "read");
+
+        let mut single_tool = chat_allowed.clone();
+        single_tool.tool_choice = ToolChoice::Tool("read".into());
+        let devin_single = crate::devin::build_request(&single_tool, "swe-2");
+        assert_eq!(devin_single["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(devin_single["tools"][0][0], "read");
+
+        // Claude downgrading a single forced tool to auto (due to thinking) keeps only that tool.
+        single_tool.reasoning = Some(crate::ir::Reasoning { effort: Some("high".into()), ..Default::default() });
+        let claude_downgraded = claude::build_request(&single_tool, "claude-opus-5-5");
+        assert_eq!(claude_downgraded["tool_choice"]["type"], "auto");
+        let c_names: Vec<&str> =
+            claude_downgraded["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(c_names, vec!["read"]);
+
+        // Responses namespaced allowed_tools entry does not match an unrelated top-level tool.
+        let ns_req = responses::parse_request(&json!({
+            "model": "gpt-6-astra",
+            "input": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "name": "list", "parameters": {"type": "object"}}],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [{"type": "function", "namespace": "github", "name": "list"}]
+            }
+        }))
+        .unwrap();
+        assert_eq!(ns_req.tool_choice, ToolChoice::None);
     }
 }

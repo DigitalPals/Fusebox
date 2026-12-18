@@ -146,17 +146,16 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     let fcc = g(fcc, "functionCallingConfig", "function_calling_config");
     let allowed_names = g(fcc, "allowedFunctionNames", "allowed_function_names")
         .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from)).collect::<Vec<_>>());
+        .map(|a| a.iter().filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from)).collect::<Vec<_>>())
+        .filter(|names| !names.is_empty());
     req.tool_choice = match fcc["mode"].as_str() {
         Some("NONE") => ToolChoice::None,
         Some("ANY") => match allowed_names {
-            Some(names) if names.is_empty() => ToolChoice::None,
             Some(mut names) if names.len() == 1 => ToolChoice::Tool(names.pop().unwrap()),
             Some(names) => ToolChoice::Allowed { required: true, tools: names },
             None => ToolChoice::Required,
         },
         Some("AUTO" | "VALIDATED") => match allowed_names {
-            Some(names) if names.is_empty() => ToolChoice::None,
             Some(names) => ToolChoice::Allowed { required: false, tools: names },
             None => ToolChoice::Auto,
         },

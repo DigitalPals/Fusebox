@@ -109,6 +109,10 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
+                    .filter(|item| {
+                        item.get("namespace").is_none_or(Value::is_null)
+                            && matches!(item.get("type").and_then(Value::as_str), None | Some("function" | "custom"))
+                    })
                     .filter_map(|item| item["name"].as_str().filter(|n| !n.is_empty()).map(String::from))
                     .collect();
                 if tools.is_empty() {
@@ -397,9 +401,10 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                     }
                 }
                 ToolChoice::Allowed { required, tools } => {
+                    let declared: HashSet<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
                     let allowed: Vec<Value> = tools
                         .iter()
-                        .filter(|n| req.tools.iter().any(|t| t.name == **n))
+                        .filter(|n| declared.contains(n.as_str()))
                         .map(|n| {
                             if custom.contains(n.as_str()) {
                                 json!({ "type": "custom", "name": n })
@@ -664,7 +669,7 @@ fn parse_http_status(v: &Value) -> Option<u16> {
     v.as_u64().and_then(|s| u16::try_from(s).ok()).filter(|s| (400..=599).contains(s))
 }
 
-fn parse_error_event(envelope: &Value, default_message: &str) -> Event {
+pub(crate) fn parse_error_event(envelope: &Value, default_message: &str) -> Event {
     let raw_err = &envelope["error"];
     if let Some(msg) = raw_err.as_str() {
         let message = if msg.trim().is_empty() { default_message.to_string() } else { msg.to_string() };

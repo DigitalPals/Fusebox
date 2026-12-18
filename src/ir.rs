@@ -160,12 +160,28 @@ pub enum ToolChoice {
 }
 
 impl Request {
-    /// Tools permitted by `tool_choice`. Never widens `ToolChoice::Allowed` or `ToolChoice::None`.
+    /// Tools permitted by `tool_choice`. Returns empty for `ToolChoice::None`, and
+    /// filters to the explicit allowlist (in O(n) via `HashSet`) for `ToolChoice::Allowed`.
     pub fn permitted_tools(&self) -> Vec<&Tool> {
         match &self.tool_choice {
             ToolChoice::None => Vec::new(),
             ToolChoice::Allowed { tools, .. } => {
-                self.tools.iter().filter(|t| tools.iter().any(|allowed| allowed == &t.name)).collect()
+                let allowed: std::collections::HashSet<&str> = tools.iter().map(String::as_str).collect();
+                self.tools.iter().filter(|t| allowed.contains(t.name.as_str())).collect()
+            }
+            _ => self.tools.iter().collect(),
+        }
+    }
+
+    /// Tools permitted when the target cannot enforce a forced tool name (Devin, or Claude
+    /// when downgrading `tool` to `auto`). Preserves `ToolChoice::Tool(name)` and
+    /// `ToolChoice::Allowed` restrictions without altering `ToolChoice::None`.
+    pub fn restricted_tools(&self) -> Vec<&Tool> {
+        match &self.tool_choice {
+            ToolChoice::Tool(name) => self.tools.iter().filter(|t| t.name == *name).collect(),
+            ToolChoice::Allowed { tools, .. } => {
+                let allowed: std::collections::HashSet<&str> = tools.iter().map(String::as_str).collect();
+                self.tools.iter().filter(|t| allowed.contains(t.name.as_str())).collect()
             }
             _ => self.tools.iter().collect(),
         }
