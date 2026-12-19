@@ -2,6 +2,13 @@
 
 The [README](../README.md#install) has a prompt that lets an AI agent do this for you. These are the steps by hand.
 
+## Upgrading from 0.20.1 or earlier
+
+- **Before replacing a Docker container**, pause incoming traffic and [back up the running database](moving.md#replacing-or-moving-a-docker-container). The old Compose file kept history inside the container. A new image can trigger replacement on the next `docker compose up -d`.
+- **Remote Compose clients** need `FUSEBOX_BIND_HOST` set to the intended host IP in `.env`. Check the management and client keys first. The default binding is now loopback.
+- **Monitoring** now treats an account with no available models as unavailable. Quota exhaustion can set `fusebox_account_ready` to 0 and `/readyz` to 503. Check `reason` and `not_ready` before treating this as a failed deployment. Use `/healthz` for liveness.
+- **Before rolling back**, remove `codex-usage` from all named clients. Older binaries reject the field even when set to false.
+
 ## Get it and start it
 
 **1. Get the binary.** Download it for macOS, Linux or Windows from [Releases](https://github.com/DigitalPals/Fusebox/releases/latest). The Linux builds need glibc 2.36 or newer (Debian 12, Ubuntu 24.04 or later), and `gh attestation verify <archive> -R DigitalPals/Fusebox` confirms a download was built here. Or build it with Rust 1.89 or newer:
@@ -20,7 +27,7 @@ For a new install, create two different keys. Docker forwards requests over its 
   umask 077
   mkdir -p data auths
   admin=$(openssl rand -hex 32)
-  client=$(openssl rand -hex 32)
+  client=fbx_$(openssl rand -hex 24)
   cat > data/config.yaml <<EOF
 management-key: "$admin"
 named-clients:
@@ -40,7 +47,9 @@ docker run -d --name fusebox -p 127.0.0.1:8317:8317 \
   ghcr.io/digitalpals/fusebox
 ```
 
-For the repository's Compose file, run `CLI_PROXY_CONFIG_PATH=./data/config.yaml docker compose up -d` instead. Keep that setting in `.env` for future runs. Existing installs can keep `./config.yaml` as the default. Set `FUSEBOX_DATA_PATH` and `CLI_PROXY_AUTH_PATH` to change the default `./data` and `./auths` directories.
+For **new Compose installs** using the keys above, add `CLI_PROXY_CONFIG_PATH=./data/config.yaml` to `.env` before running `docker compose up -d`. Check that the source file contains your keys first.
+
+**Existing Compose installs** should keep their original config path (default `./config.yaml`). Docker can leave an empty mount point in the data directory. Never switch to that placeholder as your config. Set `FUSEBOX_DATA_PATH` and `CLI_PROXY_AUTH_PATH` to change the default `./data` and `./auths` directories.
 
 Compose binds all four ports to loopback. To allow remote clients after setting keys, set `FUSEBOX_BIND_HOST` to a host IP in `.env`. Only port 8317 changes. The OAuth callbacks stay local.
 
@@ -176,7 +185,7 @@ Metrics also expose separate input, cache-read, cache-write, output and reasonin
 
 `log-format: json` (or `FUSEBOX_LOG_FORMAT=json`) writes one JSON object per line for log collectors. `fusebox usage backup ~/usage-backup.sqlite3` copies the usage database safely while Fusebox runs and checks the copy. `fusebox --version` names the commit it was built from.
 
-**Docker without root.** The `-nonroot` tags (`ghcr.io/digitalpals/fusebox:latest-nonroot`) run as uid `65532` (gid `65532`) instead of root. Create `data/config.yaml` with a `management-key` and at least one client under `named-clients`, give uid `65532` ownership of both `data` and `auths`, and mount `/data` with `FUSEBOX_CONFIG=/data/config.yaml` plus sign-ins at `/home/nonroot/.fusebox`:
+**Docker without root.** The `-nonroot` tags (`ghcr.io/digitalpals/fusebox:latest-nonroot`) run as uid `65532` (gid `65532`) instead of root. Create `data/config.yaml` as above and save both keys before changing ownership. You may need sudo to read the file afterwards. Give uid `65532` ownership of both `data` and `auths`, and mount `/data` with `FUSEBOX_CONFIG=/data/config.yaml` plus sign-ins at `/home/nonroot/.fusebox`:
 
 ```sh
 sudo chown -R 65532:65532 data auths

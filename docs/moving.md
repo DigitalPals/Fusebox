@@ -5,6 +5,8 @@ an export. There is deliberately no `fusebox backup` command for the whole
 state: one archive holding every refresh token, API key and webhook URL is
 exactly the file you least want lying around.
 
+For Docker, [take the database snapshot while the old container is still running](#replacing-or-moving-a-docker-container), then stop it.
+
 ## Stop first
 
 Stop the Fusebox process on the source machine, and do not start the copy
@@ -122,7 +124,7 @@ Then switch to a persistent `/data` mount before discarding the old container:
      `sudo chown -R 65532:65532 data auths`.
    - **Repository `docker-compose.yml`:** mounts `./data:/data` with
      `FUSEBOX_CONFIG=/data/config.yaml` while preserving `CLI_PROXY_CONFIG_PATH`
-     (`./config.yaml`) and `CLI_PROXY_AUTH_PATH` (`./auths`).
+     (`./config.yaml`) and `CLI_PROXY_AUTH_PATH` (`./auths`). Keep pointing to the real host config. Docker can leave an empty file under the mount in `./data`. Check for both keys before changing paths.
    - **Existing CLIProxyAPI compose file:** keep `/CLIProxyAPI/config.yaml`, add
      `- ./data:/data`, and set `usage.database: /data/usage.sqlite3` in
      `config.yaml` (always use absolute container paths in Docker).
