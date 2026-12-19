@@ -1419,7 +1419,9 @@ async fn readiness_needs_an_account() {
     let s = setup(|cfg, _| cfg.codex_api_key.clear()).await;
     let ready = reqwest::get(format!("{}/readyz", s.proxy.url)).await.unwrap();
     assert_eq!(ready.status(), 503);
-    assert_eq!(ready.json::<Value>().await.unwrap()["status"], "unavailable");
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["status"], "unavailable");
+    assert_eq!(body["reason"], "no accounts configured");
 }
 
 #[test]
@@ -2970,6 +2972,340 @@ async fn antigravity_observes_and_scrubs_foreign_thought_signatures_on_cross_acc
     assert!(cparts[0].get("thoughtSignature").is_none());
     assert!(!sent_claude.to_string().contains(crate::antigravity::SKIP_THOUGHT_SIGNATURE));
     assert_eq!(cparts[1]["thoughtSignature"], "untracked-client-sig");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn readiness_and_metrics_follow_model_pauses_and_recovery() {
+    let dir = std::env::temp_dir().join(format!("fusebox-ready-models-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config {
+        auth_dir: dir.to_string_lossy().into(),
+        openai_compatibility: vec![
+            CompatEntry {
+                name: "pair".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models: vec![
+                    crate::config::ModelAlias { name: "demo-a".into(), alias: None },
+                    crate::config::ModelAlias { name: "demo-b".into(), alias: None },
+                ],
+                ..Default::default()
+            },
+            CompatEntry { name: "empty".into(), base_url: "http://127.0.0.1:9/v1".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    let app = App::new(cfg, dir.join("config.yaml"));
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let client = reqwest::Client::new();
+    let pair = app.pool.all().into_iter().find(|a| a.group.as_deref() == Some("pair")).unwrap();
+    let empty = app.pool.all().into_iter().find(|a| a.group.as_deref() == Some("empty")).unwrap();
+
+    let gauge = |text: &str, id: &str| {
+        let needle = format!("fusebox_account_ready{{account=\"{id}\",");
+        text.lines().find(|l| l.starts_with(&needle)).unwrap().to_string()
+    };
+
+    // Initially: `pair` is ready (serves two models), `empty` is not (serves no models).
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 200);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["status"], "ready", "{body}");
+    assert_eq!(body["accounts"], json!({"ready": 1, "total": 2}), "{body}");
+    assert!(body.get("reason").is_none(), "200 readyz omits reason: {body}");
+    let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
+    assert!(gauge(&metrics, &pair.id).ends_with(" 1"), "{metrics}");
+    assert!(gauge(&metrics, &empty.id).ends_with(" 0"), "{metrics}");
+
+    // Pausing one model leaves the other routable: still ready.
+    let until = chrono::Utc::now() + chrono::Duration::minutes(10);
+    pair.rate_limit("demo-a", until, "429");
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 200);
+    let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
+    assert!(gauge(&metrics, &pair.id).ends_with(" 1"), "{metrics}");
+
+    // Pausing every model (without an account-wide "*" pause) flips `/readyz` to 503
+    // with a short fixed reason containing no account/model identifiers, sets the
+    // Prometheus gauge to 0, and keeps `/healthz` 200.
+    pair.rate_limit("demo-b", until, "429");
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let text = ready.text().await.unwrap();
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["status"], "unavailable", "{body}");
+    assert_eq!(body["accounts"], json!({"ready": 0, "total": 2}), "{body}");
+    assert_eq!(body["usage"], "off", "{body}");
+    assert_eq!(body["reason"], "no ready accounts", "{body}");
+    for forbidden in [&pair.id, &pair.label, &empty.id, &empty.label, "demo-a", "demo-b"] {
+        assert!(!text.contains(forbidden), "readyz must not leak {forbidden}: {text}");
+    }
+    let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
+    assert!(gauge(&metrics, &pair.id).ends_with(" 0"), "{metrics}");
+    assert!(gauge(&metrics, &empty.id).ends_with(" 0"), "{metrics}");
+    let live = client.get(format!("{}/healthz", proxy.url)).send().await.unwrap();
+    assert_eq!(live.status(), 200);
+    assert_eq!(live.text().await.unwrap(), "ok");
+
+    // Unpausing one model restores both `/readyz` and `/metrics`.
+    pair.state.lock().cooldowns.remove("demo-a");
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 200);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["status"], "ready", "{body}");
+    assert_eq!(body["accounts"]["ready"], 1, "{body}");
+    assert!(body.get("reason").is_none(), "{body}");
+    let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
+    assert!(gauge(&metrics, &pair.id).ends_with(" 1"), "{metrics}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn readiness_and_metrics_track_model_scoped_quota_and_antigravity_global_pause() {
+    let dir = std::env::temp_dir().join(format!("fusebox-ready-quota-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let until = chrono::Utc::now() + chrono::Duration::minutes(15);
+
+    // 1. Model-scoped quota window exhausting the only configured Claude model.
+    let app = App::new(
+        Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![KeyEntry {
+                api_key: "claude-opus-only".into(),
+                models: vec![crate::config::ModelAlias { name: "claude-opus-5-5".into(), alias: None }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        dir.join("config.yaml"),
+    );
+    let claude = app.pool.all().pop().unwrap();
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let client = reqwest::Client::new();
+
+    assert_eq!(client.get(format!("{}/readyz", proxy.url)).send().await.unwrap().status(), 200);
+    claude.state.lock().set_quota(
+        vec![crate::quota::Window {
+            name: "week".into(),
+            used: 100.0,
+            resets_at: Some(until),
+            model: Some("opus".into()),
+        }],
+        None,
+    );
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["accounts"]["ready"], 0, "{body}");
+    assert_eq!(body["reason"], "no ready accounts", "{body}");
+    let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
+    let line = metrics.lines().find(|l| l.starts_with("fusebox_account_ready{")).unwrap();
+    assert!(line.ends_with(" 0"), "{line}");
+
+    claude.state.lock().set_quota(
+        vec![crate::quota::Window {
+            name: "week".into(),
+            used: 40.0,
+            resets_at: Some(until),
+            model: Some("opus".into()),
+        }],
+        None,
+    );
+    assert_eq!(client.get(format!("{}/readyz", proxy.url)).send().await.unwrap().status(), 200);
+
+    // 2. Antigravity scoped Limit buckets and global TOS pause breaker.
+    let ag_dir = std::env::temp_dir().join(format!("fusebox-ready-ag-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&ag_dir).unwrap();
+    std::fs::write(
+        ag_dir.join("antigravity-a.json"),
+        json!({"type":"antigravity","access_token":"tok","refresh_token":"ref","project_id":"p"}).to_string(),
+    )
+    .unwrap();
+    let ag_app = App::new(
+        Config { auth_dir: ag_dir.to_string_lossy().into(), ..Default::default() },
+        ag_dir.join("config.yaml"),
+    );
+    let ag = ag_app.pool.get("file:antigravity-a.json").unwrap();
+    *ag.discovered.write() = vec!["gemini-4-neon-high".into(), "claude-opus-5-5-high".into()];
+    let ag_proxy = serve(crate::server::router(ag_app.clone())).await;
+
+    let make_limit = |id: &str, prefix: &str| crate::quota::Limit {
+        id: id.into(),
+        name: format!("{id} · week"),
+        scope: crate::quota::Scope::ModelFamilies(vec![prefix.into()]),
+        used_percent: Some(100.0),
+        used: None,
+        limit: None,
+        remaining: None,
+        unit: None,
+        unlimited: None,
+        enabled: Some(true),
+        resets_at: Some(until),
+    };
+    ag.state.lock().quota.limits.push(make_limit("antigravity:gemini", "gemini-"));
+    assert_eq!(
+        client.get(format!("{}/readyz", ag_proxy.url)).send().await.unwrap().status(),
+        200,
+        "claude-opus-5-5-high is still available"
+    );
+    ag.state.lock().quota.limits.push(make_limit("antigravity:3p", "claude-"));
+    let ready = client.get(format!("{}/readyz", ag_proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    assert_eq!(ready.json::<Value>().await.unwrap()["reason"], "no ready accounts");
+
+    // Clear limits, then arm the global Antigravity TOS pause breaker.
+    ag.state.lock().quota.limits.clear();
+    assert_eq!(client.get(format!("{}/readyz", ag_proxy.url)).send().await.unwrap().status(), 200);
+    ag_app.arm_antigravity_tos_pause(3600);
+    let ready = client.get(format!("{}/readyz", ag_proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["accounts"]["ready"], 0, "{body}");
+    assert_eq!(body["reason"], "no ready accounts", "{body}");
+    let metrics = client.get(format!("{}/metrics", ag_proxy.url)).send().await.unwrap().text().await.unwrap();
+    let line = metrics.lines().find(|l| l.starts_with("fusebox_account_ready{")).unwrap();
+    assert!(line.ends_with(" 0"), "{line}");
+    assert_eq!(client.get(format!("{}/healthz", ag_proxy.url)).send().await.unwrap().status(), 200);
+
+    *ag_app.antigravity_tos_pause_until.lock() = None;
+    assert_eq!(client.get(format!("{}/readyz", ag_proxy.url)).send().await.unwrap().status(), 200);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ag_dir);
+}
+
+#[tokio::test]
+async fn readiness_reports_usage_database_failure_independently_of_liveness() {
+    let dir = std::env::temp_dir().join(format!("fusebox-ready-db-{}", uuid::Uuid::new_v4()));
+    let bad_db = dir.join("directory-not-a-db");
+    std::fs::create_dir_all(&bad_db).unwrap();
+
+    // 1. Startup usage DB open failure (directory where DB file goes, works as root too).
+    let mut cfg = Config {
+        auth_dir: dir.to_string_lossy().into(),
+        codex_api_key: vec![KeyEntry { api_key: "codex-k".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    cfg.usage.enabled = true;
+    cfg.usage.database = Some(bad_db.to_string_lossy().into_owned());
+    let app = App::new(cfg, dir.join("config.yaml"));
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let client = reqwest::Client::new();
+
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["status"], "unavailable", "{body}");
+    assert_eq!(body["accounts"], json!({"ready": 1, "total": 1}), "{body}");
+    assert_eq!(body["usage"], "error", "{body}");
+    assert_eq!(body["reason"], "usage database unavailable", "{body}");
+    assert_eq!(client.get(format!("{}/healthz", proxy.url)).send().await.unwrap().status(), 200);
+
+    // When accounts also become unavailable, the reason reflects both conditions.
+    let acct = app.pool.all().pop().unwrap();
+    acct.state.lock().disabled = true;
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["accounts"]["ready"], 0, "{body}");
+    assert_eq!(body["usage"], "error", "{body}");
+    assert_eq!(body["reason"], "no ready accounts and usage database unavailable", "{body}");
+    assert_eq!(client.get(format!("{}/healthz", proxy.url)).send().await.unwrap().status(), 200);
+
+    // 2. Runtime usage DB writer shutdown transitions `/readyz` from 200 to 503 while `/healthz` stays 200.
+    let ok_db = dir.join("usage.sqlite3");
+    let mut cfg2 = Config {
+        auth_dir: dir.to_string_lossy().into(),
+        codex_api_key: vec![KeyEntry { api_key: "codex-k".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    cfg2.usage.enabled = true;
+    cfg2.usage.database = Some(ok_db.to_string_lossy().into_owned());
+    let app2 = App::new(cfg2, dir.join("config.yaml"));
+    let proxy2 = serve(crate::server::router(app2.clone())).await;
+
+    let ready = client.get(format!("{}/readyz", proxy2.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 200);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["usage"], "healthy", "{body}");
+    assert!(body.get("reason").is_none(), "{body}");
+
+    app2.usage.as_ref().unwrap().shutdown().await.unwrap();
+    let ready = client.get(format!("{}/readyz", proxy2.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["status"], "unavailable", "{body}");
+    assert_eq!(body["accounts"]["ready"], 1, "{body}");
+    assert_eq!(body["usage"], "error", "{body}");
+    assert_eq!(body["reason"], "usage database unavailable", "{body}");
+    assert_eq!(client.get(format!("{}/healthz", proxy2.url)).send().await.unwrap().status(), 200);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn client_keys_auth_agrees_with_client_keys_open_across_modes() {
+    let dir = std::env::temp_dir().join(format!("fusebox-client-keys-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = Config {
+        host: "127.0.0.1".into(),
+        auth_dir: dir.to_string_lossy().into(),
+        codex_api_key: vec![KeyEntry { api_key: "codex-k".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let app = App::new(base.clone(), dir.join("config.yaml"));
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let client = reqwest::Client::new();
+    let models = |key: Option<&str>| {
+        let mut req = client.get(format!("{}/v1/models", proxy.url));
+        if let Some(k) = key {
+            req = req.bearer_auth(k);
+        }
+        req.send()
+    };
+
+    // 1. Empty (keyless local): open and valid without a key.
+    assert!(crate::client_keys_open(&app.cfg()));
+    assert_eq!(models(None).await.unwrap().status(), 200);
+
+    // 2. Named-only: not open; requires the named key.
+    let mut cfg = base.clone();
+    cfg.named_clients = vec![NamedClient {
+        id: "laptop".into(),
+        label: "Laptop".into(),
+        key: "fbx_laptop".into(),
+        ..Default::default()
+    }];
+    assert!(!crate::client_keys_open(&cfg));
+    app.set_config(cfg);
+    assert_eq!(models(None).await.unwrap().status(), 401);
+    assert_eq!(models(Some("fbx_laptop")).await.unwrap().status(), 200);
+
+    // 3. Shared-only: not open; requires a shared key.
+    let mut cfg = base.clone();
+    cfg.api_keys = vec!["shared-key".into()];
+    assert!(!crate::client_keys_open(&cfg));
+    app.set_config(cfg);
+    assert_eq!(models(None).await.unwrap().status(), 401);
+    assert_eq!(models(Some("fbx_laptop")).await.unwrap().status(), 401);
+    assert_eq!(models(Some("shared-key")).await.unwrap().status(), 200);
+
+    // 4. Mixed: not open; accepts both named and shared keys.
+    let mut cfg = base;
+    cfg.api_keys = vec!["shared-key".into()];
+    cfg.named_clients = vec![NamedClient {
+        id: "laptop".into(),
+        label: "Laptop".into(),
+        key: "fbx_laptop".into(),
+        ..Default::default()
+    }];
+    assert!(!crate::client_keys_open(&cfg));
+    app.set_config(cfg);
+    assert_eq!(models(None).await.unwrap().status(), 401);
+    assert_eq!(models(Some("fbx_laptop")).await.unwrap().status(), 200);
+    assert_eq!(models(Some("shared-key")).await.unwrap().status(), 200);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
