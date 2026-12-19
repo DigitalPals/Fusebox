@@ -27,9 +27,14 @@ model_provider = "fusebox"
 [model_providers.fusebox]
 name = "Fusebox"
 base_url = "http://127.0.0.1:8317/v1"
+# Optional: for a named client with usd-per-month and codex-usage: true.
+# Codex requires HTTPS or a loopback address (127.0.0.1, localhost, [::1]).
+# usage_url = "http://127.0.0.1:8317/v1/usage/me"
 wire_api = "responses"
 env_key = "FUSEBOX_KEY"   # only needed once you have clients
 ```
+
+When `usage_url` is set, Codex `/status` displays Fusebox's API list-price estimate against the client's `usd-per-month` cap for the server's local calendar month (not provider invoice billing).
 
 **OpenAI SDK**, or any tool with a custom OpenAI base URL
 
@@ -68,10 +73,13 @@ curl http://127.0.0.1:8317/v1/messages \
 | `GET /v1/models` · `GET /v1beta/models` | Model lists, model groups included (`?client_version=...` and `GET /backend-api/codex/models` return Codex's model catalog format) |
 | `GET /muse-code/models` · `GET /muse-code/config` · `POST /muse-code/search` | Muse Code's own catalog, settings and web search, passed to Meta with a Meta account's key |
 | `GET /v1/fusebox/status` | Pool-level quota status for client keys (`?format=line` for one text line) |
+| `GET /v1/usage/me` | Monthly USD list-price estimate and budget for opted-in named clients (Codex `usage_url`) |
 
-Clients authenticate with `Authorization: Bearer`, `x-api-key`, `x-goog-api-key` or `?key=`.
+Clients authenticate with `Authorization: Bearer`, `x-api-key`, `x-goog-api-key` or `?key=` (`GET /v1/usage/me` accepts `Authorization: Bearer` only).
 
 `GET /v1/fusebox/status` answers any client key (collector keys excluded) with pool-level status only — combined quota pools, ready/cooling account counts and next resets, with no account ids, labels or emails — so a status line or a coding agent can check how much quota is left before starting work. `?format=line` returns one text line such as `claude week 31% · 4/5 accounts ready`, ready for a Claude Code `statusLine` command: `curl -s -H "authorization: Bearer $FUSEBOX_KEY" "http://127.0.0.1:8317/v1/fusebox/status?format=line"`. A status read is not a request: it ignores model lists, programs, rates and budgets, and is never recorded in usage. A named client's expiry and address list still apply.
+
+`GET /v1/usage/me` is an opt-in endpoint for Codex's `usage_url` setting. It answers only a named client with `codex-usage: true` and a configured `usd-per-month` cap, authenticated via `Authorization: Bearer <client-key>` (query tokens `?key=`, shared keys, open access, collector keys, management keys, and unopted named clients are refused). A named client's `expires` date and `addresses` allowlist still apply. Responses send `Cache-Control: no-store` and no permissive CORS headers, and reads never consume inference rate limits, token/spend budgets, request counters, or provider calls—so the endpoint stays readable even when the client is at or over its limits. Amounts are Fusebox's API list-price estimates formatted from integer nano-dollars, using the same in-memory budget snapshot and `reached` decision as inference admission and server-local month boundaries (including DST). It returns `503` (never a partial `$0`) when accounting is disabled, unavailable, refreshing, stale (`Retry-After` is sent only for temporary refresh or staleness), or has unpriced requests this month, and `422` if `usd-per-month` cannot be represented accurately in Codex's USD decimal format. Codex requires `usage_url` to be HTTPS or loopback (`127.0.0.1`, `localhost`, `[::1]`). Enabling `codex-usage: true` adds a field under `named-clients` that older Fusebox versions reject (it is omitted when `false`).
 
 Embeddings accept `encoding_format: float` (default) or `base64`; base64 encodes little-endian float32 values. Google adapters preserve input order, split Vertex batches to one text for Gemini embedding models or five for older text embedding models, and disable automatic truncation. A failed later chunk returns an error without replaying completed chunks; their usage is still recorded. Gemini embedding token counts are labelled estimates in the usage database. Models without a known price remain unpriced and cannot be treated as free by monthly budgets.
 
