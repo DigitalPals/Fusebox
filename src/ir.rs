@@ -643,10 +643,12 @@ impl Aggregate {
         self.parts.iter().any(|p| matches!(p, Part::ToolCall { .. }))
     }
 
+    #[cfg(test)]
     pub fn text(&self) -> String {
         self.parts.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect()
     }
 
+    #[cfg(test)]
     pub fn reasoning_text(&self) -> String {
         self.parts
             .iter()
