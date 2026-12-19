@@ -939,6 +939,10 @@ test('usageOpenClient filters to the client and affected period in memory and ma
   assert.equal(d.run('Usage.preset'), '1');
 
   // Collection shortcut opens the drawer cleanly.
+  d.seed({ loaded: true, status: { health: { state: 'healthy' } } });
   d.run('usageOpenCollection()');
+  assert.equal(d.run('Usage.status'), null);
+  assert.equal(d.run('Usage.loaded'), false);
+  assert.equal(d.run('Usage.focus'), '#usage-drawer [data-usage-act="close-collection"]');
   assert.equal(d.run('Usage.drawerOpen'), true);
 });

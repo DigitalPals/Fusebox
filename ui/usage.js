@@ -1074,6 +1074,9 @@ function usageOpenClient(clientId, scope = 'month', now = new Date()) {
   Usage.loading = false;
 }
 function usageOpenCollection() {
+  usageSuspendReads();
+  Usage.status = null;
+  Usage.focus = '#usage-drawer [data-usage-act="close-collection"]';
   Usage.drawerOpen = true;
   Usage.actionError = '';
   Usage.confirm = null;
@@ -1086,7 +1089,10 @@ function bindUsage() {
     }
   }
   usageShell = null;
-  if (Usage.drawerOpen && typeof document !== 'undefined' && document.body) document.body.style.overflow = 'hidden';
+  if (Usage.drawerOpen && typeof document !== 'undefined' && document.body) {
+    document.body.style.overflow = 'hidden';
+    if (!Usage.loaded && Usage.focus) document.querySelector(Usage.focus)?.focus({ preventScroll: true });
+  }
   if (!Usage.loaded && !Usage.loading) usageLoad();
 }
 

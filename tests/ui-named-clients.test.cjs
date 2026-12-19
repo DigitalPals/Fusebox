@@ -322,7 +322,7 @@ test('blocked budgets explain unpriced monthly requests, unknown daily tokens, a
     usage: { clients: { laptop: { tokens_today: 14, usd_month: 0, unpriced_month: 1, unknown_tokens_today: 0, accounting: 'ready' } } },
   });
   assert.ok(!page.visible().includes('$0.00 of $100'), page.visible());
-  assert.ok(page.visible().includes('$100 this month'));
+  assert.ok(page.visible().includes('Limit $100 this month'));
   assert.ok(page.visible().includes('Budget blocked · 1 unpriced request this month'));
   assert.ok(page.html().includes('data-config-act="named-usage" data-id="laptop" data-scope="month"'));
   assert.ok(page.visible().includes('Inspect in Usage'));
@@ -353,6 +353,7 @@ test('blocked budgets explain unpriced monthly requests, unknown daily tokens, a
     usage: { clients: { 'whombat-cybex': { tokens_today: 0, usd_month: 0, unpriced_month: 0, unknown_tokens_today: 2, accounting: 'ready' } } },
   });
   assert.ok(!page.visible().includes('0 of 5000000'), page.visible());
+  assert.ok(page.visible().includes('Limit 5000000 tokens today'));
   assert.ok(page.visible().includes('Budget blocked · 2 requests with unknown tokens today'));
   assert.ok(page.html().includes('data-config-act="named-usage" data-id="whombat-cybex" data-scope="day"'));
 
@@ -468,7 +469,7 @@ test('codex-usage opt-in uses the reviewed config editor, omits false and preser
   assert.deepEqual(enabled['model-map'], { 'claude-*': 'claude-sonnet-5-5' });
   assert.equal(enabled['usd-per-month'], 100);
   assert.equal(enabled.key, rich.key);
-  assert.ok(page.visible().includes('Codex usage on'));
+  assert.ok(page.visible().includes('Monthly budget in Codex on'));
 
   // Turning it off also goes through review and omits 'codex-usage' (never writes false).
   await page.run(`namedAction('named-codex-usage', '${rich.id}')`);
@@ -499,6 +500,13 @@ test('Limits form offers codex-usage only with a monthly dollar limit and review
   const form = (overrides, codexChecked) => `(() => { const elements = {}; for (const [k] of LIMITS) elements[k] = { value: '' };
     for (const [k, v] of Object.entries(${JSON.stringify(overrides)})) elements[k].value = v;
     return { dataset: { id: 'laptop' }, elements, querySelector: (sel) => sel === '#limit-codex-usage' ? { getAttribute: () => ${JSON.stringify(String(codexChecked))} } : null, ownerDocument: { getElementById: () => null } }; })()`;
+
+  // Keep the latest edits even if an earlier field fails after toggling the switch.
+  page.named.limitsDraft = { id: 'laptop', fields: { 'usd-per-month': '100' }, codexUsage: true };
+  await page.run(`saveLimits(${form({ 'model-map': 'invalid', 'usd-per-month': '125' }, true)})`);
+  assert.match(page.html(), /value="125"/);
+  assert.match(page.html(), /value="invalid"/);
+  assert.match(page.html(), /id="limit-codex-usage"[^>]*aria-checked="true"/);
 
   // Enabling codex-usage in Limits opens the reviewed config editor and preserves unknown fields.
   await page.run(`saveLimits(${form({ 'usd-per-month': '100', 'requests-per-minute': '45' }, true)})`);

@@ -406,7 +406,7 @@ function namedBudgetHTML(client) {
       ? `<button type="button" class="linkbtn" data-config-act="named-usage" data-id="${id}" data-scope="${b.action.scope}" aria-label="${esc(b.action.label)} for ${name}">${esc(b.action.label)}</button>`
       : `<button type="button" class="linkbtn" data-config-act="named-collection" aria-label="${esc(b.action.label)}">${esc(b.action.label)}</button>`
     : '';
-  return `<div class="named-budget ${b.cls}" role="status"><div class="named-budget-head"><span class="dot s7 ${b.cls}" aria-hidden="true"></span><span class="named-budget-text">${esc(head)}</span>${act}</div>${b.detail ? `<span class="meta named-budget-detail">${esc(b.detail)}</span>` : ''}</div>`;
+  return `<div class="named-budget ${b.cls}"><div class="named-budget-head"><span class="dot s7 ${b.cls}" aria-hidden="true"></span><span class="named-budget-text">${esc(head)}</span>${act}</div>${b.detail ? `<span class="meta named-budget-detail">${esc(b.detail)}</span>` : ''}</div>`;
 }
 
 // Jumps to Usage filtered to this client without putting its name or ID in the URL.
@@ -434,14 +434,14 @@ function namedLimitsText(client) {
     const unknown = budget?.unknownToday > 0;
     const tokens = Number(u?.tokens_today || 0);
     const used = trust && (!unknown || tokens > 0) ? `${unknown ? '≥' : ''}${fmt(tokens)} of ` : '';
-    parts.push(`${used}${fmt(client['tokens-per-day'])} tokens today`);
+    parts.push(`${used || 'Limit '}${fmt(client['tokens-per-day'])} tokens today`);
   }
   if (client['usd-per-month']) {
     const unpriced = budget?.unpricedMonth > 0;
     const usd = Number(u?.usd_month || 0);
     const used = trust && (!unpriced || usd > 0) ? `${unpriced ? '≥' : ''}$${usd.toFixed(2)} of ` : '';
-    parts.push(`${used}$${client['usd-per-month']} this month`);
-    if (client['codex-usage']) parts.push('Codex usage on');
+    parts.push(`${used || 'Limit '}$${client['usd-per-month']} this month`);
+    if (client['codex-usage']) parts.push('Monthly budget in Codex on');
   }
   if (client.expires) {
     const day = new Date(`${client.expires}T00:00:00`);
@@ -473,7 +473,7 @@ function namedLimitsForm(client) {
         value="${esc(String(value(key, kind)))}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${off}>
       ${help ? `<small>${esc(help)}</small>` : ''}</div>`).join('')}
       <div class="cfg-toggle wide" id="limit-codex-usage-row"${hasUsd || codexUsage ? '' : ' hidden'}>
-        <div><label id="limit-codex-usage-label" for="limit-codex-usage">Show monthly budget in Codex</label>
+        <div><label id="limit-codex-usage-label" for="limit-codex-usage">Monthly budget in Codex</label>
           <small id="limit-codex-usage-help">Lets this client’s key read its own monthly spend at /v1/usage/me for Codex 0.178+. Uses API list-price estimates and the server’s local monthly period. Off by default.</small></div>
         <button id="limit-codex-usage" type="button" class="switch" role="switch" aria-checked="${codexOn}" aria-labelledby="limit-codex-usage-label" aria-describedby="limit-codex-usage-help" data-config-act="limits-codex-usage" data-id="${esc(client.id)}"${off || !hasUsd ? ' disabled' : ''}></button>
       </div></div>
@@ -515,10 +515,18 @@ async function saveLimits(form) {
   // Start from the client as it is: fields this form doesn't know (now or
   // later) must survive a limits save, not be dropped by rebuilding it.
   const updated = configClone(client);
-  const fields = {};
+  const codexEl = form.querySelector?.('#limit-codex-usage') || form.elements?.['codex-usage'] || null;
+  const wantCodex = n.limitsDraft && n.limitsDraft.id === client.id && n.limitsDraft.codexUsage != null
+    ? !!n.limitsDraft.codexUsage
+    : codexEl
+      ? (codexEl.type === 'checkbox' ? !!codexEl.checked : codexEl.getAttribute?.('aria-checked') === 'true')
+      : !!client['codex-usage'];
+  // Validation can redraw the entire form. Keep even the fields after the first error.
+  const fields = Object.fromEntries(LIMITS.map(([key]) => [key, form.elements[key].value]));
+  n.limitsDraft = { id: client.id, fields, codexUsage: wantCodex };
+  n.limitsError = '';
   for (const [key, label, , kind] of LIMITS) {
-    const raw = form.elements[key].value.trim();
-    fields[key] = form.elements[key].value;
+    const raw = fields[key].trim();
     if (!raw) { delete updated[key]; continue; }
     if (kind === 'list') updated[key] = raw.split(',').map((p) => p.trim()).filter(Boolean);
     else if (kind === 'map') {
@@ -547,12 +555,6 @@ async function saveLimits(form) {
       updated[key] = num;
     }
   }
-  const codexEl = form.querySelector?.('#limit-codex-usage') || form.elements?.['codex-usage'] || null;
-  const wantCodex = n.limitsDraft && n.limitsDraft.id === client.id && n.limitsDraft.codexUsage != null
-    ? !!n.limitsDraft.codexUsage
-    : codexEl
-      ? (codexEl.type === 'checkbox' ? !!codexEl.checked : codexEl.getAttribute?.('aria-checked') === 'true')
-      : !!client['codex-usage'];
   if (wantCodex && updated['usd-per-month'] > 0) updated['codex-usage'] = true;
   else delete updated['codex-usage'];
   const changes = { 'named-clients': list.map((x) => (x === client ? updated : configClone(x))) };

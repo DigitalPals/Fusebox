@@ -160,8 +160,8 @@ test('blocked client budget explanations translate cleanly into Chinese', () => 
   assert.equal(tr('Inspect in Usage for Laptop'), '在用量中查看 Laptop');
   assert.equal(tr('View in Usage for ••••••'), '查看 •••••• 的用量');
   assert.equal(tr('Check Collection'), '检查采集状态');
-  assert.equal(tr('$100 this month · Codex usage on'), '本月 $100 · 已开启 Codex 用量');
-  assert.equal(tr('Show monthly budget in Codex'), '在 Codex 中显示每月预算');
+  assert.equal(tr('Limit $100 this month · Monthly budget in Codex on'), '本月限额 $100 · 已开启 Codex 每月预算');
+  assert.equal(tr('Limit 5000 tokens today'), '今日限额 5000 token');
   assert.equal(tr('Monthly budget in Codex'), '在 Codex 中显示每月预算');
   assert.equal(tr('Enabled Codex monthly budget for Laptop.'), '已为 Laptop 开启 Codex 每月预算显示。');
   assert.equal(tr('Disabled Codex monthly budget for ••••••.'), '已为 •••••• 关闭 Codex 每月预算显示。');
