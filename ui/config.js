@@ -19,7 +19,7 @@ const CONFIG_DESCRIPTIONS = {
 // Which section shows each setting, for the unsaved-changes dots.
 const CONFIG_KEY_SECTION = {
   host: 'server', port: 'server', 'auth-dir': 'server', tls: 'server',
-  'api-keys': 'clients', 'management-key': 'access', 'management-allow-remote': 'access',
+  'api-keys': 'clients', 'named-clients': 'clients', 'management-key': 'access', 'management-allow-remote': 'access',
   routing: 'routing', 'five-hour-reserve-percent': 'routing', 'banked-reset-policy': 'routing', 'window-starter': 'routing', 'request-retry': 'routing', 'session-affinity': 'routing',
   'session-affinity-idle-seconds': 'routing', 'provider-session-idle-seconds': 'routing', 'force-model-prefix': 'routing', 'first-token-timeout-seconds': 'routing',
   'model-groups': 'routing', 'background-model': 'routing', 'prompt-cache': 'routing', 'latency-routing': 'routing', 'translation': 'routing', 'embeddings': 'connections', 'stream-limits': 'connections', 'request-limits': 'connections', 'log-format': 'diagnostics',
@@ -172,7 +172,7 @@ const sharedKeys = () => configGet(['api-keys']) || [];
 
 // Named clients: a key per machine or tool. Other tools (Whombat, for one) add their own
 // through the same settings API. A row has one thing open at a time.
-const NAMED_ROW = { open: null, setup: null, confirm: null, replace: null, rename: null, renameLabel: '', renameError: '', limits: null, limitsError: '', addresses: null };
+const NAMED_ROW = { open: null, setup: null, confirm: null, replace: null, rename: null, renameLabel: '', renameError: '', limits: null, limitsError: '', limitsDraft: null, addresses: null };
 const namedIdle = () => ({ adding: false, label: '', error: '', created: null, replaced: false, shown: {}, ...NAMED_ROW,
   shared: { naming: null, label: '', error: '', confirm: null } });
 
@@ -441,6 +441,7 @@ function namedLimitsText(client) {
     const usd = Number(u?.usd_month || 0);
     const used = trust && (!unpriced || usd > 0) ? `${unpriced ? '≥' : ''}$${usd.toFixed(2)} of ` : '';
     parts.push(`${used}$${client['usd-per-month']} this month`);
+    if (client['codex-usage']) parts.push('Codex usage on');
   }
   if (client.expires) {
     const day = new Date(`${client.expires}T00:00:00`);
@@ -457,15 +458,25 @@ function namedLimitsText(client) {
 function namedLimitsForm(client) {
   const n = S.config.named;
   const off = S.config.busy ? ' disabled' : '';
-  const value = (key, kind) => (kind === 'list' ? (client[key] || []).join(', ')
+  const draft = n.limitsDraft && n.limitsDraft.id === client.id ? n.limitsDraft : null;
+  const value = (key, kind) => (draft && Object.hasOwn(draft.fields, key) ? draft.fields[key]
+    : kind === 'list' ? (client[key] || []).join(', ')
     : kind === 'map' ? Object.entries(client[key] || {}).map(([p, t]) => `${p} = ${t}`).join(', ')
     : client[key] ?? '');
+  const hasUsd = Number(String(value('usd-per-month', 'num')).trim()) > 0;
+  const codexUsage = draft && draft.codexUsage != null ? !!draft.codexUsage : !!client['codex-usage'];
+  const codexOn = hasUsd && codexUsage;
   return `<form class="named-limits-form" id="limits-form" data-id="${esc(client.id)}" novalidate>
     <div class="cfg-grid">${LIMITS.map(([key, label, placeholder, kind, help]) => `<div class="field${kind === 'list' || kind === 'map' ? ' wide' : ''}">
       <label for="limit-${key}">${esc(label)}</label>
       <input id="limit-${key}" name="${key}" type="${kind === 'date' ? 'date' : key === 'addresses' && S.private ? 'password' : kind === 'list' || kind === 'map' ? 'text' : 'number'}" ${kind === 'int' ? 'min="1" step="1"' : kind === 'num' ? 'min="0.01" step="0.01"' : ''}
         value="${esc(String(value(key, kind)))}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${off}>
-      ${help ? `<small>${esc(help)}</small>` : ''}</div>`).join('')}</div>
+      ${help ? `<small>${esc(help)}</small>` : ''}</div>`).join('')}
+      <div class="cfg-toggle wide" id="limit-codex-usage-row"${hasUsd || codexUsage ? '' : ' hidden'}>
+        <div><label id="limit-codex-usage-label" for="limit-codex-usage">Show monthly budget in Codex</label>
+          <small id="limit-codex-usage-help">Lets this client’s key read its own monthly spend at /v1/usage/me for Codex 0.178+. Uses API list-price estimates and the server’s local monthly period. Off by default.</small></div>
+        <button id="limit-codex-usage" type="button" class="switch" role="switch" aria-checked="${codexOn}" aria-labelledby="limit-codex-usage-label" aria-describedby="limit-codex-usage-help" data-config-act="limits-codex-usage" data-id="${esc(client.id)}"${off || !hasUsd ? ' disabled' : ''}></button>
+      </div></div>
     ${n.limitsError ? `<p class="cfg-error" role="alert">${esc(n.limitsError)}</p>` : ''}
     <div class="named-actions"><button type="submit" class="btn primary"${off}>${S.config.busy ? 'Saving…' : 'Save limits'}</button><button type="button" class="btn ghost" data-config-act="limits-cancel" data-id="${esc(client.id)}"${off}>Cancel</button></div></form>`;
 }
@@ -477,6 +488,17 @@ function limitsAction(act, id) {
     Object.assign(n, NAMED_ROW, { limits: id, created: null });
     render();
     return $('#limit-models')?.focus();
+  }
+  if (act === 'limits-codex-usage') {
+    const form = $('#limits-form');
+    const btn = $('#limit-codex-usage');
+    if (!form || !btn || btn.disabled) return;
+    const next = btn.getAttribute('aria-checked') !== 'true';
+    btn.setAttribute('aria-checked', String(next));
+    const fields = {};
+    for (const [key] of LIMITS) if (form.elements?.[key]) fields[key] = form.elements[key].value;
+    n.limitsDraft = { id, fields, codexUsage: next };
+    return btn.focus();
   }
   if (act === 'limits-cancel') {
     Object.assign(n, NAMED_ROW);
@@ -493,8 +515,10 @@ async function saveLimits(form) {
   // Start from the client as it is: fields this form doesn't know (now or
   // later) must survive a limits save, not be dropped by rebuilding it.
   const updated = configClone(client);
+  const fields = {};
   for (const [key, label, , kind] of LIMITS) {
     const raw = form.elements[key].value.trim();
+    fields[key] = form.elements[key].value;
     if (!raw) { delete updated[key]; continue; }
     if (kind === 'list') updated[key] = raw.split(',').map((p) => p.trim()).filter(Boolean);
     else if (kind === 'map') {
@@ -523,8 +547,23 @@ async function saveLimits(form) {
       updated[key] = num;
     }
   }
-  await saveClients({ 'named-clients': list.map((x) => (x === client ? updated : configClone(x))) }, `Saved the limits for ${namedName(client)}.`,
-    () => Object.assign(n, { limits: null, limitsError: '' }));
+  const codexEl = form.querySelector?.('#limit-codex-usage') || form.elements?.['codex-usage'] || null;
+  const wantCodex = n.limitsDraft && n.limitsDraft.id === client.id && n.limitsDraft.codexUsage != null
+    ? !!n.limitsDraft.codexUsage
+    : codexEl
+      ? (codexEl.type === 'checkbox' ? !!codexEl.checked : codexEl.getAttribute?.('aria-checked') === 'true')
+      : !!client['codex-usage'];
+  if (wantCodex && updated['usd-per-month'] > 0) updated['codex-usage'] = true;
+  else delete updated['codex-usage'];
+  const changes = { 'named-clients': list.map((x) => (x === client ? updated : configClone(x))) };
+  const text = `Saved the limits for ${namedName(client)}.`;
+  const onSaved = () => Object.assign(n, { limits: null, limitsError: '', limitsDraft: null });
+  if (!!client['codex-usage'] !== !!updated['codex-usage']) {
+    n.limitsDraft = { id: client.id, fields, codexUsage: !!updated['codex-usage'] };
+    await reviewClients(changes, text, onSaved, '#limits-form [type="submit"]');
+    return;
+  }
+  await saveClients(changes, text, onSaved);
 }
 
 // What named clients used today and this month, for their limits, and when each key was
@@ -535,8 +574,8 @@ async function loadClientUsage(force = false) {
   c.clientUsageAt = Date.now();
   try {
     c.clientUsage = await api('/clients/usage');
-    // Forms here keep what is typed in them: the lists wait for the next render.
-    if (S.route !== 'config' || c.section !== 'clients' || c.named.limits || document.activeElement?.closest('#named-clients form, #shared-keys form')) return;
+    // Forms and the review dialog keep their state: the lists wait for the next render.
+    if (S.route !== 'config' || c.section !== 'clients' || c.named.limits || c.review || document.activeElement?.closest('#named-clients form, #shared-keys form')) return;
     patch('named-clients', namedClientsHTML);
     patch('shared-keys', sharedKeysHTML);
     patch('connected-now', connectedHTML);
@@ -549,6 +588,45 @@ function namedBlocked() {
   S.config.msg = { kind: 'err', text: 'Save or discard the changes in the other sections first.' };
   configUpdateFoot();
   return true;
+}
+
+async function reviewClients(changes, text, onSaved = () => {}, returnFocus = null) {
+  const c = S.config;
+  if (c.busy || c.review || namedBlocked()) return;
+  c.busy = true; c.msg = null; render();
+  try {
+    const preview = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: c.revision, changes, dry_run: true }) });
+    c.busy = false;
+    openReview(preview.before, preview.after, () => saveClients(changes, text, onSaved), returnFocus);
+  } catch (e) {
+    c.busy = false; c.msg = { kind: 'err', text: e.message }; render();
+  }
+}
+
+// Sets 'codex-usage': true when opting in, or omits the field when opting out; preserves all other fields.
+function namedCodexUsageChanges(list, client, enabled) {
+  return {
+    'named-clients': list.map((x) => {
+      const copy = configClone(x);
+      if (x !== client) return copy;
+      if (enabled) copy['codex-usage'] = true;
+      else delete copy['codex-usage'];
+      return copy;
+    }),
+  };
+}
+
+async function toggleNamedCodexUsage(id) {
+  const list = configGet(['named-clients']) || [];
+  const client = list.find((x) => x.id === id);
+  if (!client || S.config.busy || S.config.review || namedBlocked()) return;
+  const next = !client['codex-usage'];
+  if (next && !(Number(client['usd-per-month']) > 0)) return;
+  const changes = namedCodexUsageChanges(list, client, next);
+  const text = next
+    ? `Enabled Codex monthly budget for ${namedName(client)}.`
+    : `Disabled Codex monthly budget for ${namedName(client)}.`;
+  await reviewClients(changes, text, () => {}, `[data-config-act="named-codex-usage"][data-id="${CSS.escape(id)}"]`);
 }
 
 async function saveClients(changes, text, onSaved = () => {}) {
@@ -626,6 +704,7 @@ function namedAction(act, id, button = null) {
   const row = (state, selector) => { Object.assign(n, NAMED_ROW, state); render(); return focus(selector); };
   if (act === 'named-usage') return openNamedClientUsage(id, button?.dataset?.scope || 'month');
   if (act === 'named-collection') return openUsageCollection();
+  if (act === 'named-codex-usage') return toggleNamedCodexUsage(id);
   if (act === 'named-add') {
     if (namedBlocked()) return;
     Object.assign(n, { adding: true, error: '', created: null }); render(); return focus('#named-label');
@@ -707,6 +786,20 @@ document.addEventListener('submit', (e) => {
 // Name fields keep their text in state, so a re-render keeps it; the id preview follows.
 const NAME_FIELDS = { 'named-label': [(n) => n, 'label', 'error'], 'named-rename': [(n) => n, 'renameLabel', 'renameError'], 'shared-label': [(n) => n.shared, 'label', 'error'] };
 document.addEventListener('input', (e) => {
+  if (e.target.id === 'limit-usd-per-month') {
+    const hasUsd = Number(e.target.value.trim()) > 0;
+    const row = $('#limit-codex-usage-row');
+    const btn = $('#limit-codex-usage');
+    if (row) row.hidden = !hasUsd;
+    if (btn) {
+      btn.disabled = !hasUsd;
+      if (!hasUsd) {
+        btn.setAttribute('aria-checked', 'false');
+        if (S.config.named.limitsDraft) S.config.named.limitsDraft.codexUsage = false;
+      }
+    }
+    return;
+  }
   const field = NAME_FIELDS[e.target.id];
   if (!field) return;
   const [state, text, error] = field;
@@ -1172,17 +1265,18 @@ function diffHTML(ops) {
   return out.join('');
 }
 
-function openReview(before, after, run) {
+function openReview(before, after, run, returnFocus = '[data-config-act="save"]') {
   const ops = lineDiff(before, after);
-  S.config.review = { ops, run, added: ops.filter(([t]) => t === '+').length, removed: ops.filter(([t]) => t === '-').length };
+  S.config.review = { ops, run, returnFocus, added: ops.filter(([t]) => t === '+').length, removed: ops.filter(([t]) => t === '-').length };
   render();
   $('[data-config-act="review-save"]')?.focus();
 }
 
 function closeReview() {
+  const focus = S.config.review?.returnFocus || '[data-config-act="save"]';
   S.config.review = null;
   render();
-  $('[data-config-act="save"]')?.focus();
+  $(focus)?.focus();
 }
 
 async function confirmReview() {
