@@ -882,6 +882,8 @@ function usageCredentialHTML() {
 
 function usageFocusSelector(el) {
   if (!el || !el.closest('.usage-page')) return null;
+  // Both the scrim and the button close Collection. Only the button can receive focus.
+  if (el.dataset.usageAct === 'close-collection') return '#usage-drawer [data-usage-act="close-collection"]';
   if (el.dataset.usageDay) return `[data-usage-day="${el.dataset.usageDay}"]`;
   if (el.dataset.usageAct) return `[data-usage-act="${el.dataset.usageAct}"]${el.dataset.value ? `[data-value="${el.dataset.value}"]` : ''}${el.dataset.source ? `[data-source="${el.dataset.source}"]` : ''}${el.dataset.index ? `[data-index="${el.dataset.index}"]` : ''}`;
   const form = el.closest('form');
@@ -1067,6 +1069,7 @@ function usageOpenClient(clientId, scope = 'month', now = new Date()) {
   Usage.hoverDay = null;
   Usage.customError = '';
   Usage.drawerOpen = false;
+  Usage.focus = null;
   Usage.summary = null;
   Usage.entrypoints = null;
   Usage.speed = null;

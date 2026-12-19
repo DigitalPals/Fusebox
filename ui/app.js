@@ -4609,7 +4609,7 @@ function onRoute() {
   render();
   if (S.overview && needsLog()) loadRequests();
   if (route === 'accounts' && !S.sub && S.panel === 'key') $('#acct-panel input')?.focus();
-  view.focus({ preventScroll: true });
+  if (!(route === 'usage' && Usage.drawerOpen)) view.focus({ preventScroll: true });
   window.scrollTo(0, 0);
 }
 

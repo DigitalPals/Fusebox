@@ -944,5 +944,6 @@ test('usageOpenClient filters to the client and affected period in memory and ma
   assert.equal(d.run('Usage.status'), null);
   assert.equal(d.run('Usage.loaded'), false);
   assert.equal(d.run('Usage.focus'), '#usage-drawer [data-usage-act="close-collection"]');
+  assert.equal(d.run(`usageFocusSelector({closest: () => true, dataset: {usageAct: 'close-collection'}})`), d.run('Usage.focus'));
   assert.equal(d.run('Usage.drawerOpen'), true);
 });
