@@ -51,11 +51,25 @@ struct ToolRegistry {
 impl ToolRegistry {
     fn reserve_top_level(&mut self, tools: &[Value]) {
         for t in tools {
-            if matches!(t["type"].as_str(), Some("function" | "custom"))
-                && let Some(name) = t["name"].as_str().map(str::trim).filter(|s| !s.is_empty())
-            {
-                self.used_names.insert(name.to_string());
-                self.top_level.insert(name.to_string());
+            match t["type"].as_str() {
+                Some("function" | "custom") => {
+                    if let Some(name) = t["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        self.used_names.insert(name.to_string());
+                        self.top_level.insert(name.to_string());
+                    }
+                }
+                Some("namespace") if t["name"].as_str().map(str::trim).unwrap_or_default().is_empty() => {
+                    for sub in t["tools"].as_array().into_iter().flatten() {
+                        let sub_type = sub["type"].as_str().unwrap_or("function").trim();
+                        if matches!(sub_type, "function" | "custom")
+                            && let Some(orig) = sub["name"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            self.used_names.insert(orig.to_string());
+                            self.top_level.insert(orig.to_string());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -295,7 +309,9 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     .filter_map(|item| {
                         let name = item["name"].as_str().map(str::trim).filter(|n| !n.is_empty())?;
                         match item.get("namespace") {
-                            None | Some(Value::Null) => Some(name.to_string()),
+                            None | Some(Value::Null) => {
+                                (!req.tool_namespaces.contains_key(name)).then(|| name.to_string())
+                            }
                             Some(Value::String(ns)) => registry.resolve_namespaced(ns, name),
                             _ => None,
                         }
@@ -310,7 +326,11 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         }
         Value::Object(o) => match o.get("namespace") {
             None | Some(Value::Null) => {
-                o.get("name").and_then(Value::as_str).map(|n| ToolChoice::Tool(n.to_string())).unwrap_or_default()
+                match o.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(n) if req.tool_namespaces.contains_key(n) => ToolChoice::None,
+                    Some(n) => ToolChoice::Tool(n.to_string()),
+                    None => ToolChoice::Auto,
+                }
             }
             Some(Value::String(ns)) => o
                 .get("name")
@@ -1042,9 +1062,18 @@ impl Parser {
     }
 
     fn note_message_key(&mut self, output_index: Option<usize>, item_id: Option<&str>) -> bool {
-        let key = MsgKey::from(output_index, item_id);
-        let switched = self.last_msg_key.as_ref().is_some_and(|prev| prev != &key);
-        self.last_msg_key = Some(key);
+        let item_id = item_id.filter(|s| !s.is_empty());
+        let same = match (&self.last_msg_key, item_id, output_index) {
+            (Some(MsgKey::Id(prev)), Some(id), _) => prev == id,
+            (Some(MsgKey::Index(prev)), None, Some(idx)) => *prev == idx,
+            (Some(MsgKey::Unkeyed), None, None) => true,
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        let switched = self.last_msg_key.is_some();
+        self.last_msg_key = Some(MsgKey::from(output_index, item_id));
         switched
     }
 
@@ -1116,6 +1145,9 @@ impl Parser {
             let commentary = self.is_commentary(raw_idx, item_id.as_deref());
             if commentary {
                 if switched || !matches!(aggregate.parts.last(), Some(Part::Commentary(_))) {
+                    if switched {
+                        aggregate.mark_message_break(aggregate.parts.len());
+                    }
                     aggregate.parts.push(Part::Commentary(String::new()));
                 }
                 if let Some(Part::Commentary(text)) = aggregate.parts.last_mut() {
@@ -1123,6 +1155,9 @@ impl Parser {
                 }
             } else {
                 if switched || !matches!(aggregate.parts.last(), Some(Part::Text(_))) {
+                    if switched {
+                        aggregate.mark_message_break(aggregate.parts.len());
+                    }
                     aggregate.parts.push(Part::Text(String::new()));
                 }
                 if let Some(Part::Text(text)) = aggregate.parts.last_mut() {

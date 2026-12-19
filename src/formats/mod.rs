@@ -57,7 +57,7 @@ pub(super) fn blank_line_separator(prev_trailing: u8, next: &str) -> &'static st
     }
 }
 
-pub(super) fn push_separated(dst: &mut String, piece: &str) {
+pub(crate) fn push_separated(dst: &mut String, piece: &str) {
     if piece.is_empty() {
         return;
     }
@@ -323,7 +323,7 @@ fn carry_cache_hints(source: Format, target: Format, original: &Value, translate
                 blocks.iter().any(|block| {
                     !matches!(
                         block["type"].as_str(),
-                        Some("text" | "input_text" | "output_text" | "image_url" | "input_image")
+                        Some("text" | "input_text" | "output_text" | "image_url" | "input_image" | "input_audio")
                     )
                 })
             }) {
@@ -2760,10 +2760,176 @@ mod tests {
         assert!(err.contains("input_video"), "{err}");
 
         // Empty/malformed input_audio fails instead of silently disappearing.
-        let bad_audio = json!({
-            "model": "gpt-6-astra",
-            "messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]
-        });
-        assert!(chat::parse_request(&bad_audio).is_err());
+        for bad in [
+            json!({"type": "input_audio", "input_audio": {}}),
+            json!({"type": "input_audio", "audio_url": "data:audio/wav;base64,"}),
+            json!({"type": "input_audio", "input_audio": {"data": "data:audio/wav;base64,"}}),
+            json!({"type": "input_audio", "audio_url": "data:audio/wav;base64"}),
+            json!({"type": "input_audio", "audio_url": "data:audio/wav,raw-bytes"}),
+        ] {
+            let req = json!({"model": "gpt-6-astra", "messages": [{"role": "user", "content": [bad]}]});
+            assert!(chat::parse_request(&req).is_err(), "must reject malformed audio: {req}");
+        }
+
+        // Multibyte UTF-8 spanning byte index 5 never panics, and MIME parameters are stripped.
+        for utf8 in ["ééé", "🎉🎉"] {
+            let r = chat::parse_request(&json!({
+                "model": "gpt-6-astra",
+                "messages": [{"role": "user", "content": [
+                    {"type": "input_audio", "input_audio": {"data": utf8, "format": "audio/ogg; codecs=opus"}}
+                ]}]
+            }))
+            .unwrap();
+            let out = responses::build_request(&r, "gpt-6-astra", &responses::BuildOpts::default());
+            assert_eq!(out["input"][0]["content"][0]["input_audio"]["format"], "ogg");
+            let u = responses::parse_request(&json!({
+                "model": "gpt-6-astra",
+                "input": [{"type": "message", "role": "user", "content": [
+                    {"type": "input_audio", "audio_url": utf8}
+                ]}]
+            }))
+            .unwrap();
+            assert!(u.has_audio());
+        }
+        assert_eq!(crate::ir::Audio::mime_for_format("audio/wav;base64"), "audio/wav");
+        assert_eq!(crate::ir::Audio::format_for_mime("audio/ogg; codecs=opus"), "ogg");
+    }
+
+    #[test]
+    fn responses_unnamespaced_tool_choice_cannot_unlock_flattened_namespace_tools() {
+        use crate::ir::ToolChoice;
+        // Un-namespaced allowed_tools & forced tool_choice cannot match flattened `github__delete_repo` or `github`.
+        for tc in [
+            json!({"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "github__delete_repo"}]}),
+            json!({"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "github"}]}),
+            json!({"type": "function", "name": "github__delete_repo"}),
+            json!({"type": "function", "name": "github"}),
+        ] {
+            let req = responses::parse_request(&json!({
+                "model": "claude-opus-5-5",
+                "input": [{"role": "user", "content": "hi"}],
+                "tools": [{
+                    "type": "namespace",
+                    "name": "github",
+                    "tools": [
+                        {"type": "function", "name": "delete_repo", "parameters": {"type": "object"}},
+                        {"type": "function", "name": "github", "parameters": {"type": "object"}}
+                    ]
+                }],
+                "tool_choice": tc
+            }))
+            .unwrap();
+            assert_eq!(req.tool_choice, ToolChoice::None, "must fail closed for {tc}");
+        }
+
+        // Empty-name namespace reserves its top-level tool names so named namespaces never collide.
+        let dedup = responses::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "input": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "namespace", "name": "a", "tools": [{"type": "function", "name": "b", "parameters": {"type": "object"}}]},
+                {"type": "namespace", "name": "", "tools": [{"type": "function", "name": "a__b", "parameters": {"type": "object"}}]}
+            ]
+        }))
+        .unwrap();
+        let names: Vec<&str> = dedup.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["a__b_2", "a__b"]);
+        assert_eq!(dedup.tool_namespaces.get("a__b_2"), Some(&("a".into(), "b".into())));
+        assert!(!dedup.tool_namespaces.contains_key("a__b"));
+    }
+
+    #[test]
+    fn chat_stream_and_full_match_for_interleaved_non_codex_parts_and_passthrough_commentary() {
+        use crate::ir::{Finish, Sig};
+        // Non-Codex interleaved [Text("A"), Reasoning("T1"), Sig, Reasoning("T2"), Text("B")]
+        // has no MessageBreak, so streaming and render_full both join without spurious blank lines.
+        let events = vec![
+            Event::Text("A".into()),
+            Event::Reasoning("T1".into()),
+            Event::ReasoningSig(Sig::Claude("sig1".into())),
+            Event::Reasoning("T2".into()),
+            Event::Text("B".into()),
+            Event::Finish(Finish::Stop),
+        ];
+        let mut r = chat::Renderer::new("claude-opus-5-5", false);
+        let mut frames = Vec::new();
+        for ev in &events {
+            r.push(ev, &mut frames);
+        }
+        r.finish(&mut frames);
+        let (mut s_content, mut s_reasoning) = (String::new(), String::new());
+        for f in &frames {
+            if f.data == "[DONE]" {
+                continue;
+            }
+            let v: Value = serde_json::from_str(&f.data).unwrap();
+            if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                s_content.push_str(c);
+            }
+            if let Some(rc) = v["choices"][0]["delta"]["reasoning_content"].as_str() {
+                s_reasoning.push_str(rc);
+            }
+        }
+        let mut agg = Aggregate::default();
+        for ev in &events {
+            agg.push(ev);
+        }
+        let full = chat::render_full(&agg, "claude-opus-5-5");
+        assert_eq!(s_content, "AB");
+        assert_eq!(full["choices"][0]["message"]["content"], s_content);
+        assert_eq!(s_reasoning, "T1T2");
+        assert_eq!(full["choices"][0]["message"]["reasoning_content"], s_reasoning);
+
+        // Passthrough fast text delta preserves commentary phase and message breaks in Aggregate.
+        let mut fast_p = responses::Parser::default();
+        let mut fast_agg = Aggregate::default();
+        let mut scratch = Vec::new();
+        fast_p.feed_event(
+            None,
+            "",
+            Some(&json!({"type":"response.output_item.added","output_index":0,"item":{"id":"mc","type":"message","phase":"commentary","content":[]}})),
+            &mut scratch,
+        );
+        assert!(fast_p.append_passthrough_text_delta(
+            r#"{"type":"response.output_text.delta","output_index":0,"item_id":"mc","content_index":0,"delta":"Step 1"}"#,
+            &mut fast_agg,
+        ));
+        fast_p.feed_event(
+            None,
+            "",
+            Some(&json!({"type":"response.output_item.added","output_index":1,"item":{"id":"mf","type":"message","phase":"final_answer","content":[]}})),
+            &mut scratch,
+        );
+        assert!(fast_p.append_passthrough_text_delta(
+            r#"{"type":"response.output_text.delta","output_index":1,"item_id":"mf","content_index":0,"delta":"Answer"}"#,
+            &mut fast_agg,
+        ));
+        assert!(matches!(
+            fast_agg.parts.as_slice(),
+            [Part::Commentary(c), Part::Text(t)] if c == "Step 1" && t == "Answer"
+        ));
+
+        // Streaming responses::Renderer preserves commentary phase and separates MessageBreak items.
+        let mut rr = responses::Renderer::new("gpt-6-astra", &Request::default());
+        let mut rframes = Vec::new();
+        rr.push(&Event::Commentary("Checking".into()), &mut rframes);
+        rr.push(&Event::MessageBreak, &mut rframes);
+        rr.push(&Event::Text("First".into()), &mut rframes);
+        rr.push(&Event::MessageBreak, &mut rframes);
+        rr.push(&Event::Text("Second".into()), &mut rframes);
+        rr.push(&Event::Finish(Finish::Stop), &mut rframes);
+        rr.finish(&mut rframes);
+        let completed = rframes
+            .iter()
+            .find(|f| f.event.as_deref() == Some("response.completed"))
+            .map(|f| serde_json::from_str::<Value>(&f.data).unwrap())
+            .unwrap();
+        let out = completed["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["phase"], "commentary");
+        assert_eq!(out[0]["content"][0]["text"], "Checking");
+        assert!(out[1].get("phase").is_none());
+        assert_eq!(out[1]["content"][0]["text"], "First");
+        assert_eq!(out[2]["content"][0]["text"], "Second");
     }
 }

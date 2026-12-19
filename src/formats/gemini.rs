@@ -173,9 +173,15 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                             .unwrap_or("image/png")
                             .to_string();
                         let data = inline["data"].as_str().unwrap_or_default().to_string();
-                        if mime.to_ascii_lowercase().starts_with("image/") {
+                        let mime_lower = mime.to_ascii_lowercase();
+                        if mime_lower.starts_with("image/") {
                             if !data.is_empty() {
                                 content.push(Part::Image(Image::Base64 { mime, data }));
+                            }
+                        } else if mime_lower.starts_with("audio/") {
+                            if !data.is_empty() {
+                                content
+                                    .push(Part::Audio(Audio::Base64 { format: Audio::format_for_mime(&mime), data }));
                             }
                         } else if !data.is_empty() {
                             content.push(Part::Document(Document::Base64 {
