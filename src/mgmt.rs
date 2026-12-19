@@ -2386,8 +2386,9 @@ const ADDRESSES_SHOWN: usize = 20;
 /// where named clients were used from, and which keys and addresses are connected now.
 async fn client_usage(State(app): State<Arc<App>>) -> Json<Value> {
     let cfg = app.cfg();
+    app.clients.sync_app(&app);
     let clients: serde_json::Map<String, Value> =
-        cfg.named_clients.iter().map(|c| (c.id.clone(), json!(app.clients.spend(&c.id)))).collect();
+        app.clients.usages(&cfg.named_clients).into_iter().map(|(id, usage)| (id, json!(usage))).collect();
     let key_used = |key: &str| app.clients.last_used(&crate::affinity::scope_for_key(Some(key)));
     // A client named from a shared key was last used under that key's hash until then.
     let last_used: serde_json::Map<String, Value> = cfg
@@ -3558,6 +3559,135 @@ mod tests {
         }
         let ordered = app2.pool.route_order("claude-opus-5-5", &cfg2, None, &Default::default());
         assert_eq!(ordered.iter().map(|s| s.state).collect::<Vec<_>>(), vec!["cooling", "account_on_hold"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn client_usage_reports_incomplete_counts_and_all_accounting_states() {
+        let dir = std::env::temp_dir().join(format!("fusebox-client-usage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_clients = || {
+            vec![
+                crate::config::NamedClient {
+                    id: "alice".into(),
+                    label: "Alice".into(),
+                    key: "fbx_alice".into(),
+                    usd_per_month: Some(100.0),
+                    ..Default::default()
+                },
+                crate::config::NamedClient {
+                    id: "bob".into(),
+                    label: "Bob".into(),
+                    key: "fbx_bob".into(),
+                    tokens_per_day: Some(1000),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        // 1. Disabled usage tracking.
+        let disabled_app = App::new(
+            Config {
+                auth_dir: dir.to_string_lossy().into(),
+                usage: crate::usage::types::UsageConfig { enabled: false, ..Default::default() },
+                named_clients: make_clients(),
+                ..Default::default()
+            },
+            dir.join("disabled.yaml"),
+        );
+        let Json(body) = client_usage(State(disabled_app)).await;
+        assert_eq!(body["clients"]["alice"]["accounting"], "disabled");
+        assert_eq!(body["clients"]["alice"]["unpriced_month"], 0);
+        assert_eq!(body["clients"]["alice"]["unknown_tokens_today"], 0);
+        assert_eq!(body["clients"]["alice"]["tokens_today"], 0);
+        assert_eq!(body["clients"]["alice"]["usd_month"], 0.0);
+
+        // 2. Failed-to-open database -> unavailable.
+        std::fs::write(dir.join("not-a-dir"), "x").unwrap();
+        let broken_app = App::new(
+            Config {
+                auth_dir: dir.to_string_lossy().into(),
+                usage: crate::usage::types::UsageConfig {
+                    enabled: true,
+                    database: Some(dir.join("not-a-dir/usage.sqlite3").to_string_lossy().into()),
+                    ..Default::default()
+                },
+                named_clients: make_clients(),
+                ..Default::default()
+            },
+            dir.join("broken.yaml"),
+        );
+        let Json(body) = client_usage(State(broken_app)).await;
+        assert_eq!(body["clients"]["alice"]["accounting"], "unavailable");
+
+        // 3. Working DB: refreshing -> ready (with per-key incomplete counts) -> stale -> unavailable (after shutdown).
+        let app = App::new(
+            Config {
+                auth_dir: dir.to_string_lossy().into(),
+                usage: crate::usage::types::UsageConfig {
+                    enabled: true,
+                    database: Some(dir.join("usage.sqlite3").to_string_lossy().into()),
+                    ..Default::default()
+                },
+                named_clients: make_clients(),
+                ..Default::default()
+            },
+            dir.join("config.yaml"),
+        );
+        let Json(body) = client_usage(State(app.clone())).await;
+        assert_eq!(body["clients"]["alice"]["accounting"], "refreshing");
+        assert_eq!(body["clients"]["bob"]["accounting"], "refreshing");
+
+        crate::policy::refresh(&app).await;
+        let store = app.usage.as_ref().unwrap();
+        let mut unpriced = crate::usage::types::Observation::new(
+            "proxy",
+            "evt-unpriced".into(),
+            "openai",
+            chrono::Utc::now().timestamp_millis(),
+        );
+        unpriced.client_id = Some("alice".into());
+        unpriced.actual_model = Some("no-price-model".into());
+        unpriced.status = Some(200);
+        unpriced.completeness = "complete".into();
+        unpriced.tokens = crate::usage::types::Tokens {
+            input: Some(10),
+            cache_read: Some(0),
+            cache_write: Some(0),
+            output: Some(4),
+            ..Default::default()
+        };
+        let mut missing_tokens = unpriced.clone();
+        missing_tokens.source_event_id = "evt-missing-tok".into();
+        missing_tokens.client_id = Some("bob".into());
+        missing_tokens.actual_model = Some("gpt-6-astra".into());
+        missing_tokens.tokens.input = None;
+        app.clients.record(&unpriced, Some(store));
+        app.clients.record(&missing_tokens, Some(store));
+
+        let Json(body) = client_usage(State(app.clone())).await;
+        assert_eq!(
+            body["clients"]["alice"],
+            json!({
+                "tokens_today": 14,
+                "usd_month": 0.0,
+                "unpriced_month": 1,
+                "unknown_tokens_today": 0,
+                "accounting": "ready"
+            })
+        );
+        assert_eq!(body["clients"]["bob"]["unknown_tokens_today"], 1);
+        assert_eq!(body["clients"]["bob"]["unpriced_month"], 1);
+        assert_eq!(body["clients"]["bob"]["accounting"], "ready");
+
+        app.clients.set_stale_for_test();
+        let Json(body) = client_usage(State(app.clone())).await;
+        assert_eq!(body["clients"]["alice"]["accounting"], "stale");
+
+        store.shutdown().await.unwrap();
+        let Json(body) = client_usage(State(app)).await;
+        assert_eq!(body["clients"]["alice"]["accounting"], "unavailable");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

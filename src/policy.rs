@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
-use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use parking_lot::Mutex;
 use serde::Serialize;
 
@@ -20,6 +20,7 @@ use crate::usage::{store::Store, types::Observation};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
 const MAX_AGE: Duration = Duration::from_secs(90);
+const NANOS_PER_USD: u128 = 1_000_000_000;
 
 /// Whole UTC hours come from transactionally maintained raw-observation totals.
 /// At fractional-hour local midnights, scan only the two short boundary fragments.
@@ -84,6 +85,10 @@ struct Spends {
     pending: HashMap<String, Pending>,
     refreshed: Option<Instant>,
     available: bool,
+    /// True once usage tracking is known to be disabled (`usage.enabled: false`).
+    disabled: bool,
+    /// True when opening the usage database or refreshing totals failed.
+    failed: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -104,6 +109,16 @@ impl Totals {
 
     fn spend(self) -> Spend {
         Spend { tokens_today: self.tokens_today, usd_month: self.cost_nanos as f64 / 1e9 }
+    }
+
+    fn usage(self, accounting: AccountingState) -> ClientUsage {
+        ClientUsage {
+            tokens_today: self.tokens_today,
+            usd_month: self.cost_nanos as f64 / 1e9,
+            unpriced_month: self.unpriced,
+            unknown_tokens_today: self.unknown_tokens,
+            accounting,
+        }
     }
 }
 
@@ -139,10 +154,17 @@ impl Spends {
             None => self.day = Some(today),
         }
     }
+}
 
-    fn ready(&self) -> bool {
-        self.available && self.refreshed.is_some_and(|at| at.elapsed() < MAX_AGE)
-    }
+/// Availability of the usage database totals backing client budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountingState {
+    Ready,
+    Refreshing,
+    Stale,
+    Disabled,
+    Unavailable,
 }
 
 /// What a client used today (tokens) and this month (estimated USD), server time.
@@ -150,6 +172,45 @@ impl Spends {
 pub struct Spend {
     pub tokens_today: u64,
     pub usd_month: f64,
+}
+
+/// Client budget totals plus incomplete-attempt counts and accounting freshness,
+/// shared by `/api/clients/usage` and budget admission.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ClientUsage {
+    pub tokens_today: u64,
+    pub usd_month: f64,
+    pub unpriced_month: u64,
+    pub unknown_tokens_today: u64,
+    pub accounting: AccountingState,
+}
+
+/// Monthly USD usage response matching Codex's `GET /v1/usage/me` contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MonthlyUsageResponse {
+    pub reached: bool,
+    pub usage_periods: [MonthlyUsagePeriod; 1],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MonthlyUsagePeriod {
+    pub period: &'static str,
+    pub period_start: i64,
+    pub period_end: i64,
+    pub current_usage_amount: UsdAmount,
+    pub effective_usage_limit: UsdAmount,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UsdAmount {
+    pub amount: String,
+    pub unit: &'static str,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum MonthlyUsageError {
+    Accounting(Denied),
+    UnrepresentableLimit,
 }
 
 /// Why a request was refused, as the client should hear it.
@@ -164,13 +225,162 @@ fn denied(status: u16, message: String) -> Denied {
     Denied { status, message, retry_after: None }
 }
 
+/// Distinct actionable 503 errors for unavailable/refreshing/stale/disabled accounting.
+/// `Retry-After` is attached only for temporary refresh or staleness.
+fn accounting_denied(state: AccountingState) -> Denied {
+    match state {
+        AccountingState::Disabled => Denied {
+            status: 503,
+            message: "usage tracking is disabled (usage.enabled is false); this key's budget cannot be checked; enable usage tracking and restart Fusebox".into(),
+            retry_after: None,
+        },
+        AccountingState::Unavailable => Denied {
+            status: 503,
+            message: "usage accounting is unavailable; check the usage database and logs".into(),
+            retry_after: None,
+        },
+        AccountingState::Refreshing => Denied {
+            status: 503,
+            message: "usage totals are refreshing; try again shortly".into(),
+            retry_after: Some(REFRESH_EVERY.as_secs()),
+        },
+        AccountingState::Stale => Denied {
+            status: 503,
+            message: "usage totals are stale; waiting for the next usage database refresh".into(),
+            retry_after: Some(REFRESH_EVERY.as_secs()),
+        },
+        AccountingState::Ready => unreachable!("ready accounting is not denied"),
+    }
+}
+
+/// Distinct actionable 503 errors for incomplete token or pricing records.
+/// Waiting will not repair missing prices or missing token counts, so no `Retry-After`.
+fn incomplete_budget_denied(unknown_tokens: u64, unpriced: u64) -> Denied {
+    let message = match (unknown_tokens > 0, unpriced > 0) {
+        (false, true) => {
+            let req = if unpriced == 1 { "1 unpriced request".into() } else { format!("{unpriced} unpriced requests") };
+            format!("monthly budget is blocked: {req} this month; add a model price and reprice usage")
+        }
+        (true, false) => {
+            if unknown_tokens == 1 {
+                "daily token budget is blocked: 1 request today has incomplete token counts".into()
+            } else {
+                format!("daily token budget is blocked: {unknown_tokens} requests today have incomplete token counts")
+            }
+        }
+        (true, true) => {
+            let tok = if unknown_tokens == 1 {
+                "1 request today has incomplete token counts".into()
+            } else {
+                format!("{unknown_tokens} requests today have incomplete token counts")
+            };
+            let price =
+                if unpriced == 1 { "1 unpriced request".into() } else { format!("{unpriced} unpriced requests") };
+            format!("budgets are blocked: {tok} and {price} this month; add a model price and reprice usage")
+        }
+        (false, false) => unreachable!("complete budget is not denied"),
+    };
+    Denied { status: 503, message, retry_after: None }
+}
+
+/// Single shared monthly USD cap decision used by both admission and `/v1/usage/me`.
+pub(crate) fn monthly_budget_reached(cost_nanos: u64, limit: f64) -> bool {
+    cost_nanos as f64 / 1e9 >= limit
+}
+
+/// Formats integer USD nano-dollars as a decimal string with 2 to 9 fractional
+/// digits and whole dollars bounded to `u64`, matching Codex's `parse_usd_nanos`.
+pub fn format_usd_nanos(nanos: u128) -> Option<String> {
+    let whole = u64::try_from(nanos / NANOS_PER_USD).ok()?;
+    let frac = (nanos % NANOS_PER_USD) as u32;
+    let padded = format!("{frac:09}");
+    let trimmed = padded.trim_end_matches('0');
+    let fraction = if trimmed.len() < 2 { &padded[..2] } else { trimmed };
+    Some(format!("{whole}.{fraction}"))
+}
+
+/// Converts a positive finite `usd-per-month` limit into exact integer nano-dollars
+/// representable in Codex's 2..=9 decimal USD format (`whole <= u64::MAX`, nonzero,
+/// with no sub-nano precision loss or overflow).
+pub fn usd_limit_to_nanos(limit: f64) -> Option<u128> {
+    if !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    let text = limit.to_string();
+    let (whole_str, frac_str) = match text.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (text.as_str(), ""),
+    };
+    if whole_str.is_empty()
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || frac_str.len() > 9
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole = whole_str.parse::<u64>().ok()?;
+    let frac_nanos = if frac_str.is_empty() {
+        0_u128
+    } else {
+        frac_str.parse::<u128>().ok()? * 10_u128.pow(9 - frac_str.len() as u32)
+    };
+    let nanos = u128::from(whole) * NANOS_PER_USD + frac_nanos;
+    (nanos > 0).then_some(nanos)
+}
+
+/// First instant of `date` in a local time zone, as UTC milliseconds.
+/// Picks the earliest instant on a fall-back midnight fold, and the first valid
+/// local instant on `date` when clocks spring forward over 00:00.
+fn day_start_ms_with(date: NaiveDate, mut resolve: impl FnMut(NaiveDateTime) -> LocalResult<i64>) -> Option<i64> {
+    let midnight = date.and_hms_opt(0, 0, 0)?;
+    if let Some(ms) = resolve(midnight).earliest() {
+        return Some(ms);
+    }
+    for minute in 1..(24 * 60) {
+        let dt = date.and_hms_opt(minute / 60, minute % 60, 0)?;
+        if let Some(ms) = resolve(dt).earliest() {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+fn local_day_start_ms(date: NaiveDate) -> Option<i64> {
+    day_start_ms_with(date, |dt| Local.from_local_datetime(&dt).map(|t| t.timestamp_millis()))
+}
+
+fn next_month_first(date: NaiveDate) -> Option<NaiveDate> {
+    if date.month() == 12 {
+        NaiveDate::from_ymd_opt(date.year().checked_add(1)?, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(date.year(), date.month() + 1, 1)
+    }
+}
+
+/// Server-local `[period_start, period_end)` Unix timestamps in seconds for the
+/// calendar month containing `date`, honoring DST transitions.
+pub(crate) fn month_bounds_with(
+    date: NaiveDate,
+    mut resolve: impl FnMut(NaiveDateTime) -> LocalResult<i64>,
+) -> Option<(i64, i64)> {
+    let first = date.with_day(1)?;
+    let next = next_month_first(first)?;
+    let start_ms = day_start_ms_with(first, &mut resolve)?;
+    let end_ms = day_start_ms_with(next, &mut resolve)?;
+    let start = start_ms.div_euclid(1000);
+    let end = end_ms.div_euclid(1000);
+    (end > start && end.checked_sub(start).is_some()).then_some((start, end))
+}
+
+pub fn local_month_bounds(date: NaiveDate) -> Option<(i64, i64)> {
+    month_bounds_with(date, |dt| Local.from_local_datetime(&dt).map(|t| t.timestamp_millis()))
+}
+
 /// Starts of today and of this month in the server's time zone, as UTC milliseconds.
 fn period_starts(now: DateTime<Local>) -> (i64, i64) {
-    let start = |date: NaiveDate| {
-        Local.from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap()).earliest().map_or(0, |t| t.timestamp_millis())
-    };
     let today = now.date_naive();
-    (start(today), start(today.with_day(1).unwrap_or(today)))
+    let month = today.with_day(1).unwrap_or(today);
+    (local_day_start_ms(today).unwrap_or(0), local_day_start_ms(month).unwrap_or(0))
 }
 
 /// Tokens a limit counts: everything but cache reads, which cost a tenth or less.
@@ -189,6 +399,40 @@ pub fn address_allowed(client: &NamedClient, headers: &HeaderMap) -> bool {
 impl Clients {
     pub fn new(store: Option<Store>) -> Self {
         Self { store, ..Default::default() }
+    }
+
+    /// Synchronizes disabled/open-failure store status from `App` when no database
+    /// store is attached.
+    pub fn sync_app(&self, app: &App) {
+        if app.usage.is_some() {
+            return;
+        }
+        let mut s = self.spend.lock();
+        if app.usage_error.is_some() {
+            s.available = false;
+            s.disabled = false;
+            s.failed = true;
+        } else if !app.startup_config.usage.enabled {
+            s.available = false;
+            s.disabled = true;
+            s.failed = false;
+        }
+    }
+
+    fn accounting_state_locked(&self, s: &Spends) -> AccountingState {
+        if s.disabled {
+            return AccountingState::Disabled;
+        }
+        if s.failed || self.store.as_ref().is_some_and(|store| !store.accounting_available()) {
+            return AccountingState::Unavailable;
+        }
+        if s.refreshed.is_some_and(|at| at.elapsed() >= MAX_AGE) {
+            return AccountingState::Stale;
+        }
+        if !s.available || s.refreshed.is_none() {
+            return AccountingState::Refreshing;
+        }
+        AccountingState::Ready
     }
 
     /// For the read-only status endpoint: identity-level checks only (expiry
@@ -228,33 +472,32 @@ impl Clients {
                 return Err(denied(403, format!("this key only works from {}", client.user_agents.join(", "))));
             }
         }
-        let spend = {
-            let mut s = self.spend.lock();
-            s.roll();
-            let totals = s.by_client.get(&client.id).copied().unwrap_or_default();
-            if (client.tokens_per_day.is_some() || client.usd_per_month.is_some())
-                && (!s.ready() || self.store.as_ref().is_some_and(|store| !store.accounting_available()))
-                || client.tokens_per_day.is_some() && totals.unknown_tokens > 0
-                || client.usd_per_month.is_some() && totals.unpriced > 0
-            {
-                return Err(Denied {
-                    status: 503,
-                    message: "usage accounting is unavailable or incomplete; this key's budget cannot be checked"
-                        .into(),
-                    retry_after: Some(REFRESH_EVERY.as_secs()),
-                });
+        if client.tokens_per_day.is_some() || client.usd_per_month.is_some() {
+            let (totals, accounting) = {
+                let mut s = self.spend.lock();
+                s.roll();
+                let accounting = self.accounting_state_locked(&s);
+                let totals = s.by_client.get(&client.id).copied().unwrap_or_default();
+                (totals, accounting)
+            };
+            if accounting != AccountingState::Ready {
+                return Err(accounting_denied(accounting));
             }
-            totals.spend()
-        };
-        if let Some(limit) = client.tokens_per_day
-            && spend.tokens_today >= limit
-        {
-            return Err(denied(429, format!("this key used its {limit} tokens for today; it resets at midnight")));
-        }
-        if let Some(limit) = client.usd_per_month
-            && spend.usd_month >= limit
-        {
-            return Err(denied(429, format!("this key reached its ${limit} estimated budget for this month")));
+            let unknown_tokens = if client.tokens_per_day.is_some() { totals.unknown_tokens } else { 0 };
+            let unpriced = if client.usd_per_month.is_some() { totals.unpriced } else { 0 };
+            if unknown_tokens > 0 || unpriced > 0 {
+                return Err(incomplete_budget_denied(unknown_tokens, unpriced));
+            }
+            if let Some(limit) = client.tokens_per_day
+                && totals.tokens_today >= limit
+            {
+                return Err(denied(429, format!("this key used its {limit} tokens for today; it resets at midnight")));
+            }
+            if let Some(limit) = client.usd_per_month
+                && monthly_budget_reached(totals.cost_nanos, limit)
+            {
+                return Err(denied(429, format!("this key reached its ${limit} estimated budget for this month")));
+            }
         }
         if let Some(limit) = client.requests_per_minute.filter(|_| count) {
             let minute = Utc::now().timestamp().div_euclid(60);
@@ -278,6 +521,71 @@ impl Clients {
         let mut s = self.spend.lock();
         s.roll();
         s.by_client.get(id).copied().unwrap_or_default().spend()
+    }
+
+    /// Snapshot of one client's usage totals, incomplete counts, and accounting state,
+    /// using the exact same lock, period roll, and readiness check as admission.
+    #[cfg(test)]
+    pub fn usage(&self, id: &str) -> ClientUsage {
+        let mut s = self.spend.lock();
+        s.roll();
+        let accounting = self.accounting_state_locked(&s);
+        s.by_client.get(id).copied().unwrap_or_default().usage(accounting)
+    }
+
+    /// Atomic snapshot for every listed named client under one lock and period roll.
+    pub fn usages(&self, clients: &[NamedClient]) -> Vec<(String, ClientUsage)> {
+        let mut s = self.spend.lock();
+        s.roll();
+        let accounting = self.accounting_state_locked(&s);
+        clients
+            .iter()
+            .map(|c| (c.id.clone(), s.by_client.get(&c.id).copied().unwrap_or_default().usage(accounting)))
+            .collect()
+    }
+
+    /// Monthly USD budget snapshot for `GET /v1/usage/me`, using the same in-memory
+    /// totals, freshness check, unpriced gate, and `reached` decision as admission.
+    pub fn monthly_usage(&self, client: &NamedClient, limit: f64) -> Result<MonthlyUsageResponse, MonthlyUsageError> {
+        self.monthly_usage_with(client, limit, Local::now().date_naive(), local_month_bounds)
+    }
+
+    pub(crate) fn monthly_usage_with(
+        &self,
+        client: &NamedClient,
+        limit: f64,
+        today: NaiveDate,
+        bounds: impl FnOnce(NaiveDate) -> Option<(i64, i64)>,
+    ) -> Result<MonthlyUsageResponse, MonthlyUsageError> {
+        let limit_nanos = usd_limit_to_nanos(limit).ok_or(MonthlyUsageError::UnrepresentableLimit)?;
+        let limit_amount = format_usd_nanos(limit_nanos).ok_or(MonthlyUsageError::UnrepresentableLimit)?;
+        let (totals, accounting) = {
+            let mut s = self.spend.lock();
+            s.roll_at(today);
+            let accounting = self.accounting_state_locked(&s);
+            let totals = s.by_client.get(&client.id).copied().unwrap_or_default();
+            (totals, accounting)
+        };
+        if accounting != AccountingState::Ready {
+            return Err(MonthlyUsageError::Accounting(accounting_denied(accounting)));
+        }
+        if totals.unpriced > 0 {
+            return Err(MonthlyUsageError::Accounting(incomplete_budget_denied(0, totals.unpriced)));
+        }
+        let current_amount =
+            format_usd_nanos(u128::from(totals.cost_nanos)).ok_or(MonthlyUsageError::UnrepresentableLimit)?;
+        let (period_start, period_end) = bounds(today)
+            .ok_or_else(|| MonthlyUsageError::Accounting(accounting_denied(AccountingState::Unavailable)))?;
+        Ok(MonthlyUsageResponse {
+            reached: monthly_budget_reached(totals.cost_nanos, limit),
+            usage_periods: [MonthlyUsagePeriod {
+                period: "month",
+                period_start,
+                period_end,
+                current_usage_amount: UsdAmount { amount: current_amount, unit: "usd" },
+                effective_usage_limit: UsdAmount { amount: limit_amount, unit: "usd" },
+            }],
+        })
     }
 
     /// Notes that a client key was used just now.
@@ -336,7 +644,64 @@ impl Clients {
     }
 
     fn unavailable(&self) {
-        self.spend.lock().available = false;
+        let mut s = self.spend.lock();
+        s.available = false;
+        s.disabled = false;
+        s.failed = true;
+    }
+
+    fn disable(&self) {
+        let mut s = self.spend.lock();
+        s.available = false;
+        s.disabled = true;
+        s.failed = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_client_for_test(
+        &self,
+        id: &str,
+        tokens_today: u64,
+        cost_nanos: u64,
+        unknown_tokens: u64,
+        unpriced: u64,
+    ) {
+        let mut s = self.spend.lock();
+        s.day = Some(Local::now().date_naive());
+        s.refreshed = Some(Instant::now());
+        s.available = true;
+        s.disabled = false;
+        s.failed = false;
+        s.by_client.insert(id.into(), Totals { tokens_today, cost_nanos, unknown_tokens, unpriced });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stale_for_test(&self) {
+        self.spend.lock().refreshed = Some(Instant::now() - MAX_AGE);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_refreshing_for_test(&self) {
+        let mut s = self.spend.lock();
+        s.available = false;
+        s.disabled = false;
+        s.failed = false;
+        s.refreshed = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_unavailable_for_test(&self) {
+        self.unavailable();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_disabled_for_test(&self) {
+        self.disable();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rate_count_for_test(&self, id: &str) -> u32 {
+        self.rate.lock().get(id).map_or(0, |(_, count)| *count)
     }
 
     /// Runs on the database worker. The snapshot query holds no request mutex.
@@ -427,6 +792,8 @@ impl Clients {
         s.by_client = totals;
         s.refreshed = Some(started);
         s.available = true;
+        s.disabled = false;
+        s.failed = false;
         Ok(())
     }
 }
@@ -582,11 +949,16 @@ pub fn admit_model(app: &App, headers: &HeaderMap, model: &str) -> Result<Admitt
 
 /// Keeps token and spend totals current for clients that have such limits.
 pub async fn refresh(app: &App) {
+    app.clients.sync_app(app);
     if app.cfg().named_clients.is_empty() {
         return;
     }
     let Some(store) = app.usage.as_ref().filter(|s| s.accounting_available()) else {
-        app.clients.unavailable();
+        if !app.startup_config.usage.enabled {
+            app.clients.disable();
+        } else {
+            app.clients.unavailable();
+        }
         return;
     };
     let clients = app.clients.clone();
@@ -595,7 +967,13 @@ pub async fn refresh(app: &App) {
         tokio::time::timeout(Duration::from_secs(10), store.call(move |conn| clients.reconcile_before(conn, deadline)))
             .await;
     if !matches!(result, Ok(Ok(()))) || !store.accounting_available() {
-        app.clients.unavailable();
+        let period_changed =
+            matches!(&result, Ok(Err(e)) if e.to_string().contains("period changed")) && store.accounting_available();
+        if period_changed {
+            app.clients.spend.lock().roll();
+        } else {
+            app.clients.unavailable();
+        }
         tracing::warn!("could not establish client usage totals; budget-limited keys are unavailable");
     }
 }
@@ -614,6 +992,10 @@ pub async fn refresher(app: Arc<App>) {
 mod reconcile_tests;
 
 #[cfg(test)]
+#[path = "policy/budget_tests.rs"]
+mod budget_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -622,6 +1004,8 @@ mod tests {
         s.day = Some(Local::now().date_naive());
         s.refreshed = Some(Instant::now());
         s.available = true;
+        s.disabled = false;
+        s.failed = false;
         s.by_client.insert("laptop".into(), Totals { tokens_today: tokens, cost_nanos: nanos, ..Default::default() });
     }
 
