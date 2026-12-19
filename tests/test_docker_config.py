@@ -11,64 +11,11 @@ def read(path):
     return (ROOT / path).read_text(encoding="utf-8")
 
 
-def compose_section(text, name):
-    """Return non-empty, non-comment lines inside `services.fusebox.<name>`."""
-    lines = text.splitlines()
-    collecting = False
-    section = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        if indent == 4 and stripped == f"{name}:":
-            collecting = True
-            continue
-        if collecting:
-            if indent <= 4:
-                break
-            section.append((indent, stripped))
-    return section
-
-
-def parse_volumes(lines):
-    """Parse short (`- src:dst`) and long (`- type: bind ...`) volume entries."""
-    entries = []
-    current = None
-    nested = None
-    for indent, stripped in lines:
-        if indent == 6 and stripped.startswith("- "):
-            item = stripped[2:].strip()
-            if ":" in item and not item.startswith(("type:", "source:", "target:", "bind:")):
-                current = {"short": item.strip("\"'")}
-                entries.append(current)
-                nested = None
-            else:
-                current = {}
-                entries.append(current)
-                nested = None
-                key, _, value = item.partition(":")
-                current[key.strip()] = value.strip().strip("\"'")
-            continue
-        if current is None:
-            continue
-        key, _, value = stripped.partition(":")
-        key, value = key.strip(), value.strip().strip("\"'")
-        if indent == 8:
-            if value == "":
-                nested = {}
-                current[key] = nested
-            else:
-                nested = None
-                current[key] = value
-        elif indent > 8 and nested is not None:
-            nested[key] = value
-    return entries
-
-
-def expand_default(value):
-    """Expand `${VAR:-default}` to `default` for default-mode assertions."""
-    return re.sub(r"\$\{[^:}]+:-([^}]*)\}", r"\1", value)
+def section(text, name):
+    """Check the shipped Compose snippets without requiring Docker on CI."""
+    body = text.split(f"\n    {name}:\n", 1)[1]
+    return [line.strip() for line in re.split(r"(?m)^    [^ ]", body, maxsplit=1)[0].splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
 
 
 class DockerConfigTests(unittest.TestCase):
@@ -79,53 +26,27 @@ class DockerConfigTests(unittest.TestCase):
 
     def test_compose_preserves_image_and_sets_persistent_config_path(self):
         self.assertIn("image: ${CLI_PROXY_IMAGE:-ghcr.io/digitalpals/fusebox:latest}", self.compose)
-        env_items = [s[2:].strip().strip("\"'") for _, s in compose_section(self.compose, "environment") if s.startswith("- ")]
-        self.assertIn("FUSEBOX_CONFIG=/data/config.yaml", env_items)
+        self.assertIn("- FUSEBOX_CONFIG=/data/config.yaml", section(self.compose, "environment"))
 
     def test_compose_binds_all_ports_including_oauth_to_loopback_by_default(self):
-        raw_ports = [s[2:].strip().strip("\"'") for _, s in compose_section(self.compose, "ports") if s.startswith("- ")]
-        self.assertEqual(len(raw_ports), 4)
-        defaults = [expand_default(p) for p in raw_ports]
-        self.assertEqual(
-            defaults,
-            [
-                "127.0.0.1:8317:8317",
-                "127.0.0.1:1455:1455",
-                "127.0.0.1:54545:54545",
-                "127.0.0.1:51121:51121",
-            ],
-        )
-        # Main API/dashboard port supports explicit host opt-in; OAuth callback ports stay loopback.
-        self.assertIn("${FUSEBOX_BIND_HOST:-127.0.0.1}:8317:8317", raw_ports)
-        for port in ("1455", "54545", "51121"):
-            self.assertIn(f"127.0.0.1:{port}:{port}", raw_ports)
+        self.assertCountEqual(section(self.compose, "ports"), [
+            '- "${FUSEBOX_BIND_HOST:-127.0.0.1}:8317:8317"',
+            '- "127.0.0.1:1455:1455"',
+            '- "127.0.0.1:54545:54545"',
+            '- "127.0.0.1:51121:51121"',
+        ])
 
     def test_compose_persists_data_and_preserves_existing_host_config_and_auth_vars(self):
-        volumes = parse_volumes(compose_section(self.compose, "volumes"))
-        self.assertEqual(len(volumes), 3)
-
-        # No top-level anonymous volume definitions and no anonymous mounts without a host source.
         self.assertNotRegex(self.compose, r"(?m)^volumes:\s*$")
-        for vol in volumes:
-            if "short" in vol:
-                parts = vol["short"].rsplit(":", 1)
-                self.assertEqual(len(parts), 2, f"volume must have host source and container target: {vol}")
-                self.assertTrue(parts[0].strip(), f"anonymous volume forbidden: {vol}")
-                self.assertTrue(parts[1].startswith("/"), f"container target must be absolute: {vol}")
-            else:
-                self.assertEqual(vol.get("type"), "bind")
-                self.assertTrue(vol.get("source"), f"bind mount must name a host source: {vol}")
-                self.assertTrue(vol.get("target", "").startswith("/"), f"container target must be absolute: {vol}")
-
-        short_mounts = {v["short"] for v in volumes if "short" in v}
-        self.assertIn("${FUSEBOX_DATA_PATH:-./data}:/data", short_mounts)
-        self.assertIn("${CLI_PROXY_AUTH_PATH:-./auths}:/root/.cli-proxy-api", short_mounts)
-
-        config_mounts = [v for v in volumes if v.get("target") == "/data/config.yaml"]
-        self.assertEqual(len(config_mounts), 1)
-        cfg = config_mounts[0]
-        self.assertEqual(cfg.get("source"), "${CLI_PROXY_CONFIG_PATH:-./config.yaml}")
-        self.assertEqual(cfg.get("bind", {}).get("create_host_path"), "false")
+        self.assertEqual(section(self.compose, "volumes"), [
+            "- ${FUSEBOX_DATA_PATH:-./data}:/data",
+            "- type: bind",
+            "source: ${CLI_PROXY_CONFIG_PATH:-./config.yaml}",
+            "target: /data/config.yaml",
+            "bind:",
+            "create_host_path: false",
+            "- ${CLI_PROXY_AUTH_PATH:-./auths}:/root/.cli-proxy-api",
+        ])
 
     def test_docker_docs_avoid_blank_config_and_document_default_nonroot_and_migration(self):
         self.assertNotIn("touch config.yaml", self.install)
