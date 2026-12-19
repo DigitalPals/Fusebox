@@ -1302,23 +1302,26 @@ impl Account {
                 && hyphen_versions(&key.to_ascii_lowercase()) == hyphen_versions(&model.to_ascii_lowercase()))
     }
 
-    pub fn cooling_until(&self, model: &str) -> Option<DateTime<Utc>> {
-        let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
-        let st = self.state.lock();
-        let now = Utc::now();
+    fn cooling_until_locked(
+        &self,
+        st: &AccountState,
+        now: DateTime<Utc>,
+        model: &str,
+        quota_model: &str,
+    ) -> Option<DateTime<Utc>> {
         if st.quota_refreshing {
             return Some(now + chrono::Duration::seconds(30));
         }
         // A used-up quota window counts as a cooldown, so we don't wait for the 429.
         let spent = st
             .quota
-            .exhausted_until(&quota_model)
-            .or_else(|| st.quota.exhausted(&quota_model).then(|| Utc::now() + chrono::Duration::minutes(5)));
+            .exhausted_until(quota_model)
+            .or_else(|| st.quota.exhausted(quota_model).then(|| now + chrono::Duration::minutes(5)));
         let family_cooldown = (self.provider == Provider::Antigravity && self.watch.is_none())
             .then(|| {
                 st.quota_cooldowns
                     .iter()
-                    .filter(|(k, t)| **t > now && crate::antigravity::same_quota_family(&quota_model, k))
+                    .filter(|(k, t)| **t > now && crate::antigravity::same_quota_family(quota_model, k))
                     .map(|(_, t)| *t)
                     .max()
             })
@@ -1331,6 +1334,38 @@ impl Account {
             .flatten()
             .filter(|t| *t > now)
             .max()
+    }
+
+    pub fn cooling_until(&self, model: &str) -> Option<DateTime<Utc>> {
+        let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
+        let st = self.state.lock();
+        self.cooling_until_locked(&st, Utc::now(), model, &quota_model)
+    }
+
+    /// Whether this account can currently serve at least one of its known public models
+    /// (excluding pool-wide holds checked on [`crate::state::App`]).
+    ///
+    /// Acquires `self.state`; callers must not hold `self.state` when calling this.
+    pub(crate) fn has_available_model(&self) -> bool {
+        if self.watch.is_some() {
+            return false;
+        }
+        // Resolve before locking `self.state` to match `cooling_until`'s lock ordering
+        // and avoid reentrant locks.
+        let routable: Vec<(String, String)> = self
+            .public_models()
+            .into_iter()
+            .filter_map(|model| self.resolve(&model).map(|upstream| (model, upstream)))
+            .collect();
+        if routable.is_empty() {
+            return false;
+        }
+        let now = Utc::now();
+        let st = self.state.lock();
+        if st.disabled || self.held_out_locked(&st, now) || st.pauses(now).contains_key("*") {
+            return false;
+        }
+        routable.iter().any(|(model, upstream)| self.cooling_until_locked(&st, now, model, upstream).is_none())
     }
 
     pub fn exhausted_until(&self, model: &str) -> Option<DateTime<Utc>> {
@@ -1616,18 +1651,22 @@ impl Account {
         self.account_on_hold_locked(&st)
     }
 
-    /// Out of rotation until its owner acts: its refresh token was refused for good and its
-    /// access token can't serve any more (see [`RefreshHold`]), or Google holds it out.
-    pub fn held_out(&self) -> bool {
-        let st = self.state.lock();
+    fn held_out_locked(&self, st: &AccountState, now: DateTime<Utc>) -> bool {
         if st.google_hold.is_some() {
             return true;
         }
         let Some(hold) = &st.refresh_hold else { return false };
         match &*self.cred.read() {
-            Credential::OAuth(o) => hold.applies(o) && hold.out(o, Utc::now()),
+            Credential::OAuth(o) => hold.applies(o) && hold.out(o, now),
             Credential::ApiKey { .. } => false,
         }
+    }
+
+    /// Out of rotation until its owner acts: its refresh token was refused for good and its
+    /// access token can't serve any more (see [`RefreshHold`]), or Google holds it out.
+    pub fn held_out(&self) -> bool {
+        let st = self.state.lock();
+        self.held_out_locked(&st, Utc::now())
     }
 
     /// The provider refused the access token of an account whose refresh token it refused
@@ -4743,6 +4782,147 @@ claude-api-key:
             "reload must allow new config/proxy errors to be displayed: {:?}",
             reloaded.state.lock().last_error(Utc::now())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_available_model_tracks_models_pauses_unoffered_and_model_scoped_quota() {
+        let dir = std::env::temp_dir().join(format!("fusebox-avail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let until = Utc::now() + chrono::Duration::minutes(10);
+
+        // 1. Compat account with no models is never ready.
+        let pool = Pool::default();
+        pool.reload(&Config {
+            auth_dir: dir.to_string_lossy().into(),
+            openai_compatibility: vec![crate::config::CompatEntry {
+                name: "empty".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(!pool.all()[0].has_available_model());
+
+        // 2. Two models: pausing one keeps it ready; pausing both makes it unready; unpausing one restores it.
+        pool.reload(&Config {
+            auth_dir: dir.to_string_lossy().into(),
+            openai_compatibility: vec![crate::config::CompatEntry {
+                name: "pair".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models: vec![
+                    ModelAlias { name: "m-a".into(), alias: None },
+                    ModelAlias { name: "m-b".into(), alias: None },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let compat = pool.all().pop().unwrap();
+        assert!(compat.has_available_model());
+        compat.rate_limit("m-a", until, "429");
+        assert!(compat.has_available_model(), "m-b is still routable");
+        compat.rate_limit("m-b", until, "429");
+        assert!(!compat.has_available_model(), "all models paused means not ready");
+        compat.state.lock().cooldowns.remove("m-a");
+        assert!(compat.has_available_model(), "unpausing one model restores readiness");
+
+        // 3. Marking all public models unoffered (404) makes it unready until offers_again().
+        compat.not_offered("m-a", until, "404");
+        compat.not_offered("m-b", until, "404");
+        assert!(!compat.has_available_model());
+        compat.offers_again();
+        assert!(compat.has_available_model());
+
+        // 4. Disabled and full-account pause ("*") make it unready.
+        compat.state.lock().disabled = true;
+        assert!(!compat.has_available_model());
+        compat.state.lock().disabled = false;
+        compat.cool(None, until, "403");
+        assert!(!compat.has_available_model());
+        compat.state.lock().cooldowns.clear();
+        assert!(compat.has_available_model());
+
+        // 5. Model-scoped quota window exhausting the only served model family makes it unready.
+        pool.reload(&Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![crate::config::KeyEntry {
+                api_key: "claude-opus-only".into(),
+                models: vec![ModelAlias { name: "claude-opus-5-5".into(), alias: None }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let claude = pool.all().pop().unwrap();
+        assert!(claude.has_available_model());
+        claude.state.lock().set_quota(
+            vec![crate::quota::Window {
+                name: "week".into(),
+                used: 100.0,
+                resets_at: Some(until),
+                model: Some("sonnet".into()),
+            }],
+            None,
+        );
+        assert!(claude.has_available_model(), "sonnet window does not block opus model");
+        claude.state.lock().set_quota(
+            vec![crate::quota::Window {
+                name: "week".into(),
+                used: 100.0,
+                resets_at: Some(until),
+                model: Some("opus".into()),
+            }],
+            None,
+        );
+        assert!(!claude.has_available_model(), "exhausted opus window blocks opus-only account");
+        claude.state.lock().set_quota(
+            vec![crate::quota::Window {
+                name: "week".into(),
+                used: 50.0,
+                resets_at: Some(until),
+                model: Some("opus".into()),
+            }],
+            None,
+        );
+        assert!(claude.has_available_model(), "clearing opus exhaustion restores availability");
+
+        // 6. Antigravity family quota cooldowns and model-family Limits respect resolved families.
+        std::fs::write(
+            dir.join("antigravity-a.json"),
+            serde_json::json!({
+                "type": "antigravity",
+                "access_token": "tok",
+                "refresh_token": "ref",
+                "project_id": "p"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        pool.reload(&Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() });
+        let ag = pool.get("file:antigravity-a.json").unwrap();
+        *ag.discovered.write() = vec!["gemini-4-neon-high".into(), "gemini-4-neon-low".into()];
+        assert!(ag.has_available_model());
+        ag.exhaust_antigravity_family("gemini-4-neon-high", until, "quota spent");
+        assert!(!ag.has_available_model(), "family quota cooldown covers sibling gemini-4-neon-low");
+        // Adding a model in another quota family makes the account routable again.
+        ag.discovered.write().push("claude-opus-5-5-high".into());
+        assert!(ag.has_available_model());
+        // Exhausting that family via a scoped Limit makes the whole account unready again.
+        ag.state.lock().quota.limits.push(crate::quota::Limit {
+            id: "antigravity:3p".into(),
+            name: "Claude and GPT · week".into(),
+            scope: crate::quota::Scope::ModelFamilies(vec!["claude-".into()]),
+            used_percent: Some(100.0),
+            used: None,
+            limit: None,
+            remaining: None,
+            unit: None,
+            unlimited: None,
+            enabled: Some(true),
+            resets_at: Some(until),
+        });
+        assert!(!ag.has_available_model());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

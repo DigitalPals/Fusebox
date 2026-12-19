@@ -17,20 +17,41 @@ pub mod performance;
 /// `0.4.0 (1a2b3c4)`, or `0.4.0` when the commit isn't known (see build.rs).
 pub const VERSION: &str = env!("FUSEBOX_VERSION");
 
+/// Whether `acct` can currently take a request: not watch-only, disabled, held out,
+/// globally paused by the Antigravity TOS breaker, or account-wide paused, and at least
+/// one of its known public models resolves and is not cooling down (including model-scoped
+/// quota limits).
+///
+/// Acquires `acct.state` and `app.antigravity_tos_pause_until`; callers must not hold
+/// `acct.state` when calling this.
+pub(crate) fn account_ready(app: &App, acct: &crate::accounts::Account) -> bool {
+    if acct.provider == crate::accounts::Provider::Antigravity
+        && acct.watch.is_none()
+        && app.antigravity_tos_paused_until().is_some()
+    {
+        return false;
+    }
+    acct.has_available_model()
+}
+
+/// Short fixed reason for a 503 `/readyz` response, without account identifiers,
+/// model names or internal error details.
+fn readyz_reason(total: usize, ready: usize, usage_ok: bool) -> Option<&'static str> {
+    match (total == 0, ready > 0, usage_ok) {
+        (_, true, true) => None,
+        (true, false, false) => Some("no accounts configured and usage database unavailable"),
+        (false, false, false) => Some("no ready accounts and usage database unavailable"),
+        (_, true, false) => Some("usage database unavailable"),
+        (true, false, true) => Some("no accounts configured"),
+        (false, false, true) => Some("no ready accounts"),
+    }
+}
+
 /// Ready means it can answer: the usage database (when on) works and at least one
-/// enabled account isn't sitting out or held out until a sign-in. Liveness stays `/healthz`.
+/// enabled account can route a model right now. Liveness stays `/healthz`.
 pub async fn readyz(State(app): State<Arc<App>>) -> Response {
-    let now = Utc::now();
     let accounts = app.pool.all();
-    let ready = accounts
-        .iter()
-        .filter(|a| {
-            // Before the state lock, which `held_out` takes too.
-            let held = a.held_out();
-            let st = a.state.lock();
-            !held && !st.disabled && !st.pauses(now).contains_key("*")
-        })
-        .count();
+    let ready = accounts.iter().filter(|a| account_ready(&app, a)).count();
     let usage = match (&app.usage, &app.usage_error) {
         (Some(store), _) => {
             let state = store.health()["state"].as_str().unwrap_or("unknown").to_string();
@@ -39,13 +60,17 @@ pub async fn readyz(State(app): State<Arc<App>>) -> Response {
         (None, Some(_)) => "error".into(),
         (None, None) => "off".into(),
     };
-    let ok = ready > 0 && usage != "error";
+    let usage_ok = usage != "error";
+    let ok = ready > 0 && usage_ok;
     let status = if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
-    let body = json!({
+    let mut body = json!({
         "status": if ok { "ready" } else { "unavailable" },
         "accounts": { "ready": ready, "total": accounts.len() },
         "usage": usage,
     });
+    if let Some(reason) = readyz_reason(accounts.len(), ready, usage_ok) {
+        body["reason"] = json!(reason);
+    }
     (status, axum::Json(body)).into_response()
 }
 
@@ -125,9 +150,9 @@ pub async fn metrics(State(app): State<Arc<App>>) -> Response {
     for a in app.pool.all() {
         let id =
             format!("account=\"{}\",provider=\"{}\",label=\"{}\"", label(&a.id), a.provider.as_str(), label(&a.label));
-        let held = a.held_out();
+        // Before the state lock, which `account_ready` takes too.
+        let up = account_ready(&app, &a);
         let st = a.state.lock();
-        let up = !held && !st.disabled && !st.pauses(now).contains_key("*");
         ready.push((id.clone(), f64::from(u8::from(up))));
         in_flight.push((id.clone(), st.active_requests.load(Ordering::Relaxed) as f64));
         requests.push((id.clone(), st.counters.requests as f64));
@@ -221,5 +246,67 @@ mod tests {
     #[test]
     fn label_values_are_escaped() {
         assert_eq!(label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    #[test]
+    fn readyz_reason_returns_short_fixed_messages_only_when_unavailable() {
+        assert_eq!(readyz_reason(2, 1, true), None);
+        assert_eq!(readyz_reason(0, 0, true), Some("no accounts configured"));
+        assert_eq!(readyz_reason(2, 0, true), Some("no ready accounts"));
+        assert_eq!(readyz_reason(2, 2, false), Some("usage database unavailable"));
+        assert_eq!(readyz_reason(0, 0, false), Some("no accounts configured and usage database unavailable"));
+        assert_eq!(readyz_reason(2, 0, false), Some("no ready accounts and usage database unavailable"));
+    }
+
+    #[test]
+    fn account_ready_respects_antigravity_global_tos_pause_and_holds() {
+        let dir = std::env::temp_dir().join(format!("fusebox-metrics-ready-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("antigravity-a.json"),
+            json!({
+                "type": "antigravity",
+                "access_token": "tok-a",
+                "refresh_token": "ref-a",
+                "project_id": "p"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = crate::config::Config {
+            auth_dir: dir.to_string_lossy().into(),
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "codex-k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, dir.join("config.yaml"));
+        let ag = app.pool.get("file:antigravity-a.json").unwrap();
+        let codex = app.pool.all().into_iter().find(|a| a.provider == crate::accounts::Provider::Codex).unwrap();
+
+        assert!(account_ready(&app, &ag));
+        assert!(account_ready(&app, &codex));
+
+        // Pool-wide Antigravity TOS pause takes direct Antigravity accounts offline without affecting Codex.
+        app.arm_antigravity_tos_pause(3600);
+        assert!(!account_ready(&app, &ag));
+        assert!(account_ready(&app, &codex));
+
+        // Clearing the global pause restores Antigravity readiness.
+        *app.antigravity_tos_pause_until.lock() = None;
+        assert!(account_ready(&app, &ag));
+
+        // Per-account Google hold also makes Antigravity unready until released.
+        ag.hold_for_google(crate::antigravity::Hold {
+            kind: crate::antigravity::HoldKind::Verify,
+            message: "verify".into(),
+            link: None,
+            link_text: None,
+            since: Utc::now(),
+            error_id: None,
+        });
+        assert!(!account_ready(&app, &ag));
+        ag.release_google_hold();
+        assert!(account_ready(&app, &ag));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
