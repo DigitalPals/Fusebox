@@ -19,7 +19,7 @@ const CONFIG_DESCRIPTIONS = {
 // Which section shows each setting, for the unsaved-changes dots.
 const CONFIG_KEY_SECTION = {
   host: 'server', port: 'server', 'auth-dir': 'server', tls: 'server',
-  'api-keys': 'clients', 'management-key': 'access', 'management-allow-remote': 'access',
+  'api-keys': 'clients', 'named-clients': 'clients', 'management-key': 'access', 'management-allow-remote': 'access',
   routing: 'routing', 'five-hour-reserve-percent': 'routing', 'banked-reset-policy': 'routing', 'window-starter': 'routing', 'request-retry': 'routing', 'session-affinity': 'routing',
   'session-affinity-idle-seconds': 'routing', 'provider-session-idle-seconds': 'routing', 'force-model-prefix': 'routing', 'first-token-timeout-seconds': 'routing',
   'model-groups': 'routing', 'background-model': 'routing', 'prompt-cache': 'routing', 'latency-routing': 'routing', 'translation': 'routing', 'embeddings': 'connections', 'stream-limits': 'connections', 'request-limits': 'connections', 'log-format': 'diagnostics',
@@ -172,7 +172,7 @@ const sharedKeys = () => configGet(['api-keys']) || [];
 
 // Named clients: a key per machine or tool. Other tools (Whombat, for one) add their own
 // through the same settings API. A row has one thing open at a time.
-const NAMED_ROW = { open: null, setup: null, confirm: null, replace: null, rename: null, renameLabel: '', renameError: '', limits: null, limitsError: '', addresses: null };
+const NAMED_ROW = { open: null, setup: null, confirm: null, replace: null, rename: null, renameLabel: '', renameError: '', limits: null, limitsError: '', limitsDraft: null, addresses: null };
 const namedIdle = () => ({ adding: false, label: '', error: '', created: null, replaced: false, shown: {}, ...NAMED_ROW,
   shared: { naming: null, label: '', error: '', confirm: null } });
 
@@ -226,7 +226,7 @@ function namedClientsHTML() {
         <div class="named-actions">${btn(keep, 'Keep', 'Keep', ' ghost')}${btn(act, c.busy ? doing : done, c.busy ? doing : done, ' danger')}</div></div>`;
     return `<div class="named-row"><span class="cell2"><span>${name}</span>${sub ? `<span class="meta named-sub">${sub}</span>` : ''}${limits ? `<span class="meta named-limits">${esc(limits)}</span>` : ''}</span>
       <span class="named-key"><span class="mono">${esc(key)}</span>${copyBtn(client.key, `Copy the key for ${name}`, 'Key copied')}</span>
-      ${asking ? '<span></span>' : `<span class="named-btns">${btn('named-setup', 'Set up', `Set up a tool with the key for ${name}`, '', ` aria-expanded="${n.setup === client.id}"`)}${btn('limits-edit', 'Limits', `Limits for ${name}`)}${btn('named-more', 'More', `More for ${name}`, ' ghost', ` aria-expanded="${n.open === client.id}"`)}</span>`}</div>
+      ${asking ? '<span></span>' : `<span class="named-btns">${btn('named-setup', 'Set up', `Set up a tool with the key for ${name}`, '', ` aria-expanded="${n.setup === client.id}"`)}${btn('limits-edit', 'Limits', `Limits for ${name}`)}${btn('named-more', 'More', `More for ${name}`, ' ghost', ` aria-expanded="${n.open === client.id}"`)}</span>`}${namedBudgetHTML(client)}</div>
       ${n.open === client.id && !asking ? `<div class="named-more" role="group" aria-label="More for ${name}">${S.private ? '' : btn('named-reveal', shown ? 'Hide key' : 'Show key', `${shown ? 'Hide' : 'Show'} the key for ${name}`, ' ghost')}${btn('named-addresses', 'Addresses', `Where the key for ${name} was used from`, ' ghost', ` aria-expanded="${n.addresses === client.id}"`)}${btn('named-trust-identity', client['trust-client-identity'] ? 'Stop identity learning' : 'Allow identity learning', `${client['trust-client-identity'] ? 'Stop' : 'Allow'} identity learning for ${name}`, ' ghost')}${btn('named-rename', 'Rename', `Rename ${name}`, ' ghost')}${btn('named-replace', 'Replace key', `Replace the key for ${name}`, ' ghost')}${btn('named-remove', 'Remove', `Remove ${name}`, ' danger')}</div>` : ''}
       ${n.setup === client.id ? `<div class="setup named-setup" data-setup="${id}" data-setup-uid="-row">${setupHTML(client.key, '-row')}</div>` : ''}
       ${n.addresses === client.id ? namedAddressesHTML(client, seen[client.id] || []) : ''}
@@ -323,13 +323,126 @@ const LIMITS = [
   ['expires', 'Last day', '', 'date', 'The key stops working after this day.'],
 ];
 
+// Why a client's configured daily/monthly budget currently blocks requests, or null when clear.
+function namedBudgetState(client, usage = S.config.clientUsage) {
+  const tokenCap = Number(client['tokens-per-day']) > 0 ? Number(client['tokens-per-day']) : 0;
+  const usdCap = Number(client['usd-per-month']) > 0 ? Number(client['usd-per-month']) : 0;
+  if (!tokenCap && !usdCap) return null;
+  const u = usage?.clients?.[client.id];
+  if (!u) return null;
+  const accounting = u.accounting || (usage?.estimates === false ? 'disabled' : 'ready');
+  if (accounting === 'disabled') {
+    return {
+      blocked: true, kind: 'disabled', cls: 'err', trustUsage: false,
+      reasons: ['Usage accounting is disabled'],
+      detail: 'Enable the usage database to enforce budgets.',
+      action: null,
+    };
+  }
+  if (accounting === 'refreshing') {
+    return {
+      blocked: true, kind: 'refreshing', cls: 'warn', trustUsage: false,
+      reasons: ['Refreshing usage totals'],
+      detail: 'Requests resume automatically once totals finish refreshing.',
+      action: null,
+    };
+  }
+  if (accounting === 'stale') {
+    return {
+      blocked: true, kind: 'stale', cls: 'err', trustUsage: false,
+      reasons: ['Usage totals are stale'],
+      detail: 'Waiting for a fresh database snapshot.',
+      action: { kind: 'collection', label: 'Check Collection' },
+    };
+  }
+  if (accounting !== 'ready') {
+    return {
+      blocked: true, kind: 'unavailable', cls: 'err', trustUsage: false,
+      reasons: ['Usage database is unavailable'],
+      detail: 'Check Collection health or server logs.',
+      action: { kind: 'collection', label: 'Check Collection' },
+    };
+  }
+  const unknownToday = tokenCap ? Math.max(0, Number(u.unknown_tokens_today || 0)) : 0;
+  const unpricedMonth = usdCap ? Math.max(0, Number(u.unpriced_month || 0)) : 0;
+  const tokenReached = tokenCap > 0 && unknownToday === 0 && Number(u.tokens_today || 0) >= tokenCap;
+  const usdReached = usdCap > 0 && unpricedMonth === 0 && Number(u.usd_month || 0) >= usdCap;
+  const reasons = [];
+  if (unknownToday > 0) reasons.push(`${fmt(unknownToday)} ${unknownToday === 1 ? 'request' : 'requests'} with unknown tokens today`);
+  if (unpricedMonth > 0) reasons.push(`${fmt(unpricedMonth)} ${unpricedMonth === 1 ? 'unpriced request' : 'unpriced requests'} this month`);
+  if (tokenReached) reasons.push('Daily token limit reached');
+  if (usdReached) reasons.push('Monthly budget reached');
+  if (!reasons.length) {
+    return { blocked: false, kind: 'ok', cls: 'ok', trustUsage: true, unknownToday: 0, unpricedMonth: 0, reasons: [], detail: '', action: null };
+  }
+  const missingData = unknownToday > 0 || unpricedMonth > 0;
+  const scope = unpricedMonth > 0 || (usdReached && !unknownToday) ? 'month' : 'day';
+  let detail = '';
+  if (unknownToday > 0 && unpricedMonth > 0) detail = 'Missing token counts and unpriced requests block budget checks.';
+  else if (unknownToday > 0) detail = 'Missing provider token counts block the daily limit until midnight.';
+  else if (unpricedMonth > 0) detail = 'Check for missing tokens or prices. For missing prices, set usage.pricing-overrides and restart Fusebox.';
+  else if (tokenReached && usdReached) detail = 'Daily limit resets at midnight; monthly budget resets next month.';
+  else if (tokenReached) detail = 'Resets at midnight, server time.';
+  else if (usdReached) detail = 'Resets next month, server time.';
+  const kind = unknownToday > 0 && unpricedMonth > 0 ? 'incomplete'
+    : unknownToday > 0 ? 'unknown_tokens'
+    : unpricedMonth > 0 ? 'unpriced'
+    : 'cap_reached';
+  return {
+    blocked: true, kind, cls: 'err', trustUsage: true, unknownToday, unpricedMonth,
+    reasons, detail,
+    action: { kind: 'usage', scope, label: missingData ? 'Inspect in Usage' : 'View in Usage' },
+  };
+}
+
+function namedBudgetHTML(client) {
+  const b = namedBudgetState(client);
+  if (!b || !b.blocked) return '';
+  const name = esc(namedName(client));
+  const id = esc(client.id);
+  const head = `Budget blocked · ${b.reasons.join(' · ')}`;
+  const act = b.action
+    ? b.action.kind === 'usage'
+      ? `<button type="button" class="linkbtn" data-config-act="named-usage" data-id="${id}" data-scope="${b.action.scope}" aria-label="${esc(b.action.label)} for ${name}">${esc(b.action.label)}</button>`
+      : `<button type="button" class="linkbtn" data-config-act="named-collection" aria-label="${esc(b.action.label)}">${esc(b.action.label)}</button>`
+    : '';
+  return `<div class="named-budget ${b.cls}"><div class="named-budget-head"><span class="dot s7 ${b.cls}" aria-hidden="true"></span><span class="named-budget-text">${esc(head)}</span>${act}</div>${b.detail ? `<span class="meta named-budget-detail">${esc(b.detail)}</span>` : ''}</div>`;
+}
+
+// Jumps to Usage filtered to this client without putting its name or ID in the URL.
+function openNamedClientUsage(id, scope = 'month') {
+  if (!id) return;
+  if (typeof usageOpenClient === 'function') usageOpenClient(id, scope);
+  if (S.route === 'usage' && typeof usageReload === 'function') { usageReload(); return; }
+  if (typeof location !== 'undefined') location.hash = '#/usage';
+}
+
+function openUsageCollection() {
+  if (typeof usageOpenCollection === 'function') usageOpenCollection();
+  if (S.route === 'usage' && typeof usageOpenDrawer === 'function') { usageOpenDrawer(); return; }
+  if (typeof location !== 'undefined') location.hash = '#/usage';
+}
+
 // "60 a minute · 1.2M of 5M tokens today · $3.10 of $100 this month · until 31 Dec 2026".
 function namedLimitsText(client) {
   const u = S.config.clientUsage?.clients?.[client.id];
+  const budget = namedBudgetState(client);
+  const trust = !!u && (!budget || budget.trustUsage);
   const parts = [];
   if (client['requests-per-minute']) parts.push(`${fmt(client['requests-per-minute'])} a minute`);
-  if (client['tokens-per-day']) parts.push(`${u ? `${fmt(u.tokens_today)} of ` : ''}${fmt(client['tokens-per-day'])} tokens today`);
-  if (client['usd-per-month']) parts.push(`${u ? `$${u.usd_month.toFixed(2)} of ` : ''}$${client['usd-per-month']} this month`);
+  if (client['tokens-per-day']) {
+    const unknown = budget?.unknownToday > 0;
+    const tokens = Number(u?.tokens_today || 0);
+    const used = trust && (!unknown || tokens > 0) ? `${unknown ? '≥' : ''}${fmt(tokens)} of ` : '';
+    parts.push(`${used || 'Limit '}${fmt(client['tokens-per-day'])} tokens today`);
+  }
+  if (client['usd-per-month']) {
+    const unpriced = budget?.unpricedMonth > 0;
+    const usd = Number(u?.usd_month || 0);
+    const used = trust && (!unpriced || usd > 0) ? `${unpriced ? '≥' : ''}$${usd.toFixed(2)} of ` : '';
+    parts.push(`${used || 'Limit '}$${client['usd-per-month']} this month`);
+    if (client['codex-usage']) parts.push('Monthly budget in Codex on');
+  }
   if (client.expires) {
     const day = new Date(`${client.expires}T00:00:00`);
     const text = day.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
@@ -345,15 +458,25 @@ function namedLimitsText(client) {
 function namedLimitsForm(client) {
   const n = S.config.named;
   const off = S.config.busy ? ' disabled' : '';
-  const value = (key, kind) => (kind === 'list' ? (client[key] || []).join(', ')
+  const draft = n.limitsDraft && n.limitsDraft.id === client.id ? n.limitsDraft : null;
+  const value = (key, kind) => (draft && Object.hasOwn(draft.fields, key) ? draft.fields[key]
+    : kind === 'list' ? (client[key] || []).join(', ')
     : kind === 'map' ? Object.entries(client[key] || {}).map(([p, t]) => `${p} = ${t}`).join(', ')
     : client[key] ?? '');
+  const hasUsd = Number(String(value('usd-per-month', 'num')).trim()) > 0;
+  const codexUsage = draft && draft.codexUsage != null ? !!draft.codexUsage : !!client['codex-usage'];
+  const codexOn = hasUsd && codexUsage;
   return `<form class="named-limits-form" id="limits-form" data-id="${esc(client.id)}" novalidate>
     <div class="cfg-grid">${LIMITS.map(([key, label, placeholder, kind, help]) => `<div class="field${kind === 'list' || kind === 'map' ? ' wide' : ''}">
       <label for="limit-${key}">${esc(label)}</label>
       <input id="limit-${key}" name="${key}" type="${kind === 'date' ? 'date' : key === 'addresses' && S.private ? 'password' : kind === 'list' || kind === 'map' ? 'text' : 'number'}" ${kind === 'int' ? 'min="1" step="1"' : kind === 'num' ? 'min="0.01" step="0.01"' : ''}
         value="${esc(String(value(key, kind)))}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${off}>
-      ${help ? `<small>${esc(help)}</small>` : ''}</div>`).join('')}</div>
+      ${help ? `<small>${esc(help)}</small>` : ''}</div>`).join('')}
+      <div class="cfg-toggle wide" id="limit-codex-usage-row"${hasUsd || codexUsage ? '' : ' hidden'}>
+        <div><label id="limit-codex-usage-label" for="limit-codex-usage">Monthly budget in Codex</label>
+          <small id="limit-codex-usage-help">Lets this client’s key read its own monthly spend at /v1/usage/me for Codex 0.178+. Uses API list-price estimates and the server’s local monthly period. Off by default.</small></div>
+        <button id="limit-codex-usage" type="button" class="switch" role="switch" aria-checked="${codexOn}" aria-labelledby="limit-codex-usage-label" aria-describedby="limit-codex-usage-help" data-config-act="limits-codex-usage" data-id="${esc(client.id)}"${off || !hasUsd ? ' disabled' : ''}></button>
+      </div></div>
     ${n.limitsError ? `<p class="cfg-error" role="alert">${esc(n.limitsError)}</p>` : ''}
     <div class="named-actions"><button type="submit" class="btn primary"${off}>${S.config.busy ? 'Saving…' : 'Save limits'}</button><button type="button" class="btn ghost" data-config-act="limits-cancel" data-id="${esc(client.id)}"${off}>Cancel</button></div></form>`;
 }
@@ -365,6 +488,17 @@ function limitsAction(act, id) {
     Object.assign(n, NAMED_ROW, { limits: id, created: null });
     render();
     return $('#limit-models')?.focus();
+  }
+  if (act === 'limits-codex-usage') {
+    const form = $('#limits-form');
+    const btn = $('#limit-codex-usage');
+    if (!form || !btn || btn.disabled) return;
+    const next = btn.getAttribute('aria-checked') !== 'true';
+    btn.setAttribute('aria-checked', String(next));
+    const fields = {};
+    for (const [key] of LIMITS) if (form.elements?.[key]) fields[key] = form.elements[key].value;
+    n.limitsDraft = { id, fields, codexUsage: next };
+    return btn.focus();
   }
   if (act === 'limits-cancel') {
     Object.assign(n, NAMED_ROW);
@@ -381,8 +515,18 @@ async function saveLimits(form) {
   // Start from the client as it is: fields this form doesn't know (now or
   // later) must survive a limits save, not be dropped by rebuilding it.
   const updated = configClone(client);
+  const codexEl = form.querySelector?.('#limit-codex-usage') || form.elements?.['codex-usage'] || null;
+  const wantCodex = n.limitsDraft && n.limitsDraft.id === client.id && n.limitsDraft.codexUsage != null
+    ? !!n.limitsDraft.codexUsage
+    : codexEl
+      ? (codexEl.type === 'checkbox' ? !!codexEl.checked : codexEl.getAttribute?.('aria-checked') === 'true')
+      : !!client['codex-usage'];
+  // Validation can redraw the entire form. Keep even the fields after the first error.
+  const fields = Object.fromEntries(LIMITS.map(([key]) => [key, form.elements[key].value]));
+  n.limitsDraft = { id: client.id, fields, codexUsage: wantCodex };
+  n.limitsError = '';
   for (const [key, label, , kind] of LIMITS) {
-    const raw = form.elements[key].value.trim();
+    const raw = fields[key].trim();
     if (!raw) { delete updated[key]; continue; }
     if (kind === 'list') updated[key] = raw.split(',').map((p) => p.trim()).filter(Boolean);
     else if (kind === 'map') {
@@ -411,8 +555,17 @@ async function saveLimits(form) {
       updated[key] = num;
     }
   }
-  await saveClients({ 'named-clients': list.map((x) => (x === client ? updated : configClone(x))) }, `Saved the limits for ${namedName(client)}.`,
-    () => Object.assign(n, { limits: null, limitsError: '' }));
+  if (wantCodex && updated['usd-per-month'] > 0) updated['codex-usage'] = true;
+  else delete updated['codex-usage'];
+  const changes = { 'named-clients': list.map((x) => (x === client ? updated : configClone(x))) };
+  const text = `Saved the limits for ${namedName(client)}.`;
+  const onSaved = () => Object.assign(n, { limits: null, limitsError: '', limitsDraft: null });
+  if (!!client['codex-usage'] !== !!updated['codex-usage']) {
+    n.limitsDraft = { id: client.id, fields, codexUsage: !!updated['codex-usage'] };
+    await reviewClients(changes, text, onSaved, '#limits-form [type="submit"]');
+    return;
+  }
+  await saveClients(changes, text, onSaved);
 }
 
 // What named clients used today and this month, for their limits, and when each key was
@@ -423,8 +576,8 @@ async function loadClientUsage(force = false) {
   c.clientUsageAt = Date.now();
   try {
     c.clientUsage = await api('/clients/usage');
-    // Forms here keep what is typed in them: the lists wait for the next render.
-    if (S.route !== 'config' || c.section !== 'clients' || c.named.limits || document.activeElement?.closest('#named-clients form, #shared-keys form')) return;
+    // Forms and the review dialog keep their state: the lists wait for the next render.
+    if (S.route !== 'config' || c.section !== 'clients' || c.named.limits || c.review || document.activeElement?.closest('#named-clients form, #shared-keys form')) return;
     patch('named-clients', namedClientsHTML);
     patch('shared-keys', sharedKeysHTML);
     patch('connected-now', connectedHTML);
@@ -437,6 +590,45 @@ function namedBlocked() {
   S.config.msg = { kind: 'err', text: 'Save or discard the changes in the other sections first.' };
   configUpdateFoot();
   return true;
+}
+
+async function reviewClients(changes, text, onSaved = () => {}, returnFocus = null) {
+  const c = S.config;
+  if (c.busy || c.review || namedBlocked()) return;
+  c.busy = true; c.msg = null; render();
+  try {
+    const preview = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: c.revision, changes, dry_run: true }) });
+    c.busy = false;
+    openReview(preview.before, preview.after, () => saveClients(changes, text, onSaved), returnFocus);
+  } catch (e) {
+    c.busy = false; c.msg = { kind: 'err', text: e.message }; render();
+  }
+}
+
+// Sets 'codex-usage': true when opting in, or omits the field when opting out; preserves all other fields.
+function namedCodexUsageChanges(list, client, enabled) {
+  return {
+    'named-clients': list.map((x) => {
+      const copy = configClone(x);
+      if (x !== client) return copy;
+      if (enabled) copy['codex-usage'] = true;
+      else delete copy['codex-usage'];
+      return copy;
+    }),
+  };
+}
+
+async function toggleNamedCodexUsage(id) {
+  const list = configGet(['named-clients']) || [];
+  const client = list.find((x) => x.id === id);
+  if (!client || S.config.busy || S.config.review || namedBlocked()) return;
+  const next = !client['codex-usage'];
+  if (next && !(Number(client['usd-per-month']) > 0)) return;
+  const changes = namedCodexUsageChanges(list, client, next);
+  const text = next
+    ? `Enabled Codex monthly budget for ${namedName(client)}.`
+    : `Disabled Codex monthly budget for ${namedName(client)}.`;
+  await reviewClients(changes, text, () => {}, `[data-config-act="named-codex-usage"][data-id="${CSS.escape(id)}"]`);
 }
 
 async function saveClients(changes, text, onSaved = () => {}) {
@@ -506,12 +698,15 @@ async function removeNamedClient(id) {
   if (!S.config.named.confirm) $('[data-config-act="named-add"]')?.focus();
 }
 
-function namedAction(act, id) {
+function namedAction(act, id, button = null) {
   const n = S.config.named;
   const focus = (selector) => $(selector)?.focus();
   const byId = (a) => `[data-config-act="${a}"][data-id="${CSS.escape(id)}"]`;
   // Opens one thing in a row and closes whatever else was open there.
   const row = (state, selector) => { Object.assign(n, NAMED_ROW, state); render(); return focus(selector); };
+  if (act === 'named-usage') return openNamedClientUsage(id, button?.dataset?.scope || 'month');
+  if (act === 'named-collection') return openUsageCollection();
+  if (act === 'named-codex-usage') return toggleNamedCodexUsage(id);
   if (act === 'named-add') {
     if (namedBlocked()) return;
     Object.assign(n, { adding: true, error: '', created: null }); render(); return focus('#named-label');
@@ -593,6 +788,20 @@ document.addEventListener('submit', (e) => {
 // Name fields keep their text in state, so a re-render keeps it; the id preview follows.
 const NAME_FIELDS = { 'named-label': [(n) => n, 'label', 'error'], 'named-rename': [(n) => n, 'renameLabel', 'renameError'], 'shared-label': [(n) => n.shared, 'label', 'error'] };
 document.addEventListener('input', (e) => {
+  if (e.target.id === 'limit-usd-per-month') {
+    const hasUsd = Number(e.target.value.trim()) > 0;
+    const row = $('#limit-codex-usage-row');
+    const btn = $('#limit-codex-usage');
+    if (row) row.hidden = !hasUsd;
+    if (btn) {
+      btn.disabled = !hasUsd;
+      if (!hasUsd) {
+        btn.setAttribute('aria-checked', 'false');
+        if (S.config.named.limitsDraft) S.config.named.limitsDraft.codexUsage = false;
+      }
+    }
+    return;
+  }
   const field = NAME_FIELDS[e.target.id];
   if (!field) return;
   const [state, text, error] = field;
@@ -1058,17 +1267,18 @@ function diffHTML(ops) {
   return out.join('');
 }
 
-function openReview(before, after, run) {
+function openReview(before, after, run, returnFocus = '[data-config-act="save"]') {
   const ops = lineDiff(before, after);
-  S.config.review = { ops, run, added: ops.filter(([t]) => t === '+').length, removed: ops.filter(([t]) => t === '-').length };
+  S.config.review = { ops, run, returnFocus, added: ops.filter(([t]) => t === '+').length, removed: ops.filter(([t]) => t === '-').length };
   render();
   $('[data-config-act="review-save"]')?.focus();
 }
 
 function closeReview() {
+  const focus = S.config.review?.returnFocus || '[data-config-act="save"]';
   S.config.review = null;
   render();
-  $('[data-config-act="save"]')?.focus();
+  $(focus)?.focus();
 }
 
 async function confirmReview() {
@@ -1457,7 +1667,7 @@ document.addEventListener('click', (e) => {
   if (act === 'identity-reset') return resetClientIdentities();
   if (act === 'save') return saveConfig();
   if (act === 'discard') return discardConfig();
-  if (act.startsWith('named-')) return namedAction(act, button.dataset.id);
+  if (act.startsWith('named-')) return namedAction(act, button.dataset.id, button);
   if (act.startsWith('shared-')) return sharedAction(act, Number(button.dataset.index));
   if (act.startsWith('group-')) return groupAction(act, button.dataset.name);
   if (act === 'metadata-add' || act === 'metadata-remove') {

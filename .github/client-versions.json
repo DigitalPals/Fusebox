@@ -1,11 +1,11 @@
 {
-  "_doc": "version is the bundled client identity; reviewed is the latest upstream release checked for compatibility (see docs/client-compatibility.md). Daily checks report all releases; a weekly consolidated issue tracks releases newer than reviewed without per-release comments. A compatible release may advance reviewed without changing version. Rust tests check that version matches the constants named in where.",
+  "_doc": "version is the bundled client identity; reviewed is the latest upstream release checked for compatibility (see docs/client-compatibility.md). The two move independently: a compatible release may advance reviewed without changing version, and a bundled identity bump may leave reviewed behind until those releases are inspected. Daily checks report all releases; a weekly consolidated issue tracks releases newer than reviewed through max(latest, version) without per-release comments. Rust tests check that version matches the constants named in where.",
   "clients": [
     {
       "id": "claude-code",
       "name": "Claude Code",
       "version": "2.1.351",
-      "reviewed": "2.1.351",
+      "reviewed": "2.1.318",
       "source": { "kind": "npm", "package": "@anthropic-ai/claude-code" },
       "where": "src/upstream.rs: CC_VERSION, CC_USER_AGENT; check the anthropic-beta list, x-stainless-* headers, cloak_body and the billing header",
       "notes": "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md"

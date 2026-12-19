@@ -4,3 +4,8 @@ target
 assets
 *.md
 config.yaml
+
+data
+auths
+.env
+config.yaml.bak

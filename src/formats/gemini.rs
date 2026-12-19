@@ -678,7 +678,7 @@ impl Parser {
     fn chunk(&mut self, v: &Value, out: &mut Vec<Event>) {
         if let Some(e) = v.get("error") {
             out.push(Event::Error {
-                status: e["code"].as_u64().unwrap_or(500) as u16,
+                status: super::error_http_status(v).unwrap_or(500),
                 message: e["message"].as_str().unwrap_or("upstream error").to_string(),
             });
             return;

@@ -62,6 +62,8 @@ class GitHub:
 class ClientVersionsTests(unittest.TestCase):
     def setUp(self):
         self.clients = versions.load_clients()
+        # Simulate full review unless the test sets up an explicit backlog.
+        self.mark_all_reviewed()
         self.github = GitHub()
         self.http = mock.patch.object(versions, "http", self.github)
         self.http.start()
@@ -77,7 +79,11 @@ class ClientVersionsTests(unittest.TestCase):
         return status, output.getvalue()
 
     def pending(self):
-        return [(c, c["reviewed"] + ".1") for c in self.clients]
+        return [(c, versions.review_target(c, c["reviewed"]) + ".1") for c in self.clients]
+
+    def mark_all_reviewed(self):
+        for client in self.clients:
+            client["reviewed"] = versions.review_target(client, client["reviewed"])
 
     def test_daily_and_dry_runs_never_touch_issues_even_with_credentials(self):
         for args in [(), ("--dry-run",), ("--update-issues", "--dry-run")]:
@@ -87,20 +93,25 @@ class ClientVersionsTests(unittest.TestCase):
             self.assertEqual(self.github.calls, [])
 
     def test_review_baseline_is_independent_of_bundled_identity(self):
-        self.clients[0]["version"] = "1.0.0"
+        self.clients[0].update(version="1.0.0", reviewed="1.1.0")
         status, output = self.run_main()
         self.assertEqual(status, 0)
         self.assertNotIn("review pending", output)
         self.assertIn("| 1.0.0 |", output)
 
     def test_failed_or_invalid_release_check_preserves_all_issues(self):
-        for failure in [OSError("channel unavailable"), "0.165.0-alpha.1"]:
+        for failure in [OSError("channel unavailable"), "0.165.0-alpha.1", ""]:
+            self.github.issues.clear()
+            self.github.calls.clear()
+            existing = self.github.issue(9, versions.MARKER + "\nexisting")
             newest = [c["reviewed"] for c in self.clients]
             newest[1] = failure
             status, output = self.run_main(("--update-issues",), newest)
             self.assertEqual(status, 1)
             self.assertIn("Issues left unchanged", output)
             self.assertIn(self.clients[-1]["name"], output)
+            self.assertEqual(existing["state"], "open")
+            self.assertEqual(existing["body"], versions.MARKER + "\nexisting")
             self.assertEqual(self.github.calls, [])
 
     def test_issue_updates_require_explicit_credentials(self):
@@ -169,6 +180,7 @@ class ClientVersionsTests(unittest.TestCase):
         self.assertEqual(legacy["state"], "open")
 
     def test_reviewed_legacy_alerts_close_as_completed(self):
+        self.mark_all_reviewed()
         legacy = self.github.issue(2, "<!-- client-version: codex -->", versions.LEGACY_LABEL)
         status, output = self.run_main(("--update-issues",))
         self.assertEqual(status, 0)
@@ -188,12 +200,108 @@ class ClientVersionsTests(unittest.TestCase):
         self.assertIn("rust-v0.164.0...rust-v0.166.0", body)
         self.assertNotIn("rust-v0.160.0...", body)
 
-    def test_manifest_requires_complete_unique_clients_and_valid_review_baselines(self):
+    def test_manifest_allows_reviewed_older_than_bundled_identity(self):
+        clients = copy.deepcopy(self.clients)
+        clients[0].update(version="2.1.351", reviewed="0.0.1")
+        with mock.patch("builtins.open", mock.mock_open(read_data=json.dumps({"clients": clients}))):
+            loaded = versions.load_clients()
+        self.assertEqual(loaded[0]["reviewed"], "0.0.1")
+        self.assertEqual(loaded[0]["version"], "2.1.351")
+
+    def test_bundled_newer_than_reviewed_queues_through_max_even_on_rollback(self):
+        codex = copy.deepcopy(next(c for c in self.clients if c["id"] == "codex"))
+        codex.update(version="0.177.1", reviewed="0.170.0")
+
+        # Channel newer than bundled: queue through newest, compare from reviewed.
+        self.assertEqual(versions.review_target(codex, "0.179.0"), "0.179.0")
+        self.assertTrue(versions.needs_review(codex, "0.179.0"))
+        body_newer = versions.issue_body([(codex, "0.179.0")])
+        self.assertIn("Reviewed **0.170.0** → review through **0.179.0**", body_newer)
+        self.assertIn("bundled identity **0.177.1** is also unreviewed", body_newer)
+        self.assertIn("rust-v0.170.0...rust-v0.179.0", body_newer)
+
+        # Channel equals bundled: still queued through bundled.
+        self.assertEqual(versions.review_target(codex, "0.177.1"), "0.177.1")
+        self.assertTrue(versions.needs_review(codex, "0.177.1"))
+        body_equal = versions.issue_body([(codex, "0.177.1")])
+        self.assertIn("Reviewed **0.170.0** → review through **0.177.1**", body_equal)
+        self.assertIn("latest and bundled identity **0.177.1** are unreviewed", body_equal)
+        self.assertIn("rust-v0.170.0...rust-v0.177.1", body_equal)
+
+        # Channel rolls back between reviewed and bundled, or at/below reviewed:
+        # still queues through bundled 0.177.1 with accurate compare URL from reviewed.
+        for rolled_back in ("0.175.0", "0.170.0", "0.169.0"):
+            self.assertEqual(versions.review_target(codex, rolled_back), "0.177.1")
+            self.assertTrue(versions.needs_review(codex, rolled_back))
+            body_rollback = versions.issue_body([(codex, rolled_back)])
+            self.assertIn("Reviewed **0.170.0** → review through **0.177.1**", body_rollback)
+            self.assertIn(f"release channel currently reports **{rolled_back}**", body_rollback)
+            self.assertIn("rust-v0.170.0...rust-v0.177.1", body_rollback)
+            self.assertNotIn(f"...rust-v{rolled_back}", body_rollback)
+
+    def test_channel_rollback_keeps_unreviewed_bundled_issue_open(self):
+        self.clients[0].update(version="2.1.351", reviewed="2.1.318")
+        issue = self.github.issue(1, versions.MARKER + "\nold")
+        newest = [c["reviewed"] for c in self.clients]
+        newest[0] = "2.1.310"  # Rolled back below Claude Code reviewed (2.1.318) and bundled (2.1.351).
+        status, output = self.run_main(("--update-issues",), newest)
+        self.assertEqual(status, 0)
+        self.assertEqual(issue["state"], "open")
+        self.assertIn("review pending (through bundled 2.1.351)", output)
+        self.assertIn("Reviewed **2.1.318** → review through **2.1.351**", issue["body"])
+        self.assertIn("release channel currently reports **2.1.310**", issue["body"])
+        self.assertFalse(any("/comments" in path for path, _, _ in self.github.calls))
+
+    def test_successful_closure_after_bundled_and_channel_releases_are_reviewed(self):
+        self.clients[0].update(version="2.1.351", reviewed="2.1.318")
+        # Issue remains open while Claude Code reviewed (2.1.318) lags bundled (2.1.351).
+        issue = self.github.issue(1, versions.MARKER + "\nold")
+        newest = [c["version"] for c in self.clients]
+        status, output = self.run_main(("--update-issues",), newest)
+        self.assertEqual(status, 0)
+        self.assertEqual(issue["state"], "open")
+        self.assertIn("review pending (bundled unreviewed)", output)
+
+        # Once reviewed catches up to 2.1.351, the issue closes cleanly (even on channel rollback).
+        self.mark_all_reviewed()
+        for claude_channel in ("2.1.351", "2.1.340"):
+            self.github.issues.clear()
+            self.github.calls.clear()
+            open_issue = self.github.issue(7, versions.MARKER + "\npending")
+            channel_versions = [c["reviewed"] for c in self.clients]
+            channel_versions[0] = claude_channel
+            status, output = self.run_main(("--update-issues",), channel_versions)
+            self.assertEqual(status, 0)
+            self.assertEqual(open_issue["state"], "closed")
+            self.assertEqual(open_issue["state_reason"], "completed")
+            self.assertNotIn("review pending", output)
+            self.assertIn("all queued releases have been reviewed", output)
+            self.assertFalse(any("/comments" in path for path, _, _ in self.github.calls))
+
+        # Reviewed ahead of bundled also closes cleanly when channel matches reviewed.
+        self.github.issues.clear()
+        self.github.calls.clear()
+        self.clients[0]["version"] = "2.1.318"
+        self.clients[0]["reviewed"] = "2.1.351"
+        open_issue = self.github.issue(8, versions.MARKER + "\npending")
+        status, output = self.run_main(("--update-issues",), [c["reviewed"] for c in self.clients])
+        self.assertEqual(status, 0)
+        self.assertEqual(open_issue["state"], "closed")
+        self.assertEqual(open_issue["state_reason"], "completed")
+
+    def test_manifest_requires_complete_unique_clients_and_valid_versions(self):
         for mutate in [
                 lambda clients: clients.pop(),
                 lambda clients: clients.append(clients[0]),
-                lambda clients: clients[0].update(reviewed="0.0.1"),
-                lambda clients: clients[0].update(reviewed="invalid")]:
+                lambda clients: clients[0].update(id="unknown-client"),
+                lambda clients: clients[0].update(reviewed="invalid"),
+                lambda clients: clients[0].update(reviewed="2.1.318-alpha.1"),
+                lambda clients: clients[0].update(reviewed=""),
+                lambda clients: clients[0].update(reviewed=None),
+                lambda clients: clients[0].update(version="invalid"),
+                lambda clients: clients[0].update(version="2.1.351-rc.1"),
+                lambda clients: clients[0].update(version=""),
+                lambda clients: clients[0].update(version=123)]:
             clients = copy.deepcopy(self.clients)
             mutate(clients)
             with mock.patch("builtins.open", mock.mock_open(read_data=json.dumps({"clients": clients}))):

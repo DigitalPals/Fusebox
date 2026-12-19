@@ -540,8 +540,9 @@ impl StreamParser for Parser {
         let Some(v) = v else { return };
         if let Some(err) = v.get("error") {
             self.errored = true;
+            let status = super::error_http_status(v).unwrap_or(500);
             out.push(Event::Error {
-                status: err["code"].as_u64().unwrap_or(500) as u16,
+                status,
                 message: err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string()),
             });
             return;

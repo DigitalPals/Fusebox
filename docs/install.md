@@ -2,6 +2,13 @@
 
 The [README](../README.md#install) has a prompt that lets an AI agent do this for you. These are the steps by hand.
 
+## Upgrading from 0.20.1 or earlier
+
+- **Before replacing a Docker container**, pause incoming traffic and [back up the running database](moving.md#replacing-or-moving-a-docker-container). The old Compose file kept history inside the container. A new image can trigger replacement on the next `docker compose up -d`.
+- **Remote Compose clients** need `FUSEBOX_BIND_HOST` set to the intended host IP in `.env`. Check the management and client keys first. The default binding is now loopback.
+- **Monitoring** now treats an account with no available models as unavailable. Quota exhaustion can set `fusebox_account_ready` to 0 and `/readyz` to 503. Check `reason` and `not_ready` before treating this as a failed deployment. Use `/healthz` for liveness.
+- **Before rolling back**, remove `codex-usage` from all named clients. Older binaries reject the field even when set to false.
+
 ## Get it and start it
 
 **1. Get the binary.** Download it for macOS, Linux or Windows from [Releases](https://github.com/DigitalPals/Fusebox/releases/latest). The Linux builds need glibc 2.36 or newer (Debian 12, Ubuntu 24.04 or later), and `gh attestation verify <archive> -R DigitalPals/Fusebox` confirms a download was built here. Or build it with Rust 1.89 or newer:
@@ -10,14 +17,41 @@ The [README](../README.md#install) has a prompt that lets an AI agent do this fo
 cargo install --git https://github.com/DigitalPals/Fusebox
 ```
 
-Or run it with Docker (for amd64 and arm64):
+**Docker (amd64 and arm64).** Already running Fusebox? [Back up your history before replacing the container](moving.md#replacing-or-moving-a-docker-container). A config file mount alone leaves the usage database and client budgets in the old container.
+
+For a new install, create two different keys. Docker forwards requests over its network, so even a local browser needs the dashboard management key. Save both keys from `data/config.yaml` in your password manager.
 
 ```sh
-touch config.yaml && mkdir -p auths
-docker run -d --name fusebox -p 8317:8317 \
-  -v ./config.yaml:/CLIProxyAPI/config.yaml -v ./auths:/root/.cli-proxy-api \
+(
+  set -euC
+  umask 077
+  mkdir -p data auths
+  admin=$(openssl rand -hex 32)
+  client=fbx_$(openssl rand -hex 24)
+  cat > data/config.yaml <<EOF
+management-key: "$admin"
+named-clients:
+  - id: local
+    label: Local client
+    key: "$client"
+EOF
+)
+```
+
+Start the container with a persistent data directory and publish the port on loopback.
+
+```sh
+docker run -d --name fusebox -p 127.0.0.1:8317:8317 \
+  -e FUSEBOX_CONFIG=/data/config.yaml \
+  -v ./data:/data -v ./auths:/root/.cli-proxy-api \
   ghcr.io/digitalpals/fusebox
 ```
+
+For **new Compose installs** using the keys above, add `CLI_PROXY_CONFIG_PATH=./data/config.yaml` to `.env` before running `docker compose up -d`. Check that the source file contains your keys first.
+
+**Existing Compose installs** should keep their original config path (default `./config.yaml`). Docker can leave an empty mount point in the data directory. Never switch to that placeholder as your config. Set `FUSEBOX_DATA_PATH` and `CLI_PROXY_AUTH_PATH` to change the default `./data` and `./auths` directories.
+
+Compose binds all four ports to loopback. To allow remote clients after setting keys, set `FUSEBOX_BIND_HOST` to a host IP in `.env`. Only port 8317 changes. The OAuth callbacks stay local.
 
 **2. Start it.**
 
@@ -46,18 +80,34 @@ API keys (Anthropic, OpenAI, Gemini, Vertex, Kimi, xAI, Meta, OpenRouter, Ollama
 
 Your config, your sign-ins and your Docker setup carry over as they are.
 
-**Docker.** Keep your `docker-compose.yml`, `config.yaml` and `auths/` folder. Add one line to the `.env` next to the compose file and restart:
+**Docker.** Keep your `docker-compose.yml`, `config.yaml` and `auths/` folder. Add one line to the `.env` next to the compose file:
 
 ```sh
 echo "CLI_PROXY_IMAGE=ghcr.io/digitalpals/fusebox:latest" >> .env
-docker compose up -d
 ```
 
-The image uses the same paths (`/CLIProxyAPI/config.yaml`, `/root/.cli-proxy-api`) and port, and `./CLIProxyAPI` still works inside the container. To go back, delete the line.
+The default image keeps CLIProxyAPI's paths (`/CLIProxyAPI/config.yaml`, `/root/.cli-proxy-api`) and port, and `./CLIProxyAPI` still works inside the container. Because Fusebox puts `usage.sqlite3` beside `config.yaml` by default, keeping a single-file `/CLIProxyAPI/config.yaml` mount leaves the usage database in the container's writable layer where replacing the container will discard it. Before you start or recreate the container, add a persistent directory mount (such as `- ./data:/data`) to your compose file and set an explicit absolute container path in `config.yaml`:
+
+```yaml
+usage:
+  database: /data/usage.sqlite3
+```
+
+For a first install, run `docker compose up -d`. Keep published ports on `127.0.0.1` unless you explicitly expose Fusebox on a server with a `management-key` and client keys set. If you already ran Fusebox in Docker without a persistent database mount, back up the usage database from the running container **before** replacing it — adding a new mount alone will not recover the old data:
+
+```sh
+docker exec fusebox /usr/local/bin/fusebox \
+  --config /CLIProxyAPI/config.yaml \
+  usage backup /root/.cli-proxy-api/usage-backup.sqlite3
+docker stop fusebox
+mkdir -p data && sudo cp -n auths/usage-backup.sqlite3 data/usage.sqlite3
+```
+
+Then add `- ./data:/data` and `usage.database: /data/usage.sqlite3` (or switch to `FUSEBOX_CONFIG=/data/config.yaml`), recreate the container with `docker compose up -d`, and verify your usage history before removing any backup copies. See [Moving Fusebox](moving.md#replacing-or-moving-a-docker-container) for full migration steps. To go back to CLIProxyAPI, delete the `CLI_PROXY_IMAGE` line.
 
 **Binary.** Point it at your existing file: `fusebox --config /path/to/config.yaml`. CLIProxyAPI's flags work too: `-config`, `-claude-login`, `-codex-login`, `-antigravity-login`, `-kimi-login`, `-xai-login`, `-meta-login`, `-devin-login`, `-vertex-import`, `-no-browser`.
 
-**Check before you switch.** This prints the accounts it found per provider, where it will listen, and any settings it will ignore, without starting the server:
+**Check before you switch.** The command lists accounts, named and shared key counts, the listening address and ignored settings without starting Fusebox. It warns if a non-loopback listener has no client keys. Anyone who can reach that port can then use your accounts. The warning leaves the exit code unchanged.
 
 ```sh
 fusebox --config config.yaml check
@@ -119,7 +169,9 @@ To sign in accounts on a server, open the dashboard, click **Connect account**, 
 
 On Ctrl-C or SIGTERM, Fusebox stops taking connections, tells open WebSockets to reconnect, and gives requests in flight up to 10 seconds before it saves sessions, cooldowns and the usage database, well inside `TimeoutStopSec`. A request still open after 9 seconds is ended: a streamed answer stops where it stands with a last error event, a waiting one gets a 503 with `Retry-After: 1`, and a turn running on a WebSocket ends with its socket. Each is recorded with what it used by then, as stopped by Fusebox (`server_shutdown`) and not as a client that left.
 
-**Keeping an eye on it.** `GET /healthz` answers while the process runs. `GET /readyz` answers 200 when at least one account can take requests and the usage database works, and 503 with the reason otherwise. `GET /metrics` serves Prometheus metrics (requests, tokens, each account's readiness, load and quota windows, faults, client spend, private Responses events left out per client program), with the dashboard's authentication: from localhost, or with the management key as a bearer token:
+**Keeping an eye on it.** `GET /healthz` answers while the process runs. `GET /readyz` answers 200 when at least one account can take requests and the usage database works, and 503 with the reason otherwise. The `not_ready` counts on a 503 distinguish accounts that need sign-in (`sign_in`), are disabled, paused, watch-only (`watch_only`), or have no known routable models (`no_models`, including pending discovery). These public counts contain no names or identifiers. A model-specific quota or cooldown blocks the account only if no other model can run. Client status and metrics use the same test.
+
+`GET /metrics` serves Prometheus metrics (requests, tokens, each account's readiness, load and quota windows, faults, client spend, private Responses events left out per client program), with the dashboard's authentication: from localhost, or with the management key as a bearer token:
 
 ```yaml
 scrape_configs:
@@ -133,16 +185,29 @@ Metrics also expose separate input, cache-read, cache-write, output and reasonin
 
 `log-format: json` (or `FUSEBOX_LOG_FORMAT=json`) writes one JSON object per line for log collectors. `fusebox usage backup ~/usage-backup.sqlite3` copies the usage database safely while Fusebox runs and checks the copy. `fusebox --version` names the commit it was built from.
 
-**Docker without root.** The `-nonroot` tags (`ghcr.io/digitalpals/fusebox:latest-nonroot`) run as uid 65532 instead of root. Mount the config at `/home/nonroot/config.yaml` and sign-ins at `/home/nonroot/.fusebox`, owned by that uid:
+**Docker without root.** The `-nonroot` tags (`ghcr.io/digitalpals/fusebox:latest-nonroot`) run as uid `65532` (gid `65532`) instead of root. Create `data/config.yaml` as above and save both keys before changing ownership. You may need sudo to read the file afterwards. Give uid `65532` ownership of both `data` and `auths`, and mount `/data` with `FUSEBOX_CONFIG=/data/config.yaml` plus sign-ins at `/home/nonroot/.fusebox`:
 
 ```sh
-mkdir -p auths && touch config.yaml && sudo chown -R 65532 auths config.yaml
-docker run -d --name fusebox -p 8317:8317 -e FUSEBOX_DEFAULT_HOST=0.0.0.0 \
-  -v ./config.yaml:/home/nonroot/config.yaml -v ./auths:/home/nonroot/.fusebox \
+sudo chown -R 65532:65532 data auths
+docker run -d --name fusebox -p 127.0.0.1:8317:8317 \
+  -e FUSEBOX_CONFIG=/data/config.yaml \
+  -v ./data:/data -v ./auths:/home/nonroot/.fusebox \
   ghcr.io/digitalpals/fusebox:latest-nonroot
 ```
 
-The default tags keep CLIProxyAPI's layout (root, `/CLIProxyAPI`), so they stay a drop-in.
+Change `-p 127.0.0.1:8317:8317` to `-p 8317:8317` (or a specific host IP) only when you explicitly want wider server access. If you are migrating an existing `-nonroot` container that mounted `/home/nonroot/config.yaml` without `/data`, back up its database while it is still running before replacing it:
+
+```sh
+docker exec fusebox /usr/local/bin/fusebox \
+  --config /home/nonroot/config.yaml \
+  usage backup /home/nonroot/.fusebox/usage-backup.sqlite3
+docker stop fusebox
+mkdir -p data && sudo cp -n auths/usage-backup.sqlite3 data/usage.sqlite3
+sudo cp config.yaml data/config.yaml && sudo chown -R 65532:65532 data auths
+docker rename fusebox fusebox-old
+```
+
+Then start the new container with the `/data` command above, confirm your usage history appears, and remove the old container (`docker rm fusebox-old`). The default tags keep CLIProxyAPI's layout (root, `/CLIProxyAPI`), so they stay a drop-in.
 
 ## HTTPS with Tailscale, nginx or Caddy
 

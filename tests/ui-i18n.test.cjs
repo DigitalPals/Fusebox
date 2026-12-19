@@ -143,3 +143,35 @@ test('model setup and scoped quota explanations translate without changing model
   assert.equal(tr('Antigravity history'), 'Antigravity 历史');
 });
 
+test('blocked client budget explanations translate cleanly into Chinese', () => {
+  const { tr } = load().FUSEBOX_I18N;
+  assert.equal(tr('Budget blocked · 1 unpriced request this month'), '预算已拦截 · 本月有 1 个未定价请求');
+  assert.equal(tr('Budget blocked · 2 requests with unknown tokens today'), '预算已拦截 · 今日有 2 个请求缺少 token 数据');
+  assert.equal(tr('Budget blocked · 1 request with unknown tokens today · 3 unpriced requests this month'),
+    '预算已拦截 · 今日有 1 个请求缺少 token 数据 · 本月有 3 个未定价请求');
+  assert.equal(tr('Budget blocked · Usage accounting is disabled'), '预算已拦截 · 用量统计已禁用');
+  assert.equal(tr('Budget blocked · Usage database is unavailable'), '预算已拦截 · 用量数据库不可用');
+  assert.equal(tr('Budget blocked · Usage totals are stale'), '预算已拦截 · 用量汇总已过期');
+  assert.equal(tr('Budget blocked · Refreshing usage totals'), '预算已拦截 · 正在刷新用量汇总');
+  assert.equal(tr('Budget blocked · Daily token limit reached'), '预算已拦截 · 已达到每日 token 上限');
+  assert.equal(tr('Budget blocked · Monthly budget reached'), '预算已拦截 · 已达到每月预算上限');
+  assert.equal(tr('≥$12.50 of $100 this month'), '本月 ≥$12.50 / $100');
+  assert.equal(tr('Inspect in Usage'), '在用量中查看');
+  assert.equal(tr('Inspect in Usage for Laptop'), '在用量中查看 Laptop');
+  assert.equal(tr('View in Usage for ••••••'), '查看 •••••• 的用量');
+  assert.equal(tr('Check Collection'), '检查采集状态');
+  assert.equal(tr('Limit $100 this month · Monthly budget in Codex on'), '本月限额 $100 · 已开启 Codex 每月预算');
+  assert.equal(tr('Limit 5000 tokens today'), '今日限额 5000 token');
+  assert.equal(tr('Monthly budget in Codex'), '在 Codex 中显示每月预算');
+  assert.equal(tr('Enabled Codex monthly budget for Laptop.'), '已为 Laptop 开启 Codex 每月预算显示。');
+  assert.equal(tr('Disabled Codex monthly budget for ••••••.'), '已为 •••••• 关闭 Codex 每月预算显示。');
+  assert.equal(
+    tr('Export FUSEBOX_KEY with this client’s key. Merge top-level settings before provider tables, then restart Codex. Complete Codex metadata is not available for this model; Codex uses its built-in defaults. Codex 0.178+ reads only this client’s monthly budget from /v1/usage/me via FUSEBOX_KEY, never the dashboard key. Dollars are API list-price estimates for the server’s local monthly period.'),
+    '将此客户端的密钥导出为 FUSEBOX_KEY 环境变量。将顶层设置合并到提供商表之前，然后重启 Codex。此模型没有完整的 Codex 元数据，Codex 将使用内置默认值。Codex 0.178+ 仅通过 FUSEBOX_KEY 从 /v1/usage/me 读取此客户端自身的每月预算，绝不使用面板管理密钥。美元金额为按 API 标价估算的值，周期以服务器本地月份为准。',
+  );
+  assert.equal(
+    tr('Codex rejects plain HTTP usage_url on non-loopback addresses, so usage_url was omitted. Open Fusebox over HTTPS or loopback HTTP to show monthly budget status in Codex 0.178+.'),
+    'Codex 拒绝非回环地址的明文 HTTP usage_url，因此已省略 usage_url。请通过 HTTPS 或回环 HTTP 访问 Fusebox，以便在 Codex 0.178+ 中显示每月预算状态。',
+  );
+});
+

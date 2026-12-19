@@ -3913,3 +3913,315 @@ async fn codex_response_protection_refusals_inside_a_stream_are_answered_at_once
     }
     assert_eq!(fixture.logs(1).await[0].failure_kind, Some("response_protection_unavailable"));
 }
+
+#[tokio::test]
+async fn http_524_and_504_never_replay_across_accounts_groups_or_precontent_sse() {
+    let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("cf_524_html"));
+    let cf_html = "<!DOCTYPE html><html><head><title>api.example.com | 524: A timeout occurred</title></head><body><h1>524</h1></body></html>";
+    let gw_html = "<html><head><title>504 Gateway Time-out</title></head><body><h1>504</h1></body></html>";
+
+    let primary_chat = {
+        let (calls, mode) = (calls.clone(), mode.clone());
+        move |Json(body): Json<Value>| {
+            let (calls, mode) = (calls.clone(), mode.clone());
+            async move {
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                calls.lock().push(("primary".into(), model));
+                match *mode.lock() {
+                    "cf_524_html" => {
+                        (StatusCode::from_u16(524).unwrap(), [("content-type", "text/html")], cf_html).into_response()
+                    }
+                    "524_overloaded_json" => (
+                        StatusCode::from_u16(524).unwrap(),
+                        Json(json!({"error":{"type":"overloaded_error","message":"mock gateway timeout"}})),
+                    )
+                        .into_response(),
+                    "504_html" => {
+                        (StatusCode::GATEWAY_TIMEOUT, [("content-type", "text/html")], gw_html).into_response()
+                    }
+                    "504_json" => {
+                        (StatusCode::GATEWAY_TIMEOUT, Json(json!({"error":{"message":"mock gateway timeout"}})))
+                            .into_response()
+                    }
+                    "chat_sse_524" => (
+                        [("content-type", "text/event-stream")],
+                        "data: {\"error\":{\"code\":524,\"message\":\"<!DOCTYPE html><html>524</html>\"}}\n\n",
+                    )
+                        .into_response(),
+                    "522" => (StatusCode::from_u16(522).unwrap(), "connection timed out").into_response(),
+                    "503" => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":{"message":"unavailable"}})))
+                        .into_response(),
+                    "529" => (
+                        StatusCode::from_u16(529).unwrap(),
+                        Json(json!({"type":"error","error":{"type":"overloaded_error","message":"overloaded"}})),
+                    )
+                        .into_response(),
+                    "429" => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "60")],
+                        Json(json!({"error":{"message":"rate limited"}})),
+                    )
+                        .into_response(),
+                    other => panic!("unexpected chat mode {other}"),
+                }
+            }
+        }
+    };
+    let backup_chat = {
+        let calls = calls.clone();
+        move |Json(body): Json<Value>| {
+            let calls = calls.clone();
+            async move {
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                calls.lock().push(("backup".into(), model.clone()));
+                Json(json!({
+                    "id": "chatcmpl-backup",
+                    "object": "chat.completion",
+                    "created": 1755550000,
+                    "model": model,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "backup-ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+                }))
+                .into_response()
+            }
+        }
+    };
+    let primary_responses = {
+        let (calls, mode) = (calls.clone(), mode.clone());
+        move |Json(body): Json<Value>| {
+            let (calls, mode) = (calls.clone(), mode.clone());
+            async move {
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                calls.lock().push(("primary".into(), model.clone()));
+                let created = json!({"type":"response.created","response":{"id":"resp_1","model":model}});
+                let event = match *mode.lock() {
+                    "sse_524_overloaded" => json!({
+                        "type": "error",
+                        "status": 524,
+                        "error": {"code": "overloaded_error", "message": cf_html}
+                    }),
+                    "sse_524_string_code" => json!({
+                        "type": "error",
+                        "error": {"code": "524", "message": "origin timeout"}
+                    }),
+                    "sse_504_overloaded" => json!({
+                        "type": "error",
+                        "status": 504,
+                        "error": {"code": "overloaded_error", "message": "gateway timeout"}
+                    }),
+                    other => panic!("unexpected responses mode {other}"),
+                };
+                ([("content-type", "text/event-stream")], format!("data: {created}\n\ndata: {event}\n\n"))
+                    .into_response()
+            }
+        }
+    };
+    let backup_responses = {
+        let calls = calls.clone();
+        move |Json(body): Json<Value>| {
+            let calls = calls.clone();
+            async move {
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                calls.lock().push(("backup".into(), model.clone()));
+                Json(json!({
+                    "id": "resp_backup",
+                    "object": "response",
+                    "status": "completed",
+                    "model": model,
+                    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "backup-ok"}]}],
+                    "usage": {"input_tokens": 5, "output_tokens": 2}
+                }))
+                .into_response()
+            }
+        }
+    };
+
+    let upstream = serve(
+        axum::Router::new()
+            .route("/primary/v1/chat/completions", post(primary_chat))
+            .route("/backup/v1/chat/completions", post(backup_chat))
+            .route("/primary/v1/responses", post(primary_responses))
+            .route("/backup/v1/responses", post(backup_responses)),
+    )
+    .await;
+
+    let alias = |name: &str| crate::config::ModelAlias { name: name.into(), alias: None };
+    let cfg = Config {
+        auth_dir: "/nonexistent".into(),
+        api_keys: vec!["client-one".into()],
+        request_retry: 3,
+        openai_compatibility: vec![
+            crate::config::CompatEntry {
+                name: "primary".into(),
+                base_url: format!("{}/primary/v1", upstream.url),
+                priority: 10,
+                models: vec![alias("demo-model"), alias("demo-primary")],
+                ..Default::default()
+            },
+            crate::config::CompatEntry {
+                name: "backup".into(),
+                base_url: format!("{}/backup/v1", upstream.url),
+                priority: 0,
+                models: vec![alias("demo-model"), alias("demo-fallback")],
+                ..Default::default()
+            },
+        ],
+        codex_api_key: vec![
+            KeyEntry {
+                api_key: "primary-key".into(),
+                base_url: Some(format!("{}/primary/v1", upstream.url)),
+                priority: 10,
+                ..Default::default()
+            },
+            KeyEntry {
+                api_key: "backup-key".into(),
+                base_url: Some(format!("{}/backup/v1", upstream.url)),
+                priority: 0,
+                ..Default::default()
+            },
+        ],
+        model_groups: std::collections::BTreeMap::from([
+            (
+                "paired".into(),
+                crate::config::ModelGroup {
+                    models: vec!["demo-primary".into(), "demo-fallback".into()],
+                    balance: false,
+                },
+            ),
+            (
+                "resp-paired".into(),
+                crate::config::ModelGroup { models: vec!["gpt-6.1-sol".into(), "gpt-6-astra".into()], balance: false },
+            ),
+        ]),
+        ..Default::default()
+    };
+    let app = App::new(cfg, "/nonexistent/config.yaml".into());
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let client = reqwest::Client::new();
+
+    let post_chat = |model: &str, stream: bool| {
+        let client = client.clone();
+        let url = format!("{}/v1/chat/completions", proxy.url);
+        let model = model.to_string();
+        async move {
+            let resp = client
+                .post(url)
+                .bearer_auth("client-one")
+                .json(&json!({
+                    "model": model,
+                    "stream": stream,
+                    "messages": [{"role": "user", "content": "example"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            (resp.status().as_u16(), resp.json::<Value>().await.unwrap())
+        }
+    };
+    let post_responses = |model: &str, stream: bool| {
+        let client = client.clone();
+        let url = format!("{}/v1/responses", proxy.url);
+        let model = model.to_string();
+        async move {
+            let resp = client
+                .post(url)
+                .bearer_auth("client-one")
+                .json(&json!({"model": model, "stream": stream, "input": "example"}))
+                .send()
+                .await
+                .unwrap();
+            (resp.status().as_u16(), resp.json::<Value>().await.unwrap())
+        }
+    };
+    let latest_log = || app.stats.recent.lock().back().cloned().expect("request log");
+
+    // 1. Same model across two accounts: 524 (HTML and overloaded JSON) and 504 make one call only.
+    for (case, want_status, check_unknown_msg) in [
+        ("cf_524_html", 524, true),
+        ("524_overloaded_json", 524, true),
+        ("504_html", 504, true),
+        ("504_json", 504, false),
+    ] {
+        calls.lock().clear();
+        *mode.lock() = case;
+        let (status, body) = post_chat("demo-model", false).await;
+        assert_eq!(status, want_status, "{case}: {body}");
+        assert_eq!(*calls.lock(), [("primary".into(), "demo-model".into())], "{case} replayed");
+        let msg = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(!msg.contains("<!DOCTYPE") && !msg.contains("<html"), "{case} leaked HTML: {msg}");
+        if check_unknown_msg {
+            assert!(msg.contains("outcome unknown"), "{case} missing unknown outcome: {msg}");
+        }
+        let log = latest_log();
+        assert_eq!(log.status, want_status, "{case}");
+        assert_eq!(log.failure_kind, Some(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME), "{case}");
+        for acct in app.pool.all() {
+            assert!(acct.cooling_until("demo-model").is_none(), "{case} cooled account");
+        }
+    }
+
+    // 2. Model group across two models/accounts: 524 and 504 stop after the first model.
+    for (case, stream, want_status) in
+        [("cf_524_html", false, 524), ("504_json", false, 504), ("chat_sse_524", true, 524)]
+    {
+        calls.lock().clear();
+        *mode.lock() = case;
+        let (status, body) = post_chat("paired", stream).await;
+        assert_eq!(status, want_status, "group {case}: {body}");
+        assert_eq!(*calls.lock(), [("primary".into(), "demo-primary".into())], "group {case} replayed");
+        let msg = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(!msg.contains("<!DOCTYPE") && !msg.contains("<html"), "group {case} leaked HTML: {msg}");
+        assert_eq!(
+            latest_log().failure_kind,
+            Some(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME),
+            "group {case}"
+        );
+    }
+
+    // 3. Pre-output SSE bootstrap events on Responses (same model & model group), even with overloaded_error.
+    for (model, want_model, case, want_status) in [
+        ("gpt-6.1-sol", "gpt-6.1-sol", "sse_524_overloaded", 524),
+        ("resp-paired", "gpt-6.1-sol", "sse_524_overloaded", 524),
+        ("gpt-6.1-sol", "gpt-6.1-sol", "sse_524_string_code", 524),
+        ("resp-paired", "gpt-6.1-sol", "sse_504_overloaded", 504),
+    ] {
+        calls.lock().clear();
+        *mode.lock() = case;
+        let (status, body) = post_responses(model, true).await;
+        assert_eq!(status, want_status, "{model}/{case}: {body}");
+        assert_eq!(*calls.lock(), [("primary".into(), want_model.into())], "{model}/{case} replayed");
+        let msg = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("outcome unknown"), "{model}/{case}: {msg}");
+        assert!(!msg.contains("<!DOCTYPE") && !msg.contains("<html"), "{model}/{case} leaked HTML: {msg}");
+        assert_eq!(
+            latest_log().failure_kind,
+            Some(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME),
+            "{model}/{case}"
+        );
+    }
+
+    // 4. Ordinary failover control: 522, 503, 529 and 429 still recover on the backup account / group fallback.
+    for case in ["522", "503", "529", "429"] {
+        calls.lock().clear();
+        *mode.lock() = case;
+        let (status, body) = post_chat("demo-model", false).await;
+        assert_eq!(status, 200, "control {case}: {body}");
+        assert_eq!(body["choices"][0]["message"]["content"], "backup-ok", "control {case}");
+        assert!(
+            calls.lock().iter().any(|(who, _)| who == "backup"),
+            "control {case} should fail over to backup: {:?}",
+            *calls.lock()
+        );
+        for acct in app.pool.all() {
+            let mut st = acct.state.lock();
+            st.cooldowns.clear();
+            st.quota_cooldowns.clear();
+        }
+    }
+    calls.lock().clear();
+    *mode.lock() = "522";
+    let (status, body) = post_chat("paired", false).await;
+    assert_eq!(status, 200, "group control 522: {body}");
+    assert_eq!(*calls.lock(), [("primary".into(), "demo-primary".into()), ("backup".into(), "demo-fallback".into())]);
+}

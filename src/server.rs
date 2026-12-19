@@ -86,6 +86,9 @@ pub fn router(app: Arc<App>) -> Router {
                 .route("/v1/fusebox/status", get(fusebox_status))
                 .layer(middleware::from_fn_with_state(app.clone(), status_auth)),
         )
+        // Monthly USD budget for explicitly opted-in named clients (Codex `usage_url`).
+        // Bearer auth only, no CORS, no caching, and no inference side effects.
+        .route("/v1/usage/me", get(usage_me))
         // Before anything else, so every check and log line sees the real client.
         .layer(middleware::from_fn_with_state(app.clone(), crate::source::layer))
         .with_state(app)
@@ -113,7 +116,7 @@ impl ClientAuth {
 
     pub(crate) fn valid(&self, cfg: &crate::config::Config) -> bool {
         match self {
-            Self::Open => cfg.api_keys.is_empty() && cfg.named_clients.is_empty(),
+            Self::Open => crate::client_keys_open(cfg),
             Self::Shared(key) => cfg.api_keys.iter().any(|k| crate::mgmt::constant_eq(k, key)),
             Self::Named { id, key } => {
                 cfg.named_clients.iter().any(|c| &c.id == id && crate::mgmt::constant_eq(&c.key, key))
@@ -176,7 +179,7 @@ async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) 
     // Collector credentials are ingestion-only even on an otherwise open proxy.
     let collector_key = provided.as_deref().is_some_and(|k| k.starts_with("fbxc_"));
     let named = provided.as_ref().and_then(|k| cfg.named_clients.iter().find(|c| crate::mgmt::constant_eq(&c.key, k)));
-    let open = cfg.api_keys.is_empty() && cfg.named_clients.is_empty();
+    let open = crate::client_keys_open(&cfg);
     if !collector_key
         && (open
             || named.is_some()
@@ -205,22 +208,23 @@ async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) 
             false
         };
         let source = req.extensions().get::<crate::source::Source>().cloned();
-        if let Some(client) = named
-            && let Err(denied) = app.clients.admit(client, req.headers(), !websocket)
-        {
-            if let Some(source) = &source
-                && !crate::policy::address_allowed(client, req.headers())
-            {
-                address_refused(&app, client, source);
+        if let Some(client) = named {
+            app.clients.sync_app(&app);
+            if let Err(denied) = app.clients.admit(client, req.headers(), !websocket) {
+                if let Some(source) = &source
+                    && !crate::policy::address_allowed(client, req.headers())
+                {
+                    address_refused(&app, client, source);
+                }
+                let format = format_for_path(req.uri().path());
+                let status = StatusCode::from_u16(denied.status).unwrap_or(StatusCode::FORBIDDEN);
+                let mut resp =
+                    (status, axum::Json(formats::error_body(format, denied.status, &denied.message))).into_response();
+                if let Some(wait) = denied.retry_after {
+                    resp.headers_mut().insert(header::RETRY_AFTER, wait.into());
+                }
+                return resp;
             }
-            let format = format_for_path(req.uri().path());
-            let status = StatusCode::from_u16(denied.status).unwrap_or(StatusCode::FORBIDDEN);
-            let mut resp =
-                (status, axum::Json(formats::error_body(format, denied.status, &denied.message))).into_response();
-            if let Some(wait) = denied.retry_after {
-                resp.headers_mut().insert(header::RETRY_AFTER, wait.into());
-            }
-            return resp;
         }
         // Never trust an incoming internal scope header. Query-string credentials
         // and header credentials get the same namespace without forwarding keys.
@@ -275,7 +279,7 @@ async fn status_auth(State(app): State<Arc<App>>, req: Request, next: Next) -> R
         return refused(401, "invalid or missing API key");
     }
     let named = provided.as_ref().and_then(|k| cfg.named_clients.iter().find(|c| crate::mgmt::constant_eq(&c.key, k)));
-    let open = cfg.api_keys.is_empty() && cfg.named_clients.is_empty();
+    let open = crate::client_keys_open(&cfg);
     let shared = provided.as_ref().is_some_and(|k| cfg.api_keys.iter().any(|a| crate::mgmt::constant_eq(a, k)));
     if !open && named.is_none() && !shared {
         return refused(401, "invalid or missing API key");
@@ -309,18 +313,14 @@ async fn fusebox_status(
         std::collections::BTreeMap::new();
     let mut lone_windows: std::collections::BTreeMap<&str, Vec<Value>> = std::collections::BTreeMap::new();
     for acct in &accounts {
-        // Before the state lock, which `held_out` takes too.
+        // Availability resolves models and checks quota under its own locks.
+        let availability = crate::metrics::availability(&app, acct);
+        let is_ready = availability == crate::accounts::Availability::Ready;
         let is_held = acct.held_out();
-        let models = acct.public_models();
         let st = acct.state.lock();
-        let pauses = st.pauses(now);
-        // Ready means a request can be routed to it: an account serving no
-        // model, or with every one of its models paused, is as unavailable as
-        // an account-wide pause.
-        let routable = models.iter().any(|m| !pauses.contains_key(m.as_str()));
-        let is_ready = !is_held && !st.disabled && !pauses.contains_key("*") && routable;
+        let paused = availability == crate::accounts::Availability::Paused || !st.pauses(now).is_empty();
         ready += usize::from(is_ready);
-        cooling += usize::from(!st.disabled && !pauses.is_empty());
+        cooling += usize::from(!st.disabled && paused);
         held += usize::from(is_held);
         disabled += usize::from(st.disabled);
         let entry = by_provider.entry(acct.provider.as_str()).or_insert((0, 0, None));
@@ -398,6 +398,81 @@ async fn fusebox_status(
         "models": app.pool.models().len(),
     }))
     .into_response()
+}
+
+/// Explicit `Authorization: Bearer <token>` only; never reads query parameters
+/// or alternate API-key headers.
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, rest) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+fn has_query_token(uri: &axum::http::Uri) -> bool {
+    uri.query().is_some_and(|q| url::form_urlencoded::parse(q.as_bytes()).any(|(k, _)| k == "key"))
+}
+
+fn usage_me_error(status: u16, message: &str, retry_after: Option<u64>) -> Response {
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+    let mut resp = (code, axum::Json(formats::error_body(Format::Chat, status, message))).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(wait) = retry_after {
+        resp.headers_mut().insert(header::RETRY_AFTER, wait.into());
+    }
+    resp
+}
+
+/// Self-service monthly USD budget endpoint (`GET /v1/usage/me`) for Codex's `usage_url`.
+/// Restricted to explicitly opted-in named clients with `usd-per-month` configured, using
+/// Bearer auth only, `admit_status` identity checks, no CORS, `Cache-Control: no-store`,
+/// and no inference counters, spend, rate, or provider calls.
+async fn usage_me(State(app): State<Arc<App>>, req: Request) -> Response {
+    if has_query_token(req.uri()) {
+        return usage_me_error(401, "query tokens are not accepted; use Authorization: Bearer", None);
+    }
+    let Some(token) = bearer_token(req.headers()) else {
+        return usage_me_error(401, "invalid or missing API key", None);
+    };
+    if token.starts_with("fbxc_") {
+        return usage_me_error(401, "invalid or missing API key", None);
+    }
+    let cfg = app.cfg();
+    if !cfg.management_key.is_empty()
+        && !cfg.management_key.starts_with("$2")
+        && crate::mgmt::constant_eq(&cfg.management_key, &token)
+    {
+        return usage_me_error(401, "invalid or missing API key", None);
+    }
+    let Some(client) = cfg.named_clients.iter().find(|c| crate::mgmt::constant_eq(&c.key, &token)) else {
+        return usage_me_error(401, "invalid or missing API key", None);
+    };
+    if let Err(denied) = app.clients.admit_status(client, req.headers()) {
+        return usage_me_error(denied.status, &denied.message, denied.retry_after);
+    }
+    if !client.codex_usage {
+        return usage_me_error(403, "codex-usage is not enabled for this key", None);
+    }
+    let Some(limit) = client.usd_per_month else {
+        return usage_me_error(404, "this key has no monthly USD budget", None);
+    };
+    app.clients.sync_app(&app);
+    match app.clients.monthly_usage(client, limit) {
+        Ok(body) => {
+            let mut resp = axum::Json(body).into_response();
+            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Err(crate::policy::MonthlyUsageError::Accounting(denied)) => {
+            usage_me_error(denied.status, &denied.message, denied.retry_after)
+        }
+        Err(crate::policy::MonthlyUsageError::UnrepresentableLimit) => {
+            usage_me_error(422, "this key's usd-per-month limit cannot be accurately represented for Codex usage", None)
+        }
+    }
 }
 
 /// A named client's admitted request: its address is recorded, and is news when new.
@@ -1275,6 +1350,10 @@ async fn favicon() -> Response {
     ([(header::CONTENT_TYPE, "image/x-icon"), (header::CACHE_CONTROL, "public, max-age=86400")], FAVICON)
         .into_response()
 }
+
+#[cfg(test)]
+#[path = "server/usage_me_tests.rs"]
+mod usage_me_tests;
 
 #[cfg(test)]
 mod tests {

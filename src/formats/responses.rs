@@ -1253,23 +1253,17 @@ fn finish_of(resp: &Value) -> Finish {
     }
 }
 
-fn parse_http_status(v: &Value) -> Option<u16> {
-    v.as_u64().and_then(|s| u16::try_from(s).ok()).filter(|s| (400..=599).contains(s))
-}
-
 pub(crate) fn parse_error_event(envelope: &Value, default_message: &str) -> Event {
     let raw_err = &envelope["error"];
     if let Some(msg) = raw_err.as_str() {
         let message = if msg.trim().is_empty() { default_message.to_string() } else { msg.to_string() };
-        let status = parse_http_status(&envelope["status"]).unwrap_or(500);
+        let status = super::error_http_status(envelope).unwrap_or(500);
         return Event::Error { status, message };
     }
     let e = if raw_err.is_object() { raw_err } else { envelope };
     let code = e["code"].as_str().unwrap_or_default().trim();
     let err_type = e["type"].as_str().unwrap_or_default().trim();
-    let status = parse_http_status(&envelope["status"])
-        .or_else(|| parse_http_status(&e["status"]))
-        .or_else(|| parse_http_status(&e["code"]))
+    let status = super::error_http_status(envelope)
         .unwrap_or_else(|| if !code.is_empty() { status_of_code(code) } else { status_of_code(err_type) });
     let message = e["message"]
         .as_str()

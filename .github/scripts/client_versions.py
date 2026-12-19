@@ -2,8 +2,10 @@
 """Report client releases daily; maintain one compatibility review issue weekly.
 
 `version` is the bundled identity, while `reviewed` is the latest upstream release
-whose compatibility was checked. A version difference alone does not mean Fusebox
-needs a release. The default and --dry-run never write to GitHub. --update-issues
+whose compatibility was checked. The two move independently: `reviewed` may be
+ahead of or behind `version`, and the review queue covers every release through
+max(latest, version). A version difference alone does not mean Fusebox needs a
+release. The default and --dry-run never write to GitHub. --update-issues
 requires GITHUB_TOKEN and GITHUB_REPOSITORY, and updates the issue without comments
 or repeated release notifications. Any failed release check prevents issue changes.
 """
@@ -75,7 +77,7 @@ def latest(source, token):
 
 def parse(version):
     """`0.161.0` -> (0, 161, 0); pre-releases (`0.162.0-alpha.2`) are not releases."""
-    if not re.fullmatch(r"\d+(\.\d+)*", version):
+    if not isinstance(version, str) or not re.fullmatch(r"\d+(\.\d+)*", version):
         return None
     return tuple(int(p) for p in version.split("."))
 
@@ -102,30 +104,65 @@ def load_clients():
         for key in ("version", "reviewed"):
             if parse(client[key]) is None:
                 raise ValueError(f"{name}: invalid {key} version")
-        if parse(client["reviewed"]) < parse(client["version"]):
-            raise ValueError(f"{name}: reviewed must not be older than the bundled identity")
     if ids != IDENTITIES.keys():
         raise ValueError("the client list must cover every supported client identity")
     return clients
 
 
+def review_target(client, newest):
+    """Highest release that must be reviewed: max(newest, bundled)."""
+    return newest if parse(newest) >= parse(client["version"]) else client["version"]
+
+
 def needs_review(client, newest):
-    return parse(newest) > parse(client["reviewed"])
+    return parse(review_target(client, newest)) > parse(client["reviewed"])
+
+
+def review_summary_line(client, newest):
+    reviewed, bundled = client["reviewed"], client["version"]
+    target = review_target(client, newest)
+    if parse(bundled) <= parse(reviewed):
+        return f"Reviewed **{reviewed}** → latest **{newest}**. Bundled identity: **{bundled}**."
+    if parse(newest) < parse(bundled):
+        return (
+            f"Reviewed **{reviewed}** → review through **{target}** "
+            f"(bundled identity **{bundled}**; release channel currently reports **{newest}**)."
+        )
+    if parse(newest) == parse(bundled):
+        return (
+            f"Reviewed **{reviewed}** → review through **{target}** "
+            f"(latest and bundled identity **{bundled}** are unreviewed)."
+        )
+    return (
+        f"Reviewed **{reviewed}** → review through **{target}** "
+        f"(latest **{newest}**; bundled identity **{bundled}** is also unreviewed)."
+    )
+
+
+def review_status(client, newest):
+    if not needs_review(client, newest):
+        return "reviewed"
+    if parse(client["version"]) > parse(client["reviewed"]):
+        if parse(newest) < parse(client["version"]):
+            return f"review pending (through bundled {client['version']})"
+        return "review pending (bundled unreviewed)"
+    return "review pending"
 
 
 def issue_body(pending):
     lines = [
         MARKER,
-        "Upstream releases need a compatibility review. A newer release does not by itself mean Fusebox is incompatible or needs an update.",
+        "Upstream or bundled client releases need a compatibility review. A newer release does not by itself mean Fusebox is incompatible or needs an update.",
         "",
         "This weekly review collects all clients in one issue. Daily checks stay in the Actions summary; later releases update this issue without comments.",
     ]
     for client, newest in pending:
+        target = review_target(client, newest)
         lines += [
             "",
             f"### {client['name']}",
             "",
-            f"Reviewed **{client['reviewed']}** → latest **{newest}**. Bundled identity: **{client['version']}**.",
+            review_summary_line(client, newest),
             "",
             IDENTITIES[client["id"]],
             "",
@@ -134,7 +171,7 @@ def issue_body(pending):
         if client.get("notes"):
             lines.append(f"- Release notes: {client['notes']}")
         if client.get("compare"):
-            url = client["compare"].format(**{"from": client["reviewed"], "to": newest})
+            url = client["compare"].format(**{"from": client["reviewed"], "to": target})
             lines.append(f"- Changes since the last review: {url}")
         source = client["source"]
         if source.get("url"):
@@ -147,8 +184,9 @@ def issue_body(pending):
         "A review with no required code change still advances `reviewed`.",
         "",
         "Only change `version` and its matching Rust constants when updating the bundled identity; "
-        "automatic runtime identities can already be newer. Do not blindly change a version to claim compatibility. "
-        "The issue closes after all releases have been reviewed.",
+        "automatic runtime identities can already be newer, and `reviewed` may lag `version` until those releases are inspected. "
+        "Do not blindly change `version` or `reviewed` to claim compatibility. "
+        "The issue closes after all queued releases have been reviewed.",
     ]
     return "\n".join(lines)
 
@@ -215,7 +253,7 @@ class Issues:
         else:
             for issue in reviews:
                 self.close(issue, "completed")
-            action = "all upstream releases have been reviewed"
+            action = "all queued releases have been reviewed"
         # Retire only automation-owned version alerts, after the new review is saved.
         # No comments: legacy alerts and later releases must not keep sending mail.
         pending_ids = {client["id"] for client, _ in pending}
@@ -255,8 +293,7 @@ def main(argv=None):
             continue
         if needs_review(client, newest):
             pending.append((client, newest))
-        rows.append((client["name"], client["version"], client["reviewed"], newest,
-                     "review pending" if needs_review(client, newest) else "reviewed"))
+        rows.append((client["name"], client["version"], client["reviewed"], newest, review_status(client, newest)))
     table = ["| Client | Bundled identity | Reviewed | Latest | Status |", "|---|---|---|---|---|"]
     table += [f"| {a} | {b} | {c} | {d} | {e} |" for a, b, c, d, e in rows]
     table += ["", "Version drift is informational; runtime identities may already be newer. "

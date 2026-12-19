@@ -65,7 +65,7 @@ test('client limits read as one line, with what was used when it is known', () =
   const run = load();
   const client = { id: 'laptop', label: 'Laptop', key: 'k', 'requests-per-minute': 60, 'tokens-per-day': 5000000, 'usd-per-month': 100, models: ['claude-*'], 'user-agents': ['claude-cli/*'] };
   const text = run(`namedLimitsText(${JSON.stringify(client)})`);
-  assert.match(text, /^60 a minute · 5M tokens today · \$100 this month · claude-\* · from claude-cli\/\*$/);
+  assert.match(text, /^60 a minute · Limit 5M tokens today · Limit \$100 this month · claude-\* · from claude-cli\/\*$/);
   run(`S.config.clientUsage = { clients: { laptop: { tokens_today: 1200000, usd_month: 3.1 } } }`);
   assert.match(run(`namedLimitsText(${JSON.stringify(client)})`), /1\.2M of 5M tokens today · \$3\.10 of \$100 this month/);
   assert.match(run(`namedLimitsText({ id: 'x', expires: '2001-01-31' })`), /^expired /);
