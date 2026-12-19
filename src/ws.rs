@@ -1041,6 +1041,9 @@ async fn native_turn(
         crate::siwc::sanitize_body(&mut payload, &upstream_model, true, suffix.is_some());
     } else {
         crate::upstream::sanitize_codex_body(&mut payload, &upstream_model, true);
+        if crate::upstream::account_uses_chatgpt_codex_audio_url(&acct) {
+            crate::upstream::normalize_codex_input_audio(&mut payload);
+        }
     }
     if let Some(r) = &suffix
         && let Some(e) = r.effort_level()
@@ -1239,7 +1242,8 @@ async fn native_turn(
         parser.feed_event(None, "", Some(&v), &mut evs);
         let private = drop_private && proxy::private_frame(None, Some(&v), &evs);
         for ev in evs.drain(..) {
-            saw_first_token |= matches!(ev, Event::Text(_) | Event::Reasoning(_) | Event::ToolStart { .. });
+            saw_first_token |=
+                matches!(ev, Event::Text(_) | Event::Commentary(_) | Event::Reasoning(_) | Event::ToolStart { .. });
             aggregate.push(&ev);
             tracker.observe_stream_event(&ev);
             match ev {

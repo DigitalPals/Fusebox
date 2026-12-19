@@ -522,10 +522,7 @@ pub async fn complete_login_with(app: &Arc<App>, state: &str, code: &str, client
             if !siwc.origin.holds(&acct) {
                 return Err(anyhow!("that Codex sign-in changed since binding started; start again"));
             }
-            let client_id =
-                client_id.map(str::trim).filter(|c| !c.is_empty()).map(String::from).or(siwc.client_id).ok_or_else(
-                    || anyhow!("OpenAI's redirect named no issued client_id; paste the whole redirect URL"),
-                )?;
+            let client_id = crate::siwc::resolve_callback_client_id(siwc.client_id.as_deref(), client_id)?;
             let grant = crate::siwc::exchange(app, &acct, code.trim(), &client_id, &verifier, &siwc.device_id).await?;
             crate::siwc::bind(app, &acct, grant, &siwc.origin).await?;
             app.broadcast("accounts", Value::Null);

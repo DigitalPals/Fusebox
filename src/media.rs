@@ -941,6 +941,9 @@ pub async fn compact(app: Arc<App>, headers: HeaderMap, body: Value) -> Outcome 
             let mut req = body;
             if acct.provider == Provider::Codex && oauth {
                 upstream::sanitize_codex_body(&mut req, &upstream_model, false);
+                if upstream::account_uses_chatgpt_codex_audio_url(&acct) {
+                    upstream::normalize_codex_input_audio(&mut req);
+                }
             } else {
                 req["model"] = upstream_model.clone().into();
             }

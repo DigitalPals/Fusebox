@@ -38,6 +38,188 @@ fn sig_to_encrypted(sig: &Sig) -> String {
 
 // ------------------------------------------------------------------ request in
 
+#[derive(Default)]
+struct ToolRegistry {
+    used_names: HashSet<String>,
+    top_level: HashSet<String>,
+    declared_top: HashSet<String>,
+    ns_forward: HashMap<(String, String), String>,
+    /// Unambiguous bare name -> flattened name for namespaced tools (None if defined in 2+ namespaces).
+    bare_ns: HashMap<String, Option<String>>,
+}
+
+impl ToolRegistry {
+    fn reserve_top_level(&mut self, tools: &[Value]) {
+        for t in tools {
+            if matches!(t["type"].as_str(), Some("function" | "custom"))
+                && let Some(name) = t["name"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            {
+                self.used_names.insert(name.to_string());
+                self.top_level.insert(name.to_string());
+            }
+        }
+    }
+
+    fn pick_unique_name(&mut self, base: &str) -> String {
+        if self.used_names.insert(base.to_string()) {
+            return base.to_string();
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{base}_{suffix}");
+            if self.used_names.insert(candidate.clone()) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
+    fn record_bare_ns(&mut self, orig: &str, flattened: &str) {
+        self.bare_ns
+            .entry(orig.to_string())
+            .and_modify(|slot| {
+                if slot.as_deref() != Some(flattened) {
+                    *slot = None;
+                }
+            })
+            .or_insert_with(|| Some(flattened.to_string()));
+    }
+
+    fn push_function(req: &mut Request, name: String, t: &Value, fallback_desc: Option<&str>) {
+        let desc = t["description"].as_str().unwrap_or_default();
+        let description = if desc.is_empty() { fallback_desc.unwrap_or_default() } else { desc }.to_string();
+        req.tools.push(Tool { name, description, parameters: super::chat::params_or_empty(&t["parameters"]) });
+    }
+
+    fn push_custom(req: &mut Request, name: String, t: &Value, fallback_desc: Option<&str>) {
+        req.custom_tools.push(name.clone());
+        let desc = t["description"].as_str().unwrap_or_default();
+        let mut description = if desc.is_empty() { fallback_desc.unwrap_or_default() } else { desc }.to_string();
+        if let Some(def) = t["format"]["definition"].as_str() {
+            description.push_str("\n\nThe `input` argument must follow this grammar:\n");
+            description.push_str(def);
+        }
+        req.tools.push(Tool {
+            name,
+            description,
+            parameters: json!({
+                "type": "object",
+                "properties": { "input": { "type": "string", "description": "Raw tool input" } },
+                "required": ["input"]
+            }),
+        });
+    }
+
+    fn register_tools(&mut self, tools: &[Value], req: &mut Request) {
+        for t in tools {
+            match t["type"].as_str() {
+                Some("function") => {
+                    let name = t["name"].as_str().unwrap_or_default().to_string();
+                    if !name.is_empty() && !self.declared_top.insert(name.clone()) {
+                        continue;
+                    }
+                    if !name.is_empty() {
+                        self.used_names.insert(name.clone());
+                        self.top_level.insert(name.clone());
+                    }
+                    Self::push_function(req, name, t, None);
+                }
+                Some("custom") => {
+                    let name = t["name"].as_str().unwrap_or_default().to_string();
+                    if !name.is_empty() && !self.declared_top.insert(name.clone()) {
+                        continue;
+                    }
+                    if !name.is_empty() {
+                        self.used_names.insert(name.clone());
+                        self.top_level.insert(name.clone());
+                    }
+                    Self::push_custom(req, name, t, None);
+                }
+                Some("namespace") => {
+                    let ns = t["name"].as_str().map(str::trim).unwrap_or_default();
+                    let ns_desc = t["description"].as_str().filter(|s| !s.is_empty());
+                    for sub in t["tools"].as_array().into_iter().flatten() {
+                        let sub_type = sub["type"].as_str().unwrap_or("function").trim();
+                        if !matches!(sub_type, "function" | "custom") {
+                            continue;
+                        }
+                        let orig = sub["name"].as_str().map(str::trim).unwrap_or_default();
+                        if orig.is_empty() {
+                            continue;
+                        }
+                        if ns.is_empty() {
+                            if !self.declared_top.insert(orig.to_string()) {
+                                continue;
+                            }
+                            self.used_names.insert(orig.to_string());
+                            self.top_level.insert(orig.to_string());
+                            if sub_type == "custom" {
+                                Self::push_custom(req, orig.to_string(), sub, ns_desc);
+                            } else {
+                                Self::push_function(req, orig.to_string(), sub, ns_desc);
+                            }
+                            continue;
+                        }
+                        let key = (ns.to_string(), orig.to_string());
+                        if self.ns_forward.contains_key(&key) {
+                            continue;
+                        }
+                        let candidate = if orig == ns || orig.starts_with(&format!("{ns}__")) {
+                            orig.to_string()
+                        } else {
+                            format!("{ns}__{orig}")
+                        };
+                        let flattened = self.pick_unique_name(&candidate);
+                        self.ns_forward.insert(key, flattened.clone());
+                        self.record_bare_ns(orig, &flattened);
+                        req.tool_namespaces.insert(flattened.clone(), (ns.to_string(), orig.to_string()));
+                        if sub_type == "custom" {
+                            Self::push_custom(req, flattened, sub, ns_desc);
+                        } else {
+                            Self::push_function(req, flattened, sub, ns_desc);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_namespaced(&self, ns: &str, name: &str) -> Option<String> {
+        let ns = ns.trim();
+        let name = name.trim();
+        if ns.is_empty() || name.is_empty() {
+            return None;
+        }
+        self.ns_forward.get(&(ns.to_string(), name.to_string())).cloned()
+    }
+
+    fn resolve_call(&self, ns: Option<&str>, name: &str) -> String {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return name.to_string();
+        }
+        if let Some(ns) = ns.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(mapped) = self.ns_forward.get(&(ns.to_string(), trimmed.to_string())) {
+                return mapped.clone();
+            }
+            if trimmed != ns && !trimmed.starts_with(&format!("{ns}__")) {
+                let fallback = format!("{ns}__{trimmed}");
+                if !self.top_level.contains(&fallback) {
+                    return fallback;
+                }
+            }
+            return trimmed.to_string();
+        }
+        if !self.top_level.contains(trimmed)
+            && let Some(Some(mapped)) = self.bare_ns.get(trimmed)
+        {
+            return mapped.clone();
+        }
+        name.to_string()
+    }
+}
+
 pub fn parse_request(v: &Value) -> Result<Request, String> {
     let mut req = Request {
         max_tokens: v["max_output_tokens"].as_u64(),
@@ -68,34 +250,32 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         _ => None,
     };
 
-    for t in v["tools"].as_array().into_iter().flatten() {
-        match t["type"].as_str() {
-            Some("function") => req.tools.push(Tool {
-                name: t["name"].as_str().unwrap_or_default().to_string(),
-                description: t["description"].as_str().unwrap_or_default().to_string(),
-                parameters: super::chat::params_or_empty(&t["parameters"]),
-            }),
-            Some("custom") => {
-                let name = t["name"].as_str().unwrap_or_default().to_string();
-                req.custom_tools.push(name.clone());
-                let mut description = t["description"].as_str().unwrap_or_default().to_string();
-                if let Some(def) = t["format"]["definition"].as_str() {
-                    description.push_str("\n\nThe `input` argument must follow this grammar:\n");
-                    description.push_str(def);
-                }
-                req.tools.push(Tool {
-                    name,
-                    description,
-                    parameters: json!({
-                        "type": "object",
-                        "properties": { "input": { "type": "string", "description": "Raw tool input" } },
-                        "required": ["input"]
-                    }),
-                });
+    let mut registry = ToolRegistry::default();
+    if let Some(tools) = v["tools"].as_array() {
+        registry.reserve_top_level(tools);
+    }
+    if let Some(items) = v["input"].as_array() {
+        for it in items {
+            if it["type"].as_str() == Some("additional_tools")
+                && let Some(extra) = it["tools"].as_array()
+            {
+                registry.reserve_top_level(extra);
             }
-            _ => {}
         }
     }
+    if let Some(tools) = v["tools"].as_array() {
+        registry.register_tools(tools, &mut req);
+    }
+    if let Some(items) = v["input"].as_array() {
+        for it in items {
+            if it["type"].as_str() == Some("additional_tools")
+                && let Some(extra) = it["tools"].as_array()
+            {
+                registry.register_tools(extra, &mut req);
+            }
+        }
+    }
+
     req.tool_choice = match &v["tool_choice"] {
         Value::String(s) if s == "none" => ToolChoice::None,
         Value::String(s) if s == "required" => ToolChoice::Required,
@@ -110,10 +290,16 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     .into_iter()
                     .flatten()
                     .filter(|item| {
-                        item.get("namespace").is_none_or(Value::is_null)
-                            && matches!(item.get("type").and_then(Value::as_str), None | Some("function" | "custom"))
+                        matches!(item.get("type").and_then(Value::as_str), None | Some("function" | "custom"))
                     })
-                    .filter_map(|item| item["name"].as_str().filter(|n| !n.is_empty()).map(String::from))
+                    .filter_map(|item| {
+                        let name = item["name"].as_str().map(str::trim).filter(|n| !n.is_empty())?;
+                        match item.get("namespace") {
+                            None | Some(Value::Null) => Some(name.to_string()),
+                            Some(Value::String(ns)) => registry.resolve_namespaced(ns, name),
+                            _ => None,
+                        }
+                    })
                     .collect();
                 if tools.is_empty() {
                     ToolChoice::None
@@ -122,21 +308,30 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                 }
             }
         }
-        Value::Object(o) => {
-            o.get("name").and_then(Value::as_str).map(|n| ToolChoice::Tool(n.to_string())).unwrap_or_default()
-        }
+        Value::Object(o) => match o.get("namespace") {
+            None | Some(Value::Null) => {
+                o.get("name").and_then(Value::as_str).map(|n| ToolChoice::Tool(n.to_string())).unwrap_or_default()
+            }
+            Some(Value::String(ns)) => o
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(|n| registry.resolve_namespaced(ns, n))
+                .map(ToolChoice::Tool)
+                .unwrap_or(ToolChoice::None),
+            _ => ToolChoice::None,
+        },
         _ => ToolChoice::Auto,
     };
 
     match &v["input"] {
         Value::String(s) => req.messages.push(Message { role: Role::User, parts: vec![Part::Text(s.clone())] }),
-        Value::Array(items) => parse_items(items, &mut req),
+        Value::Array(items) => parse_items(items, &mut req, &registry)?,
         _ => {}
     }
     Ok(req)
 }
 
-pub fn parse_items(items: &[Value], req: &mut Request) {
+fn parse_items(items: &[Value], req: &mut Request, registry: &ToolRegistry) -> Result<(), String> {
     for it in items {
         let kind = it["type"].as_str().unwrap_or(if it.get("role").is_some() { "message" } else { "" });
         match kind {
@@ -149,39 +344,54 @@ pub fn parse_items(items: &[Value], req: &mut Request) {
                     } else {
                         req.messages.push(Message {
                             role: if role == "developer" { Role::Developer } else { Role::System },
-                            parts: content_parts(&it["content"]),
+                            parts: content_parts(&it["content"])?,
                         });
                     }
                     continue;
                 }
-                let parts = content_parts(&it["content"]);
+                let mut parts = content_parts(&it["content"])?;
                 let role = if role == "assistant" { Role::Assistant } else { Role::User };
+                if role == Role::Assistant && it["phase"].as_str() == Some("commentary") {
+                    for part in &mut parts {
+                        if let Part::Text(t) = part {
+                            *part = Part::Commentary(std::mem::take(t));
+                        }
+                    }
+                }
                 req.messages.push(Message { role, parts });
             }
-            "function_call" => req.messages.push(Message {
-                role: Role::Assistant,
-                parts: vec![Part::ToolCall {
-                    id: it["call_id"].as_str().unwrap_or_default().to_string(),
-                    name: it["name"].as_str().unwrap_or_default().to_string(),
-                    args: args_string(&it["arguments"]),
-                    sig: None,
-                }],
-            }),
-            "custom_tool_call" => req.messages.push(Message {
-                role: Role::Assistant,
-                parts: vec![Part::ToolCall {
-                    id: it["call_id"].as_str().unwrap_or_default().to_string(),
-                    name: it["name"].as_str().unwrap_or_default().to_string(),
-                    args: json!({ "input": it["input"].as_str().unwrap_or_default() }).to_string(),
-                    sig: None,
-                }],
-            }),
+            "function_call" => {
+                let raw_name = it["name"].as_str().unwrap_or_default();
+                let name = registry.resolve_call(it["namespace"].as_str(), raw_name);
+                req.messages.push(Message {
+                    role: Role::Assistant,
+                    parts: vec![Part::ToolCall {
+                        id: it["call_id"].as_str().unwrap_or_default().to_string(),
+                        name,
+                        args: args_string(&it["arguments"]),
+                        sig: None,
+                    }],
+                });
+            }
+            "custom_tool_call" => {
+                let raw_name = it["name"].as_str().unwrap_or_default();
+                let name = registry.resolve_call(it["namespace"].as_str(), raw_name);
+                req.messages.push(Message {
+                    role: Role::Assistant,
+                    parts: vec![Part::ToolCall {
+                        id: it["call_id"].as_str().unwrap_or_default().to_string(),
+                        name,
+                        args: json!({ "input": it["input"].as_str().unwrap_or_default() }).to_string(),
+                        sig: None,
+                    }],
+                });
+            }
             "function_call_output" | "custom_tool_call_output" => {
                 let content = match &it["output"] {
                     Value::String(s) => vec![Part::Text(s.clone())],
-                    Value::Array(_) => content_parts(&it["output"]),
+                    Value::Array(_) => content_parts(&it["output"])?,
                     Value::Object(_) => {
-                        let parsed = content_parts(&Value::Array(vec![it["output"].clone()]));
+                        let parsed = content_parts(&Value::Array(vec![it["output"].clone()]))?;
                         if !parsed.is_empty() {
                             parsed
                         } else if matches!(it["output"]["type"].as_str(), Some("input_file" | "input_image")) {
@@ -219,20 +429,29 @@ pub fn parse_items(items: &[Value], req: &mut Request) {
             _ => {}
         }
     }
+    Ok(())
 }
 
-fn content_parts(v: &Value) -> Vec<Part> {
+fn content_parts(v: &Value) -> Result<Vec<Part>, String> {
     match v {
-        Value::String(s) => vec![Part::Text(s.clone())],
-        Value::Array(items) => items
-            .iter()
-            .flat_map(|c| {
+        Value::String(s) => Ok(vec![Part::Text(s.clone())]),
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for c in items {
                 let part = match c["type"].as_str() {
                     Some("input_text") | Some("output_text") | Some("text") => {
                         c["text"].as_str().map(|t| Part::Text(t.to_string()))
                     }
                     Some("refusal") => c["refusal"].as_str().map(|t| Part::Text(t.to_string())),
                     Some("input_image") => c["image_url"].as_str().map(|u| Part::Image(Image::from_url(u))),
+                    Some("input_audio") => Some(Part::Audio(Audio::from_openai_part(c).ok_or_else(|| {
+                        "invalid `input_audio` content part: missing audio data or `audio_url`".to_string()
+                    })?)),
+                    Some(kind @ ("video_url" | "input_video")) => {
+                        return Err(format!(
+                            "unsupported content part type `{kind}`: target does not support video inputs"
+                        ));
+                    }
                     Some("input_file") => {
                         let filename = c["filename"].as_str().filter(|s| !s.is_empty()).map(String::from);
                         if let Some(data) = c["file_data"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -253,14 +472,26 @@ fn content_parts(v: &Value) -> Vec<Part> {
                     }
                     _ => None,
                 };
-                let mut parts: Vec<Part> = part.into_iter().collect();
-                if !parts.is_empty() && c["prompt_cache_breakpoint"]["mode"] == "explicit" {
-                    parts.push(Part::CacheBreakpoint(c["prompt_cache_breakpoint"].clone()));
+                if let Some(p) = part {
+                    out.push(p);
+                    if c["prompt_cache_breakpoint"]["mode"] == "explicit" {
+                        out.push(Part::CacheBreakpoint(c["prompt_cache_breakpoint"].clone()));
+                    }
                 }
-                parts
-            })
-            .collect(),
-        _ => vec![],
+            }
+            Ok(out)
+        }
+        _ => Ok(vec![]),
+    }
+}
+
+fn input_audio_part(audio: &Audio) -> Value {
+    match audio {
+        Audio::Base64 { format, data } => super::object([
+            ("type", "input_audio".into()),
+            ("input_audio", super::object([("data", data.as_str().into()), ("format", format.as_str().into())])),
+        ]),
+        Audio::Url(url) => super::object([("type", "input_audio".into()), ("audio_url", url.as_str().into())]),
     }
 }
 
@@ -276,6 +507,32 @@ pub struct BuildOpts {
     pub default_reasoning: bool,
     /// Backend accepts Responses `input_file` parts (OpenAI/Codex); others (xAI, Meta) get safe text placeholders.
     pub supports_input_file: bool,
+    /// Emit `phase` (`"commentary"` / `"final_answer"`) on replayed assistant messages.
+    pub emit_assistant_phase: bool,
+}
+
+/// Whether inferred assistant message phases (`"commentary"` / `"final_answer"`)
+/// should be emitted when replaying history to a Responses target.
+pub fn should_emit_assistant_phase(codex_provider: bool, model: &str) -> bool {
+    let base = model.trim().rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    if base.starts_with("gpt-")
+        || base.starts_with("codex")
+        || base.starts_with("o1")
+        || base.starts_with("o3")
+        || base.starts_with("o4")
+    {
+        return true;
+    }
+    if base.starts_with("grok-")
+        || base.starts_with("muse-")
+        || base.starts_with("kimi-")
+        || base.starts_with("claude-")
+        || base.starts_with("gemini-")
+        || base.starts_with("swe-")
+    {
+        return false;
+    }
+    codex_provider
 }
 
 fn native_input_file_part(doc: &Document, allow_input_file: bool) -> Option<Value> {
@@ -325,9 +582,24 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
     let custom: HashSet<&str> =
         if opts.custom_tools { req.custom_tools.iter().map(String::as_str).collect() } else { HashSet::new() };
     let mut custom_calls: HashSet<String> = HashSet::new();
+    let mut pending_assistant_msg: Option<usize> = None;
+    let finalize_assistant_phase = |input: &mut [Value], pending: &mut Option<usize>, phase: &str| {
+        if let Some(idx) = pending.take()
+            && let Some(obj) = input.get_mut(idx).and_then(Value::as_object_mut)
+        {
+            obj.insert("phase".into(), phase.into());
+        }
+    };
     for m in &req.messages {
+        if opts.emit_assistant_phase && m.role != Role::Assistant {
+            finalize_assistant_phase(&mut input, &mut pending_assistant_msg, "final_answer");
+        }
         let mut content = Vec::new();
-        let flush = |content: &mut Vec<Value>, input: &mut Vec<Value>| {
+        let mut content_commentary = false;
+        let flush = |content: &mut Vec<Value>,
+                     content_commentary: &mut bool,
+                     input: &mut Vec<Value>,
+                     pending: &mut Option<usize>| {
             if !content.is_empty() {
                 let role = match m.role {
                     Role::System => "system",
@@ -335,28 +607,60 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                     Role::Assistant => "assistant",
                     Role::User => "user",
                 };
-                input.push(super::object([
+                let is_commentary = std::mem::take(content_commentary);
+                let mut item = super::object([
                     ("type", "message".into()),
                     ("role", role.into()),
                     ("content", Value::Array(std::mem::take(content))),
-                ]));
+                ]);
+                if m.role == Role::Assistant && opts.emit_assistant_phase {
+                    finalize_assistant_phase(input, pending, "commentary");
+                    if is_commentary {
+                        item["phase"] = "commentary".into();
+                        input.push(item);
+                    } else {
+                        input.push(item);
+                        *pending = Some(input.len() - 1);
+                    }
+                } else {
+                    input.push(item);
+                }
+            } else {
+                *content_commentary = false;
             }
         };
         for p in &m.parts {
             match p {
                 Part::Text(t) => {
+                    if content_commentary && !content.is_empty() {
+                        flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+                    }
+                    let ty = if m.role == Role::Assistant { "output_text" } else { "input_text" };
+                    content.push(json!({ "type": ty, "text": t }));
+                }
+                Part::Commentary(t) => {
+                    if !content_commentary && !content.is_empty() {
+                        flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+                    }
+                    content_commentary = m.role == Role::Assistant;
                     let ty = if m.role == Role::Assistant { "output_text" } else { "input_text" };
                     content.push(json!({ "type": ty, "text": t }));
                 }
                 Part::Image(i) if m.role == Role::User => {
                     content.push(super::object([("type", "input_image".into()), ("image_url", i.to_url().into())]));
                 }
+                Part::Audio(a) if m.role == Role::User => {
+                    content.push(input_audio_part(a));
+                }
                 Part::Document(d) if m.role == Role::User => {
                     content.push(input_file_part(d, opts.supports_input_file));
                 }
                 Part::CacheBreakpoint(metadata) => super::mark_openai_breakpoint(&mut content, metadata),
                 Part::Reasoning { text, sig: Some(sig @ Sig::Codex { .. }) } => {
-                    flush(&mut content, &mut input);
+                    flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+                    if opts.emit_assistant_phase {
+                        finalize_assistant_phase(&mut input, &mut pending_assistant_msg, "commentary");
+                    }
                     let summary: Vec<Value> =
                         if text.is_empty() { vec![] } else { vec![json!({ "type": "summary_text", "text": text })] };
                     input.push(super::object([
@@ -366,7 +670,10 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                     ]));
                 }
                 Part::ToolCall { id, name, args, .. } => {
-                    flush(&mut content, &mut input);
+                    flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+                    if opts.emit_assistant_phase {
+                        finalize_assistant_phase(&mut input, &mut pending_assistant_msg, "commentary");
+                    }
                     if custom.contains(name.as_str()) {
                         custom_calls.insert(id.clone());
                         let raw = parse_args(args);
@@ -385,7 +692,10 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                     }
                 }
                 Part::ToolResult { id, content: c, .. } => {
-                    flush(&mut content, &mut input);
+                    flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+                    if opts.emit_assistant_phase {
+                        finalize_assistant_phase(&mut input, &mut pending_assistant_msg, "final_answer");
+                    }
                     let ty = if custom_calls.contains(id) { "custom_tool_call_output" } else { "function_call_output" };
                     let mut media: Vec<Value> = Vec::new();
                     let mut extra_text: Vec<String> = Vec::new();
@@ -396,6 +706,9 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                                     ("type", "input_image".into()),
                                     ("image_url", i.to_url().into()),
                                 ]));
+                            }
+                            Part::Audio(a) => {
+                                media.push(input_audio_part(a));
                             }
                             Part::Document(d) => {
                                 if let Some(native) = native_input_file_part(d, opts.supports_input_file) {
@@ -419,6 +732,7 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                                     ("type", "input_image".into()),
                                     ("image_url", image.to_url().into()),
                                 ])),
+                                Part::Audio(audio) => content.push(input_audio_part(audio)),
                                 Part::Document(doc) => content.push(input_file_part(doc, opts.supports_input_file)),
                                 Part::CacheBreakpoint(metadata) => {
                                     super::mark_openai_breakpoint(&mut content, metadata)
@@ -457,7 +771,10 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                 _ => {}
             }
         }
-        flush(&mut content, &mut input);
+        flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+    }
+    if opts.emit_assistant_phase {
+        finalize_assistant_phase(&mut input, &mut pending_assistant_msg, "final_answer");
     }
 
     let mut o = Map::with_capacity(15);
@@ -656,12 +973,37 @@ pub(super) fn passthrough_text_delta(data: &str) -> Option<PassthroughTextDelta<
 
 pub(crate) const EMPTY_INCOMPLETE_ERROR: &str = "upstream returned an empty incomplete response";
 
+#[derive(Clone, PartialEq, Eq)]
+enum MsgKey {
+    Id(String),
+    Index(usize),
+    Unkeyed,
+}
+
+impl MsgKey {
+    fn from(output_index: Option<usize>, item_id: Option<&str>) -> Self {
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            Self::Id(id.to_string())
+        } else if let Some(idx) = output_index {
+            Self::Index(idx)
+        } else {
+            Self::Unkeyed
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Parser {
     started: bool,
     had_args: HashSet<usize>,
     custom: HashSet<usize>,
     reasoning_parts: HashMap<usize, u64>,
+    /// Message item IDs announced with `phase: "commentary"`.
+    commentary_by_id: HashSet<String>,
+    /// Output indices announced with `phase: "commentary"`.
+    commentary_by_idx: HashSet<usize>,
+    /// Key of the most recently emitted non-empty message item (commentary or visible).
+    last_msg_key: Option<MsgKey>,
     /// Emitted content part indices for messages carrying an `item_id` (zero-alloc lookup on deltas).
     seen_parts_by_id: HashMap<String, HashSet<usize>>,
     /// Emitted `(output_index, content_index)` for deltas/items that had NO `item_id`.
@@ -679,6 +1021,33 @@ pub struct Parser {
 }
 
 impl Parser {
+    fn record_commentary(&mut self, output_index: Option<usize>, item: &Value) {
+        if item["phase"].as_str() == Some("commentary") {
+            if let Some(idx) = output_index {
+                self.commentary_by_idx.insert(idx);
+            }
+            if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                self.commentary_by_id.insert(id.to_string());
+            }
+        }
+    }
+
+    fn is_commentary(&self, output_index: Option<usize>, item_id: Option<&str>) -> bool {
+        if let Some(id) = item_id.filter(|s| !s.is_empty())
+            && self.commentary_by_id.contains(id)
+        {
+            return true;
+        }
+        output_index.is_some_and(|idx| self.commentary_by_idx.contains(&idx))
+    }
+
+    fn note_message_key(&mut self, output_index: Option<usize>, item_id: Option<&str>) -> bool {
+        let key = MsgKey::from(output_index, item_id);
+        let switched = self.last_msg_key.as_ref().is_some_and(|prev| prev != &key);
+        self.last_msg_key = Some(key);
+        switched
+    }
+
     fn record_part(&mut self, output_index: Option<usize>, item_id: Option<&str>, content_index: usize) {
         if let Some(idx) = output_index {
             self.seen_parts_by_idx_any.insert((idx, content_index));
@@ -712,34 +1081,53 @@ impl Parser {
     }
 
     fn emit_message_parts(&mut self, output_index: usize, item: &Value, first_message: bool, out: &mut Vec<Event>) {
+        self.record_commentary(Some(output_index), item);
         let item_id = item["id"].as_str().filter(|s| !s.is_empty());
+        let commentary =
+            item["phase"].as_str() == Some("commentary") || self.is_commentary(Some(output_index), item_id);
         for (cidx, c) in item["content"].as_array().into_iter().flatten().enumerate() {
-            let text = if c["type"].as_str() == Some("refusal") { c["refusal"].as_str() } else { c["text"].as_str() };
+            let is_refusal = c["type"].as_str() == Some("refusal");
+            let text = if is_refusal { c["refusal"].as_str() } else { c["text"].as_str() };
             if let Some(t) = text.filter(|t| !t.is_empty())
                 && !self.part_seen(output_index, item_id, cidx, first_message)
             {
                 self.record_part(Some(output_index), item_id, cidx);
                 self.produced_output = true;
-                out.push(Event::Text(t.to_string()));
+                if self.note_message_key(Some(output_index), item_id) {
+                    out.push(Event::MessageBreak);
+                }
+                if commentary && !is_refusal {
+                    out.push(Event::Commentary(t.to_string()));
+                } else {
+                    out.push(Event::Text(t.to_string()));
+                }
             }
         }
     }
 
     pub(crate) fn append_passthrough_text_delta(&mut self, data: &str, aggregate: &mut Aggregate) -> bool {
         let Some(delta) = passthrough_text_delta(data) else { return false };
+        let raw_idx = delta.output_index.map(|n| n as usize);
         let item_id = delta.item_id.as_ref().map(|s| s.as_cow());
-        self.record_part(
-            delta.output_index.map(|n| n as usize),
-            item_id.as_deref(),
-            delta.content_index.unwrap_or_default() as usize,
-        );
+        self.record_part(raw_idx, item_id.as_deref(), delta.content_index.unwrap_or_default() as usize);
         if !delta.delta.is_empty() {
             self.produced_output = true;
-            if !matches!(aggregate.parts.last(), Some(Part::Text(_))) {
-                aggregate.parts.push(Part::Text(String::new()));
-            }
-            if let Some(Part::Text(text)) = aggregate.parts.last_mut() {
-                delta.delta.append_to(text);
+            let switched = self.note_message_key(raw_idx, item_id.as_deref());
+            let commentary = self.is_commentary(raw_idx, item_id.as_deref());
+            if commentary {
+                if switched || !matches!(aggregate.parts.last(), Some(Part::Commentary(_))) {
+                    aggregate.parts.push(Part::Commentary(String::new()));
+                }
+                if let Some(Part::Commentary(text)) = aggregate.parts.last_mut() {
+                    delta.delta.append_to(text);
+                }
+            } else {
+                if switched || !matches!(aggregate.parts.last(), Some(Part::Text(_))) {
+                    aggregate.parts.push(Part::Text(String::new()));
+                }
+                if let Some(Part::Text(text)) = aggregate.parts.last_mut() {
+                    delta.delta.append_to(text);
+                }
             }
         }
         true
@@ -873,6 +1261,7 @@ impl StreamParser for Parser {
         self.record_part(output_index, item_id, content_index);
         if non_empty {
             self.produced_output = true;
+            self.note_message_key(output_index, item_id);
         }
     }
 
@@ -905,6 +1294,7 @@ impl StreamParser for Parser {
                 }
                 match item["type"].as_str() {
                     Some("reasoning") => out.push(Event::ReasoningStart),
+                    Some("message") => self.record_commentary(v["output_index"].as_u64().map(|n| n as usize), item),
                     Some("function_call") | Some("custom_tool_call") => {
                         if item["type"] == "custom_tool_call" {
                             self.custom.insert(idx);
@@ -929,7 +1319,14 @@ impl StreamParser for Parser {
                 self.record_part(raw_idx, item_id, cidx);
                 if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
                     self.produced_output = true;
-                    out.push(Event::Text(d.to_string()));
+                    if self.note_message_key(raw_idx, item_id) {
+                        out.push(Event::MessageBreak);
+                    }
+                    if kind == "response.output_text.delta" && self.is_commentary(raw_idx, item_id) {
+                        out.push(Event::Commentary(d.to_string()));
+                    } else {
+                        out.push(Event::Text(d.to_string()));
+                    }
                 }
             }
             "response.custom_tool_call_input.delta" => {
@@ -1035,6 +1432,7 @@ pub(crate) fn full_to_events_checked(v: &Value, reject_empty_incomplete: bool) -
     let r = if v["response"].is_object() { &v["response"] } else { v };
     let mut out =
         vec![Event::Start { id: r["id"].as_str().map(String::from), model: r["model"].as_str().map(String::from) }];
+    let mut emitted_message = false;
     for (i, item) in r["output"].as_array().into_iter().flatten().enumerate() {
         match item["type"].as_str() {
             Some("reasoning") => {
@@ -1048,15 +1446,25 @@ pub(crate) fn full_to_events_checked(v: &Value, reject_empty_incomplete: bool) -
                 }
             }
             Some("message") => {
+                let commentary = item["phase"].as_str() == Some("commentary");
+                let mut parts_emitted = false;
                 for c in item["content"].as_array().into_iter().flatten() {
-                    if c["type"].as_str() == Some("refusal") {
-                        if let Some(t) = c["refusal"].as_str().filter(|t| !t.is_empty()) {
-                            out.push(Event::Text(t.to_string()));
+                    let ev = if c["type"].as_str() == Some("refusal") {
+                        c["refusal"].as_str().filter(|t| !t.is_empty()).map(|t| Event::Text(t.to_string()))
+                    } else {
+                        c["text"].as_str().filter(|t| !t.is_empty()).map(|t| {
+                            if commentary { Event::Commentary(t.to_string()) } else { Event::Text(t.to_string()) }
+                        })
+                    };
+                    if let Some(ev) = ev {
+                        if emitted_message && !parts_emitted {
+                            out.push(Event::MessageBreak);
                         }
-                    } else if let Some(t) = c["text"].as_str() {
-                        out.push(Event::Text(t.to_string()));
+                        parts_emitted = true;
+                        out.push(ev);
                     }
                 }
+                emitted_message |= parts_emitted;
             }
             Some("function_call") => {
                 out.push(Event::ToolStart {
@@ -1092,9 +1500,25 @@ pub(crate) fn full_to_events_checked(v: &Value, reject_empty_incomplete: bool) -
 
 enum Item {
     None,
-    Reasoning { id: String, text: String, sig: Option<Sig> },
-    Message { id: String, text: String },
-    Tool { key: usize, id: String, call_id: String, name: String, args: String, custom: bool },
+    Reasoning {
+        id: String,
+        text: String,
+        sig: Option<Sig>,
+    },
+    Message {
+        id: String,
+        text: String,
+        phase: Option<&'static str>,
+    },
+    Tool {
+        key: usize,
+        id: String,
+        call_id: String,
+        name: String,
+        namespace: Option<String>,
+        args: String,
+        custom: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -1119,6 +1543,7 @@ pub struct Renderer {
     usage: Usage,
     finish: Option<Finish>,
     custom: HashSet<String>,
+    tool_namespaces: HashMap<String, (String, String)>,
     echo: Value,
     done: bool,
 }
@@ -1136,6 +1561,7 @@ impl Renderer {
             usage: Usage::default(),
             finish: None,
             custom: req.custom_tools.iter().cloned().collect(),
+            tool_namespaces: req.tool_namespaces.clone(),
             echo: request_echo(req),
             done: false,
         }
@@ -1229,7 +1655,7 @@ impl Renderer {
                 }
                 item
             }
-            Item::Message { id, text } => {
+            Item::Message { id, text, phase } => {
                 let part = super::object([
                     ("type", "output_text".into()),
                     ("text", text.into()),
@@ -1247,15 +1673,19 @@ impl Renderer {
                         out,
                     );
                 }
-                super::object([
+                let mut item = super::object([
                     ("id", id.into()),
                     ("type", "message".into()),
                     ("status", "completed".into()),
                     ("role", "assistant".into()),
                     ("content", Value::Array(vec![part])),
-                ])
+                ]);
+                if let Some(phase) = phase {
+                    item["phase"] = phase.into();
+                }
+                item
             }
-            Item::Tool { id, call_id, name, args, custom, .. } => {
+            Item::Tool { id, call_id, name, namespace, args, custom, .. } => {
                 let args = if args.is_empty() { "{}".to_string() } else { args };
                 let (kind, field, content) = if custom {
                     let input = parse_args(&args)["input"].as_str().map(String::from).unwrap_or(args);
@@ -1282,14 +1712,18 @@ impl Renderer {
                     }
                     ("function_call", "arguments", args)
                 };
-                super::object([
+                let mut item = super::object([
                     ("id", id.into()),
                     ("type", kind.into()),
                     ("status", "completed".into()),
                     ("call_id", call_id.into()),
                     ("name", name.into()),
                     (field, content.into()),
-                ])
+                ]);
+                if let Some(ns) = namespace {
+                    item["namespace"] = ns.into();
+                }
+                item
             }
         };
         if let Some(out) = out {
@@ -1313,41 +1747,57 @@ impl Renderer {
         }
     }
 
-    fn ensure_message(&mut self, mut out: Option<&mut Vec<Frame>>) {
-        if !matches!(self.item, Item::Message { .. }) {
+    fn ensure_message(&mut self, phase: Option<&'static str>, mut out: Option<&mut Vec<Frame>>) {
+        if !matches!(self.item, Item::Message { phase: current, .. } if current == phase) {
             self.close(out.as_deref_mut());
             let id = new_id("msg_");
             if let Some(out) = out {
                 let idx = self.index();
-                self.emit(
-                    "response.output_item.added",
-                    json!({ "output_index": idx, "item": { "id": id, "type": "message", "status": "in_progress", "role": "assistant", "content": [] } }),
-                    out,
-                );
+                let mut item = json!({
+                    "id": id, "type": "message", "status": "in_progress", "role": "assistant", "content": []
+                });
+                if let Some(phase) = phase {
+                    item["phase"] = phase.into();
+                }
+                self.emit("response.output_item.added", json!({ "output_index": idx, "item": item }), out);
                 self.emit(
                     "response.content_part.added",
                     json!({ "item_id": id, "output_index": idx, "content_index": 0, "part": { "type": "output_text", "text": "", "annotations": [] } }),
                     out,
                 );
             }
-            self.item = Item::Message { id, text: String::new() };
+            self.item = Item::Message { id, text: String::new(), phase };
         }
     }
 
     fn open_tool(&mut self, key: usize, call_id: &str, name: &str, mut out: Option<&mut Vec<Frame>>) {
         self.close(out.as_deref_mut());
         let custom = self.custom.contains(name);
+        let (wire_name, namespace) = match self.tool_namespaces.get(name) {
+            Some((ns, orig)) => (orig.clone(), Some(ns.clone())),
+            None => (name.to_owned(), None),
+        };
         let id = new_id(if custom { "ctc_" } else { "fc_" });
         if let Some(out) = out {
-            let item = if custom {
-                json!({ "id": id, "type": "custom_tool_call", "status": "in_progress", "call_id": call_id, "name": name, "input": "" })
+            let mut item = if custom {
+                json!({ "id": id, "type": "custom_tool_call", "status": "in_progress", "call_id": call_id, "name": wire_name, "input": "" })
             } else {
-                json!({ "id": id, "type": "function_call", "status": "in_progress", "call_id": call_id, "name": name, "arguments": "" })
+                json!({ "id": id, "type": "function_call", "status": "in_progress", "call_id": call_id, "name": wire_name, "arguments": "" })
             };
+            if let Some(ns) = &namespace {
+                item["namespace"] = ns.as_str().into();
+            }
             self.emit("response.output_item.added", json!({ "output_index": self.index(), "item": item }), out);
         }
-        self.item =
-            Item::Tool { key, id, call_id: call_id.to_owned(), name: name.to_owned(), args: String::new(), custom };
+        self.item = Item::Tool {
+            key,
+            id,
+            call_id: call_id.to_owned(),
+            name: wire_name,
+            namespace,
+            args: String::new(),
+            custom,
+        };
     }
 
     fn add_image(&mut self, mime: &str, data: &str, mut out: Option<&mut Vec<Frame>>) {
@@ -1374,6 +1824,15 @@ fn merge(dst: &mut Value, src: &Value) {
     }
 }
 
+fn echo_tool_choice_entry(req: &Request, n: &str) -> Value {
+    let ty = if req.custom_tools.iter().any(|c| c == n) { "custom" } else { "function" };
+    if let Some((ns, orig)) = req.tool_namespaces.get(n) {
+        json!({ "type": ty, "namespace": ns, "name": orig })
+    } else {
+        json!({ "type": ty, "name": n })
+    }
+}
+
 /// Request parameters echoed back on the response object.
 fn request_echo(req: &Request) -> Value {
     json!({
@@ -1382,11 +1841,11 @@ fn request_echo(req: &Request) -> Value {
             ToolChoice::Auto => json!("auto"),
             ToolChoice::None => json!("none"),
             ToolChoice::Required => json!("required"),
-            ToolChoice::Tool(n) => json!({ "type": "function", "name": n }),
+            ToolChoice::Tool(n) => echo_tool_choice_entry(req, n),
             ToolChoice::Allowed { required, tools } => json!({
                 "type": "allowed_tools",
                 "mode": if *required { "required" } else { "auto" },
-                "tools": tools.iter().map(|n| json!({ "type": "function", "name": n })).collect::<Vec<_>>(),
+                "tools": tools.iter().map(|n| echo_tool_choice_entry(req, n)).collect::<Vec<_>>(),
             }),
         },
         "tools": [],
@@ -1433,6 +1892,7 @@ impl StreamRenderer for Renderer {
             Event::Usage(u) => return self.usage.merge(u),
             Event::Finish(f) => return self.finish = Some(*f),
             Event::Start { .. } | Event::ReasoningStart => return,
+            Event::MessageBreak if !self.started => return,
             _ => {}
         }
         self.ensure_started(out);
@@ -1465,9 +1925,9 @@ impl StreamRenderer for Renderer {
                 }
             }
             Event::Text(t) => {
-                self.ensure_message(Some(out));
+                self.ensure_message(None, Some(out));
                 let idx = self.index();
-                if let Item::Message { id, text } = &mut self.item {
+                if let Item::Message { id, text, .. } = &mut self.item {
                     text.push_str(t);
                     let frame = TextDeltaFrame {
                         item_id: id,
@@ -1479,6 +1939,28 @@ impl StreamRenderer for Renderer {
                     };
                     self.seq += 1;
                     out.push(Frame::named(frame.kind, serde_json::to_string(&frame).expect("serializable text delta")));
+                }
+            }
+            Event::Commentary(t) => {
+                self.ensure_message(Some("commentary"), Some(out));
+                let idx = self.index();
+                if let Item::Message { id, text, .. } = &mut self.item {
+                    text.push_str(t);
+                    let frame = TextDeltaFrame {
+                        item_id: id,
+                        output_index: idx,
+                        content_index: 0,
+                        delta: t,
+                        kind: "response.output_text.delta",
+                        sequence_number: self.seq,
+                    };
+                    self.seq += 1;
+                    out.push(Frame::named(frame.kind, serde_json::to_string(&frame).expect("serializable text delta")));
+                }
+            }
+            Event::MessageBreak => {
+                if matches!(self.item, Item::Message { .. }) {
+                    self.close(Some(out));
                 }
             }
             Event::ToolStart { key, id: call_id, name } => {
@@ -1532,7 +2014,19 @@ pub fn render_full(agg: &Aggregate, model: &str, req: &Request) -> Value {
     for p in &agg.parts {
         match p {
             Part::Text(t) => {
-                r.ensure_message(None);
+                if matches!(r.item, Item::Message { .. }) {
+                    r.close(None);
+                }
+                r.ensure_message(None, None);
+                if let Item::Message { text, .. } = &mut r.item {
+                    text.push_str(t);
+                }
+            }
+            Part::Commentary(t) => {
+                if matches!(r.item, Item::Message { .. }) {
+                    r.close(None);
+                }
+                r.ensure_message(Some("commentary"), None);
                 if let Item::Message { text, .. } = &mut r.item {
                     text.push_str(t);
                 }

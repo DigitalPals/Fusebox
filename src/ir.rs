@@ -52,6 +52,8 @@ pub struct Request {
     pub include_usage: bool,
     /// Responses API freeform tools (their single argument is `input`).
     pub custom_tools: Vec<String>,
+    /// Flattened Responses API namespace tools: flattened name -> (namespace, original_name).
+    pub tool_namespaces: std::collections::HashMap<String, (String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +86,10 @@ pub enum Sig {
 #[derive(Debug, Clone)]
 pub enum Part {
     Text(String),
+    /// Codex assistant progress message (`phase: "commentary"`).
+    Commentary(String),
     Image(Image),
+    Audio(Audio),
     Document(Document),
     /// OpenAI explicit cache boundary immediately after the preceding content part.
     /// Keep its complete metadata, including per-boundary lifetime overrides.
@@ -136,6 +141,88 @@ impl Image {
             Image::Base64 { mime, data } => format!("data:{mime};base64,{data}"),
             Image::Url(u) => u.clone(),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Audio {
+    Base64 { format: String, data: String },
+    Url(String),
+}
+
+impl Audio {
+    /// Normalize an audio format token or MIME type to a MIME type string.
+    pub fn mime_for_format(format: &str) -> String {
+        let normalized = format.trim().to_ascii_lowercase();
+        if normalized.contains('/') {
+            return normalized;
+        }
+        match normalized.as_str() {
+            "" | "wav" => "audio/wav".into(),
+            "mp3" | "mpeg" => "audio/mpeg".into(),
+            "ogg" => "audio/ogg".into(),
+            "flac" => "audio/flac".into(),
+            "aac" => "audio/aac".into(),
+            "webm" => "audio/webm".into(),
+            "m4a" | "mp4" => "audio/mp4".into(),
+            "pcm16" | "pcm" => "audio/pcm".into(),
+            "g711_ulaw" | "g711_alaw" => "audio/basic".into(),
+            other => format!("audio/{other}"),
+        }
+    }
+
+    /// Normalize a MIME type or format string to an OpenAI `input_audio.format` token.
+    pub fn format_for_mime(mime: &str) -> String {
+        let normalized = mime.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "" | "audio/wav" | "audio/x-wav" | "audio/wave" => "wav".into(),
+            "audio/mpeg" | "audio/mp3" => "mp3".into(),
+            "audio/ogg" => "ogg".into(),
+            "audio/flac" | "audio/x-flac" => "flac".into(),
+            "audio/aac" => "aac".into(),
+            "audio/webm" => "webm".into(),
+            "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a".into(),
+            "audio/pcm" => "pcm16".into(),
+            other => other.strip_prefix("audio/").unwrap_or(other).to_string(),
+        }
+    }
+
+    /// Parse an inline `data:` URL or external URL into an [`Audio`] value.
+    pub fn from_url(url: &str) -> Self {
+        let trimmed = url.trim();
+        if trimmed.len() >= 5
+            && trimmed[..5].eq_ignore_ascii_case("data:")
+            && let Some((meta, data)) = trimmed[5..].split_once(',')
+        {
+            let mime = meta.split(';').next().map(str::trim).unwrap_or_default();
+            return Self::Base64 { format: Self::format_for_mime(mime), data: data.trim().to_string() };
+        }
+        Self::Url(trimmed.to_string())
+    }
+
+    /// Parse an OpenAI Chat or Responses `input_audio` part object.
+    pub fn from_openai_part(part: &Value) -> Option<Self> {
+        if let Some(url) = part["audio_url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(Self::from_url(url));
+        }
+        let nested = &part["input_audio"];
+        let data =
+            nested["data"].as_str().or_else(|| part["data"].as_str()).map(str::trim).filter(|s| !s.is_empty())?;
+        if data.len() >= 5 && data[..5].eq_ignore_ascii_case("data:") {
+            return Some(Self::from_url(data));
+        }
+        let raw_format = [
+            nested["format"].as_str(),
+            nested["mime_type"].as_str(),
+            part["format"].as_str(),
+            part["mime_type"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("wav");
+        Some(Self::Base64 { format: Self::format_for_mime(raw_format), data: data.to_string() })
     }
 }
 
@@ -298,6 +385,18 @@ impl Request {
             _ => self.tools.iter().collect(),
         }
     }
+
+    /// True when any message or tool result carries an audio attachment.
+    pub fn has_audio(&self) -> bool {
+        fn parts_have_audio(parts: &[Part]) -> bool {
+            parts.iter().any(|p| match p {
+                Part::Audio(_) => true,
+                Part::ToolResult { content, .. } => parts_have_audio(content),
+                _ => false,
+            })
+        }
+        self.messages.iter().any(|m| parts_have_audio(&m.parts))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -405,6 +504,10 @@ pub enum Event {
         model: Option<String>,
     },
     Text(String),
+    /// Codex assistant progress message (`phase: "commentary"`).
+    Commentary(String),
+    /// Boundary between two distinct message items in one assistant turn.
+    MessageBreak,
     Reasoning(String),
     /// The model began reasoning, whose text may stay hidden (a Responses reasoning
     /// item, a Claude thinking block). It carries nothing to render; it marks when
@@ -448,6 +551,7 @@ pub struct Aggregate {
     pub finish: Option<Finish>,
     pub error: Option<(u16, String)>,
     tool_index: Vec<(usize, usize)>,
+    message_break: bool,
 }
 
 impl Aggregate {
@@ -461,20 +565,43 @@ impl Aggregate {
                     self.model = model.clone();
                 }
             }
-            Event::Text(t) => match self.parts.last_mut() {
-                Some(Part::Text(s)) => s.push_str(t),
-                _ => self.parts.push(Part::Text(t.clone())),
-            },
-            Event::Reasoning(t) => match self.parts.last_mut() {
-                Some(Part::Reasoning { text, sig: None }) => text.push_str(t),
-                _ => self.parts.push(Part::Reasoning { text: t.clone(), sig: None }),
-            },
-            Event::ReasoningSig(s) => match self.parts.last_mut() {
-                Some(Part::Reasoning { sig, .. }) if sig.is_none() => *sig = Some(s.clone()),
-                _ => self.parts.push(Part::Reasoning { text: String::new(), sig: Some(s.clone()) }),
-            },
-            Event::RedactedReasoning(d) => self.parts.push(Part::RedactedReasoning(d.clone())),
+            Event::Text(t) => {
+                let broke = std::mem::take(&mut self.message_break);
+                match self.parts.last_mut() {
+                    Some(Part::Text(s)) if !broke => s.push_str(t),
+                    _ => self.parts.push(Part::Text(t.clone())),
+                }
+            }
+            Event::Commentary(t) => {
+                let broke = std::mem::take(&mut self.message_break);
+                match self.parts.last_mut() {
+                    Some(Part::Commentary(s)) if !broke => s.push_str(t),
+                    _ => self.parts.push(Part::Commentary(t.clone())),
+                }
+            }
+            Event::MessageBreak => {
+                self.message_break = true;
+            }
+            Event::Reasoning(t) => {
+                self.message_break = false;
+                match self.parts.last_mut() {
+                    Some(Part::Reasoning { text, sig: None }) => text.push_str(t),
+                    _ => self.parts.push(Part::Reasoning { text: t.clone(), sig: None }),
+                }
+            }
+            Event::ReasoningSig(s) => {
+                self.message_break = false;
+                match self.parts.last_mut() {
+                    Some(Part::Reasoning { sig, .. }) if sig.is_none() => *sig = Some(s.clone()),
+                    _ => self.parts.push(Part::Reasoning { text: String::new(), sig: Some(s.clone()) }),
+                }
+            }
+            Event::RedactedReasoning(d) => {
+                self.message_break = false;
+                self.parts.push(Part::RedactedReasoning(d.clone()));
+            }
             Event::ToolStart { key, id, name } => {
+                self.message_break = false;
                 self.tool_index.push((*key, self.parts.len()));
                 self.parts.push(Part::ToolCall { id: id.clone(), name: name.clone(), args: String::new(), sig: None });
             }
@@ -489,6 +616,7 @@ impl Aggregate {
                 }
             }
             Event::Image { mime, data } => {
+                self.message_break = false;
                 self.parts.push(Part::Image(Image::Base64 { mime: mime.clone(), data: data.clone() }))
             }
             Event::Usage(u) => self.usage.merge(u),
@@ -515,10 +643,12 @@ impl Aggregate {
         self.parts.iter().any(|p| matches!(p, Part::ToolCall { .. }))
     }
 
+    #[cfg(test)]
     pub fn text(&self) -> String {
         self.parts.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect()
     }
 
+    #[cfg(test)]
     pub fn reasoning_text(&self) -> String {
         self.parts
             .iter()

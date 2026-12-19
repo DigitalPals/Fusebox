@@ -612,13 +612,28 @@ async fn the_management_api_binds_switches_and_unbinds() {
     assert_eq!(query["state"], started["state"].as_str().unwrap());
     assert_eq!((query["scope"].as_str(), query["code_challenge_method"].as_str()), (SCOPE, "S256"));
     assert!(query["ext_agent_host_id"].starts_with("urn:uuid:"));
-    // The redirect names the client OpenAI issued; without it a first bind fails.
+    // The redirect names the client OpenAI issued; without it or with the dynamic
+    // placeholder a first bind fails before calling the token endpoint.
     let state = started["state"].as_str().unwrap();
     let redirect = format!("http://127.0.0.1:1455/auth/callback?code=the-code&state={state}");
     let (status, refused) =
         f.api(reqwest::Method::POST, &format!("/login/{state}/code"), Some(json!({"input": redirect}))).await;
     assert_eq!(status, 400, "{refused}");
     assert!(refused.to_string().contains("client_id"), "{refused}");
+    assert!(f.mock.forms.lock().is_empty(), "missing client_id must not call token endpoint");
+
+    let (_, started) = f.api(reqwest::Method::POST, "/accounts/file:a.json/siwc/login", Some(json!({}))).await;
+    let state = started["state"].as_str().unwrap();
+    let redirect = format!(
+        "http://127.0.0.1:1455/auth/callback?code=the-code&state={state}&client_id={}",
+        crate::siwc::DYNAMIC_CLIENT_ID
+    );
+    let (status, refused) =
+        f.api(reqwest::Method::POST, &format!("/login/{state}/code"), Some(json!({"input": redirect}))).await;
+    assert_eq!(status, 400, "{refused}");
+    assert!(refused.to_string().contains(crate::siwc::DYNAMIC_CLIENT_ID), "{refused}");
+    assert!(f.mock.forms.lock().is_empty(), "dynamic_agent_client must not call token endpoint");
+
     let (_, started) = f.api(reqwest::Method::POST, "/accounts/file:a.json/siwc/login", Some(json!({}))).await;
     let state = started["state"].as_str().unwrap();
     let redirect = format!("http://127.0.0.1:1455/auth/callback?code=the-code&state={state}&client_id=issued-client");
@@ -640,6 +655,34 @@ async fn the_management_api_binds_switches_and_unbinds() {
     let query: HashMap<String, String> = auth.query_pairs().into_owned().collect();
     assert_eq!(query["client_id"], "issued-client");
     assert!(!query.contains_key("agent_name_hint"));
+
+    // A mismatched client_id on reauthorization is rejected without exchanging tokens.
+    let forms_before = f.mock.forms.lock().len();
+    let state = again["state"].as_str().unwrap();
+    let mismatch = format!("http://127.0.0.1:1455/auth/callback?code=the-code&state={state}&client_id=other-client");
+    let (status, refused) =
+        f.api(reqwest::Method::POST, &format!("/login/{state}/code"), Some(json!({"input": mismatch}))).await;
+    assert_eq!(status, 400, "{refused}");
+    assert!(refused.to_string().contains("different client_id"), "{refused}");
+    assert_eq!(f.mock.forms.lock().len(), forms_before, "mismatched client_id must not call token endpoint");
+
+    // Reauthorization succeeds when the callback omits client_id (falling back to the saved one).
+    let (_, again) = f.api(reqwest::Method::POST, "/accounts/file:a.json/siwc/login", Some(json!({}))).await;
+    let state = again["state"].as_str().unwrap();
+    let omitted = format!("http://127.0.0.1:1455/auth/callback?code=the-code&state={state}");
+    let (status, done) =
+        f.api(reqwest::Method::POST, &format!("/login/{state}/code"), Some(json!({"input": omitted}))).await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(f.mock.forms.lock().last().unwrap()["client_id"], "issued-client");
+
+    // Reauthorization also succeeds when the callback repeats the matching saved client_id.
+    let (_, again) = f.api(reqwest::Method::POST, "/accounts/file:a.json/siwc/login", Some(json!({}))).await;
+    let state = again["state"].as_str().unwrap();
+    let matched = format!("http://127.0.0.1:1455/auth/callback?code=the-code&state={state}&client_id=issued-client");
+    let (status, done) =
+        f.api(reqwest::Method::POST, &format!("/login/{state}/code"), Some(json!({"input": matched}))).await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(f.mock.forms.lock().last().unwrap()["client_id"], "issued-client");
 
     // The switch keeps the grant; unbinding removes it.
     let (status, _) =

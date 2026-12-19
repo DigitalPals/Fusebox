@@ -98,9 +98,14 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     .unwrap_or("image/png")
                     .to_string();
                 let data = inline["data"].as_str().unwrap_or_default().to_string();
-                if mime.to_ascii_lowercase().starts_with("image/") {
+                let mime_lower = mime.to_ascii_lowercase();
+                if mime_lower.starts_with("image/") {
                     if !data.is_empty() {
                         parts.push(Part::Image(Image::Base64 { mime, data }));
+                    }
+                } else if mime_lower.starts_with("audio/") {
+                    if !data.is_empty() {
+                        parts.push(Part::Audio(Audio::Base64 { format: Audio::format_for_mime(&mime), data }));
                     }
                 } else if !data.is_empty() {
                     parts.push(Part::Document(Document::Base64 {
@@ -398,20 +403,58 @@ fn supports_multimodal_function_response(model: &str) -> bool {
     m.contains("gemini-3") || m.contains("gemini-4")
 }
 
+/// Reorders `functionResponse` parts in a user turn to match the preceding model
+/// turn's parallel `functionCall` order by IR tool ID, keeping non-response parts
+/// in place and retaining any unmatched responses in their original relative order.
+fn align_function_responses(parts: &mut [Value], response_slots: &[(usize, &str)], pending_call_ids: &[&str]) {
+    let n = response_slots.len();
+    let mut used = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    for call_id in pending_call_ids {
+        if let Some(pos) = (0..n).find(|&i| !used[i] && response_slots[i].1 == *call_id) {
+            used[pos] = true;
+            order.push(pos);
+        }
+    }
+    for (i, was_used) in used.iter().enumerate() {
+        if !was_used {
+            order.push(i);
+        }
+    }
+    if order.iter().enumerate().all(|(i, &src)| i == src) {
+        return;
+    }
+    let mut originals: Vec<Option<Value>> =
+        response_slots.iter().map(|&(slot, _)| Some(std::mem::take(&mut parts[slot]))).collect();
+    for (dst, &src) in order.iter().enumerate() {
+        parts[response_slots[dst].0] = originals[src].take().expect("each response slot used once");
+    }
+}
+
 pub fn build_request(req: &Request, model: &str) -> Value {
     let mut names: HashMap<String, String> = HashMap::new();
     let multimodal_fr = supports_multimodal_function_response(model);
     let mut contents = Vec::new();
-    for m in super::alternating_messages(&req.messages).iter() {
+    let alternating = super::alternating_messages(&req.messages);
+    let mut pending_call_ids: Vec<&str> = Vec::new();
+    for m in alternating.iter() {
         let mut parts = Vec::new();
+        let mut call_ids: Vec<&str> = Vec::new();
+        let mut response_slots: Vec<(usize, &str)> = Vec::new();
         for p in &m.parts {
             match p {
-                Part::Text(t) if !t.is_empty() => parts.push(json!({ "text": t })),
+                Part::Text(t) | Part::Commentary(t) if !t.is_empty() => parts.push(json!({ "text": t })),
                 Part::Image(Image::Base64 { mime, data }) if !data.is_empty() => {
                     parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
                 }
                 Part::Image(Image::Url(u)) => {
                     parts.push(json!({ "fileData": { "mimeType": "image/*", "fileUri": u } }))
+                }
+                Part::Audio(Audio::Base64 { format, data }) if !data.is_empty() => parts.push(json!({
+                    "inlineData": { "mimeType": Audio::mime_for_format(format), "data": data }
+                })),
+                Part::Audio(Audio::Url(u)) => {
+                    parts.push(json!({ "fileData": { "mimeType": "audio/*", "fileUri": u } }))
                 }
                 Part::Document(doc) => match doc {
                     Document::Base64 { mime, data, .. }
@@ -435,6 +478,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                     parts.push(json!({ "text": text, "thought": true, "thoughtSignature": s }))
                 }
                 Part::ToolCall { id, name, args, sig } => {
+                    call_ids.push(id.as_str());
                     names.insert(id.clone(), name.clone());
                     let s = match sig {
                         Some(Sig::Gemini(s)) => s.as_str(),
@@ -452,6 +496,11 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                         match c {
                             Part::Image(Image::Base64 { mime, data }) if multimodal_fr && !data.is_empty() => {
                                 media_parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }));
+                            }
+                            Part::Audio(Audio::Base64 { format, data }) if multimodal_fr && !data.is_empty() => {
+                                media_parts.push(json!({
+                                    "inlineData": { "mimeType": Audio::mime_for_format(format), "data": data }
+                                }));
                             }
                             Part::Document(doc @ Document::Base64 { mime, data, .. })
                                 if multimodal_fr
@@ -488,6 +537,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                     if !media_parts.is_empty() {
                         fr.insert("parts".into(), Value::Array(media_parts));
                     }
+                    response_slots.push((parts.len(), id.as_str()));
                     parts.push(super::object([("functionResponse", Value::Object(fr))]));
                 }
                 _ => {}
@@ -495,6 +545,14 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         }
         if parts.is_empty() {
             continue;
+        }
+        if m.role == Role::Assistant {
+            pending_call_ids = if call_ids.len() > 1 && response_slots.is_empty() { call_ids } else { Vec::new() };
+        } else {
+            if response_slots.len() > 1 && !pending_call_ids.is_empty() {
+                align_function_responses(&mut parts, &response_slots, &pending_call_ids);
+            }
+            pending_call_ids.clear();
         }
         let role = if m.role == Role::Assistant { "model" } else { "user" };
         contents.push(super::object([("role", role.into()), ("parts", Value::Array(parts))]));
@@ -732,6 +790,10 @@ pub struct Renderer {
     usage: Usage,
     finish: Option<Finish>,
     errored: bool,
+    in_text_run: bool,
+    text_trailing_newlines: u8,
+    pending_text_sep: bool,
+    last_text_commentary: Option<bool>,
 }
 
 impl Renderer {
@@ -743,7 +805,38 @@ impl Renderer {
             usage: Usage::default(),
             finish: None,
             errored: false,
+            in_text_run: false,
+            text_trailing_newlines: 0,
+            pending_text_sep: false,
+            last_text_commentary: None,
         }
+    }
+
+    fn reset_text_run(&mut self) {
+        self.in_text_run = false;
+        self.text_trailing_newlines = 0;
+        self.pending_text_sep = false;
+        self.last_text_commentary = None;
+    }
+
+    fn push_text(&mut self, t: &str, commentary: bool, out: &mut Vec<Frame>) {
+        if !t.is_empty()
+            && self.in_text_run
+            && (self.pending_text_sep || self.last_text_commentary.is_some_and(|was| was != commentary))
+        {
+            let sep = super::blank_line_separator(self.text_trailing_newlines, t);
+            if !sep.is_empty() {
+                self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, sep);
+                out.push(self.chunk(vec![json!({ "text": sep })]));
+            }
+        }
+        if !t.is_empty() {
+            self.in_text_run = true;
+            self.pending_text_sep = false;
+            self.last_text_commentary = Some(commentary);
+            self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, t);
+        }
+        out.push(self.chunk(vec![json!({ "text": t })]));
     }
 
     fn chunk(&self, parts: Vec<Value>) -> Frame {
@@ -807,6 +900,12 @@ impl StreamRenderer for Renderer {
             Event::Usage(u) => return self.usage.merge(u),
             Event::Finish(f) => return self.finish = Some(*f),
             Event::ReasoningStart => return,
+            Event::MessageBreak => {
+                if self.in_text_run {
+                    self.pending_text_sep = true;
+                }
+                return;
+            }
             Event::Error { status, message } => {
                 self.tool = None;
                 self.errored = true;
@@ -817,16 +916,23 @@ impl StreamRenderer for Renderer {
         }
         self.flush_tool(out);
         match ev {
-            Event::Text(t) => out.push(self.chunk(vec![json!({ "text": t })])),
-            Event::Reasoning(t) => out.push(self.chunk(vec![json!({ "text": t, "thought": true })])),
+            Event::Text(t) => self.push_text(t, false, out),
+            Event::Commentary(t) => self.push_text(t, true, out),
+            Event::Reasoning(t) => {
+                self.reset_text_run();
+                out.push(self.chunk(vec![json!({ "text": t, "thought": true })]));
+            }
             Event::Image { mime, data } => {
-                out.push(self.chunk(vec![json!({ "inlineData": { "mimeType": mime, "data": data } })]))
+                self.reset_text_run();
+                out.push(self.chunk(vec![json!({ "inlineData": { "mimeType": mime, "data": data } })]));
             }
             Event::ReasoningSig(Sig::Gemini(s)) => {
-                out.push(self.chunk(vec![json!({ "text": "", "thought": true, "thoughtSignature": s })]))
+                self.reset_text_run();
+                out.push(self.chunk(vec![json!({ "text": "", "thought": true, "thoughtSignature": s })]));
             }
             Event::ToolStart { key, id, name } => {
-                self.tool = Some((*key, id.clone(), name.clone(), String::new(), None))
+                self.reset_text_run();
+                self.tool = Some((*key, id.clone(), name.clone(), String::new(), None));
             }
             _ => {}
         }
@@ -852,10 +958,21 @@ impl StreamRenderer for Renderer {
 }
 
 pub fn render_full(agg: &Aggregate, model: &str) -> Value {
-    let mut parts = Vec::new();
+    let mut parts: Vec<Value> = Vec::new();
     for p in &agg.parts {
         match p {
-            Part::Text(t) => parts.push(json!({ "text": t })),
+            Part::Text(t) | Part::Commentary(t) => {
+                if let Some(last) = parts.last_mut()
+                    && last.get("thought").is_none()
+                    && let Some(prev) = last.get("text").and_then(Value::as_str)
+                {
+                    let mut joined = prev.to_string();
+                    super::push_separated(&mut joined, t);
+                    last["text"] = joined.into();
+                } else {
+                    parts.push(json!({ "text": t }));
+                }
+            }
             Part::Image(Image::Base64 { mime, data }) => {
                 parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
             }

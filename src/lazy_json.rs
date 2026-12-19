@@ -18,6 +18,7 @@ const FLAG_ID_KEY: u8 = 1 << 1;
 const FLAG_CPX_VALUE: u8 = 1 << 2;
 const FLAG_SYSTEM_ROLE: u8 = 1 << 3;
 const FLAG_ALL_ITEMS_HAVE_CONTENT: u8 = 1 << 4;
+const FLAG_INPUT_AUDIO: u8 = 1 << 5;
 
 #[derive(Clone)]
 enum FieldSlot {
@@ -112,6 +113,10 @@ impl LazyBody {
 
     pub fn field_has_system_role(&self, key: &str) -> bool {
         self.raw_flags(key).is_none_or(|flags| flags & FLAG_SYSTEM_ROLE != 0)
+    }
+
+    pub fn field_has_input_audio(&self, key: &str) -> bool {
+        self.raw_flags(key).is_none_or(|flags| flags & FLAG_INPUT_AUDIO != 0)
     }
 
     pub fn raw_array_all_have_content(&self, key: &str) -> bool {
@@ -583,6 +588,10 @@ impl<'a> Scanner<'a> {
                 "content" => has_content = true,
                 "role" if &self.text.as_bytes()[val_start..self.pos] == b"\"system\"" => {
                     self.flags |= FLAG_SYSTEM_ROLE;
+                }
+                "input_audio" => self.flags |= FLAG_INPUT_AUDIO,
+                "type" if &self.text.as_bytes()[val_start..self.pos] == b"\"input_audio\"" => {
+                    self.flags |= FLAG_INPUT_AUDIO;
                 }
                 "signature" | "encrypted_content"
                     if self.text.as_bytes()[val_start..self.pos].starts_with(b"\"cpx-") =>

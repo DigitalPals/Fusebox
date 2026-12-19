@@ -53,7 +53,7 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                 } else {
                     req.messages.push(Message {
                         role: if m["role"] == "developer" { Role::Developer } else { Role::System },
-                        parts: content_parts(&m["content"]),
+                        parts: content_parts(&m["content"])?,
                     });
                 }
             }
@@ -65,7 +65,7 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                         break;
                     }
                 }
-                let content = content_parts(&m["content"]);
+                let content = content_parts(&m["content"])?;
                 if super::has_openai_breakpoints(&content) {
                     parts.extend(content);
                 } else {
@@ -92,12 +92,12 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     parts: vec![Part::ToolResult {
                         id: id.to_string(),
                         name: m["name"].as_str().map(String::from),
-                        content: content_parts(&m["content"]),
+                        content: content_parts(&m["content"])?,
                         is_error: false,
                     }],
                 });
             }
-            _ => req.messages.push(Message { role: Role::User, parts: content_parts(&m["content"]) }),
+            _ => req.messages.push(Message { role: Role::User, parts: content_parts(&m["content"])? }),
         }
     }
     for t in v["tools"].as_array().into_iter().flatten() {
@@ -152,18 +152,26 @@ pub(crate) fn params_or_empty(v: &Value) -> Value {
     if v.is_object() { v.clone() } else { json!({ "type": "object", "properties": {} }) }
 }
 
-fn content_parts(v: &Value) -> Vec<Part> {
+fn content_parts(v: &Value) -> Result<Vec<Part>, String> {
     match v {
-        Value::String(s) => vec![Part::Text(s.clone())],
-        Value::Array(items) => items
-            .iter()
-            .flat_map(|it| {
+        Value::String(s) => Ok(vec![Part::Text(s.clone())]),
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for it in items {
                 let part = match it["type"].as_str() {
                     Some("text") | Some("input_text") => it["text"].as_str().map(|t| Part::Text(t.to_string())),
                     Some("image_url") => it["image_url"]["url"]
                         .as_str()
                         .or_else(|| it["image_url"].as_str())
                         .map(|url| Part::Image(Image::from_url(url))),
+                    Some("input_audio") => Some(Part::Audio(Audio::from_openai_part(it).ok_or_else(|| {
+                        "invalid `input_audio` content part: missing audio data or `audio_url`".to_string()
+                    })?)),
+                    Some(kind @ ("video_url" | "input_video")) => {
+                        return Err(format!(
+                            "unsupported content part type `{kind}`: target does not support video inputs"
+                        ));
+                    }
                     Some("file") => {
                         let f = &it["file"];
                         let filename = f["filename"].as_str().filter(|s| !s.is_empty()).map(String::from);
@@ -171,15 +179,17 @@ fn content_parts(v: &Value) -> Vec<Part> {
                     }
                     _ => it.as_str().map(|t| Part::Text(t.to_string())),
                 };
-                let mut parts: Vec<Part> = part.into_iter().collect();
-                if !parts.is_empty() && it["prompt_cache_breakpoint"]["mode"] == "explicit" {
-                    parts.push(Part::CacheBreakpoint(it["prompt_cache_breakpoint"].clone()));
+                if let Some(p) = part {
+                    out.push(p);
+                    if it["prompt_cache_breakpoint"]["mode"] == "explicit" {
+                        out.push(Part::CacheBreakpoint(it["prompt_cache_breakpoint"].clone()));
+                    }
                 }
-                parts
-            })
-            .collect(),
-        Value::Null => vec![],
-        other => vec![Part::Text(other.to_string())],
+            }
+            Ok(out)
+        }
+        Value::Null => Ok(vec![]),
+        other => Ok(vec![Part::Text(other.to_string())]),
     }
 }
 
@@ -251,6 +261,16 @@ fn image_part(image: &Image) -> Value {
     super::object([("type", "image_url".into()), ("image_url", super::object([("url", image.to_url().into())]))])
 }
 
+fn audio_part(audio: &Audio) -> Value {
+    match audio {
+        Audio::Base64 { format, data } => super::object([
+            ("type", "input_audio".into()),
+            ("input_audio", super::object([("data", data.as_str().into()), ("format", format.as_str().into())])),
+        ]),
+        Audio::Url(url) => super::object([("type", "input_audio".into()), ("audio_url", url.as_str().into())]),
+    }
+}
+
 /// Chat Completions upstreams in Fusebox are Kimi and Compat endpoints, which do not
 /// reliably accept OpenAI's `type: "file"` block; emit decoded plain text or a redacted
 /// placeholder so attached PDFs never poison a session with 400s.
@@ -273,9 +293,16 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         };
         messages.push(super::object([("role", role.into()), ("content", content)]));
     }
+    let mut pending_tool_images: Vec<Value> = Vec::new();
+    let flush_pending_images = |pending: &mut Vec<Value>, messages: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            messages.push(super::object([("role", "user".into()), ("content", Value::Array(std::mem::take(pending)))]));
+        }
+    };
     for m in super::openai_chat_messages(&req.messages).iter() {
         match m.role {
             Role::System | Role::Developer => {
+                flush_pending_images(&mut pending_tool_images, &mut messages);
                 let role = if m.role == Role::System { "system" } else { "developer" };
                 messages.push(super::object([
                     ("role", role.into()),
@@ -285,14 +312,23 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             Role::Assistant => {
                 // Responses reasoning items have no standalone Chat message.
                 // Dropping their empty shell keeps subsequent tool replies valid.
-                if !m.parts.iter().any(|part| matches!(part, Part::Text(_) | Part::ToolCall { .. })) {
-                    continue;
-                }
-                let text: String = m
+                if !m
                     .parts
                     .iter()
-                    .filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None })
-                    .collect();
+                    .any(|part| matches!(part, Part::Text(_) | Part::Commentary(_) | Part::ToolCall { .. }))
+                {
+                    continue;
+                }
+                flush_pending_images(&mut pending_tool_images, &mut messages);
+                let has_commentary = m.parts.iter().any(|p| matches!(p, Part::Commentary(_)));
+                let mut text = String::new();
+                for p in &m.parts {
+                    match p {
+                        Part::Text(t) | Part::Commentary(t) if has_commentary => super::push_separated(&mut text, t),
+                        Part::Text(t) => text.push_str(t),
+                        _ => {}
+                    }
+                }
                 let calls: Vec<Value> = m
                     .parts
                     .iter()
@@ -345,12 +381,17 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                                 ("tool_call_id", id.as_str().into()),
                                 ("content", result),
                             ]));
-                            for img in c.iter().filter_map(|p| if let Part::Image(i) = p { Some(i) } else { None }) {
-                                content.push(image_part(img));
+                            for p in c {
+                                match p {
+                                    Part::Image(i) => pending_tool_images.push(image_part(i)),
+                                    Part::Audio(a) => pending_tool_images.push(audio_part(a)),
+                                    _ => {}
+                                }
                             }
                         }
                         Part::Text(t) => content.push(json!({ "type": "text", "text": t })),
                         Part::Image(i) => content.push(image_part(i)),
+                        Part::Audio(a) => content.push(audio_part(a)),
                         Part::Document(d) => content.push(document_part(d)),
                         Part::CacheBreakpoint(metadata) => super::mark_openai_breakpoint(&mut content, metadata),
                         _ => {}
@@ -358,6 +399,15 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 }
                 if content.is_empty() {
                     continue;
+                }
+                if !pending_tool_images.is_empty() {
+                    if super::has_openai_breakpoints(&m.parts) {
+                        flush_pending_images(&mut pending_tool_images, &mut messages);
+                    } else {
+                        let mut combined = std::mem::take(&mut pending_tool_images);
+                        combined.append(&mut content);
+                        content = combined;
+                    }
                 }
                 let all_text = content.iter().all(|c| c["type"] == "text" && c["prompt_cache_breakpoint"].is_null());
                 let value = if all_text {
@@ -369,6 +419,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             }
         }
     }
+    flush_pending_images(&mut pending_tool_images, &mut messages);
 
     let mut o = Map::with_capacity(14);
     o.insert("model".into(), model.into());
@@ -444,7 +495,7 @@ fn cached_text_parts(parts: &[Part]) -> Vec<Value> {
     let mut content = Vec::new();
     for part in parts {
         match part {
-            Part::Text(text) => content.push(json!({"type": "text", "text": text})),
+            Part::Text(text) | Part::Commentary(text) => content.push(json!({"type": "text", "text": text})),
             Part::Document(doc) => content.push(document_part(doc)),
             Part::CacheBreakpoint(metadata) => super::mark_openai_breakpoint(&mut content, metadata),
             _ => {}
@@ -598,6 +649,12 @@ struct TextDelta<'a> {
     role: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReasoningKind {
+    Summary,
+    Commentary,
+}
+
 pub struct Renderer {
     id: String,
     model: String,
@@ -609,6 +666,12 @@ pub struct Renderer {
     finish: Option<Finish>,
     any_tool: bool,
     errored: bool,
+    has_text: bool,
+    text_trailing_newlines: u8,
+    pending_text_sep: bool,
+    last_reasoning_kind: Option<ReasoningKind>,
+    reasoning_trailing_newlines: u8,
+    pending_reasoning_sep: bool,
 }
 
 impl Renderer {
@@ -624,7 +687,32 @@ impl Renderer {
             finish: None,
             any_tool: false,
             errored: false,
+            has_text: false,
+            text_trailing_newlines: 0,
+            pending_text_sep: false,
+            last_reasoning_kind: None,
+            reasoning_trailing_newlines: 0,
+            pending_reasoning_sep: false,
         }
+    }
+
+    fn push_reasoning(&mut self, kind: ReasoningKind, t: &str, out: &mut Vec<Frame>) {
+        if !t.is_empty() && self.last_reasoning_kind.is_some_and(|prev| prev != kind || self.pending_reasoning_sep) {
+            let sep = super::blank_line_separator(self.reasoning_trailing_newlines, t);
+            if !sep.is_empty() {
+                self.reasoning_trailing_newlines =
+                    super::update_trailing_newlines(self.reasoning_trailing_newlines, sep);
+                let f = self.chunk(delta("reasoning_content", sep.into()), None);
+                out.push(f);
+            }
+        }
+        if !t.is_empty() {
+            self.last_reasoning_kind = Some(kind);
+            self.pending_reasoning_sep = false;
+            self.reasoning_trailing_newlines = super::update_trailing_newlines(self.reasoning_trailing_newlines, t);
+        }
+        let f = self.chunk(delta("reasoning_content", t.into()), None);
+        out.push(f);
     }
 
     fn chunk(&mut self, mut delta: Map<String, Value>, finish: Option<&str>) -> Frame {
@@ -678,12 +766,31 @@ impl StreamRenderer for Renderer {
     fn push(&mut self, ev: &Event, out: &mut Vec<Frame>) {
         match ev {
             Event::Text(t) => {
+                if !t.is_empty() && self.pending_text_sep && self.has_text {
+                    let sep = super::blank_line_separator(self.text_trailing_newlines, t);
+                    if !sep.is_empty() {
+                        self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, sep);
+                        let role = (!std::mem::replace(&mut self.sent_role, true)).then_some("assistant");
+                        out.push(self.serialize_chunk(TextDelta { content: sep, role }, None));
+                    }
+                }
+                if !t.is_empty() {
+                    self.pending_text_sep = false;
+                    self.has_text = true;
+                    self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, t);
+                }
                 let role = (!std::mem::replace(&mut self.sent_role, true)).then_some("assistant");
                 out.push(self.serialize_chunk(TextDelta { content: t, role }, None));
             }
-            Event::Reasoning(t) => {
-                let f = self.chunk(delta("reasoning_content", t.as_str().into()), None);
-                out.push(f);
+            Event::Reasoning(t) => self.push_reasoning(ReasoningKind::Summary, t, out),
+            Event::Commentary(t) => self.push_reasoning(ReasoningKind::Commentary, t, out),
+            Event::MessageBreak => {
+                if self.has_text {
+                    self.pending_text_sep = true;
+                }
+                if self.last_reasoning_kind == Some(ReasoningKind::Commentary) {
+                    self.pending_reasoning_sep = true;
+                }
             }
             Event::ToolStart { key, id, name } => {
                 self.any_tool = true;
@@ -749,11 +856,18 @@ impl StreamRenderer for Renderer {
 
 pub fn render_full(agg: &Aggregate, model: &str) -> Value {
     let mut msg = json!({ "role": "assistant", "content": Value::Null });
-    let text = agg.text();
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    for p in &agg.parts {
+        match p {
+            Part::Text(t) => super::push_separated(&mut text, t),
+            Part::Reasoning { text: r, .. } | Part::Commentary(r) => super::push_separated(&mut reasoning, r),
+            _ => {}
+        }
+    }
     if !text.is_empty() {
         msg["content"] = text.into();
     }
-    let reasoning = agg.reasoning_text();
     if !reasoning.is_empty() {
         msg["reasoning_content"] = reasoning.into();
     }
