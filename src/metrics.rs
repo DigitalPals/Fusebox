@@ -20,13 +20,14 @@ pub const VERSION: &str = env!("FUSEBOX_VERSION");
 
 /// Shared by client status, readiness and metrics. Call before locking account state.
 pub(crate) fn availability(app: &App, acct: &crate::accounts::Account) -> Availability {
-    if acct.provider == crate::accounts::Provider::Antigravity
-        && acct.watch.is_none()
+    let local = acct.availability();
+    if local == Availability::Ready
+        && acct.provider == crate::accounts::Provider::Antigravity
         && app.antigravity_tos_paused_until().is_some()
     {
         return Availability::Paused;
     }
-    acct.availability()
+    local
 }
 
 fn account_ready(app: &App, acct: &crate::accounts::Account) -> bool {
@@ -293,6 +294,10 @@ mod tests {
         app.arm_antigravity_tos_pause(3600);
         assert!(!account_ready(&app, &ag));
         assert!(account_ready(&app, &codex));
+
+        ag.state.lock().disabled = true;
+        assert!(availability(&app, &ag) == Availability::Disabled);
+        ag.state.lock().disabled = false;
 
         // Clearing the global pause restores Antigravity readiness.
         *app.antigravity_tos_pause_until.lock() = None;

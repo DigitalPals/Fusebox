@@ -8818,7 +8818,11 @@ mod fast_relay_tests {
 
         let mut claude_parser = formats::parser(Format::Claude);
         out.clear();
-        let ev = json!({"type":"error","status":"524","error":{"type":"api_error","message":"edge timeout"}});
+        let ev = json!({"type":"error","error":{"code":500,"type":"overloaded_error","message":"busy"}});
+        claude_parser.feed_event(None, "", Some(&ev), &mut out);
+        assert!(matches!(out.last(), Some(Event::Error { status: 529, .. })), "{out:?}");
+        out.clear();
+        let ev = json!({"type":"error","status":"524","error":{"type":"overloaded_error","message":"edge timeout"}});
         claude_parser.feed_event(None, "", Some(&ev), &mut out);
         assert!(matches!(out.last(), Some(Event::Error { status: 524, .. })), "{out:?}");
     }

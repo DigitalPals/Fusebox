@@ -949,7 +949,9 @@ impl StreamParser for Parser {
             }
             "error" => {
                 let e = &v["error"];
-                let explicit = super::error_http_status(v);
+                // Preserve Claude's typed errors (especially overload retry semantics).
+                // Only an ambiguous gateway timeout takes priority.
+                let explicit = super::error_http_status(v).filter(|s| crate::proxy::ambiguous_upstream_status(*s));
                 out.push(Event::Error {
                     status: explicit.unwrap_or_else(|| status_of_error(e["type"].as_str().unwrap_or_default())),
                     message: e["message"].as_str().unwrap_or("upstream error").to_string(),
