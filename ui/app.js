@@ -1664,23 +1664,13 @@ const GATEWAY_KEY = 'eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjbGF1ZGUtZ2F
 
 // Codex accepts usage_url only over HTTPS or loopback HTTP (rejecting plain HTTP on LAN hosts).
 function codexUsageOriginSafe(origin) {
-  let protocol = '', host = '';
-  if (typeof URL === 'function') {
-    let u;
-    try { u = new URL(origin); } catch { return false; }
-    if (!u.hostname || u.username || u.password) return false;
-    protocol = u.protocol;
-    host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  } else {
-    const m = /^(https?):\/\/(\[[^\]]+\]|[^/?#@:]+)(?::\d{1,5})?\/?$/i.exec(String(origin || ''));
-    if (!m) return false;
-    protocol = `${m[1].toLowerCase()}:`;
-    host = m[2].toLowerCase().replace(/^\[|\]$/g, '');
-  }
-  if (protocol === 'https:') return true;
-  if (protocol !== 'http:') return false;
-  return host === 'localhost' || host === '::1'
-    || /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(host);
+  let url;
+  try { url = new URL(origin); } catch { return false; }
+  const { protocol, hostname } = url;
+  if (!hostname || url.username || url.password) return false;
+  // URL canonicalizes IPv4 and IPv6, including expanded forms of ::1.
+  return protocol === 'https:' || (protocol === 'http:' &&
+    (hostname === 'localhost' || hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(hostname)));
 }
 
 // A copyable/downloadable configuration for the selected public model ID. Known

@@ -113,7 +113,7 @@
       "Monthly budget reached": "已达到每月预算上限",
       "Missing token counts and unpriced requests block budget checks.": "缺少 token 数据和未定价请求会阻止预算校验。",
       "Missing provider token counts block the daily limit until midnight.": "缺少提供商 token 数据会阻止每日上限校验，直到午夜重置。",
-      "Requests without a model price or complete token usage block the monthly budget.": "缺少模型定价或完整 token 用量的请求会阻止每月预算校验。",
+      "Check for missing tokens or prices. For missing prices, set usage.pricing-overrides and restart Fusebox.": "检查是否缺少 token 用量或模型价格。如果缺少价格，请设置 usage.pricing-overrides 并重启 Fusebox。",
       "Daily limit resets at midnight; monthly budget resets next month.": "每日上限在午夜重置；每月预算在下月重置。",
       "Resets at midnight, server time.": "按服务器时间于午夜重置。",
       "Resets next month, server time.": "按服务器时间于下月重置。",
