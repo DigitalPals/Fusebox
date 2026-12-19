@@ -696,7 +696,9 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         let mut results = Vec::new();
         for p in &m.parts {
             match p {
-                Part::Text(t) if !t.trim().is_empty() => blocks.push(json!({ "type": "text", "text": t })),
+                Part::Text(t) | Part::Commentary(t) if !t.trim().is_empty() => {
+                    blocks.push(json!({ "type": "text", "text": t }))
+                }
                 Part::Image(i) => blocks.push(image_block(i)),
                 Part::Document(d) if m.role == Role::User => blocks.push(document_block(d)),
                 Part::Reasoning { text, sig: Some(Sig::Claude(s)) } if m.role == Role::Assistant => {
@@ -1023,6 +1025,10 @@ pub struct Renderer {
     finish: Option<Finish>,
     any_tool: bool,
     errored: bool,
+    text_has_content: bool,
+    text_trailing_newlines: u8,
+    pending_text_sep: bool,
+    last_text_commentary: Option<bool>,
 }
 
 impl Renderer {
@@ -1037,6 +1043,10 @@ impl Renderer {
             finish: None,
             any_tool: false,
             errored: false,
+            text_has_content: false,
+            text_trailing_newlines: 0,
+            pending_text_sep: false,
+            last_text_commentary: None,
         }
     }
 
@@ -1071,7 +1081,33 @@ impl Renderer {
             ));
             self.index += 1;
             self.block = Block::None;
+            self.text_has_content = false;
+            self.text_trailing_newlines = 0;
+            self.pending_text_sep = false;
+            self.last_text_commentary = None;
         }
+    }
+
+    fn push_text(&mut self, t: &str, commentary: bool, out: &mut Vec<Frame>) {
+        if self.block != Block::Text {
+            self.open(Block::Text, json!({ "type": "text", "text": "" }), out);
+        }
+        if !t.is_empty() {
+            if self.text_has_content
+                && (self.pending_text_sep || self.last_text_commentary.is_some_and(|was| was != commentary))
+            {
+                let sep = super::blank_line_separator(self.text_trailing_newlines, t);
+                if !sep.is_empty() {
+                    self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, sep);
+                    self.delta(TextDeltaFrame { kind: "text_delta", text: sep }, out);
+                }
+            }
+            self.pending_text_sep = false;
+            self.text_has_content = true;
+            self.last_text_commentary = Some(commentary);
+            self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, t);
+        }
+        self.delta(TextDeltaFrame { kind: "text_delta", text: t }, out);
     }
 
     fn open(&mut self, block: Block, content: Value, out: &mut Vec<Frame>) {
@@ -1107,14 +1143,16 @@ impl StreamRenderer for Renderer {
         if let Event::Start { .. } | Event::ReasoningStart = ev {
             return;
         }
+        if let Event::MessageBreak = ev {
+            if self.block == Block::Text && self.text_has_content {
+                self.pending_text_sep = true;
+            }
+            return;
+        }
         self.ensure_started(out);
         match ev {
-            Event::Text(t) => {
-                if self.block != Block::Text {
-                    self.open(Block::Text, json!({ "type": "text", "text": "" }), out);
-                }
-                self.delta(TextDeltaFrame { kind: "text_delta", text: t }, out);
-            }
+            Event::Text(t) => self.push_text(t, false, out),
+            Event::Commentary(t) => self.push_text(t, true, out),
             Event::Reasoning(t) => {
                 if self.block != Block::Thinking {
                     self.open(Block::Thinking, json!({ "type": "thinking", "thinking": "", "signature": "" }), out);
@@ -1186,10 +1224,21 @@ impl StreamRenderer for Renderer {
 }
 
 pub fn render_full(agg: &Aggregate, model: &str) -> Value {
-    let mut content = Vec::new();
+    let mut content: Vec<Value> = Vec::new();
     for p in &agg.parts {
         match p {
-            Part::Text(t) => content.push(json!({ "type": "text", "text": t })),
+            Part::Text(t) | Part::Commentary(t) => {
+                if let Some(last) = content.last_mut()
+                    && last["type"] == "text"
+                    && let Some(prev) = last["text"].as_str()
+                {
+                    let mut joined = prev.to_string();
+                    super::push_separated(&mut joined, t);
+                    last["text"] = joined.into();
+                } else {
+                    content.push(json!({ "type": "text", "text": t }));
+                }
+            }
             Part::Reasoning { text, sig } => {
                 let s = sig.as_ref().map(sig_to_signature).unwrap_or_default();
                 content.push(json!({ "type": "thinking", "thinking": text, "signature": s }));

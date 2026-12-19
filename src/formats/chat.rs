@@ -292,15 +292,19 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             Role::Assistant => {
                 // Responses reasoning items have no standalone Chat message.
                 // Dropping their empty shell keeps subsequent tool replies valid.
-                if !m.parts.iter().any(|part| matches!(part, Part::Text(_) | Part::ToolCall { .. })) {
+                if !m.parts.iter().any(|part| matches!(part, Part::Text(_) | Part::Commentary(_) | Part::ToolCall { .. })) {
                     continue;
                 }
                 flush_pending_images(&mut pending_tool_images, &mut messages);
-                let text: String = m
-                    .parts
-                    .iter()
-                    .filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None })
-                    .collect();
+                let has_commentary = m.parts.iter().any(|p| matches!(p, Part::Commentary(_)));
+                let mut text = String::new();
+                for p in &m.parts {
+                    match p {
+                        Part::Text(t) | Part::Commentary(t) if has_commentary => super::push_separated(&mut text, t),
+                        Part::Text(t) => text.push_str(t),
+                        _ => {}
+                    }
+                }
                 let calls: Vec<Value> = m
                     .parts
                     .iter()
@@ -462,7 +466,7 @@ fn cached_text_parts(parts: &[Part]) -> Vec<Value> {
     let mut content = Vec::new();
     for part in parts {
         match part {
-            Part::Text(text) => content.push(json!({"type": "text", "text": text})),
+            Part::Text(text) | Part::Commentary(text) => content.push(json!({"type": "text", "text": text})),
             Part::Document(doc) => content.push(document_part(doc)),
             Part::CacheBreakpoint(metadata) => super::mark_openai_breakpoint(&mut content, metadata),
             _ => {}
@@ -616,6 +620,12 @@ struct TextDelta<'a> {
     role: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReasoningKind {
+    Summary,
+    Commentary,
+}
+
 pub struct Renderer {
     id: String,
     model: String,
@@ -627,6 +637,12 @@ pub struct Renderer {
     finish: Option<Finish>,
     any_tool: bool,
     errored: bool,
+    has_text: bool,
+    text_trailing_newlines: u8,
+    pending_text_sep: bool,
+    last_reasoning_kind: Option<ReasoningKind>,
+    reasoning_trailing_newlines: u8,
+    pending_reasoning_sep: bool,
 }
 
 impl Renderer {
@@ -642,7 +658,34 @@ impl Renderer {
             finish: None,
             any_tool: false,
             errored: false,
+            has_text: false,
+            text_trailing_newlines: 0,
+            pending_text_sep: false,
+            last_reasoning_kind: None,
+            reasoning_trailing_newlines: 0,
+            pending_reasoning_sep: false,
         }
+    }
+
+    fn push_reasoning(&mut self, kind: ReasoningKind, t: &str, out: &mut Vec<Frame>) {
+        if !t.is_empty()
+            && self.last_reasoning_kind.is_some_and(|prev| prev != kind || self.pending_reasoning_sep)
+        {
+            let sep = super::blank_line_separator(self.reasoning_trailing_newlines, t);
+            if !sep.is_empty() {
+                self.reasoning_trailing_newlines =
+                    super::update_trailing_newlines(self.reasoning_trailing_newlines, sep);
+                let f = self.chunk(delta("reasoning_content", sep.into()), None);
+                out.push(f);
+            }
+        }
+        if !t.is_empty() {
+            self.last_reasoning_kind = Some(kind);
+            self.pending_reasoning_sep = false;
+            self.reasoning_trailing_newlines = super::update_trailing_newlines(self.reasoning_trailing_newlines, t);
+        }
+        let f = self.chunk(delta("reasoning_content", t.into()), None);
+        out.push(f);
     }
 
     fn chunk(&mut self, mut delta: Map<String, Value>, finish: Option<&str>) -> Frame {
@@ -696,12 +739,31 @@ impl StreamRenderer for Renderer {
     fn push(&mut self, ev: &Event, out: &mut Vec<Frame>) {
         match ev {
             Event::Text(t) => {
+                if !t.is_empty() && self.pending_text_sep && self.has_text {
+                    let sep = super::blank_line_separator(self.text_trailing_newlines, t);
+                    if !sep.is_empty() {
+                        self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, sep);
+                        let role = (!std::mem::replace(&mut self.sent_role, true)).then_some("assistant");
+                        out.push(self.serialize_chunk(TextDelta { content: sep, role }, None));
+                    }
+                }
+                if !t.is_empty() {
+                    self.pending_text_sep = false;
+                    self.has_text = true;
+                    self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, t);
+                }
                 let role = (!std::mem::replace(&mut self.sent_role, true)).then_some("assistant");
                 out.push(self.serialize_chunk(TextDelta { content: t, role }, None));
             }
-            Event::Reasoning(t) => {
-                let f = self.chunk(delta("reasoning_content", t.as_str().into()), None);
-                out.push(f);
+            Event::Reasoning(t) => self.push_reasoning(ReasoningKind::Summary, t, out),
+            Event::Commentary(t) => self.push_reasoning(ReasoningKind::Commentary, t, out),
+            Event::MessageBreak => {
+                if self.has_text {
+                    self.pending_text_sep = true;
+                }
+                if self.last_reasoning_kind == Some(ReasoningKind::Commentary) {
+                    self.pending_reasoning_sep = true;
+                }
             }
             Event::ToolStart { key, id, name } => {
                 self.any_tool = true;
@@ -767,11 +829,18 @@ impl StreamRenderer for Renderer {
 
 pub fn render_full(agg: &Aggregate, model: &str) -> Value {
     let mut msg = json!({ "role": "assistant", "content": Value::Null });
-    let text = agg.text();
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    for p in &agg.parts {
+        match p {
+            Part::Text(t) => super::push_separated(&mut text, t),
+            Part::Reasoning { text: r, .. } | Part::Commentary(r) => super::push_separated(&mut reasoning, r),
+            _ => {}
+        }
+    }
     if !text.is_empty() {
         msg["content"] = text.into();
     }
-    let reasoning = agg.reasoning_text();
     if !reasoning.is_empty() {
         msg["reasoning_content"] = reasoning.into();
     }

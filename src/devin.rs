@@ -466,7 +466,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 let mut calls = Vec::new();
                 for p in &m.parts {
                     match p {
-                        Part::Text(t) => content.push_str(t),
+                        Part::Text(t) | Part::Commentary(t) => content.push_str(t),
                         Part::Reasoning { text, sig: s } => {
                             thinking.push_str(text);
                             if let Some(Sig::Devin(d)) = s {

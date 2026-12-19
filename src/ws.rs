@@ -1239,7 +1239,8 @@ async fn native_turn(
         parser.feed_event(None, "", Some(&v), &mut evs);
         let private = drop_private && proxy::private_frame(None, Some(&v), &evs);
         for ev in evs.drain(..) {
-            saw_first_token |= matches!(ev, Event::Text(_) | Event::Reasoning(_) | Event::ToolStart { .. });
+            saw_first_token |=
+                matches!(ev, Event::Text(_) | Event::Commentary(_) | Event::Reasoning(_) | Event::ToolStart { .. });
             aggregate.push(&ev);
             tracker.observe_stream_event(&ev);
             match ev {

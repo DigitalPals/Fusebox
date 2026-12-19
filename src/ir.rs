@@ -86,6 +86,8 @@ pub enum Sig {
 #[derive(Debug, Clone)]
 pub enum Part {
     Text(String),
+    /// Codex assistant progress message (`phase: "commentary"`).
+    Commentary(String),
     Image(Image),
     Document(Document),
     /// OpenAI explicit cache boundary immediately after the preceding content part.
@@ -407,6 +409,10 @@ pub enum Event {
         model: Option<String>,
     },
     Text(String),
+    /// Codex assistant progress message (`phase: "commentary"`).
+    Commentary(String),
+    /// Boundary between two distinct message items in one assistant turn.
+    MessageBreak,
     Reasoning(String),
     /// The model began reasoning, whose text may stay hidden (a Responses reasoning
     /// item, a Claude thinking block). It carries nothing to render; it marks when
@@ -450,6 +456,7 @@ pub struct Aggregate {
     pub finish: Option<Finish>,
     pub error: Option<(u16, String)>,
     tool_index: Vec<(usize, usize)>,
+    message_break: bool,
 }
 
 impl Aggregate {
@@ -463,20 +470,43 @@ impl Aggregate {
                     self.model = model.clone();
                 }
             }
-            Event::Text(t) => match self.parts.last_mut() {
-                Some(Part::Text(s)) => s.push_str(t),
-                _ => self.parts.push(Part::Text(t.clone())),
-            },
-            Event::Reasoning(t) => match self.parts.last_mut() {
-                Some(Part::Reasoning { text, sig: None }) => text.push_str(t),
-                _ => self.parts.push(Part::Reasoning { text: t.clone(), sig: None }),
-            },
-            Event::ReasoningSig(s) => match self.parts.last_mut() {
-                Some(Part::Reasoning { sig, .. }) if sig.is_none() => *sig = Some(s.clone()),
-                _ => self.parts.push(Part::Reasoning { text: String::new(), sig: Some(s.clone()) }),
-            },
-            Event::RedactedReasoning(d) => self.parts.push(Part::RedactedReasoning(d.clone())),
+            Event::Text(t) => {
+                let broke = std::mem::take(&mut self.message_break);
+                match self.parts.last_mut() {
+                    Some(Part::Text(s)) if !broke => s.push_str(t),
+                    _ => self.parts.push(Part::Text(t.clone())),
+                }
+            }
+            Event::Commentary(t) => {
+                let broke = std::mem::take(&mut self.message_break);
+                match self.parts.last_mut() {
+                    Some(Part::Commentary(s)) if !broke => s.push_str(t),
+                    _ => self.parts.push(Part::Commentary(t.clone())),
+                }
+            }
+            Event::MessageBreak => {
+                self.message_break = true;
+            }
+            Event::Reasoning(t) => {
+                self.message_break = false;
+                match self.parts.last_mut() {
+                    Some(Part::Reasoning { text, sig: None }) => text.push_str(t),
+                    _ => self.parts.push(Part::Reasoning { text: t.clone(), sig: None }),
+                }
+            }
+            Event::ReasoningSig(s) => {
+                self.message_break = false;
+                match self.parts.last_mut() {
+                    Some(Part::Reasoning { sig, .. }) if sig.is_none() => *sig = Some(s.clone()),
+                    _ => self.parts.push(Part::Reasoning { text: String::new(), sig: Some(s.clone()) }),
+                }
+            }
+            Event::RedactedReasoning(d) => {
+                self.message_break = false;
+                self.parts.push(Part::RedactedReasoning(d.clone()));
+            }
             Event::ToolStart { key, id, name } => {
+                self.message_break = false;
                 self.tool_index.push((*key, self.parts.len()));
                 self.parts.push(Part::ToolCall { id: id.clone(), name: name.clone(), args: String::new(), sig: None });
             }
@@ -491,6 +521,7 @@ impl Aggregate {
                 }
             }
             Event::Image { mime, data } => {
+                self.message_break = false;
                 self.parts.push(Part::Image(Image::Base64 { mime: mime.clone(), data: data.clone() }))
             }
             Event::Usage(u) => self.usage.merge(u),

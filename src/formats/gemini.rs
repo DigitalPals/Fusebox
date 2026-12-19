@@ -438,7 +438,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         let mut response_slots: Vec<(usize, &str)> = Vec::new();
         for p in &m.parts {
             match p {
-                Part::Text(t) if !t.is_empty() => parts.push(json!({ "text": t })),
+                Part::Text(t) | Part::Commentary(t) if !t.is_empty() => parts.push(json!({ "text": t })),
                 Part::Image(Image::Base64 { mime, data }) if !data.is_empty() => {
                     parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
                 }
@@ -774,6 +774,10 @@ pub struct Renderer {
     usage: Usage,
     finish: Option<Finish>,
     errored: bool,
+    in_text_run: bool,
+    text_trailing_newlines: u8,
+    pending_text_sep: bool,
+    last_text_commentary: Option<bool>,
 }
 
 impl Renderer {
@@ -785,7 +789,38 @@ impl Renderer {
             usage: Usage::default(),
             finish: None,
             errored: false,
+            in_text_run: false,
+            text_trailing_newlines: 0,
+            pending_text_sep: false,
+            last_text_commentary: None,
         }
+    }
+
+    fn reset_text_run(&mut self) {
+        self.in_text_run = false;
+        self.text_trailing_newlines = 0;
+        self.pending_text_sep = false;
+        self.last_text_commentary = None;
+    }
+
+    fn push_text(&mut self, t: &str, commentary: bool, out: &mut Vec<Frame>) {
+        if !t.is_empty()
+            && self.in_text_run
+            && (self.pending_text_sep || self.last_text_commentary.is_some_and(|was| was != commentary))
+        {
+            let sep = super::blank_line_separator(self.text_trailing_newlines, t);
+            if !sep.is_empty() {
+                self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, sep);
+                out.push(self.chunk(vec![json!({ "text": sep })]));
+            }
+        }
+        if !t.is_empty() {
+            self.in_text_run = true;
+            self.pending_text_sep = false;
+            self.last_text_commentary = Some(commentary);
+            self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, t);
+        }
+        out.push(self.chunk(vec![json!({ "text": t })]));
     }
 
     fn chunk(&self, parts: Vec<Value>) -> Frame {
@@ -849,6 +884,12 @@ impl StreamRenderer for Renderer {
             Event::Usage(u) => return self.usage.merge(u),
             Event::Finish(f) => return self.finish = Some(*f),
             Event::ReasoningStart => return,
+            Event::MessageBreak => {
+                if self.in_text_run {
+                    self.pending_text_sep = true;
+                }
+                return;
+            }
             Event::Error { status, message } => {
                 self.tool = None;
                 self.errored = true;
@@ -859,16 +900,23 @@ impl StreamRenderer for Renderer {
         }
         self.flush_tool(out);
         match ev {
-            Event::Text(t) => out.push(self.chunk(vec![json!({ "text": t })])),
-            Event::Reasoning(t) => out.push(self.chunk(vec![json!({ "text": t, "thought": true })])),
+            Event::Text(t) => self.push_text(t, false, out),
+            Event::Commentary(t) => self.push_text(t, true, out),
+            Event::Reasoning(t) => {
+                self.reset_text_run();
+                out.push(self.chunk(vec![json!({ "text": t, "thought": true })]));
+            }
             Event::Image { mime, data } => {
-                out.push(self.chunk(vec![json!({ "inlineData": { "mimeType": mime, "data": data } })]))
+                self.reset_text_run();
+                out.push(self.chunk(vec![json!({ "inlineData": { "mimeType": mime, "data": data } })]));
             }
             Event::ReasoningSig(Sig::Gemini(s)) => {
-                out.push(self.chunk(vec![json!({ "text": "", "thought": true, "thoughtSignature": s })]))
+                self.reset_text_run();
+                out.push(self.chunk(vec![json!({ "text": "", "thought": true, "thoughtSignature": s })]));
             }
             Event::ToolStart { key, id, name } => {
-                self.tool = Some((*key, id.clone(), name.clone(), String::new(), None))
+                self.reset_text_run();
+                self.tool = Some((*key, id.clone(), name.clone(), String::new(), None));
             }
             _ => {}
         }
@@ -894,10 +942,21 @@ impl StreamRenderer for Renderer {
 }
 
 pub fn render_full(agg: &Aggregate, model: &str) -> Value {
-    let mut parts = Vec::new();
+    let mut parts: Vec<Value> = Vec::new();
     for p in &agg.parts {
         match p {
-            Part::Text(t) => parts.push(json!({ "text": t })),
+            Part::Text(t) | Part::Commentary(t) => {
+                if let Some(last) = parts.last_mut()
+                    && last.get("thought").is_none()
+                    && let Some(prev) = last.get("text").and_then(Value::as_str)
+                {
+                    let mut joined = prev.to_string();
+                    super::push_separated(&mut joined, t);
+                    last["text"] = joined.into();
+                } else {
+                    parts.push(json!({ "text": t }));
+                }
+            }
             Part::Image(Image::Base64 { mime, data }) => {
                 parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
             }

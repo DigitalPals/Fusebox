@@ -36,6 +36,38 @@ fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
     Value::Object(map)
 }
 
+pub(super) fn update_trailing_newlines(prev: u8, chunk: &str) -> u8 {
+    let mut n = prev;
+    for b in chunk.bytes() {
+        if b == b'\n' {
+            n = (n + 1).min(2);
+        } else {
+            n = 0;
+        }
+    }
+    n
+}
+
+pub(super) fn blank_line_separator(prev_trailing: u8, next: &str) -> &'static str {
+    let leading = next.bytes().take_while(|&b| b == b'\n').take(2).count() as u8;
+    match (prev_trailing + leading).min(2) {
+        0 => "\n\n",
+        1 => "\n",
+        _ => "",
+    }
+}
+
+pub(super) fn push_separated(dst: &mut String, piece: &str) {
+    if piece.is_empty() {
+        return;
+    }
+    if !dst.is_empty() {
+        let trailing = dst.bytes().rev().take_while(|&b| b == b'\n').take(2).count() as u8;
+        dst.push_str(blank_line_separator(trailing, piece));
+    }
+    dst.push_str(piece);
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct TranslationConfig {
@@ -1037,7 +1069,16 @@ mod tests {
                 }
             }
         }
-        assert!(matches!(fast.parts.as_slice(), [Part::Text(t)] if t == "hi — fallback"));
+        assert!(
+            matches!(fast.parts.as_slice(), [Part::Text(a), Part::Text(b)] if a == "hi —" && b == " fallback"),
+            "{:?}",
+            fast.parts
+        );
+        assert!(
+            matches!(full.parts.as_slice(), [Part::Text(a), Part::Text(b)] if a == "hi —" && b == " fallback"),
+            "{:?}",
+            full.parts
+        );
         assert_eq!(crate::ir::parts_text(&fast.parts), crate::ir::parts_text(&full.parts));
     }
 
@@ -1736,6 +1777,7 @@ mod tests {
                 custom_tools: false,
                 default_reasoning: false,
                 supports_input_file: true,
+                ..Default::default()
             },
         );
         let r_parts = resp_out["input"][0]["content"].as_array().unwrap();
@@ -2369,5 +2411,196 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(req.tool_choice, ToolChoice::None);
+    }
+
+    #[test]
+    fn codex_commentary_and_multi_message_separation_across_formats() {
+        let mut p = responses::Parser::default();
+        let mut stream_events = Vec::new();
+        let feed = |p: &mut responses::Parser, v: Value, out: &mut Vec<Event>| {
+            p.feed_event(None, "", Some(&v), out);
+        };
+        feed(&mut p, json!({"type": "response.created", "response": {"id": "resp_1", "model": "gpt-6-astra"}}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "rs_0", "type": "reasoning", "summary": []}}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "Thinking through options."}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_item.done", "output_index": 0, "item": {"id": "rs_0", "type": "reasoning", "summary": [{"type": "summary_text", "text": "Thinking through options."}], "encrypted_content": "enc_1"}}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_item.added", "output_index": 1, "item": {"id": "msg_c1", "type": "message", "role": "assistant", "phase": "commentary", "content": []}}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_text.delta", "output_index": 1, "item_id": "msg_c1", "content_index": 0, "delta": "Checking "}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_text.delta", "output_index": 1, "item_id": "msg_c1", "content_index": 0, "delta": "file A."}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_item.done", "output_index": 1, "item": {"id": "msg_c1", "type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "Checking file A."}]}}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_item.added", "output_index": 2, "item": {"id": "msg_c2", "type": "message", "role": "assistant", "phase": "commentary", "content": []}}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_text.delta", "output_index": 2, "item_id": "msg_c2", "content_index": 0, "delta": "Checking file B."}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_item.added", "output_index": 3, "item": {"id": "msg_f1", "type": "message", "role": "assistant", "phase": "final_answer", "content": []}}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_text.delta", "output_index": 3, "item_id": "msg_f1", "content_index": 0, "delta": "First paragraph."}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_item.added", "output_index": 4, "item": {"id": "msg_f2", "type": "message", "role": "assistant", "phase": "final_answer", "content": []}}), &mut stream_events);
+        feed(&mut p, json!({"type": "response.output_text.delta", "output_index": 4, "item_id": "msg_f2", "content_index": 0, "delta": "Second paragraph."}), &mut stream_events);
+        let completed_response = json!({
+            "id": "resp_1",
+            "model": "gpt-6-astra",
+            "status": "completed",
+            "output": [
+                {"id": "rs_0", "type": "reasoning", "summary": [{"type": "summary_text", "text": "Thinking through options."}], "encrypted_content": "enc_1"},
+                {"id": "msg_c1", "type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "Checking file A."}]},
+                {"id": "msg_c2", "type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "Checking file B."}]},
+                {"id": "msg_f1", "type": "message", "role": "assistant", "phase": "final_answer", "content": [{"type": "output_text", "text": "First paragraph."}]},
+                {"id": "msg_f2", "type": "message", "role": "assistant", "phase": "final_answer", "content": [{"type": "output_text", "text": "Second paragraph."}]}
+            ]
+        });
+        feed(&mut p, json!({"type": "response.completed", "response": completed_response}), &mut stream_events);
+
+        let full_events = responses::full_to_events(&completed_response);
+
+        for events in [&stream_events, &full_events] {
+            // Chat streaming
+            let mut chat_r = chat::Renderer::new("gpt-6-astra", false);
+            let mut chat_frames = Vec::new();
+            for ev in events {
+                chat_r.push(ev, &mut chat_frames);
+            }
+            chat_r.finish(&mut chat_frames);
+            let mut chat_content = String::new();
+            let mut chat_reasoning = String::new();
+            for f in &chat_frames {
+                if f.data == "[DONE]" {
+                    continue;
+                }
+                let v: Value = serde_json::from_str(&f.data).unwrap();
+                if let Some(s) = v["choices"][0]["delta"]["content"].as_str() {
+                    chat_content.push_str(s);
+                }
+                if let Some(s) = v["choices"][0]["delta"]["reasoning_content"].as_str() {
+                    chat_reasoning.push_str(s);
+                }
+            }
+            assert_eq!(chat_reasoning, "Thinking through options.\n\nChecking file A.\n\nChecking file B.");
+            assert_eq!(chat_content, "First paragraph.\n\nSecond paragraph.");
+
+            // Chat non-streaming
+            let mut agg = Aggregate::default();
+            for ev in events {
+                agg.push(ev);
+            }
+            let chat_full = chat::render_full(&agg, "gpt-6-astra");
+            assert_eq!(
+                chat_full["choices"][0]["message"]["reasoning_content"],
+                "Thinking through options.\n\nChecking file A.\n\nChecking file B."
+            );
+            assert_eq!(chat_full["choices"][0]["message"]["content"], "First paragraph.\n\nSecond paragraph.");
+
+            // Claude streaming: commentary stays visible text (never unsigned thinking blocks).
+            let mut claude_r = claude::Renderer::new("gpt-6-astra");
+            let mut claude_frames = Vec::new();
+            for ev in events {
+                claude_r.push(ev, &mut claude_frames);
+            }
+            claude_r.finish(&mut claude_frames);
+            let mut claude_thinking = String::new();
+            let mut claude_text = String::new();
+            for f in &claude_frames {
+                let v: Value = serde_json::from_str(&f.data).unwrap();
+                if v["type"] == "content_block_delta" {
+                    if v["delta"]["type"] == "thinking_delta" {
+                        claude_thinking.push_str(v["delta"]["thinking"].as_str().unwrap());
+                    } else if v["delta"]["type"] == "text_delta" {
+                        claude_text.push_str(v["delta"]["text"].as_str().unwrap());
+                    }
+                }
+            }
+            assert_eq!(claude_thinking, "Thinking through options.");
+            assert_eq!(claude_text, "Checking file A.\n\nChecking file B.\n\nFirst paragraph.\n\nSecond paragraph.");
+
+            // Claude non-streaming matches streaming.
+            let claude_full = claude::render_full(&agg, "gpt-6-astra");
+            let blocks = claude_full["content"].as_array().unwrap();
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(blocks[0]["type"], "thinking");
+            assert_eq!(blocks[0]["thinking"], "Thinking through options.");
+            assert_eq!(blocks[1]["type"], "text");
+            assert_eq!(blocks[1]["text"], "Checking file A.\n\nChecking file B.\n\nFirst paragraph.\n\nSecond paragraph.");
+
+            // Gemini streaming & non-streaming keep commentary visible with blank-line separation.
+            let mut gem_r = gemini::Renderer::new("gpt-6-astra");
+            let mut gem_frames = Vec::new();
+            for ev in events {
+                gem_r.push(ev, &mut gem_frames);
+            }
+            gem_r.finish(&mut gem_frames);
+            let mut gem_text = String::new();
+            for f in &gem_frames {
+                let v: Value = serde_json::from_str(&f.data).unwrap();
+                for part in v["candidates"][0]["content"]["parts"].as_array().into_iter().flatten() {
+                    if part.get("thought").is_none()
+                        && let Some(t) = part["text"].as_str()
+                    {
+                        gem_text.push_str(t);
+                    }
+                }
+            }
+            assert_eq!(gem_text, "Checking file A.\n\nChecking file B.\n\nFirst paragraph.\n\nSecond paragraph.");
+            let gem_full = gemini::render_full(&agg, "gpt-6-astra");
+            let gem_parts = gem_full["candidates"][0]["content"]["parts"].as_array().unwrap();
+            assert_eq!(gem_parts[1]["text"], "Checking file A.\n\nChecking file B.\n\nFirst paragraph.\n\nSecond paragraph.");
+
+            // Responses non-streaming preserves separate message items and commentary phase.
+            let resp_full = responses::render_full(&agg, "gpt-6-astra", &Request::default());
+            let out = resp_full["output"].as_array().unwrap();
+            assert_eq!(out.len(), 5);
+            assert_eq!(out[1]["phase"], "commentary");
+            assert_eq!(out[1]["content"][0]["text"], "Checking file A.");
+            assert_eq!(out[2]["phase"], "commentary");
+            assert_eq!(out[2]["content"][0]["text"], "Checking file B.");
+            assert!(out[3].get("phase").is_none());
+            assert_eq!(out[3]["content"][0]["text"], "First paragraph.");
+            assert!(out[4].get("phase").is_none());
+            assert_eq!(out[4]["content"][0]["text"], "Second paragraph.");
+        }
+    }
+
+    #[test]
+    fn codex_replay_restores_assistant_phase_for_codex_only() {
+        assert!(responses::should_emit_assistant_phase(true, "gpt-6-astra"));
+        assert!(responses::should_emit_assistant_phase(false, "openai/gpt-6-astra"));
+        assert!(responses::should_emit_assistant_phase(true, "custom-codex-alias"));
+        assert!(!responses::should_emit_assistant_phase(false, "grok-4.7"));
+        assert!(!responses::should_emit_assistant_phase(false, "muse-spark-1.3"));
+        assert!(!responses::should_emit_assistant_phase(true, "grok-4.7"));
+
+        let claude_req = json!({
+            "model": "gpt-6-astra",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "check README"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "Let me read README.md."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"path": "README.md"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Fusebox proxy"}
+                ]},
+                {"role": "assistant", "content": "Here is the summary."},
+                {"role": "user", "content": "thanks"}
+            ]
+        });
+        let ir = claude::parse_request(&claude_req).unwrap();
+
+        let codex_out = responses::build_request(
+            &ir,
+            "gpt-6-astra",
+            &responses::BuildOpts { emit_assistant_phase: true, ..Default::default() },
+        );
+        let items = codex_out["input"].as_array().unwrap();
+        assert_eq!(items[1]["role"], "assistant");
+        assert_eq!(items[1]["content"][0]["text"], "Let me read README.md.");
+        assert_eq!(items[1]["phase"], "commentary");
+        assert_eq!(items[2]["type"], "function_call");
+        assert_eq!(items[4]["role"], "assistant");
+        assert_eq!(items[4]["content"][0]["text"], "Here is the summary.");
+        assert_eq!(items[4]["phase"], "final_answer");
+
+        // Non-GPT / non-Codex targets (xAI, Meta Muse) receive no inferred phase.
+        let xai_out = responses::build_request(&ir, "grok-4.7", &responses::BuildOpts::default());
+        let xai_items = xai_out["input"].as_array().unwrap();
+        assert!(xai_items[1].get("phase").is_none());
+        assert!(xai_items[4].get("phase").is_none());
     }
 }

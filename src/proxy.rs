@@ -3186,6 +3186,10 @@ pub(crate) fn plan_attempt(
                     // Only API-key Codex (`!acct.is_oauth()`) sends native `input_file`; ChatGPT OAuth
                     // backend and non-Codex Responses providers get safe decoded text / placeholders.
                     supports_input_file: provider == Provider::Codex && !acct.is_oauth(),
+                    emit_assistant_phase: formats::responses::should_emit_assistant_phase(
+                        provider == Provider::Codex,
+                        upstream_model,
+                    ),
                 },
             ),
             Format::Gemini => formats::gemini::build_request(req, upstream_model),
@@ -5166,7 +5170,10 @@ fn observe_sse(acct: &Account, model: &str, usage_tap: &WireTap, sse: &crate::ss
 }
 
 fn is_content(ev: &Event) -> bool {
-    matches!(ev, Event::Text(_) | Event::Reasoning(_) | Event::ToolStart { .. } | Event::Image { .. })
+    matches!(
+        ev,
+        Event::Text(_) | Event::Commentary(_) | Event::Reasoning(_) | Event::ToolStart { .. } | Event::Image { .. }
+    )
 }
 
 fn render_stream(

@@ -349,8 +349,15 @@ fn parse_items(items: &[Value], req: &mut Request, registry: &ToolRegistry) {
                     }
                     continue;
                 }
-                let parts = content_parts(&it["content"]);
+                let mut parts = content_parts(&it["content"]);
                 let role = if role == "assistant" { Role::Assistant } else { Role::User };
+                if role == Role::Assistant && it["phase"].as_str() == Some("commentary") {
+                    for part in &mut parts {
+                        if let Part::Text(t) = part {
+                            *part = Part::Commentary(std::mem::take(t));
+                        }
+                    }
+                }
                 req.messages.push(Message { role, parts });
             }
             "function_call" => {
@@ -479,6 +486,32 @@ pub struct BuildOpts {
     pub default_reasoning: bool,
     /// Backend accepts Responses `input_file` parts (OpenAI/Codex); others (xAI, Meta) get safe text placeholders.
     pub supports_input_file: bool,
+    /// Emit `phase` (`"commentary"` / `"final_answer"`) on replayed assistant messages.
+    pub emit_assistant_phase: bool,
+}
+
+/// Whether inferred assistant message phases (`"commentary"` / `"final_answer"`)
+/// should be emitted when replaying history to a Responses target.
+pub fn should_emit_assistant_phase(codex_provider: bool, model: &str) -> bool {
+    let base = model.trim().rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    if base.starts_with("gpt-")
+        || base.starts_with("codex")
+        || base.starts_with("o1")
+        || base.starts_with("o3")
+        || base.starts_with("o4")
+    {
+        return true;
+    }
+    if base.starts_with("grok-")
+        || base.starts_with("muse-")
+        || base.starts_with("kimi-")
+        || base.starts_with("claude-")
+        || base.starts_with("gemini-")
+        || base.starts_with("swe-")
+    {
+        return false;
+    }
+    codex_provider
 }
 
 fn native_input_file_part(doc: &Document, allow_input_file: bool) -> Option<Value> {
@@ -528,9 +561,24 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
     let custom: HashSet<&str> =
         if opts.custom_tools { req.custom_tools.iter().map(String::as_str).collect() } else { HashSet::new() };
     let mut custom_calls: HashSet<String> = HashSet::new();
+    let mut pending_assistant_msg: Option<usize> = None;
+    let finalize_assistant_phase = |input: &mut [Value], pending: &mut Option<usize>, phase: &str| {
+        if let Some(idx) = pending.take()
+            && let Some(obj) = input.get_mut(idx).and_then(Value::as_object_mut)
+        {
+            obj.insert("phase".into(), phase.into());
+        }
+    };
     for m in &req.messages {
+        if opts.emit_assistant_phase && m.role != Role::Assistant {
+            finalize_assistant_phase(&mut input, &mut pending_assistant_msg, "final_answer");
+        }
         let mut content = Vec::new();
-        let flush = |content: &mut Vec<Value>, input: &mut Vec<Value>| {
+        let mut content_commentary = false;
+        let flush = |content: &mut Vec<Value>,
+                     content_commentary: &mut bool,
+                     input: &mut Vec<Value>,
+                     pending: &mut Option<usize>| {
             if !content.is_empty() {
                 let role = match m.role {
                     Role::System => "system",
@@ -538,16 +586,42 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                     Role::Assistant => "assistant",
                     Role::User => "user",
                 };
-                input.push(super::object([
+                let is_commentary = std::mem::take(content_commentary);
+                let mut item = super::object([
                     ("type", "message".into()),
                     ("role", role.into()),
                     ("content", Value::Array(std::mem::take(content))),
-                ]));
+                ]);
+                if m.role == Role::Assistant && opts.emit_assistant_phase {
+                    finalize_assistant_phase(input, pending, "commentary");
+                    if is_commentary {
+                        item["phase"] = "commentary".into();
+                        input.push(item);
+                    } else {
+                        input.push(item);
+                        *pending = Some(input.len() - 1);
+                    }
+                } else {
+                    input.push(item);
+                }
+            } else {
+                *content_commentary = false;
             }
         };
         for p in &m.parts {
             match p {
                 Part::Text(t) => {
+                    if content_commentary && !content.is_empty() {
+                        flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+                    }
+                    let ty = if m.role == Role::Assistant { "output_text" } else { "input_text" };
+                    content.push(json!({ "type": ty, "text": t }));
+                }
+                Part::Commentary(t) => {
+                    if !content_commentary && !content.is_empty() {
+                        flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+                    }
+                    content_commentary = m.role == Role::Assistant;
                     let ty = if m.role == Role::Assistant { "output_text" } else { "input_text" };
                     content.push(json!({ "type": ty, "text": t }));
                 }
@@ -559,7 +633,10 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                 }
                 Part::CacheBreakpoint(metadata) => super::mark_openai_breakpoint(&mut content, metadata),
                 Part::Reasoning { text, sig: Some(sig @ Sig::Codex { .. }) } => {
-                    flush(&mut content, &mut input);
+                    flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+                    if opts.emit_assistant_phase {
+                        finalize_assistant_phase(&mut input, &mut pending_assistant_msg, "commentary");
+                    }
                     let summary: Vec<Value> =
                         if text.is_empty() { vec![] } else { vec![json!({ "type": "summary_text", "text": text })] };
                     input.push(super::object([
@@ -569,7 +646,10 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                     ]));
                 }
                 Part::ToolCall { id, name, args, .. } => {
-                    flush(&mut content, &mut input);
+                    flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+                    if opts.emit_assistant_phase {
+                        finalize_assistant_phase(&mut input, &mut pending_assistant_msg, "commentary");
+                    }
                     if custom.contains(name.as_str()) {
                         custom_calls.insert(id.clone());
                         let raw = parse_args(args);
@@ -588,7 +668,10 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                     }
                 }
                 Part::ToolResult { id, content: c, .. } => {
-                    flush(&mut content, &mut input);
+                    flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+                    if opts.emit_assistant_phase {
+                        finalize_assistant_phase(&mut input, &mut pending_assistant_msg, "final_answer");
+                    }
                     let ty = if custom_calls.contains(id) { "custom_tool_call_output" } else { "function_call_output" };
                     let mut media: Vec<Value> = Vec::new();
                     let mut extra_text: Vec<String> = Vec::new();
@@ -660,7 +743,10 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                 _ => {}
             }
         }
-        flush(&mut content, &mut input);
+        flush(&mut content, &mut content_commentary, &mut input, &mut pending_assistant_msg);
+    }
+    if opts.emit_assistant_phase {
+        finalize_assistant_phase(&mut input, &mut pending_assistant_msg, "final_answer");
     }
 
     let mut o = Map::with_capacity(15);
@@ -859,12 +945,37 @@ pub(super) fn passthrough_text_delta(data: &str) -> Option<PassthroughTextDelta<
 
 pub(crate) const EMPTY_INCOMPLETE_ERROR: &str = "upstream returned an empty incomplete response";
 
+#[derive(Clone, PartialEq, Eq)]
+enum MsgKey {
+    Id(String),
+    Index(usize),
+    Unkeyed,
+}
+
+impl MsgKey {
+    fn from(output_index: Option<usize>, item_id: Option<&str>) -> Self {
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            Self::Id(id.to_string())
+        } else if let Some(idx) = output_index {
+            Self::Index(idx)
+        } else {
+            Self::Unkeyed
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Parser {
     started: bool,
     had_args: HashSet<usize>,
     custom: HashSet<usize>,
     reasoning_parts: HashMap<usize, u64>,
+    /// Message item IDs announced with `phase: "commentary"`.
+    commentary_by_id: HashSet<String>,
+    /// Output indices announced with `phase: "commentary"`.
+    commentary_by_idx: HashSet<usize>,
+    /// Key of the most recently emitted non-empty message item (commentary or visible).
+    last_msg_key: Option<MsgKey>,
     /// Emitted content part indices for messages carrying an `item_id` (zero-alloc lookup on deltas).
     seen_parts_by_id: HashMap<String, HashSet<usize>>,
     /// Emitted `(output_index, content_index)` for deltas/items that had NO `item_id`.
@@ -882,6 +993,33 @@ pub struct Parser {
 }
 
 impl Parser {
+    fn record_commentary(&mut self, output_index: Option<usize>, item: &Value) {
+        if item["phase"].as_str() == Some("commentary") {
+            if let Some(idx) = output_index {
+                self.commentary_by_idx.insert(idx);
+            }
+            if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                self.commentary_by_id.insert(id.to_string());
+            }
+        }
+    }
+
+    fn is_commentary(&self, output_index: Option<usize>, item_id: Option<&str>) -> bool {
+        if let Some(id) = item_id.filter(|s| !s.is_empty())
+            && self.commentary_by_id.contains(id)
+        {
+            return true;
+        }
+        output_index.is_some_and(|idx| self.commentary_by_idx.contains(&idx))
+    }
+
+    fn note_message_key(&mut self, output_index: Option<usize>, item_id: Option<&str>) -> bool {
+        let key = MsgKey::from(output_index, item_id);
+        let switched = self.last_msg_key.as_ref().is_some_and(|prev| prev != &key);
+        self.last_msg_key = Some(key);
+        switched
+    }
+
     fn record_part(&mut self, output_index: Option<usize>, item_id: Option<&str>, content_index: usize) {
         if let Some(idx) = output_index {
             self.seen_parts_by_idx_any.insert((idx, content_index));
@@ -915,34 +1053,52 @@ impl Parser {
     }
 
     fn emit_message_parts(&mut self, output_index: usize, item: &Value, first_message: bool, out: &mut Vec<Event>) {
+        self.record_commentary(Some(output_index), item);
         let item_id = item["id"].as_str().filter(|s| !s.is_empty());
+        let commentary = item["phase"].as_str() == Some("commentary") || self.is_commentary(Some(output_index), item_id);
         for (cidx, c) in item["content"].as_array().into_iter().flatten().enumerate() {
-            let text = if c["type"].as_str() == Some("refusal") { c["refusal"].as_str() } else { c["text"].as_str() };
+            let is_refusal = c["type"].as_str() == Some("refusal");
+            let text = if is_refusal { c["refusal"].as_str() } else { c["text"].as_str() };
             if let Some(t) = text.filter(|t| !t.is_empty())
                 && !self.part_seen(output_index, item_id, cidx, first_message)
             {
                 self.record_part(Some(output_index), item_id, cidx);
                 self.produced_output = true;
-                out.push(Event::Text(t.to_string()));
+                if self.note_message_key(Some(output_index), item_id) {
+                    out.push(Event::MessageBreak);
+                }
+                if commentary && !is_refusal {
+                    out.push(Event::Commentary(t.to_string()));
+                } else {
+                    out.push(Event::Text(t.to_string()));
+                }
             }
         }
     }
 
     pub(crate) fn append_passthrough_text_delta(&mut self, data: &str, aggregate: &mut Aggregate) -> bool {
         let Some(delta) = passthrough_text_delta(data) else { return false };
+        let raw_idx = delta.output_index.map(|n| n as usize);
         let item_id = delta.item_id.as_ref().map(|s| s.as_cow());
-        self.record_part(
-            delta.output_index.map(|n| n as usize),
-            item_id.as_deref(),
-            delta.content_index.unwrap_or_default() as usize,
-        );
+        self.record_part(raw_idx, item_id.as_deref(), delta.content_index.unwrap_or_default() as usize);
         if !delta.delta.is_empty() {
             self.produced_output = true;
-            if !matches!(aggregate.parts.last(), Some(Part::Text(_))) {
-                aggregate.parts.push(Part::Text(String::new()));
-            }
-            if let Some(Part::Text(text)) = aggregate.parts.last_mut() {
-                delta.delta.append_to(text);
+            let switched = self.note_message_key(raw_idx, item_id.as_deref());
+            let commentary = self.is_commentary(raw_idx, item_id.as_deref());
+            if commentary {
+                if switched || !matches!(aggregate.parts.last(), Some(Part::Commentary(_))) {
+                    aggregate.parts.push(Part::Commentary(String::new()));
+                }
+                if let Some(Part::Commentary(text)) = aggregate.parts.last_mut() {
+                    delta.delta.append_to(text);
+                }
+            } else {
+                if switched || !matches!(aggregate.parts.last(), Some(Part::Text(_))) {
+                    aggregate.parts.push(Part::Text(String::new()));
+                }
+                if let Some(Part::Text(text)) = aggregate.parts.last_mut() {
+                    delta.delta.append_to(text);
+                }
             }
         }
         true
@@ -1076,6 +1232,7 @@ impl StreamParser for Parser {
         self.record_part(output_index, item_id, content_index);
         if non_empty {
             self.produced_output = true;
+            self.note_message_key(output_index, item_id);
         }
     }
 
@@ -1108,6 +1265,7 @@ impl StreamParser for Parser {
                 }
                 match item["type"].as_str() {
                     Some("reasoning") => out.push(Event::ReasoningStart),
+                    Some("message") => self.record_commentary(v["output_index"].as_u64().map(|n| n as usize), item),
                     Some("function_call") | Some("custom_tool_call") => {
                         if item["type"] == "custom_tool_call" {
                             self.custom.insert(idx);
@@ -1132,7 +1290,14 @@ impl StreamParser for Parser {
                 self.record_part(raw_idx, item_id, cidx);
                 if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
                     self.produced_output = true;
-                    out.push(Event::Text(d.to_string()));
+                    if self.note_message_key(raw_idx, item_id) {
+                        out.push(Event::MessageBreak);
+                    }
+                    if kind == "response.output_text.delta" && self.is_commentary(raw_idx, item_id) {
+                        out.push(Event::Commentary(d.to_string()));
+                    } else {
+                        out.push(Event::Text(d.to_string()));
+                    }
                 }
             }
             "response.custom_tool_call_input.delta" => {
@@ -1238,6 +1403,7 @@ pub(crate) fn full_to_events_checked(v: &Value, reject_empty_incomplete: bool) -
     let r = if v["response"].is_object() { &v["response"] } else { v };
     let mut out =
         vec![Event::Start { id: r["id"].as_str().map(String::from), model: r["model"].as_str().map(String::from) }];
+    let mut emitted_message = false;
     for (i, item) in r["output"].as_array().into_iter().flatten().enumerate() {
         match item["type"].as_str() {
             Some("reasoning") => {
@@ -1251,15 +1417,29 @@ pub(crate) fn full_to_events_checked(v: &Value, reject_empty_incomplete: bool) -
                 }
             }
             Some("message") => {
+                let commentary = item["phase"].as_str() == Some("commentary");
+                let mut parts_emitted = false;
                 for c in item["content"].as_array().into_iter().flatten() {
-                    if c["type"].as_str() == Some("refusal") {
-                        if let Some(t) = c["refusal"].as_str().filter(|t| !t.is_empty()) {
-                            out.push(Event::Text(t.to_string()));
+                    let ev = if c["type"].as_str() == Some("refusal") {
+                        c["refusal"].as_str().filter(|t| !t.is_empty()).map(|t| Event::Text(t.to_string()))
+                    } else {
+                        c["text"].as_str().filter(|t| !t.is_empty()).map(|t| {
+                            if commentary {
+                                Event::Commentary(t.to_string())
+                            } else {
+                                Event::Text(t.to_string())
+                            }
+                        })
+                    };
+                    if let Some(ev) = ev {
+                        if emitted_message && !parts_emitted {
+                            out.push(Event::MessageBreak);
                         }
-                    } else if let Some(t) = c["text"].as_str() {
-                        out.push(Event::Text(t.to_string()));
+                        parts_emitted = true;
+                        out.push(ev);
                     }
                 }
+                emitted_message |= parts_emitted;
             }
             Some("function_call") => {
                 out.push(Event::ToolStart {
@@ -1296,7 +1476,7 @@ pub(crate) fn full_to_events_checked(v: &Value, reject_empty_incomplete: bool) -
 enum Item {
     None,
     Reasoning { id: String, text: String, sig: Option<Sig> },
-    Message { id: String, text: String },
+    Message { id: String, text: String, phase: Option<&'static str> },
     Tool {
         key: usize,
         id: String,
@@ -1442,7 +1622,7 @@ impl Renderer {
                 }
                 item
             }
-            Item::Message { id, text } => {
+            Item::Message { id, text, phase } => {
                 let part = super::object([
                     ("type", "output_text".into()),
                     ("text", text.into()),
@@ -1460,13 +1640,17 @@ impl Renderer {
                         out,
                     );
                 }
-                super::object([
+                let mut item = super::object([
                     ("id", id.into()),
                     ("type", "message".into()),
                     ("status", "completed".into()),
                     ("role", "assistant".into()),
                     ("content", Value::Array(vec![part])),
-                ])
+                ]);
+                if let Some(phase) = phase {
+                    item["phase"] = phase.into();
+                }
+                item
             }
             Item::Tool { id, call_id, name, namespace, args, custom, .. } => {
                 let args = if args.is_empty() { "{}".to_string() } else { args };
@@ -1530,24 +1714,26 @@ impl Renderer {
         }
     }
 
-    fn ensure_message(&mut self, mut out: Option<&mut Vec<Frame>>) {
-        if !matches!(self.item, Item::Message { .. }) {
+    fn ensure_message(&mut self, phase: Option<&'static str>, mut out: Option<&mut Vec<Frame>>) {
+        if !matches!(self.item, Item::Message { phase: current, .. } if current == phase) {
             self.close(out.as_deref_mut());
             let id = new_id("msg_");
             if let Some(out) = out {
                 let idx = self.index();
-                self.emit(
-                    "response.output_item.added",
-                    json!({ "output_index": idx, "item": { "id": id, "type": "message", "status": "in_progress", "role": "assistant", "content": [] } }),
-                    out,
-                );
+                let mut item = json!({
+                    "id": id, "type": "message", "status": "in_progress", "role": "assistant", "content": []
+                });
+                if let Some(phase) = phase {
+                    item["phase"] = phase.into();
+                }
+                self.emit("response.output_item.added", json!({ "output_index": idx, "item": item }), out);
                 self.emit(
                     "response.content_part.added",
                     json!({ "item_id": id, "output_index": idx, "content_index": 0, "part": { "type": "output_text", "text": "", "annotations": [] } }),
                     out,
                 );
             }
-            self.item = Item::Message { id, text: String::new() };
+            self.item = Item::Message { id, text: String::new(), phase };
         }
     }
 
@@ -1673,6 +1859,7 @@ impl StreamRenderer for Renderer {
             Event::Usage(u) => return self.usage.merge(u),
             Event::Finish(f) => return self.finish = Some(*f),
             Event::Start { .. } | Event::ReasoningStart => return,
+            Event::MessageBreak if !self.started => return,
             _ => {}
         }
         self.ensure_started(out);
@@ -1705,9 +1892,9 @@ impl StreamRenderer for Renderer {
                 }
             }
             Event::Text(t) => {
-                self.ensure_message(Some(out));
+                self.ensure_message(None, Some(out));
                 let idx = self.index();
-                if let Item::Message { id, text } = &mut self.item {
+                if let Item::Message { id, text, .. } = &mut self.item {
                     text.push_str(t);
                     let frame = TextDeltaFrame {
                         item_id: id,
@@ -1719,6 +1906,28 @@ impl StreamRenderer for Renderer {
                     };
                     self.seq += 1;
                     out.push(Frame::named(frame.kind, serde_json::to_string(&frame).expect("serializable text delta")));
+                }
+            }
+            Event::Commentary(t) => {
+                self.ensure_message(Some("commentary"), Some(out));
+                let idx = self.index();
+                if let Item::Message { id, text, .. } = &mut self.item {
+                    text.push_str(t);
+                    let frame = TextDeltaFrame {
+                        item_id: id,
+                        output_index: idx,
+                        content_index: 0,
+                        delta: t,
+                        kind: "response.output_text.delta",
+                        sequence_number: self.seq,
+                    };
+                    self.seq += 1;
+                    out.push(Frame::named(frame.kind, serde_json::to_string(&frame).expect("serializable text delta")));
+                }
+            }
+            Event::MessageBreak => {
+                if matches!(self.item, Item::Message { .. }) {
+                    self.close(Some(out));
                 }
             }
             Event::ToolStart { key, id: call_id, name } => {
@@ -1772,7 +1981,19 @@ pub fn render_full(agg: &Aggregate, model: &str, req: &Request) -> Value {
     for p in &agg.parts {
         match p {
             Part::Text(t) => {
-                r.ensure_message(None);
+                if matches!(r.item, Item::Message { .. }) {
+                    r.close(None);
+                }
+                r.ensure_message(None, None);
+                if let Item::Message { text, .. } = &mut r.item {
+                    text.push_str(t);
+                }
+            }
+            Part::Commentary(t) => {
+                if matches!(r.item, Item::Message { .. }) {
+                    r.close(None);
+                }
+                r.ensure_message(Some("commentary"), None);
                 if let Item::Message { text, .. } = &mut r.item {
                     text.push_str(t);
                 }
