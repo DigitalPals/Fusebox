@@ -273,9 +273,16 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         };
         messages.push(super::object([("role", role.into()), ("content", content)]));
     }
+    let mut pending_tool_images: Vec<Value> = Vec::new();
+    let flush_pending_images = |pending: &mut Vec<Value>, messages: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            messages.push(super::object([("role", "user".into()), ("content", Value::Array(std::mem::take(pending)))]));
+        }
+    };
     for m in super::openai_chat_messages(&req.messages).iter() {
         match m.role {
             Role::System | Role::Developer => {
+                flush_pending_images(&mut pending_tool_images, &mut messages);
                 let role = if m.role == Role::System { "system" } else { "developer" };
                 messages.push(super::object([
                     ("role", role.into()),
@@ -288,6 +295,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 if !m.parts.iter().any(|part| matches!(part, Part::Text(_) | Part::ToolCall { .. })) {
                     continue;
                 }
+                flush_pending_images(&mut pending_tool_images, &mut messages);
                 let text: String = m
                     .parts
                     .iter()
@@ -346,7 +354,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                                 ("content", result),
                             ]));
                             for img in c.iter().filter_map(|p| if let Part::Image(i) = p { Some(i) } else { None }) {
-                                content.push(image_part(img));
+                                pending_tool_images.push(image_part(img));
                             }
                         }
                         Part::Text(t) => content.push(json!({ "type": "text", "text": t })),
@@ -359,6 +367,15 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 if content.is_empty() {
                     continue;
                 }
+                if !pending_tool_images.is_empty() {
+                    if super::has_openai_breakpoints(&m.parts) {
+                        flush_pending_images(&mut pending_tool_images, &mut messages);
+                    } else {
+                        let mut combined = std::mem::take(&mut pending_tool_images);
+                        combined.append(&mut content);
+                        content = combined;
+                    }
+                }
                 let all_text = content.iter().all(|c| c["type"] == "text" && c["prompt_cache_breakpoint"].is_null());
                 let value = if all_text {
                     Value::String(content.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"))
@@ -369,6 +386,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             }
         }
     }
+    flush_pending_images(&mut pending_tool_images, &mut messages);
 
     let mut o = Map::with_capacity(14);
     o.insert("model".into(), model.into());

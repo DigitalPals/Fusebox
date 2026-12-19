@@ -2164,4 +2164,78 @@ mod tests {
             prefill_body["messages"].as_array().unwrap().iter().filter_map(|m| m["role"].as_str()).collect();
         assert_eq!(prefill_roles, vec!["user", "system"]);
     }
+
+    #[test]
+    fn gemini_aligns_out_of_order_parallel_function_responses() {
+        let body = json!({
+            "model": "gemini-4-neon",
+            "messages": [
+                {"role": "user", "content": "check two cities"},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "weather", "arguments": "{\"city\":\"Paris\"}"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "time", "arguments": "{\"city\":\"Tokyo\"}"}},
+                    {"id": "call_3", "type": "function", "function": {"name": "weather", "arguments": "{\"city\":\"Oslo\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_3", "content": "snowy"},
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+                {"role": "tool", "tool_call_id": "call_2", "content": "15:00"},
+                {"role": "user", "content": "summarize"}
+            ]
+        });
+        let req = parse_request(Format::Chat, &body).unwrap();
+        let out = gemini::build_request(&req, "gemini-4-neon");
+        let user_parts = out["contents"][2]["parts"].as_array().unwrap();
+        assert_eq!(user_parts.len(), 4);
+        assert_eq!(user_parts[0]["functionResponse"]["name"], "weather");
+        assert_eq!(user_parts[0]["functionResponse"]["response"]["result"], "sunny");
+        assert_eq!(user_parts[1]["functionResponse"]["name"], "time");
+        assert_eq!(user_parts[1]["functionResponse"]["response"]["result"], "15:00");
+        assert_eq!(user_parts[2]["functionResponse"]["name"], "weather");
+        assert_eq!(user_parts[2]["functionResponse"]["response"]["result"], "snowy");
+        // Non-response user text stays in its original trailing slot.
+        assert_eq!(user_parts[3]["text"], "summarize");
+    }
+
+    #[test]
+    fn chat_groups_parallel_tool_result_images_after_all_tool_messages() {
+        let body = json!({
+            "model": "gpt-6-astra",
+            "input": [
+                {"type": "message", "role": "user", "content": "render and measure"},
+                {"type": "function_call", "call_id": "call_1", "name": "render", "arguments": "{}"},
+                {"type": "function_call", "call_id": "call_2", "name": "measure", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": [
+                    {"type": "input_text", "text": "rendered"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,QUJD"}
+                ]},
+                {"type": "function_call_output", "call_id": "call_2", "output": "42ms"}
+            ]
+        });
+        let req = parse_request(Format::Responses, &body).unwrap();
+        let out = chat::build_request(&req, "kimi-k3");
+        let msgs = out["messages"].as_array().unwrap();
+        let roles: Vec<&str> = msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        // Both tool replies must remain contiguous before the relayed image user message.
+        assert_eq!(roles, vec!["user", "assistant", "tool", "tool", "user"]);
+        assert_eq!(msgs[2]["tool_call_id"], "call_1");
+        assert_eq!(msgs[2]["content"], "rendered");
+        assert_eq!(msgs[3]["tool_call_id"], "call_2");
+        assert_eq!(msgs[3]["content"], "42ms");
+        assert_eq!(msgs[4]["content"][0]["type"], "image_url");
+        assert_eq!(msgs[4]["content"][0]["image_url"]["url"], "data:image/png;base64,QUJD");
+
+        // When a follow-up user turn is also present, relayed images precede it in one user turn.
+        let mut with_followup = body;
+        with_followup["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "message", "role": "user", "content": "describe the image"}));
+        let req = parse_request(Format::Responses, &with_followup).unwrap();
+        let out = chat::build_request(&req, "kimi-k3");
+        let msgs = out["messages"].as_array().unwrap();
+        let roles: Vec<&str> = msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "tool", "user"]);
+        assert_eq!(msgs[4]["content"][0]["type"], "image_url");
+        assert_eq!(msgs[4]["content"][1], json!({"type": "text", "text": "describe the image"}));
+    }
 }
