@@ -361,6 +361,10 @@ pub struct NamedClient {
     /// Estimated spend per month at API list prices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usd_per_month: Option<f64>,
+    /// Allow this client to read its own monthly USD budget from `GET /v1/usage/me`
+    /// (for Codex's `usage_url` integration). Off by default and omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_usage: bool,
     /// The last day the key works (`2026-12-31`), in the server's time zone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<chrono::NaiveDate>,
@@ -763,6 +767,7 @@ named-clients: []
 #    requests-per-minute: 60
 #    tokens-per-day: 5000000             # input + output; cache reads don't count
 #    usd-per-month: 100                  # estimated at API list prices
+#    codex-usage: true                   # opt in to GET /v1/usage/me for Codex /status
 #    expires: 2026-12-31
 #    addresses: [10.10.0.0/24]           # only from these addresses or ranges
 
@@ -1384,5 +1389,34 @@ mod tests {
         // Unset, they stay out of the settings the dashboard reads.
         let values = serde_json::to_value(&defaults).unwrap();
         assert!(values.get("trusted-proxies").is_none() && values.get("proxy-protocol-port").is_none());
+    }
+
+    #[test]
+    fn named_client_codex_usage_defaults_false_and_omits_when_false() {
+        let off = Config::parse("named-clients:\n  - id: laptop\n    label: Laptop\n    key: fbx_laptop\n").unwrap();
+        assert!(!off.named_clients[0].codex_usage);
+        let off_json = serde_json::to_value(&off.named_clients[0]).unwrap();
+        assert!(off_json.get("codex-usage").is_none(), "false must stay omitted: {off_json}");
+        let off_yaml = crate::yaml::to_string(&off.named_clients[0]).unwrap();
+        assert!(!off_yaml.contains("codex-usage"), "{off_yaml}");
+
+        let explicit_false = Config::parse(
+            "named-clients:\n  - id: laptop\n    label: Laptop\n    key: fbx_laptop\n    codex-usage: false\n",
+        )
+        .unwrap();
+        assert!(!explicit_false.named_clients[0].codex_usage);
+        assert!(serde_json::to_value(&explicit_false.named_clients[0]).unwrap().get("codex-usage").is_none());
+
+        let on = Config::parse(
+            "named-clients:\n  - id: laptop\n    label: Laptop\n    key: fbx_laptop\n    usd-per-month: 100\n    codex-usage: true\n",
+        )
+        .unwrap();
+        assert!(on.named_clients[0].codex_usage);
+        let on_json = serde_json::to_value(&on.named_clients[0]).unwrap();
+        assert_eq!(on_json["codex-usage"], true);
+        let on_yaml = crate::yaml::to_string(&on.named_clients[0]).unwrap();
+        assert!(on_yaml.contains("codex-usage: true"), "{on_yaml}");
+        let back: NamedClient = serde_json::from_value(crate::yaml::from_str(&on_yaml).unwrap()).unwrap();
+        assert_eq!(back, on.named_clients[0]);
     }
 }
