@@ -2,16 +2,20 @@
 
 `.github/client-versions.json` keeps two different facts: `version` is the bundled
 client identity, and `reviewed` is the latest upstream release inspected for
-compatibility. Advancing `reviewed` does not require a version bump or a Fusebox
-release when the wire protocol still works. Never advance it merely because the
-release monitor found a larger version number.
+compatibility. The two are independent in both directions: advancing `reviewed`
+does not require a version bump or a Fusebox release when the wire protocol still
+works, and bumping `version` (for example, for an identity alignment) leaves
+`reviewed` behind until the intervening releases are inspected. Never advance
+`reviewed` merely because the bundled identity or release channel moved.
 
 Daily release reports are read-only. Each Monday the monitor reconciles a single
-compatibility review issue, without per-release comments. Its comparison links
-start at `reviewed`, so releases between the bundled identity and the last review
-do not keep generating work. All intervening releases after the last review still
-need inspection. A failed channel check prevents all issue changes. This is a
-review queue, not an automated claim that an unreviewed release is incompatible.
+compatibility review issue, without per-release comments. It queues each client
+from `reviewed` through `max(latest, version)`, so unreviewed bundled releases
+stay in the queue even if an upstream release channel rolls back. Its comparison
+links run from `reviewed` to that target, so releases already inspected do not
+keep generating work, while all intervening releases after `reviewed` still need
+inspection. A failed or invalid channel check prevents all issue changes. This is
+a review queue, not an automated claim that an unreviewed release is incompatible.
 
 Fusebox forwards Claude Code and Codex client headers only through allowlists,
 so a header a new client release adds is dropped until a review allows it. The
@@ -33,9 +37,9 @@ CLIProxyAPI's 2.1.351 alignment: the SDK stays 0.128.0 and the runtime
 `v26.12.1`, and the billing fingerprint keeps salt `59cf53e54c78` and UTF-16
 positions 4, 7 and 20. Only the version in the hash changes: the 2.1.351
 fingerprint for `Reply OK` is `530`. The npm artifacts after 2.1.318 were not
-inspected here. `reviewed` moves with `version` only because the monitor
-refuses a `reviewed` older than the bundled identity; a review of 2.1.319 to
-2.1.351 is still owed.
+inspected here. `reviewed` remains `2.1.318` (restored once the monitor stopped
+requiring `reviewed >= version`), so 2.1.319 through 2.1.351 and any newer
+releases stay in the weekly review queue until inspected.
 
 ### Claude request hygiene
 
