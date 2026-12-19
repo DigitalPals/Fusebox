@@ -553,6 +553,36 @@ pub fn token_map(
     Ok(map)
 }
 
+/// Validates and resolves the `client_id` for a Sign in with ChatGPT authorization
+/// callback. An initial bind requires an issued `client_id` (never `dynamic_agent_client`);
+/// a reauthorization reuses the saved `client_id` when omitted or matching, and rejects
+/// a different `client_id` before any token exchange.
+pub fn resolve_callback_client_id(saved: Option<&str>, callback: Option<&str>) -> Result<String> {
+    let saved = saved.map(str::trim).filter(|c| !c.is_empty());
+    let callback = callback.map(str::trim).filter(|c| !c.is_empty());
+    match saved {
+        Some(expected) => {
+            if expected == DYNAMIC_CLIENT_ID {
+                bail!("saved Sign in with ChatGPT client_id cannot be {DYNAMIC_CLIENT_ID}");
+            }
+            match callback {
+                None => Ok(expected.to_string()),
+                Some(got) if got == expected => Ok(expected.to_string()),
+                Some(_) => bail!(
+                    "OpenAI's redirect named a different client_id than this account's saved Sign in with ChatGPT registration"
+                ),
+            }
+        }
+        None => match callback {
+            None => bail!("OpenAI's redirect named no issued client_id; paste the whole redirect URL"),
+            Some(got) if got == DYNAMIC_CLIENT_ID => {
+                bail!("OpenAI's redirect named {DYNAMIC_CLIENT_ID} instead of an issued client_id")
+            }
+            Some(got) => Ok(got.to_string()),
+        },
+    }
+}
+
 /// Trades an authorization code for a grant (redirects are never followed).
 pub async fn exchange(
     app: &App,
@@ -565,6 +595,9 @@ pub async fn exchange(
     let client_id = client_id.trim();
     if client_id.is_empty() {
         bail!("OpenAI's callback named no issued client_id; paste the whole redirect URL");
+    }
+    if client_id == DYNAMIC_CLIENT_ID {
+        bail!("OpenAI's callback named {DYNAMIC_CLIENT_ID} instead of an issued client_id");
     }
     let form = [
         ("grant_type", "authorization_code"),
