@@ -1633,7 +1633,7 @@ function ovOtherHTML() {
 
 // Named clients see only models their key permits, including prefixed aliases.
 function setupModelsFor(key = null) {
-  const client = (S.config?.values?.['named-clients'] || []).find((c) => c.key === key);
+  const client = key ? (S.config?.values?.['named-clients'] || []).find((c) => c.key === key) : null;
   const allows = (id) => !client?.models?.length || client.models.some((pattern) => {
     const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
     return new RegExp(`^${escaped}$`, 'i').test(id);
@@ -1661,6 +1661,27 @@ function modelCapabilitiesText(model) {
 // signature goes. Only for such a token does Claude Code act on the limit headers of a
 // 429 from a pool that has run dry. Fusebox takes the key behind it as the key itself.
 const GATEWAY_KEY = 'eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjbGF1ZGUtZ2F0ZXdheSJ9.';
+
+// Codex accepts usage_url only over HTTPS or loopback HTTP (rejecting plain HTTP on LAN hosts).
+function codexUsageOriginSafe(origin) {
+  let protocol = '', host = '';
+  if (typeof URL === 'function') {
+    let u;
+    try { u = new URL(origin); } catch { return false; }
+    if (!u.hostname || u.username || u.password) return false;
+    protocol = u.protocol;
+    host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } else {
+    const m = /^(https?):\/\/(\[[^\]]+\]|[^/?#@:]+)(?::\d{1,5})?\/?$/i.exec(String(origin || ''));
+    if (!m) return false;
+    protocol = `${m[1].toLowerCase()}:`;
+    host = m[2].toLowerCase().replace(/^\[|\]$/g, '');
+  }
+  if (protocol === 'https:') return true;
+  if (protocol !== 'http:') return false;
+  return host === 'localhost' || host === '::1'
+    || /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(host);
+}
 
 // A copyable/downloadable configuration for the selected public model ID. Known
 // provider metadata is kept; unknown limits are omitted rather than guessed.
@@ -1694,8 +1715,32 @@ function snippet(kind, key = null, modelId = null) {
       if (!caps.context_window) return result('Enter the model’s context limit above to generate Zed settings.', null, 'Zed requires a context limit. Use the provider’s documented value.');
       return json({ language_models: { openai_compatible: { Fusebox: { api_url: `${origin}/v1`, available_models: [{ name: id, max_tokens: caps.context_window, ...(caps.max_output_tokens ? { max_output_tokens: caps.max_output_tokens } : {}), ...(caps.input_modalities || caps.tool_calling != null ? { capabilities: { tools: caps.tool_calling ?? true, images: caps.input_modalities?.includes('image') ?? false, parallel_tool_calls: false, prompt_cache_key: false } } : {}) }] } } } }, 'settings.json', `Merge into Zed settings.json, then enter this client’s key in the Agent panel.${keyed ? '' : ' No key is required, so any value works.'}`);
     case 'codex': {
+      const client = key ? (S.config?.values?.['named-clients'] || []).find((c) => c.key === key) : null;
+      const hasMonthlyLimit = !!(client && Number(client['usd-per-month']) > 0);
+      const codexUsageOptIn = hasMonthlyLimit && client['codex-usage'] === true;
+      const safeOrigin = codexUsageOriginSafe(origin);
+      const includeUsage = codexUsageOptIn && safeOrigin;
       const catalog = model?.codex_catalog ? `\nmodel_catalog_url = ${q(`${origin}/v1/codex/models.json?model=${encodeURIComponent(id)}`)}` : '';
-      return result(`# ~/.codex/config.toml\nmodel = ${q(id)}\nmodel_provider = "fusebox"${caps.context_window ? `\nmodel_context_window = ${caps.context_window}` : ''}\n\n[model_providers.fusebox]\nname = "Fusebox"\nbase_url = ${q(`${origin}/v1`)}${catalog}\nwire_api = "responses"${keyed ? '\nenv_key = "FUSEBOX_KEY"' : ''}\n`, 'config.toml', `${keyed ? 'Export FUSEBOX_KEY with this client’s key. ' : ''}Merge top-level settings before provider tables, then restart Codex. ${model?.codex_catalog ? 'The catalog preserves the provider’s tools, reasoning and image metadata for this alias.' : 'Complete Codex metadata is not available for this model; Codex uses its built-in defaults.'}`);
+      const usage = includeUsage ? `\nusage_url = ${q(`${origin}/v1/usage/me`)}` : '';
+      const notes = [
+        keyed ? 'Export FUSEBOX_KEY with this client’s key.' : '',
+        'Merge top-level settings before provider tables, then restart Codex.',
+        model?.codex_catalog ? 'The catalog preserves the provider’s tools, reasoning and image metadata for this alias.' : 'Complete Codex metadata is not available for this model; Codex uses its built-in defaults.',
+      ];
+      if (includeUsage) {
+        notes.push('Codex 0.178+ reads only this client’s monthly budget from /v1/usage/me via FUSEBOX_KEY, never the dashboard key.');
+        notes.push('Dollars are API list-price estimates for the server’s local monthly period.');
+      } else if (hasMonthlyLimit && !codexUsageOptIn) {
+        notes.push('Turn on Monthly budget in Codex to add usage_url for Codex 0.178+ (API list-price estimates for the server’s local monthly period).');
+      }
+      const warning = codexUsageOptIn && !safeOrigin
+        ? 'Codex rejects plain HTTP usage_url on non-loopback addresses, so usage_url was omitted. Open Fusebox over HTTPS or loopback HTTP to show monthly budget status in Codex 0.178+.'
+        : '';
+      return {
+        codexUsage: hasMonthlyLimit ? { id: client.id, enabled: codexUsageOptIn, included: includeUsage, safeOrigin } : null,
+        warning,
+        ...result(`# ~/.codex/config.toml\nmodel = ${q(id)}\nmodel_provider = "fusebox"${caps.context_window ? `\nmodel_context_window = ${caps.context_window}` : ''}\n\n[model_providers.fusebox]\nname = "Fusebox"\nbase_url = ${q(`${origin}/v1`)}${catalog}${usage}\nwire_api = "responses"${keyed ? '\nenv_key = "FUSEBOX_KEY"' : ''}\n`, 'config.toml', notes.filter(Boolean).join(' ')),
+      };
     }
     case 'gemini':
       return result(`export GOOGLE_GEMINI_BASE_URL=${sh(origin)}\nexport GEMINI_API_KEY=${sh(token)}\ngemini -m ${sh(id)}\n`, 'fusebox-gemini.sh', 'Gemini CLI speaks the Gemini API; Fusebox translates the selected model.');
@@ -1764,7 +1809,7 @@ const SNIPPET_MORE = [['gemini', 'Gemini CLI'], ['aider', 'Aider'], ['continue',
 
 // `uid` keeps ids apart when a page shows more than one setup.
 function setupHTML(key = null, uid = '') {
-  const client = (S.config?.values?.['named-clients'] || []).find((c) => c.key === key);
+  const client = key ? (S.config?.values?.['named-clients'] || []).find((c) => c.key === key) : null;
   const scope = `${client?.id || uid || 'main'}:${S.snippet}`;
   const models = setupModelsFor(key);
   const selected = setupModel(S.snippet, key, S.setupModels[scope]);
@@ -1779,8 +1824,10 @@ function setupHTML(key = null, uid = '') {
     </div>
     ${selected ? `<div class="setup-model"><label for="setup-model${uid}">Model</label><select id="setup-model${uid}" class="setup-model-select" data-setup-scope="${esc(scope)}">${models.map((m) => `<option value="${esc(m.id)}"${m.id === selected.id ? ' selected' : ''}>${esc(m.id)}</option>`).join('')}</select>
       ${S.snippet === 'zed' && !selected.capabilities?.context_window ? `<label for="setup-context${uid}">Context tokens</label><input id="setup-context${uid}" class="setup-context" type="number" min="1" step="1" data-model="${esc(selected.id)}" value="${esc(S.setupContexts[selected.id] || '')}" placeholder="Provider’s documented limit">` : ''}
-      ${sn.gateway == null ? '' : `<button class="btn sm toggle-btn" type="button" data-act="setup-gateway" role="switch" aria-checked="${sn.gateway}" title="Send the key in the form Claude Code reads as a gateway’s, so it shows a used-up limit and its reset"><span class="switch sm" aria-hidden="true" ${sn.gateway ? 'data-on="true"' : ''}></span>Limits in Claude Code</button>`}</div>
+      ${sn.gateway == null ? '' : `<button class="btn sm toggle-btn" type="button" data-act="setup-gateway" role="switch" aria-checked="${sn.gateway}" title="Send the key in the form Claude Code reads as a gateway’s, so it shows a used-up limit and its reset"><span class="switch sm" aria-hidden="true" ${sn.gateway ? 'data-on="true"' : ''}></span>Limits in Claude Code</button>`}
+      ${sn.codexUsage == null ? '' : `<button class="btn sm toggle-btn" type="button" data-config-act="named-codex-usage" data-id="${esc(sn.codexUsage.id)}" role="switch" aria-checked="${sn.codexUsage.enabled}"${S.config?.busy ? ' disabled' : ''} title="Let this client’s key read its own monthly budget at /v1/usage/me in Codex 0.178+"><span class="switch sm" aria-hidden="true" ${sn.codexUsage.enabled ? 'data-on="true"' : ''}></span>Monthly budget in Codex</button>`}</div>
       <p class="note setup-capabilities">${esc(modelCapabilitiesText(selected))}</p>
+      ${sn.warning ? `<p class="note warn setup-warn" role="status">${esc(sn.warning)}</p>` : ''}
       <pre class="code">${sn.html}</pre>
       <div class="setup-footer"><p class="note">${esc(sn.note)}</p>${sn.filename ? `<button class="btn sm" type="button" data-act="download-setup" data-filename="${esc(sn.filename)}" data-text="${esc(sn.text)}">Download file</button>` : ''}</div>`
       : '<p class="note">No models available for this client. Connect an account or update the client’s allowed models.</p>'}`;

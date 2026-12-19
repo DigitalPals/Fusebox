@@ -15,14 +15,14 @@ function piece(start) {
 const known = { id: 'team/coding', capabilities: { context_window: 128000, max_output_tokens: 16000, input_modalities: ['text', 'image'], tool_calling: true }, codex_catalog: true };
 const unknown = { id: 'budget/plain' };
 const client = { id: 'laptop', key: 'fbx_laptop_key', models: ['team/*'] };
-function load(models = [known, unknown], hidden = false) {
-  const context = { S: { models, overview: { client_keys: ['never-a-shared-key'], named_clients: 1 }, private: hidden,
-    config: { values: { 'named-clients': [JSON.parse(JSON.stringify(client))] } }, snippet: 'opencode', setupModels: Object.create(null), setupContexts: Object.create(null) },
-    location: { origin: 'https://fusebox.test' }, ICON: { copy: '' }, setTimeout, Date };
+function load(models = [known, unknown], hidden = false, origin = 'https://fusebox.test') {
+  const context = { S: { models, key: 'mgmt-secret-key', overview: { client_keys: ['never-a-shared-key'], named_clients: 1 }, private: hidden,
+    config: { values: { 'management-key': 'mgmt-secret-key', 'named-clients': [JSON.parse(JSON.stringify(client))] } }, snippet: 'opencode', setupModels: Object.create(null), setupContexts: Object.create(null) },
+    location: { origin }, ICON: { copy: '' }, URL, setTimeout, Date };
   vm.createContext(context);
   vm.runInContext([piece('const esc ='), piece('const HIDDEN ='), piece('const secret ='), piece('const GATEWAY_KEY ='),
     piece('const SNIPPET_TABS ='), piece('const SNIPPET_MORE ='),
-    ...['setupModelsFor', 'setupModel', 'modelCapabilitiesText', 'snippet', 'setupHTML'].map((s) => piece(`function ${s}(`))].join('\n'), context);
+    ...['setupModelsFor', 'setupModel', 'modelCapabilitiesText', 'codexUsageOriginSafe', 'snippet', 'setupHTML'].map((s) => piece(`function ${s}(`))].join('\n'), context);
   const run = (code) => vm.runInContext(code, context);
   return { run, state: context.S, snippet: (kind, key = null, selected = null) => run(`snippet(${JSON.stringify(kind)}, ${JSON.stringify(key)}, ${JSON.stringify(selected)})`) };
 }
@@ -155,4 +155,121 @@ test('a hidden key stays hidden in the gateway form', () => {
   const sn = page.snippet('claude', client.key, known.id);
   assert.ok(!sn.html.includes('fbx_laptop_key'));
   assert.ok(sn.text.includes('fbx_laptop_key'), 'the copied text is the real one');
+});
+
+test('Codex usage_url origin guard allows HTTPS and loopback HTTP only, rejecting LAN HTTP', () => {
+  const page = load();
+  const safe = (origin) => page.run(`codexUsageOriginSafe(${JSON.stringify(origin)})`);
+  for (const ok of [
+    'https://fusebox.example.com',
+    'https://10.10.0.6:8317',
+    'https://localhost:8317',
+    'http://localhost',
+    'http://localhost:8317',
+    'http://127.0.0.1:33817',
+    'http://127.0.1.1:8317',
+    'http://[::1]:8317',
+    'http://[0:0:0:0:0:0:0:1]:8317',
+  ]) assert.equal(safe(ok), true, ok);
+
+  for (const bad of [
+    'http://10.10.0.6:8317',
+    'http://192.168.1.50:8317',
+    'http://172.16.0.5:8317',
+    'http://100.64.0.5:8317',
+    'http://0.0.0.0:8317',
+    'http://fusebox.local:8317',
+    'http://fusebox.example.com:8317',
+    'http://localhost.evil.com:8317',
+    'http://127.0.0.1.evil.com:8317',
+    'http://[::ffff:127.0.0.1]:8317',
+    'http://localhost@10.10.0.6:8317',
+    'file:///tmp/index.html',
+    'null',
+    '',
+  ]) assert.equal(safe(bad), false, bad);
+});
+
+test('Codex setup emits usage_url only for opted-in named clients with monthly cap over safe origins and never exposes management key', () => {
+  // Opted-in named client with monthly dollar cap over HTTPS.
+  let page = load([known, unknown], false, 'https://fusebox.test');
+  page.state.snippet = 'codex';
+  page.state.config.values['named-clients'][0]['usd-per-month'] = 100;
+
+  // Unopted by default: toggle is offered OFF, no usage_url in snippet/copy/download.
+  let sn = page.snippet('codex', client.key, known.id);
+  assert.doesNotMatch(sn.text, /usage_url/);
+  assert.equal(sn.codexUsage.enabled, false);
+  let html = page.run(`setupHTML(${JSON.stringify(client.key)}, '-row')`);
+  assert.match(html, /data-config-act="named-codex-usage" data-id="laptop" role="switch" aria-checked="false"/);
+  assert.doesNotMatch(html, /usage_url =/);
+
+  // Opted in over HTTPS: usage_url appears in snippet, copy data-text, and download data-text.
+  page.state.config.values['named-clients'][0]['codex-usage'] = true;
+  sn = page.snippet('codex', client.key, known.id);
+  assert.match(sn.text, /\[model_providers\.fusebox\][\s\S]*usage_url = "https:\/\/fusebox\.test\/v1\/usage\/me"/);
+  assert.match(sn.note, /Codex 0\.178\+/);
+  assert.match(sn.note, /API list-price estimates/);
+  assert.match(sn.note, /server’s local monthly period/);
+  assert.match(sn.note, /FUSEBOX_KEY, never the dashboard key/);
+  assert.ok(!sn.text.includes('mgmt-secret-key') && !sn.html.includes('mgmt-secret-key'));
+  assert.ok(!sn.text.includes(client.key), 'client key stays in FUSEBOX_KEY env var');
+  html = page.run(`setupHTML(${JSON.stringify(client.key)}, '-row')`);
+  assert.match(html, /data-config-act="named-codex-usage" data-id="laptop" role="switch" aria-checked="true"/);
+  const copyMatch = html.match(/data-act="copy" data-text="([^"]+)"/);
+  const dlMatch = html.match(/data-act="download-setup" data-filename="config\.toml" data-text="([^"]+)"/);
+  assert.ok(copyMatch && copyMatch[1].includes('usage_url = &quot;https://fusebox.test/v1/usage/me&quot;'));
+  assert.ok(dlMatch && dlMatch[1].includes('usage_url = &quot;https://fusebox.test/v1/usage/me&quot;'));
+
+  // Opted in over loopback HTTP: usage_url is included.
+  page = load([known, unknown], false, 'http://127.0.0.1:33817');
+  page.state.config.values['named-clients'][0]['usd-per-month'] = 100;
+  page.state.config.values['named-clients'][0]['codex-usage'] = true;
+  sn = page.snippet('codex', client.key, known.id);
+  assert.match(sn.text, /usage_url = "http:\/\/127\.0\.0\.1:33817\/v1\/usage\/me"/);
+  assert.equal(sn.warning, '');
+
+  // Opted in over LAN plain HTTP: usage_url is omitted everywhere and a clear warning explains why.
+  page = load([known, unknown], false, 'http://10.10.0.6:8317');
+  page.state.snippet = 'codex';
+  page.state.config.values['named-clients'][0]['usd-per-month'] = 100;
+  page.state.config.values['named-clients'][0]['codex-usage'] = true;
+  sn = page.snippet('codex', client.key, known.id);
+  assert.doesNotMatch(sn.text, /usage_url/);
+  assert.match(sn.warning, /rejects plain HTTP/);
+  html = page.run(`setupHTML(${JSON.stringify(client.key)}, '-row')`);
+  assert.doesNotMatch(html, /usage_url =/);
+  const lanCopy = html.match(/data-act="copy" data-text="([^"]+)"/);
+  const lanDl = html.match(/data-act="download-setup" data-filename="config\.toml" data-text="([^"]+)"/);
+  assert.ok(lanCopy && !lanCopy[1].includes('usage_url'));
+  assert.ok(lanDl && !lanDl[1].includes('usage_url'));
+  assert.match(html, /class="note warn setup-warn"/);
+  assert.ok(!html.includes('mgmt-secret-key'));
+
+  // Excluded for shared keys, open mode, and named clients without a monthly dollar limit.
+  page = load([known, unknown], false, 'https://fusebox.test');
+  page.state.snippet = 'codex';
+  page.state.config.values['named-clients'][0]['codex-usage'] = true; // no usd-per-month
+  assert.doesNotMatch(page.snippet('codex', client.key, known.id).text, /usage_url/);
+  assert.equal(page.snippet('codex', client.key, known.id).codexUsage, null);
+  assert.doesNotMatch(page.run(`setupHTML(${JSON.stringify(client.key)}, '-row')`), /named-codex-usage/);
+
+  // Shared key and open mode (no key) never get usage_url or toggle even when a named client is opted in.
+  page.state.config.values['named-clients'][0]['usd-per-month'] = 100;
+  assert.doesNotMatch(page.snippet('codex', 'never-a-shared-key', known.id).text, /usage_url/);
+  assert.equal(page.snippet('codex', 'never-a-shared-key', known.id).codexUsage, null);
+  assert.doesNotMatch(page.snippet('codex', null, known.id).text, /usage_url/);
+  assert.equal(page.snippet('codex', null, known.id).codexUsage, null);
+  assert.doesNotMatch(page.run('setupHTML(null)'), /named-codex-usage/);
+  page.state.overview = { client_keys: [], named_clients: 0 };
+  assert.doesNotMatch(page.snippet('codex', null, known.id).text, /usage_url/);
+
+  // Privacy mode on opted-in Codex setup keeps client name, key and management key out of visible text and aria-labels.
+  page = load([known, unknown], true, 'https://fusebox.test');
+  page.state.snippet = 'codex';
+  page.state.config.values['named-clients'][0] = { ...client, label: 'Private Laptop', 'usd-per-month': 100, 'codex-usage': true };
+  html = page.run(`setupHTML(${JSON.stringify(client.key)}, '-row')`);
+  const visible = `${html.replace(/<[^>]*>/g, ' ')} ${[...html.matchAll(/(?:aria-label|title)="([^"]*)"/g)].map((m) => m[1]).join(' ')}`;
+  assert.ok(!visible.includes('Private Laptop') && !visible.includes(client.key) && !visible.includes('mgmt-secret-key'));
+  assert.match(html, /usage_url = &quot;https:\/\/fusebox\.test\/v1\/usage\/me&quot;/);
 });
