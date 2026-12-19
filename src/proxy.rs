@@ -1463,7 +1463,7 @@ fn soft_failure(
         (secs <= 10_000).then(|| std::time::Duration::from_millis(secs))
     };
     match status {
-        // Not 504: the provider may still be generating, so it is answered, not repeated.
+        // Not 504/524: the provider may still be generating, so it is answered, not repeated.
         500 | 502 | 503 | 529 => Some(std::time::Duration::ZERO),
         429 => {
             if body.contains("QUOTA_EXHAUSTED") {
@@ -1495,7 +1495,7 @@ fn soft_failure(
 /// on would only lose the prompt cache, and with one account the request would fail at
 /// once. Other providers' capacity errors keep their own handling.
 fn overloaded(status: u16, text: &str) -> bool {
-    status == 529 || (status >= 500 && text.contains("overloaded_error"))
+    !ambiguous_upstream_status(status) && (status == 529 || (status >= 500 && text.contains("overloaded_error")))
 }
 
 /// Waits before each retry of an overloaded account, about 30 s in all; jittered so
@@ -1752,6 +1752,7 @@ fn credit_exhausted(acct: &Account, status: u16, message: &str) -> bool {
 pub(crate) fn protection_refused(provider: Provider, status: u16, message: &str) -> bool {
     provider == Provider::Codex
         && (500..600).contains(&status)
+        && !ambiguous_upstream_status(status)
         && message.to_ascii_lowercase().contains("response protection is unavailable")
 }
 
@@ -2122,6 +2123,85 @@ pub(crate) async fn read_bounded_error_body(mut resp: reqwest::Response) -> Resu
 /// so 409 stays retryable on Google providers.
 pub(crate) fn request_scoped_status(provider: Provider, status: u16) -> bool {
     status == 405 || (status == 409 && !matches!(provider, Provider::Gemini | Provider::Vertex | Provider::Antigravity))
+}
+
+/// Upstream timeout statuses whose outcome is unknown: the proxy or edge timed out
+/// waiting for the origin after forwarding the request, so generation may still be
+/// running. Neither same-account retries nor failover (across accounts, model groups,
+/// media, embeddings, pre-content streams, or WebSocket fallbacks) may replay it.
+pub(crate) fn ambiguous_upstream_status(status: u16) -> bool {
+    matches!(status, 504 | 524)
+}
+
+/// True when `text` looks like an HTML document (such as a Cloudflare 524 or reverse-proxy
+/// 504 error page) rather than a plain-text or JSON error message.
+fn looks_like_html(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let head: String = trimmed.chars().take(128).collect();
+    let lower = head.to_ascii_lowercase();
+    lower.starts_with("<!doctype")
+        || lower.starts_with("<html")
+        || lower.starts_with("<!--")
+        || lower.starts_with("<head")
+        || lower.starts_with("<body")
+        || lower.starts_with("<title")
+        || lower.contains("<!doctype html")
+        || lower.contains("<html")
+        || (trimmed.starts_with('<') && trimmed.contains("</"))
+}
+
+/// Actionable client-facing message for an ambiguous upstream timeout (HTTP 504/524).
+/// Makes the unknown outcome explicit and drops raw HTML error pages (such as Cloudflare's).
+pub(crate) fn ambiguous_upstream_message(status: u16, raw_body: &str) -> String {
+    let detail = error_message(raw_body);
+    let detail = detail.trim();
+    if detail.contains("outcome unknown") {
+        return detail.to_string();
+    }
+    let prefix = match status {
+        524 => {
+            "upstream timed out after connecting (HTTP 524); outcome unknown — the provider may still be processing this request, so Fusebox did not retry automatically"
+        }
+        _ => {
+            "upstream gateway timed out (HTTP 504); outcome unknown — the provider may still be processing this request, so Fusebox did not retry automatically"
+        }
+    };
+    let useful = (!detail.is_empty() && detail != "upstream error" && !looks_like_html(detail))
+        .then(|| detail.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|s| s.chars().take(200).collect::<String>())
+        .filter(|s| !s.is_empty());
+    match useful {
+        Some(detail) => format!("{prefix} (upstream: {detail})"),
+        None => prefix.to_string(),
+    }
+}
+
+/// Builds the log message and client-facing JSON error body for an ambiguous upstream
+/// timeout (HTTP 504/524), keeping the provider status and avoiding raw HTML pages.
+pub(crate) fn ambiguous_upstream_error(
+    format: Format,
+    status: u16,
+    raw_body: &str,
+    passthrough: bool,
+) -> (String, Value) {
+    // Preserve clean structured JSON error bodies already returned for HTTP 504,
+    // while replacing HTML pages, empty/plain bodies, and HTTP 524 responses with an
+    // actionable message that makes the unknown outcome explicit.
+    if status == 504
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw_body)
+        && let Some(raw_msg) = parsed["error"]["message"].as_str().map(str::trim).map(str::to_string)
+        && !raw_msg.is_empty()
+        && !looks_like_html(&raw_msg)
+    {
+        let body = if passthrough { parsed } else { formats::error_body(format, status, &raw_msg) };
+        return (raw_msg, body);
+    }
+    let msg = ambiguous_upstream_message(status, raw_body);
+    let body = formats::error_body(format, status, &msg);
+    (msg, body)
 }
 
 /// Cloudflare's plain-text HTTP 403 browser-signature rejection (`error code: 1010`).
@@ -2803,9 +2883,9 @@ pub(crate) fn set_model(call: &mut Call, model: &str) {
 /// Whether the next model of a group should take over from an answer like this one:
 /// no account, rate limits, used-up quota or an upstream failure, not a bad request.
 fn group_moves_on(reply: &Reply) -> bool {
-    // An upstream gateway timeout can represent work still running. The inner
-    // pipeline's terminal decision also applies to the outer model group.
-    matches!(reply, Reply::Error(status, _) if *status != 504 && (matches!(status, 401 | 403 | 404 | 408 | 429) || *status >= 500))
+    // An ambiguous upstream timeout (504/524) can represent work still running.
+    // The inner pipeline's terminal decision also applies to the outer model group.
+    matches!(reply, Reply::Error(status, _) if !ambiguous_upstream_status(*status) && (matches!(status, 401 | 403 | 404 | 408 | 429) || *status >= 500))
 }
 
 struct RetryBudget {
@@ -3959,6 +4039,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         let Some(sent) = sent else {
             if absolute_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                 let msg = "upstream pre-output deadline exceeded; inference may still be running";
+                budget.terminal = true;
                 tracker.finish(504, &Usage::default(), Some(msg.into()));
                 return error_reply(call.format, 504, msg);
             }
@@ -4023,6 +4104,25 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 }
             };
             tracker.observe_usage_text(&text);
+            // Ambiguous upstream timeouts (504/524) may still be running on the origin:
+            // stop before compression, quota, overload, soft-failure or account/group retries.
+            if ambiguous_upstream_status(status) {
+                let (msg, client_body) = ambiguous_upstream_error(call.format, status, &text, passthrough);
+                let failure =
+                    crate::diagnostics::Failure::classified(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME);
+                tracker.diagnostic_failure(failure.clone());
+                tracing::warn!(
+                    request_id = tracker.log.id,
+                    account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                    status,
+                    failure_kind = failure.kind,
+                    "upstream timed out with unknown outcome; answering without a retry"
+                );
+                acct.state.lock().set_error(format!("{status}: {msg}"));
+                budget.terminal = true;
+                tracker.finish(status, &Usage::default(), Some(msg));
+                return Reply::Error(status, client_body);
+            }
             let msg = error_message(&text);
             tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                 status, failure_kind = crate::diagnostics::failure_kind(status, Some(&msg)), "upstream rejected request");
@@ -4403,8 +4503,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         model = %upstream_model, "Antigravity does not offer this model to the account; trying another");
                     app.broadcast("accounts", Value::Null);
                 }
-                // A gateway timeout may still be generating upstream: answer, don't repeat.
-                400 | 404 | 413 | 422 | 504 => {
+                // Ambiguous upstream timeouts (504/524) were already answered above.
+                400 | 404 | 413 | 422 => {
                     acct.state.lock().set_error(format!("{status}: {msg}"));
                     tracker.finish(status, &Usage::default(), Some(msg));
                     return Reply::Error(status, client_body);
@@ -4473,8 +4573,10 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     body = Some(stream);
                 }
                 Boot::Failed { status, message, held } => {
-                    tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
-                        status, "upstream failed before its first token");
+                    if !ambiguous_upstream_status(status) {
+                        tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                            status, "upstream failed before its first token");
+                    }
                     // What it reported before failing still counts for this attempt.
                     let tap = tracker.wire_tap();
                     let mut dec = SseDecoder::with_limit(cfg.stream_limits.for_model(&upstream_model));
@@ -4493,6 +4595,26 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     }
                     if let Some(c) = &tap.usage {
                         c.headers(&HeaderMap::new(), status);
+                    }
+                    // Like an HTTP 504/524, an ambiguous timeout event before content means
+                    // the provider may still be generating: answer without repeating.
+                    if ambiguous_upstream_status(status) {
+                        let msg = ambiguous_upstream_message(status, &message);
+                        let failure = crate::diagnostics::Failure::classified(
+                            crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME,
+                        );
+                        tracker.diagnostic_failure(failure.clone());
+                        tracing::warn!(
+                            request_id = tracker.log.id,
+                            account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                            status,
+                            failure_kind = failure.kind,
+                            "upstream stream timed out with unknown outcome before its first token; answering without a retry"
+                        );
+                        acct.state.lock().set_error(format!("{status}: {msg}"));
+                        budget.terminal = true;
+                        tracker.finish(status, &Usage::default(), Some(msg.clone()));
+                        return error_reply(call.format, status, &msg);
                     }
                     // As over plain HTTP: the request itself is refused, the account is fine.
                     if protection_refused(provider, status, &message) {
@@ -4565,12 +4687,6 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     } else {
                         acct.state.lock().set_error(format!("{status}: {message}"));
                     }
-                    // Like an HTTP 504, a gateway timeout event is ambiguous: the provider
-                    // may still be generating, so it is answered rather than repeated.
-                    if status == 504 {
-                        tracker.finish(status, &Usage::default(), Some(message.clone()));
-                        return error_reply(call.format, status, &message);
-                    }
                     app.broadcast("accounts", Value::Null);
                     tried.push(acct.id.clone());
                     let body = formats::translated_error_body(call.format, native, status, &message);
@@ -4641,6 +4757,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         if stalled {
             if absolute_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                 let msg = "upstream pre-output deadline exceeded; inference may still be running";
+                budget.terminal = true;
                 tracker.finish(504, &Usage::default(), Some(msg.into()));
                 return error_reply(call.format, 504, msg);
             }
@@ -4750,8 +4867,17 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 }
             }
             if let Some((status, message)) = &error {
+                let message = if ambiguous_upstream_status(*status) {
+                    tracker.diagnostic_failure(crate::diagnostics::Failure::classified(
+                        crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME,
+                    ));
+                    budget.terminal = true;
+                    ambiguous_upstream_message(*status, message)
+                } else {
+                    message.clone()
+                };
                 tracker.finish(*status, &usage, Some(message.clone()));
-                return error_reply(call.format, *status, message);
+                return error_reply(call.format, *status, &message);
             }
             tracker.finish(status, &usage, None);
             return Reply::Json(v);
@@ -4954,7 +5080,12 @@ fn checked_full_events(format: Format, body: &Value, reject_empty_incomplete: bo
     if response["error"].is_object() || (format == Format::Responses && response["status"] == "failed") {
         events.retain(|e| !matches!(e, Event::Finish(_) | Event::Error { .. }));
         events.push(Event::Error {
-            status: response["error"]["code"].as_u64().filter(|s| (400..=599).contains(s)).unwrap_or(502) as u16,
+            status: response["error"]["status"]
+                .as_u64()
+                .or_else(|| response["error"]["code"].as_u64())
+                .or_else(|| response["error"]["code"].as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                .filter(|s| (400..=599).contains(s))
+                .unwrap_or(502) as u16,
             message: if response["error"].is_object() {
                 error_message(&response.to_string())
             } else {
@@ -5090,7 +5221,9 @@ async fn bootstrap(
         }
         for ev in events.drain(..) {
             match ev {
-                Event::Error { status, message } if matches!(status, 429 | 500 | 502 | 503 | 504 | 529) => {
+                Event::Error { status, message }
+                    if matches!(status, 429 | 500 | 502 | 503 | 529) || ambiguous_upstream_status(status) =>
+                {
                     return Boot::Failed { status, message, held };
                 }
                 Event::Error { .. } | Event::Finish(_) => return ready(held, body, reasoning_at),
@@ -5317,6 +5450,14 @@ async fn collect(
         agg.push(&ev);
     }
     if let Some((status, msg)) = agg.error.clone() {
+        let msg = if ambiguous_upstream_status(status) {
+            tracker.diagnostic_failure(crate::diagnostics::Failure::classified(
+                crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME,
+            ));
+            ambiguous_upstream_message(status, &msg)
+        } else {
+            msg
+        };
         let mut body = formats::translated_error_body(format, native, status, &msg);
         if status == 403 && crate::devin::is_request_permission_denied(&msg) {
             tracker.not_the_accounts_failure();
@@ -5688,6 +5829,14 @@ async fn collect_passthrough_with_restore(
         agg.error.get_or_insert_with(|| (502, crate::sse::LIMIT_ERROR.into()));
     }
     if let Some((status, msg)) = agg.error.clone() {
+        let msg = if ambiguous_upstream_status(status) {
+            tracker.diagnostic_failure(crate::diagnostics::Failure::classified(
+                crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME,
+            ));
+            ambiguous_upstream_message(status, &msg)
+        } else {
+            msg
+        };
         let mut body = formats::error_body(format, status, &msg);
         if status == 403 && crate::devin::is_request_permission_denied(&msg) {
             tracker.not_the_accounts_failure();
@@ -8582,5 +8731,82 @@ mod fast_relay_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambiguous_upstream_status_helpers_and_html_sanitization() {
+        assert!(ambiguous_upstream_status(504));
+        assert!(ambiguous_upstream_status(524));
+        for status in [400, 408, 429, 500, 502, 503, 522, 529] {
+            assert!(!ambiguous_upstream_status(status), "status {status} must not be ambiguous");
+        }
+
+        // Overload and soft-failure classification must never fire on 504/524.
+        let empty = reqwest::header::HeaderMap::new();
+        for status in [504, 524] {
+            assert!(!overloaded(status, r#"{"error":{"type":"overloaded_error"}}"#));
+            assert!(soft_failure(Provider::Claude, status, &empty, "overloaded_error").is_none());
+            assert!(!protection_refused(Provider::Codex, status, "response protection is unavailable"));
+            assert!(!group_moves_on(&Reply::Error(status, json!({"error":{"message":"timeout"}}))));
+        }
+        assert!(overloaded(529, ""));
+        assert!(overloaded(503, "overloaded_error"));
+        assert!(soft_failure(Provider::Codex, 503, &empty, "").is_some());
+        assert!(soft_failure(Provider::Claude, 529, &empty, "").is_some());
+        for status in [429, 503, 522, 529] {
+            assert!(group_moves_on(&Reply::Error(status, json!({"error":{"message":"retryable"}}))), "{status}");
+        }
+
+        // Cloudflare HTML 524 and nginx HTML 504 never forward raw HTML.
+        let cf_html = "<!DOCTYPE html>\n<!--[if lt IE 7]><html><head><title>api.example.com | 524: A timeout occurred</title></head><body><h1>Error 524</h1></body></html>";
+        let (msg_524, body_524) = ambiguous_upstream_error(Format::Chat, 524, cf_html, true);
+        assert!(msg_524.contains("HTTP 524") && msg_524.contains("outcome unknown"), "{msg_524}");
+        assert!(!msg_524.contains("<!DOCTYPE") && !msg_524.contains("<html") && !msg_524.contains("<title"));
+        assert_eq!(body_524["error"]["code"], 524);
+        assert_eq!(body_524["error"]["message"], msg_524);
+
+        let nginx_html = "<html><head><title>504 Gateway Time-out</title></head><body>504</body></html>";
+        let (msg_504_html, body_504_html) = ambiguous_upstream_error(Format::Claude, 504, nginx_html, true);
+        assert!(msg_504_html.contains("HTTP 504") && msg_504_html.contains("outcome unknown"), "{msg_504_html}");
+        assert!(!msg_504_html.contains("<html"));
+        assert_eq!(body_504_html["error"]["message"], msg_504_html);
+
+        // JSON 524 makes unknown outcome clear while keeping the short non-HTML upstream detail.
+        let (msg_524_json, _) =
+            ambiguous_upstream_error(Format::Chat, 524, r#"{"error":{"message":"mock gateway timeout"}}"#, true);
+        assert!(msg_524_json.contains("outcome unknown") && msg_524_json.contains("mock gateway timeout"));
+
+        // Clean structured JSON 504 preserves the upstream's message, while HTML wrapped in JSON is replaced.
+        let (msg_504_json, body_504_json) =
+            ambiguous_upstream_error(Format::Chat, 504, r#"{"error":{"message":"generation still running"}}"#, true);
+        assert_eq!(msg_504_json, "generation still running");
+        assert_eq!(body_504_json["error"]["message"], "generation still running");
+
+        let (msg_504_wrapped_html, _) = ambiguous_upstream_error(
+            Format::Chat,
+            504,
+            r#"{"error":{"message":"<!DOCTYPE html><html>504</html>"}}"#,
+            true,
+        );
+        assert!(msg_504_wrapped_html.contains("outcome unknown") && !msg_504_wrapped_html.contains("<html"));
+
+        // SSE parsers preserve 524 across Responses (numeric & string code), Chat, and Claude.
+        let mut resp_parser = formats::parser(Format::Responses);
+        let mut out = Vec::new();
+        let ev = json!({"type":"error","error":{"code":"524","message":"edge timeout"}});
+        resp_parser.feed_event(None, "", Some(&ev), &mut out);
+        assert!(matches!(out.last(), Some(Event::Error { status: 524, .. })), "{out:?}");
+
+        let mut chat_parser = formats::parser(Format::Chat);
+        out.clear();
+        let ev = json!({"error":{"status":524,"message":"edge timeout"}});
+        chat_parser.feed_event(None, "", Some(&ev), &mut out);
+        assert!(matches!(out.last(), Some(Event::Error { status: 524, .. })), "{out:?}");
+
+        let mut claude_parser = formats::parser(Format::Claude);
+        out.clear();
+        let ev = json!({"type":"error","status":524,"error":{"type":"api_error","message":"edge timeout"}});
+        claude_parser.feed_event(None, "", Some(&ev), &mut out);
+        assert!(matches!(out.last(), Some(Event::Error { status: 524, .. })), "{out:?}");
     }
 }

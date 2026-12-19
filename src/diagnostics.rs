@@ -120,6 +120,10 @@ pub fn cause_chain(error: &(dyn Error + 'static)) -> Vec<&'static str> {
     causes
 }
 
+/// Diagnostic classification for ambiguous upstream timeouts (HTTP 504/524) where
+/// the request reached the upstream and may still be running, so the outcome is unknown.
+pub const UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME: &str = "upstream_timeout_unknown_outcome";
+
 pub fn failure_kind(status: u16, message: Option<&str>) -> Option<&'static str> {
     if status < 400 {
         return None;
@@ -140,6 +144,8 @@ pub fn failure_kind(status: u16, message: Option<&str>) -> Option<&'static str> 
         "upstream_invalid_response"
     } else if message.starts_with("token refresh failed:") {
         "credential_refresh"
+    } else if crate::proxy::ambiguous_upstream_status(status) {
+        UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME
     } else {
         match status {
             401 | 403 => "authentication_or_permission",
@@ -162,18 +168,24 @@ pub fn model_label(model: &str) -> &str {
     }
 }
 
+pub(crate) fn request_outcome(log: &crate::state::RequestLog) -> &'static str {
+    if log.status == 499 {
+        "cancelled"
+    } else if log.status < 400 {
+        "success"
+    } else if log.failure_kind == Some(UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME) {
+        "unknown"
+    } else {
+        "failed"
+    }
+}
+
 pub fn record(
     log: &crate::state::RequestLog,
     capture: Option<&crate::usage::types::Observation>,
     failure: Option<&Failure>,
 ) {
-    let outcome = if log.status == 499 {
-        "cancelled"
-    } else if log.status < 400 {
-        "success"
-    } else {
-        "failed"
-    };
+    let outcome = request_outcome(log);
     let account = fingerprint(Some(&log.account_id));
     let session = fingerprint(log.session_id.as_deref());
     let upstream_request = fingerprint(capture.and_then(|o| o.provider_request_id.as_deref()));
@@ -254,5 +266,61 @@ mod tests {
         }
         assert_eq!(model_label(secret), "redacted");
         assert_eq!(model_label("gpt-6.1-sol"), "gpt-6.1-sol");
+    }
+
+    #[test]
+    fn ambiguous_upstream_timeout_classification_and_unknown_outcome() {
+        assert_eq!(failure_kind(504, None), Some(UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME));
+        assert_eq!(failure_kind(524, None), Some(UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME));
+        assert_eq!(failure_kind(522, None), Some("upstream_error"));
+        assert_eq!(failure_kind(503, None), Some("upstream_error"));
+        assert_eq!(failure_kind(529, None), Some("upstream_error"));
+        assert_eq!(failure_kind(429, None), Some("rate_limit_or_quota"));
+        assert_eq!(failure_kind(400, None), Some("request_rejected"));
+
+        let make_log = |status: u16, kind: Option<&'static str>| crate::state::RequestLog {
+            id: 1,
+            ts: chrono::Utc::now(),
+            client: "chat",
+            client_app: None,
+            source: None,
+            key: None,
+            key_label: None,
+            provider: "compat".into(),
+            model: "demo".into(),
+            account: "a".into(),
+            account_id: "a".into(),
+            session_id: None,
+            session_source: None,
+            routing_strategy: crate::config::Routing::FillFirst,
+            routing_reason: None,
+            routing_warning: None,
+            routing_attempts: Vec::new(),
+            cache_policy: None,
+            cache_diagnostics: None,
+            control_downgrades: Vec::new(),
+            status,
+            latency_ms: 1,
+            ttft_ms: None,
+            speed: "standard",
+            stream_ms: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_tokens: 0,
+            stream: false,
+            transport: "http",
+            attempts: 1,
+            chunks: 0,
+            error: None,
+            usage_completeness: "missing",
+            failure_kind: kind,
+        };
+        assert_eq!(request_outcome(&make_log(524, Some(UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME))), "unknown");
+        assert_eq!(request_outcome(&make_log(504, Some(UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME))), "unknown");
+        assert_eq!(request_outcome(&make_log(504, Some("upstream_stalled"))), "failed");
+        assert_eq!(request_outcome(&make_log(522, Some("upstream_error"))), "failed");
+        assert_eq!(request_outcome(&make_log(400, Some("request_rejected"))), "failed");
+        assert_eq!(request_outcome(&make_log(499, Some("downstream_disconnect"))), "cancelled");
+        assert_eq!(request_outcome(&make_log(200, None)), "success");
     }
 }
