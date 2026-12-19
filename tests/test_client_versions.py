@@ -62,6 +62,8 @@ class GitHub:
 class ClientVersionsTests(unittest.TestCase):
     def setUp(self):
         self.clients = versions.load_clients()
+        # Simulate full review unless the test sets up an explicit backlog.
+        self.mark_all_reviewed()
         self.github = GitHub()
         self.http = mock.patch.object(versions, "http", self.github)
         self.http.start()
@@ -91,7 +93,7 @@ class ClientVersionsTests(unittest.TestCase):
             self.assertEqual(self.github.calls, [])
 
     def test_review_baseline_is_independent_of_bundled_identity(self):
-        self.clients[0]["version"] = "1.0.0"
+        self.clients[0].update(version="1.0.0", reviewed="1.1.0")
         status, output = self.run_main()
         self.assertEqual(status, 0)
         self.assertNotIn("review pending", output)
@@ -199,10 +201,6 @@ class ClientVersionsTests(unittest.TestCase):
         self.assertNotIn("rust-v0.160.0...", body)
 
     def test_manifest_allows_reviewed_older_than_bundled_identity(self):
-        claude = next(c for c in self.clients if c["id"] == "claude-code")
-        self.assertEqual(claude["version"], "2.1.351")
-        self.assertEqual(claude["reviewed"], "2.1.318")
-
         clients = copy.deepcopy(self.clients)
         clients[0].update(version="2.1.351", reviewed="0.0.1")
         with mock.patch("builtins.open", mock.mock_open(read_data=json.dumps({"clients": clients}))):
@@ -242,6 +240,7 @@ class ClientVersionsTests(unittest.TestCase):
             self.assertNotIn(f"...rust-v{rolled_back}", body_rollback)
 
     def test_channel_rollback_keeps_unreviewed_bundled_issue_open(self):
+        self.clients[0].update(version="2.1.351", reviewed="2.1.318")
         issue = self.github.issue(1, versions.MARKER + "\nold")
         newest = [c["reviewed"] for c in self.clients]
         newest[0] = "2.1.310"  # Rolled back below Claude Code reviewed (2.1.318) and bundled (2.1.351).
@@ -254,6 +253,7 @@ class ClientVersionsTests(unittest.TestCase):
         self.assertFalse(any("/comments" in path for path, _, _ in self.github.calls))
 
     def test_successful_closure_after_bundled_and_channel_releases_are_reviewed(self):
+        self.clients[0].update(version="2.1.351", reviewed="2.1.318")
         # Issue remains open while Claude Code reviewed (2.1.318) lags bundled (2.1.351).
         issue = self.github.issue(1, versions.MARKER + "\nold")
         newest = [c["version"] for c in self.clients]
