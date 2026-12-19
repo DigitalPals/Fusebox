@@ -38,6 +38,188 @@ fn sig_to_encrypted(sig: &Sig) -> String {
 
 // ------------------------------------------------------------------ request in
 
+#[derive(Default)]
+struct ToolRegistry {
+    used_names: HashSet<String>,
+    top_level: HashSet<String>,
+    declared_top: HashSet<String>,
+    ns_forward: HashMap<(String, String), String>,
+    /// Unambiguous bare name -> flattened name for namespaced tools (None if defined in 2+ namespaces).
+    bare_ns: HashMap<String, Option<String>>,
+}
+
+impl ToolRegistry {
+    fn reserve_top_level(&mut self, tools: &[Value]) {
+        for t in tools {
+            if matches!(t["type"].as_str(), Some("function" | "custom"))
+                && let Some(name) = t["name"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            {
+                self.used_names.insert(name.to_string());
+                self.top_level.insert(name.to_string());
+            }
+        }
+    }
+
+    fn pick_unique_name(&mut self, base: &str) -> String {
+        if self.used_names.insert(base.to_string()) {
+            return base.to_string();
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{base}_{suffix}");
+            if self.used_names.insert(candidate.clone()) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
+    fn record_bare_ns(&mut self, orig: &str, flattened: &str) {
+        self.bare_ns
+            .entry(orig.to_string())
+            .and_modify(|slot| {
+                if slot.as_deref() != Some(flattened) {
+                    *slot = None;
+                }
+            })
+            .or_insert_with(|| Some(flattened.to_string()));
+    }
+
+    fn push_function(req: &mut Request, name: String, t: &Value, fallback_desc: Option<&str>) {
+        let desc = t["description"].as_str().unwrap_or_default();
+        let description = if desc.is_empty() { fallback_desc.unwrap_or_default() } else { desc }.to_string();
+        req.tools.push(Tool { name, description, parameters: super::chat::params_or_empty(&t["parameters"]) });
+    }
+
+    fn push_custom(req: &mut Request, name: String, t: &Value, fallback_desc: Option<&str>) {
+        req.custom_tools.push(name.clone());
+        let desc = t["description"].as_str().unwrap_or_default();
+        let mut description = if desc.is_empty() { fallback_desc.unwrap_or_default() } else { desc }.to_string();
+        if let Some(def) = t["format"]["definition"].as_str() {
+            description.push_str("\n\nThe `input` argument must follow this grammar:\n");
+            description.push_str(def);
+        }
+        req.tools.push(Tool {
+            name,
+            description,
+            parameters: json!({
+                "type": "object",
+                "properties": { "input": { "type": "string", "description": "Raw tool input" } },
+                "required": ["input"]
+            }),
+        });
+    }
+
+    fn register_tools(&mut self, tools: &[Value], req: &mut Request) {
+        for t in tools {
+            match t["type"].as_str() {
+                Some("function") => {
+                    let name = t["name"].as_str().unwrap_or_default().to_string();
+                    if !name.is_empty() && !self.declared_top.insert(name.clone()) {
+                        continue;
+                    }
+                    if !name.is_empty() {
+                        self.used_names.insert(name.clone());
+                        self.top_level.insert(name.clone());
+                    }
+                    Self::push_function(req, name, t, None);
+                }
+                Some("custom") => {
+                    let name = t["name"].as_str().unwrap_or_default().to_string();
+                    if !name.is_empty() && !self.declared_top.insert(name.clone()) {
+                        continue;
+                    }
+                    if !name.is_empty() {
+                        self.used_names.insert(name.clone());
+                        self.top_level.insert(name.clone());
+                    }
+                    Self::push_custom(req, name, t, None);
+                }
+                Some("namespace") => {
+                    let ns = t["name"].as_str().map(str::trim).unwrap_or_default();
+                    let ns_desc = t["description"].as_str().filter(|s| !s.is_empty());
+                    for sub in t["tools"].as_array().into_iter().flatten() {
+                        let sub_type = sub["type"].as_str().unwrap_or("function").trim();
+                        if !matches!(sub_type, "function" | "custom") {
+                            continue;
+                        }
+                        let orig = sub["name"].as_str().map(str::trim).unwrap_or_default();
+                        if orig.is_empty() {
+                            continue;
+                        }
+                        if ns.is_empty() {
+                            if !self.declared_top.insert(orig.to_string()) {
+                                continue;
+                            }
+                            self.used_names.insert(orig.to_string());
+                            self.top_level.insert(orig.to_string());
+                            if sub_type == "custom" {
+                                Self::push_custom(req, orig.to_string(), sub, ns_desc);
+                            } else {
+                                Self::push_function(req, orig.to_string(), sub, ns_desc);
+                            }
+                            continue;
+                        }
+                        let key = (ns.to_string(), orig.to_string());
+                        if self.ns_forward.contains_key(&key) {
+                            continue;
+                        }
+                        let candidate = if orig == ns || orig.starts_with(&format!("{ns}__")) {
+                            orig.to_string()
+                        } else {
+                            format!("{ns}__{orig}")
+                        };
+                        let flattened = self.pick_unique_name(&candidate);
+                        self.ns_forward.insert(key, flattened.clone());
+                        self.record_bare_ns(orig, &flattened);
+                        req.tool_namespaces.insert(flattened.clone(), (ns.to_string(), orig.to_string()));
+                        if sub_type == "custom" {
+                            Self::push_custom(req, flattened, sub, ns_desc);
+                        } else {
+                            Self::push_function(req, flattened, sub, ns_desc);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_namespaced(&self, ns: &str, name: &str) -> Option<String> {
+        let ns = ns.trim();
+        let name = name.trim();
+        if ns.is_empty() || name.is_empty() {
+            return None;
+        }
+        self.ns_forward.get(&(ns.to_string(), name.to_string())).cloned()
+    }
+
+    fn resolve_call(&self, ns: Option<&str>, name: &str) -> String {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return name.to_string();
+        }
+        if let Some(ns) = ns.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(mapped) = self.ns_forward.get(&(ns.to_string(), trimmed.to_string())) {
+                return mapped.clone();
+            }
+            if trimmed != ns && !trimmed.starts_with(&format!("{ns}__")) {
+                let fallback = format!("{ns}__{trimmed}");
+                if !self.top_level.contains(&fallback) {
+                    return fallback;
+                }
+            }
+            return trimmed.to_string();
+        }
+        if !self.top_level.contains(trimmed)
+            && let Some(Some(mapped)) = self.bare_ns.get(trimmed)
+        {
+            return mapped.clone();
+        }
+        name.to_string()
+    }
+}
+
 pub fn parse_request(v: &Value) -> Result<Request, String> {
     let mut req = Request {
         max_tokens: v["max_output_tokens"].as_u64(),
@@ -68,34 +250,32 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         _ => None,
     };
 
-    for t in v["tools"].as_array().into_iter().flatten() {
-        match t["type"].as_str() {
-            Some("function") => req.tools.push(Tool {
-                name: t["name"].as_str().unwrap_or_default().to_string(),
-                description: t["description"].as_str().unwrap_or_default().to_string(),
-                parameters: super::chat::params_or_empty(&t["parameters"]),
-            }),
-            Some("custom") => {
-                let name = t["name"].as_str().unwrap_or_default().to_string();
-                req.custom_tools.push(name.clone());
-                let mut description = t["description"].as_str().unwrap_or_default().to_string();
-                if let Some(def) = t["format"]["definition"].as_str() {
-                    description.push_str("\n\nThe `input` argument must follow this grammar:\n");
-                    description.push_str(def);
-                }
-                req.tools.push(Tool {
-                    name,
-                    description,
-                    parameters: json!({
-                        "type": "object",
-                        "properties": { "input": { "type": "string", "description": "Raw tool input" } },
-                        "required": ["input"]
-                    }),
-                });
+    let mut registry = ToolRegistry::default();
+    if let Some(tools) = v["tools"].as_array() {
+        registry.reserve_top_level(tools);
+    }
+    if let Some(items) = v["input"].as_array() {
+        for it in items {
+            if it["type"].as_str() == Some("additional_tools")
+                && let Some(extra) = it["tools"].as_array()
+            {
+                registry.reserve_top_level(extra);
             }
-            _ => {}
         }
     }
+    if let Some(tools) = v["tools"].as_array() {
+        registry.register_tools(tools, &mut req);
+    }
+    if let Some(items) = v["input"].as_array() {
+        for it in items {
+            if it["type"].as_str() == Some("additional_tools")
+                && let Some(extra) = it["tools"].as_array()
+            {
+                registry.register_tools(extra, &mut req);
+            }
+        }
+    }
+
     req.tool_choice = match &v["tool_choice"] {
         Value::String(s) if s == "none" => ToolChoice::None,
         Value::String(s) if s == "required" => ToolChoice::Required,
@@ -110,10 +290,16 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     .into_iter()
                     .flatten()
                     .filter(|item| {
-                        item.get("namespace").is_none_or(Value::is_null)
-                            && matches!(item.get("type").and_then(Value::as_str), None | Some("function" | "custom"))
+                        matches!(item.get("type").and_then(Value::as_str), None | Some("function" | "custom"))
                     })
-                    .filter_map(|item| item["name"].as_str().filter(|n| !n.is_empty()).map(String::from))
+                    .filter_map(|item| {
+                        let name = item["name"].as_str().map(str::trim).filter(|n| !n.is_empty())?;
+                        match item.get("namespace") {
+                            None | Some(Value::Null) => Some(name.to_string()),
+                            Some(Value::String(ns)) => registry.resolve_namespaced(ns, name),
+                            _ => None,
+                        }
+                    })
                     .collect();
                 if tools.is_empty() {
                     ToolChoice::None
@@ -122,21 +308,30 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                 }
             }
         }
-        Value::Object(o) => {
-            o.get("name").and_then(Value::as_str).map(|n| ToolChoice::Tool(n.to_string())).unwrap_or_default()
-        }
+        Value::Object(o) => match o.get("namespace") {
+            None | Some(Value::Null) => {
+                o.get("name").and_then(Value::as_str).map(|n| ToolChoice::Tool(n.to_string())).unwrap_or_default()
+            }
+            Some(Value::String(ns)) => o
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(|n| registry.resolve_namespaced(ns, n))
+                .map(ToolChoice::Tool)
+                .unwrap_or(ToolChoice::None),
+            _ => ToolChoice::None,
+        },
         _ => ToolChoice::Auto,
     };
 
     match &v["input"] {
         Value::String(s) => req.messages.push(Message { role: Role::User, parts: vec![Part::Text(s.clone())] }),
-        Value::Array(items) => parse_items(items, &mut req),
+        Value::Array(items) => parse_items(items, &mut req, &registry),
         _ => {}
     }
     Ok(req)
 }
 
-pub fn parse_items(items: &[Value], req: &mut Request) {
+fn parse_items(items: &[Value], req: &mut Request, registry: &ToolRegistry) {
     for it in items {
         let kind = it["type"].as_str().unwrap_or(if it.get("role").is_some() { "message" } else { "" });
         match kind {
@@ -158,24 +353,32 @@ pub fn parse_items(items: &[Value], req: &mut Request) {
                 let role = if role == "assistant" { Role::Assistant } else { Role::User };
                 req.messages.push(Message { role, parts });
             }
-            "function_call" => req.messages.push(Message {
-                role: Role::Assistant,
-                parts: vec![Part::ToolCall {
-                    id: it["call_id"].as_str().unwrap_or_default().to_string(),
-                    name: it["name"].as_str().unwrap_or_default().to_string(),
-                    args: args_string(&it["arguments"]),
-                    sig: None,
-                }],
-            }),
-            "custom_tool_call" => req.messages.push(Message {
-                role: Role::Assistant,
-                parts: vec![Part::ToolCall {
-                    id: it["call_id"].as_str().unwrap_or_default().to_string(),
-                    name: it["name"].as_str().unwrap_or_default().to_string(),
-                    args: json!({ "input": it["input"].as_str().unwrap_or_default() }).to_string(),
-                    sig: None,
-                }],
-            }),
+            "function_call" => {
+                let raw_name = it["name"].as_str().unwrap_or_default();
+                let name = registry.resolve_call(it["namespace"].as_str(), raw_name);
+                req.messages.push(Message {
+                    role: Role::Assistant,
+                    parts: vec![Part::ToolCall {
+                        id: it["call_id"].as_str().unwrap_or_default().to_string(),
+                        name,
+                        args: args_string(&it["arguments"]),
+                        sig: None,
+                    }],
+                });
+            }
+            "custom_tool_call" => {
+                let raw_name = it["name"].as_str().unwrap_or_default();
+                let name = registry.resolve_call(it["namespace"].as_str(), raw_name);
+                req.messages.push(Message {
+                    role: Role::Assistant,
+                    parts: vec![Part::ToolCall {
+                        id: it["call_id"].as_str().unwrap_or_default().to_string(),
+                        name,
+                        args: json!({ "input": it["input"].as_str().unwrap_or_default() }).to_string(),
+                        sig: None,
+                    }],
+                });
+            }
             "function_call_output" | "custom_tool_call_output" => {
                 let content = match &it["output"] {
                     Value::String(s) => vec![Part::Text(s.clone())],
@@ -1094,7 +1297,15 @@ enum Item {
     None,
     Reasoning { id: String, text: String, sig: Option<Sig> },
     Message { id: String, text: String },
-    Tool { key: usize, id: String, call_id: String, name: String, args: String, custom: bool },
+    Tool {
+        key: usize,
+        id: String,
+        call_id: String,
+        name: String,
+        namespace: Option<String>,
+        args: String,
+        custom: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -1119,6 +1330,7 @@ pub struct Renderer {
     usage: Usage,
     finish: Option<Finish>,
     custom: HashSet<String>,
+    tool_namespaces: HashMap<String, (String, String)>,
     echo: Value,
     done: bool,
 }
@@ -1136,6 +1348,7 @@ impl Renderer {
             usage: Usage::default(),
             finish: None,
             custom: req.custom_tools.iter().cloned().collect(),
+            tool_namespaces: req.tool_namespaces.clone(),
             echo: request_echo(req),
             done: false,
         }
@@ -1255,7 +1468,7 @@ impl Renderer {
                     ("content", Value::Array(vec![part])),
                 ])
             }
-            Item::Tool { id, call_id, name, args, custom, .. } => {
+            Item::Tool { id, call_id, name, namespace, args, custom, .. } => {
                 let args = if args.is_empty() { "{}".to_string() } else { args };
                 let (kind, field, content) = if custom {
                     let input = parse_args(&args)["input"].as_str().map(String::from).unwrap_or(args);
@@ -1282,14 +1495,18 @@ impl Renderer {
                     }
                     ("function_call", "arguments", args)
                 };
-                super::object([
+                let mut item = super::object([
                     ("id", id.into()),
                     ("type", kind.into()),
                     ("status", "completed".into()),
                     ("call_id", call_id.into()),
                     ("name", name.into()),
                     (field, content.into()),
-                ])
+                ]);
+                if let Some(ns) = namespace {
+                    item["namespace"] = ns.into();
+                }
+                item
             }
         };
         if let Some(out) = out {
@@ -1337,17 +1554,31 @@ impl Renderer {
     fn open_tool(&mut self, key: usize, call_id: &str, name: &str, mut out: Option<&mut Vec<Frame>>) {
         self.close(out.as_deref_mut());
         let custom = self.custom.contains(name);
+        let (wire_name, namespace) = match self.tool_namespaces.get(name) {
+            Some((ns, orig)) => (orig.clone(), Some(ns.clone())),
+            None => (name.to_owned(), None),
+        };
         let id = new_id(if custom { "ctc_" } else { "fc_" });
         if let Some(out) = out {
-            let item = if custom {
-                json!({ "id": id, "type": "custom_tool_call", "status": "in_progress", "call_id": call_id, "name": name, "input": "" })
+            let mut item = if custom {
+                json!({ "id": id, "type": "custom_tool_call", "status": "in_progress", "call_id": call_id, "name": wire_name, "input": "" })
             } else {
-                json!({ "id": id, "type": "function_call", "status": "in_progress", "call_id": call_id, "name": name, "arguments": "" })
+                json!({ "id": id, "type": "function_call", "status": "in_progress", "call_id": call_id, "name": wire_name, "arguments": "" })
             };
+            if let Some(ns) = &namespace {
+                item["namespace"] = ns.as_str().into();
+            }
             self.emit("response.output_item.added", json!({ "output_index": self.index(), "item": item }), out);
         }
-        self.item =
-            Item::Tool { key, id, call_id: call_id.to_owned(), name: name.to_owned(), args: String::new(), custom };
+        self.item = Item::Tool {
+            key,
+            id,
+            call_id: call_id.to_owned(),
+            name: wire_name,
+            namespace,
+            args: String::new(),
+            custom,
+        };
     }
 
     fn add_image(&mut self, mime: &str, data: &str, mut out: Option<&mut Vec<Frame>>) {
@@ -1374,6 +1605,15 @@ fn merge(dst: &mut Value, src: &Value) {
     }
 }
 
+fn echo_tool_choice_entry(req: &Request, n: &str) -> Value {
+    let ty = if req.custom_tools.iter().any(|c| c == n) { "custom" } else { "function" };
+    if let Some((ns, orig)) = req.tool_namespaces.get(n) {
+        json!({ "type": ty, "namespace": ns, "name": orig })
+    } else {
+        json!({ "type": ty, "name": n })
+    }
+}
+
 /// Request parameters echoed back on the response object.
 fn request_echo(req: &Request) -> Value {
     json!({
@@ -1382,11 +1622,11 @@ fn request_echo(req: &Request) -> Value {
             ToolChoice::Auto => json!("auto"),
             ToolChoice::None => json!("none"),
             ToolChoice::Required => json!("required"),
-            ToolChoice::Tool(n) => json!({ "type": "function", "name": n }),
+            ToolChoice::Tool(n) => echo_tool_choice_entry(req, n),
             ToolChoice::Allowed { required, tools } => json!({
                 "type": "allowed_tools",
                 "mode": if *required { "required" } else { "auto" },
-                "tools": tools.iter().map(|n| json!({ "type": "function", "name": n })).collect::<Vec<_>>(),
+                "tools": tools.iter().map(|n| echo_tool_choice_entry(req, n)).collect::<Vec<_>>(),
             }),
         },
         "tools": [],

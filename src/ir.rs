@@ -52,6 +52,8 @@ pub struct Request {
     pub include_usage: bool,
     /// Responses API freeform tools (their single argument is `input`).
     pub custom_tools: Vec<String>,
+    /// Flattened Responses API namespace tools: flattened name -> (namespace, original_name).
+    pub tool_namespaces: std::collections::HashMap<String, (String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

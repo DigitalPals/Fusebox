@@ -2238,4 +2238,136 @@ mod tests {
         assert_eq!(msgs[4]["content"][0]["type"], "image_url");
         assert_eq!(msgs[4]["content"][1], json!({"type": "text", "text": "describe the image"}));
     }
+
+    #[test]
+    fn responses_preserves_namespace_and_additional_tools_across_formats() {
+        use crate::ir::{Finish, ToolChoice};
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "tools": [
+                {"type": "function", "name": "github__list", "parameters": {"type": "object"}},
+                {
+                    "type": "namespace",
+                    "name": "github",
+                    "description": "GitHub MCP",
+                    "tools": [
+                        {"type": "function", "name": "list", "description": "List PRs", "parameters": {"type": "object"}},
+                        {"type": "custom", "name": "patch", "description": "Apply diff", "format": {"definition": "diff grammar"}}
+                    ]
+                }
+            ],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "namespace": "github", "name": "list"},
+                    {"type": "function", "name": "ping"},
+                    {"type": "custom", "namespace": "github", "name": "patch"}
+                ]
+            },
+            "input": [
+                {"type": "message", "role": "user", "content": "check prs"},
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        {"type": "function", "name": "ping", "parameters": {"type": "object"}},
+                        {
+                            "type": "namespace",
+                            "name": "slack",
+                            "tools": [{"type": "function", "name": "post", "parameters": {"type": "object"}}]
+                        }
+                    ]
+                },
+                {"type": "function_call", "call_id": "c1", "namespace": "github", "name": "list", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "[]"}
+            ]
+        });
+
+        let req = responses::parse_request(&body).unwrap();
+        let all_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(all_names, vec!["github__list", "github__list_2", "github__patch", "ping", "slack__post"]);
+        assert_eq!(req.tool_namespaces.get("github__list_2"), Some(&("github".into(), "list".into())));
+        assert_eq!(req.tool_namespaces.get("github__patch"), Some(&("github".into(), "patch".into())));
+        assert_eq!(req.tool_namespaces.get("slack__post"), Some(&("slack".into(), "post".into())));
+        assert!(req.custom_tools.iter().any(|n| n == "github__patch"));
+        assert_eq!(
+            req.tool_choice,
+            ToolChoice::Allowed {
+                required: true,
+                tools: vec!["github__list_2".into(), "ping".into(), "github__patch".into()]
+            }
+        );
+
+        // Claude, Chat and Gemini all receive the allowed flattened tools and historical call name.
+        let claude_out = claude::build_request(&req, "claude-opus-5-5");
+        let claude_names: Vec<&str> =
+            claude_out["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(claude_names, vec!["github__list_2", "github__patch", "ping"]);
+        assert_eq!(claude_out["messages"][1]["content"][0]["name"], "github__list_2");
+
+        let chat_out = chat::build_request(&req, "kimi-k3");
+        let chat_names: Vec<&str> =
+            chat_out["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert_eq!(chat_names, vec!["github__list_2", "github__patch", "ping"]);
+        assert_eq!(chat_out["messages"][1]["tool_calls"][0]["function"]["name"], "github__list_2");
+
+        let gemini_out = gemini::build_request(&req, "gemini-4-neon");
+        let gemini_names: Vec<&str> = gemini_out["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(gemini_names, vec!["github__list_2", "github__patch", "ping"]);
+        assert_eq!(gemini_out["contents"][1]["parts"][0]["functionCall"]["name"], "github__list_2");
+
+        // Streaming Responses renderer restores namespace + original name on function and custom calls.
+        let mut renderer = responses::Renderer::new("claude-opus-5-5", &req);
+        let mut frames = Vec::new();
+        renderer.push(&Event::ToolStart { key: 0, id: "call_fn".into(), name: "github__list_2".into() }, &mut frames);
+        renderer.push(&Event::ToolArgs { key: 0, delta: r#"{"state":"open"}"#.into() }, &mut frames);
+        renderer.push(&Event::ToolStart { key: 1, id: "call_cu".into(), name: "github__patch".into() }, &mut frames);
+        renderer.push(&Event::ToolArgs { key: 1, delta: r#"{"input":"@@ -1 +1 @@"}"#.into() }, &mut frames);
+        renderer.push(&Event::Finish(Finish::ToolCalls), &mut frames);
+        renderer.finish(&mut frames);
+
+        let completed = frames
+            .iter()
+            .find(|f| f.event.as_deref() == Some("response.completed"))
+            .map(|f| serde_json::from_str::<Value>(&f.data).unwrap())
+            .unwrap();
+        let output = completed["response"]["output"].as_array().unwrap();
+        assert_eq!(output[0]["type"], "function_call");
+        assert_eq!(output[0]["namespace"], "github");
+        assert_eq!(output[0]["name"], "list");
+        assert_eq!(output[1]["type"], "custom_tool_call");
+        assert_eq!(output[1]["namespace"], "github");
+        assert_eq!(output[1]["name"], "patch");
+        assert_eq!(output[1]["input"], "@@ -1 +1 @@");
+        assert_eq!(completed["response"]["tool_choice"]["tools"][0], json!({"type": "function", "namespace": "github", "name": "list"}));
+        assert_eq!(completed["response"]["tool_choice"]["tools"][2], json!({"type": "custom", "namespace": "github", "name": "patch"}));
+
+        // Non-streaming render_full restores namespace + original name identically.
+        let mut agg = Aggregate::default();
+        agg.push(&Event::ToolStart { key: 0, id: "call_fn".into(), name: "github__list_2".into() });
+        agg.push(&Event::ToolArgs { key: 0, delta: r#"{"state":"open"}"#.into() });
+        agg.push(&Event::Finish(Finish::ToolCalls));
+        let full = responses::render_full(&agg, "claude-opus-5-5", &req);
+        assert_eq!(full["output"][0]["type"], "function_call");
+        assert_eq!(full["output"][0]["namespace"], "github");
+        assert_eq!(full["output"][0]["name"], "list");
+    }
+
+    #[test]
+    fn responses_forced_undeclared_namespace_tool_choice_fails_closed() {
+        use crate::ir::ToolChoice;
+        let req = responses::parse_request(&json!({
+            "model": "claude-opus-5-5",
+            "input": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "name": "list", "parameters": {"type": "object"}}],
+            "tool_choice": {"type": "function", "namespace": "github", "name": "list"}
+        }))
+        .unwrap();
+        assert_eq!(req.tool_choice, ToolChoice::None);
+    }
 }
