@@ -899,3 +899,46 @@ test('Collection drawer displays T3 Code live status and t3_code source label', 
   assert.ok(html.includes('T3 Code live · 2 active · 14 turns'));
   assert.ok(html.includes('>T3 Code<'));
 });
+
+test('usageOpenClient filters to the client and affected period in memory and masks the pill in privacy mode', () => {
+  const d = dashboard();
+  d.run(`S.config = { values: { 'named-clients': [{ id: 'laptop-secret', label: 'Secret Laptop', key: 'fbx_secret' }] } }`);
+  d.seed({
+    loaded: true,
+    drawerOpen: true,
+    preset: '365',
+    period: 'month',
+    dim: 'account',
+    filters: { provider: 'anthropic', model: 'claude-opus-5-5', account: 'a1', client: '', entrypoint: 'cli' },
+    summary: { combined: { totals: {}, trend: [], breakdowns: {} }, facets: {} },
+  });
+
+  // Monthly scope: 1st of month through today, clearing unrelated filters and focusing Model breakdown.
+  d.run(`usageOpenClient('laptop-secret', 'month', new Date(2026, 11, 19, 12, 0, 0))`);
+  assert.deepEqual(JSON.parse(d.run('JSON.stringify(Usage.filters)')), { provider: '', model: '', account: '', client: 'laptop-secret', entrypoint: '' });
+  assert.equal(d.run('Usage.preset'), 'custom');
+  assert.deepEqual(JSON.parse(d.run('JSON.stringify(Usage.range)')), { start: '2026-12-01', through: '2026-12-19', end: '2026-12-20' });
+  assert.equal(d.run('Usage.dim'), 'model');
+  assert.equal(d.run('Usage.period'), '');
+  assert.equal(d.run('Usage.drawerOpen'), false);
+  assert.equal(d.run('Usage.loaded'), false);
+  assert.equal(d.run('Usage.summary'), null);
+  assert.ok(d.run('usageHeadHTML()').includes('Secret Laptop'), 'resolves named client label while summary loads');
+
+  // Privacy mode hides client label and ID in the filter pill.
+  d.run('S.private = true');
+  const hiddenHead = d.run('usageHeadHTML()');
+  assert.ok(!hiddenHead.includes('Secret Laptop') && !hiddenHead.includes('laptop-secret'));
+  assert.ok(hiddenHead.includes('••••••'));
+
+  // Daily scope and 1st-of-month monthly scope both select Today.
+  d.run(`usageOpenClient('laptop-secret', 'day', new Date(2026, 11, 19, 12, 0, 0))`);
+  assert.equal(d.run('Usage.preset'), '1');
+  assert.deepEqual(JSON.parse(d.run('JSON.stringify(Usage.range)')), { start: '2026-12-19', through: '2026-12-19', end: '2026-12-20' });
+  d.run(`usageOpenClient('laptop-secret', 'month', new Date(2026, 11, 1, 9, 0, 0))`);
+  assert.equal(d.run('Usage.preset'), '1');
+
+  // Collection shortcut opens the drawer cleanly.
+  d.run('usageOpenCollection()');
+  assert.equal(d.run('Usage.drawerOpen'), true);
+});

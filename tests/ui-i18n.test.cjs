@@ -143,3 +143,22 @@ test('model setup and scoped quota explanations translate without changing model
   assert.equal(tr('Antigravity history'), 'Antigravity 历史');
 });
 
+test('blocked client budget explanations translate cleanly into Chinese', () => {
+  const { tr } = load().FUSEBOX_I18N;
+  assert.equal(tr('Budget blocked · 1 unpriced request this month'), '预算已拦截 · 本月有 1 个未定价请求');
+  assert.equal(tr('Budget blocked · 2 requests with unknown tokens today'), '预算已拦截 · 今日有 2 个请求缺少 token 数据');
+  assert.equal(tr('Budget blocked · 1 request with unknown tokens today · 3 unpriced requests this month'),
+    '预算已拦截 · 今日有 1 个请求缺少 token 数据 · 本月有 3 个未定价请求');
+  assert.equal(tr('Budget blocked · Usage accounting is disabled'), '预算已拦截 · 用量统计已禁用');
+  assert.equal(tr('Budget blocked · Usage database is unavailable'), '预算已拦截 · 用量数据库不可用');
+  assert.equal(tr('Budget blocked · Usage totals are stale'), '预算已拦截 · 用量汇总已过期');
+  assert.equal(tr('Budget blocked · Refreshing usage totals'), '预算已拦截 · 正在刷新用量汇总');
+  assert.equal(tr('Budget blocked · Daily token limit reached'), '预算已拦截 · 已达到每日 token 上限');
+  assert.equal(tr('Budget blocked · Monthly budget reached'), '预算已拦截 · 已达到每月预算上限');
+  assert.equal(tr('≥$12.50 of $100 this month'), '本月 ≥$12.50 / $100');
+  assert.equal(tr('Inspect in Usage'), '在用量中查看');
+  assert.equal(tr('Inspect in Usage for Laptop'), '在用量中查看 Laptop');
+  assert.equal(tr('View in Usage for ••••••'), '查看 •••••• 的用量');
+  assert.equal(tr('Check Collection'), '检查采集状态');
+});
+

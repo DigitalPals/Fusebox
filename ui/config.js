@@ -226,7 +226,7 @@ function namedClientsHTML() {
         <div class="named-actions">${btn(keep, 'Keep', 'Keep', ' ghost')}${btn(act, c.busy ? doing : done, c.busy ? doing : done, ' danger')}</div></div>`;
     return `<div class="named-row"><span class="cell2"><span>${name}</span>${sub ? `<span class="meta named-sub">${sub}</span>` : ''}${limits ? `<span class="meta named-limits">${esc(limits)}</span>` : ''}</span>
       <span class="named-key"><span class="mono">${esc(key)}</span>${copyBtn(client.key, `Copy the key for ${name}`, 'Key copied')}</span>
-      ${asking ? '<span></span>' : `<span class="named-btns">${btn('named-setup', 'Set up', `Set up a tool with the key for ${name}`, '', ` aria-expanded="${n.setup === client.id}"`)}${btn('limits-edit', 'Limits', `Limits for ${name}`)}${btn('named-more', 'More', `More for ${name}`, ' ghost', ` aria-expanded="${n.open === client.id}"`)}</span>`}</div>
+      ${asking ? '<span></span>' : `<span class="named-btns">${btn('named-setup', 'Set up', `Set up a tool with the key for ${name}`, '', ` aria-expanded="${n.setup === client.id}"`)}${btn('limits-edit', 'Limits', `Limits for ${name}`)}${btn('named-more', 'More', `More for ${name}`, ' ghost', ` aria-expanded="${n.open === client.id}"`)}</span>`}${namedBudgetHTML(client)}</div>
       ${n.open === client.id && !asking ? `<div class="named-more" role="group" aria-label="More for ${name}">${S.private ? '' : btn('named-reveal', shown ? 'Hide key' : 'Show key', `${shown ? 'Hide' : 'Show'} the key for ${name}`, ' ghost')}${btn('named-addresses', 'Addresses', `Where the key for ${name} was used from`, ' ghost', ` aria-expanded="${n.addresses === client.id}"`)}${btn('named-trust-identity', client['trust-client-identity'] ? 'Stop identity learning' : 'Allow identity learning', `${client['trust-client-identity'] ? 'Stop' : 'Allow'} identity learning for ${name}`, ' ghost')}${btn('named-rename', 'Rename', `Rename ${name}`, ' ghost')}${btn('named-replace', 'Replace key', `Replace the key for ${name}`, ' ghost')}${btn('named-remove', 'Remove', `Remove ${name}`, ' danger')}</div>` : ''}
       ${n.setup === client.id ? `<div class="setup named-setup" data-setup="${id}" data-setup-uid="-row">${setupHTML(client.key, '-row')}</div>` : ''}
       ${n.addresses === client.id ? namedAddressesHTML(client, seen[client.id] || []) : ''}
@@ -323,13 +323,125 @@ const LIMITS = [
   ['expires', 'Last day', '', 'date', 'The key stops working after this day.'],
 ];
 
+// Why a client's configured daily/monthly budget currently blocks requests, or null when clear.
+function namedBudgetState(client, usage = S.config.clientUsage) {
+  const tokenCap = Number(client['tokens-per-day']) > 0 ? Number(client['tokens-per-day']) : 0;
+  const usdCap = Number(client['usd-per-month']) > 0 ? Number(client['usd-per-month']) : 0;
+  if (!tokenCap && !usdCap) return null;
+  const u = usage?.clients?.[client.id];
+  if (!u) return null;
+  const accounting = u.accounting || (usage?.estimates === false ? 'disabled' : 'ready');
+  if (accounting === 'disabled') {
+    return {
+      blocked: true, kind: 'disabled', cls: 'err', trustUsage: false,
+      reasons: ['Usage accounting is disabled'],
+      detail: 'Enable the usage database to enforce budgets.',
+      action: null,
+    };
+  }
+  if (accounting === 'refreshing') {
+    return {
+      blocked: true, kind: 'refreshing', cls: 'warn', trustUsage: false,
+      reasons: ['Refreshing usage totals'],
+      detail: 'Requests resume automatically once totals finish refreshing.',
+      action: null,
+    };
+  }
+  if (accounting === 'stale') {
+    return {
+      blocked: true, kind: 'stale', cls: 'err', trustUsage: false,
+      reasons: ['Usage totals are stale'],
+      detail: 'Waiting for a fresh database snapshot.',
+      action: { kind: 'collection', label: 'Check Collection' },
+    };
+  }
+  if (accounting !== 'ready') {
+    return {
+      blocked: true, kind: 'unavailable', cls: 'err', trustUsage: false,
+      reasons: ['Usage database is unavailable'],
+      detail: 'Check Collection health or server logs.',
+      action: { kind: 'collection', label: 'Check Collection' },
+    };
+  }
+  const unknownToday = tokenCap ? Math.max(0, Number(u.unknown_tokens_today || 0)) : 0;
+  const unpricedMonth = usdCap ? Math.max(0, Number(u.unpriced_month || 0)) : 0;
+  const tokenReached = tokenCap > 0 && unknownToday === 0 && Number(u.tokens_today || 0) >= tokenCap;
+  const usdReached = usdCap > 0 && unpricedMonth === 0 && Number(u.usd_month || 0) >= usdCap;
+  const reasons = [];
+  if (unknownToday > 0) reasons.push(`${fmt(unknownToday)} ${unknownToday === 1 ? 'request' : 'requests'} with unknown tokens today`);
+  if (unpricedMonth > 0) reasons.push(`${fmt(unpricedMonth)} ${unpricedMonth === 1 ? 'unpriced request' : 'unpriced requests'} this month`);
+  if (tokenReached) reasons.push('Daily token limit reached');
+  if (usdReached) reasons.push('Monthly budget reached');
+  if (!reasons.length) {
+    return { blocked: false, kind: 'ok', cls: 'ok', trustUsage: true, unknownToday: 0, unpricedMonth: 0, reasons: [], detail: '', action: null };
+  }
+  const missingData = unknownToday > 0 || unpricedMonth > 0;
+  const scope = unpricedMonth > 0 || (usdReached && !unknownToday) ? 'month' : 'day';
+  let detail = '';
+  if (unknownToday > 0 && unpricedMonth > 0) detail = 'Missing token counts and unpriced requests block budget checks.';
+  else if (unknownToday > 0) detail = 'Missing provider token counts block the daily limit until midnight.';
+  else if (unpricedMonth > 0) detail = 'Requests without a model price or complete token usage block the monthly budget.';
+  else if (tokenReached && usdReached) detail = 'Daily limit resets at midnight; monthly budget resets next month.';
+  else if (tokenReached) detail = 'Resets at midnight, server time.';
+  else if (usdReached) detail = 'Resets next month, server time.';
+  const kind = unknownToday > 0 && unpricedMonth > 0 ? 'incomplete'
+    : unknownToday > 0 ? 'unknown_tokens'
+    : unpricedMonth > 0 ? 'unpriced'
+    : 'cap_reached';
+  return {
+    blocked: true, kind, cls: 'err', trustUsage: true, unknownToday, unpricedMonth,
+    reasons, detail,
+    action: { kind: 'usage', scope, label: missingData ? 'Inspect in Usage' : 'View in Usage' },
+  };
+}
+
+function namedBudgetHTML(client) {
+  const b = namedBudgetState(client);
+  if (!b || !b.blocked) return '';
+  const name = esc(namedName(client));
+  const id = esc(client.id);
+  const head = `Budget blocked · ${b.reasons.join(' · ')}`;
+  const act = b.action
+    ? b.action.kind === 'usage'
+      ? `<button type="button" class="linkbtn" data-config-act="named-usage" data-id="${id}" data-scope="${b.action.scope}" aria-label="${esc(b.action.label)} for ${name}">${esc(b.action.label)}</button>`
+      : `<button type="button" class="linkbtn" data-config-act="named-collection" aria-label="${esc(b.action.label)}">${esc(b.action.label)}</button>`
+    : '';
+  return `<div class="named-budget ${b.cls}" role="status"><div class="named-budget-head"><span class="dot s7 ${b.cls}" aria-hidden="true"></span><span class="named-budget-text">${esc(head)}</span>${act}</div>${b.detail ? `<span class="meta named-budget-detail">${esc(b.detail)}</span>` : ''}</div>`;
+}
+
+// Jumps to Usage filtered to this client without putting its name or ID in the URL.
+function openNamedClientUsage(id, scope = 'month') {
+  if (!id) return;
+  if (typeof usageOpenClient === 'function') usageOpenClient(id, scope);
+  if (S.route === 'usage' && typeof usageReload === 'function') { usageReload(); return; }
+  if (typeof location !== 'undefined') location.hash = '#/usage';
+}
+
+function openUsageCollection() {
+  if (typeof usageOpenCollection === 'function') usageOpenCollection();
+  if (S.route === 'usage' && typeof usageOpenDrawer === 'function') { usageOpenDrawer(); return; }
+  if (typeof location !== 'undefined') location.hash = '#/usage';
+}
+
 // "60 a minute · 1.2M of 5M tokens today · $3.10 of $100 this month · until 31 Dec 2026".
 function namedLimitsText(client) {
   const u = S.config.clientUsage?.clients?.[client.id];
+  const budget = namedBudgetState(client);
+  const trust = !!u && (!budget || budget.trustUsage);
   const parts = [];
   if (client['requests-per-minute']) parts.push(`${fmt(client['requests-per-minute'])} a minute`);
-  if (client['tokens-per-day']) parts.push(`${u ? `${fmt(u.tokens_today)} of ` : ''}${fmt(client['tokens-per-day'])} tokens today`);
-  if (client['usd-per-month']) parts.push(`${u ? `$${u.usd_month.toFixed(2)} of ` : ''}$${client['usd-per-month']} this month`);
+  if (client['tokens-per-day']) {
+    const unknown = budget?.unknownToday > 0;
+    const tokens = Number(u?.tokens_today || 0);
+    const used = trust && (!unknown || tokens > 0) ? `${unknown ? '≥' : ''}${fmt(tokens)} of ` : '';
+    parts.push(`${used}${fmt(client['tokens-per-day'])} tokens today`);
+  }
+  if (client['usd-per-month']) {
+    const unpriced = budget?.unpricedMonth > 0;
+    const usd = Number(u?.usd_month || 0);
+    const used = trust && (!unpriced || usd > 0) ? `${unpriced ? '≥' : ''}$${usd.toFixed(2)} of ` : '';
+    parts.push(`${used}$${client['usd-per-month']} this month`);
+  }
   if (client.expires) {
     const day = new Date(`${client.expires}T00:00:00`);
     const text = day.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
@@ -506,12 +618,14 @@ async function removeNamedClient(id) {
   if (!S.config.named.confirm) $('[data-config-act="named-add"]')?.focus();
 }
 
-function namedAction(act, id) {
+function namedAction(act, id, button = null) {
   const n = S.config.named;
   const focus = (selector) => $(selector)?.focus();
   const byId = (a) => `[data-config-act="${a}"][data-id="${CSS.escape(id)}"]`;
   // Opens one thing in a row and closes whatever else was open there.
   const row = (state, selector) => { Object.assign(n, NAMED_ROW, state); render(); return focus(selector); };
+  if (act === 'named-usage') return openNamedClientUsage(id, button?.dataset?.scope || 'month');
+  if (act === 'named-collection') return openUsageCollection();
   if (act === 'named-add') {
     if (namedBlocked()) return;
     Object.assign(n, { adding: true, error: '', created: null }); render(); return focus('#named-label');
@@ -1457,7 +1571,7 @@ document.addEventListener('click', (e) => {
   if (act === 'identity-reset') return resetClientIdentities();
   if (act === 'save') return saveConfig();
   if (act === 'discard') return discardConfig();
-  if (act.startsWith('named-')) return namedAction(act, button.dataset.id);
+  if (act.startsWith('named-')) return namedAction(act, button.dataset.id, button);
   if (act.startsWith('shared-')) return sharedAction(act, Number(button.dataset.index));
   if (act.startsWith('group-')) return groupAction(act, button.dataset.name);
   if (act === 'metadata-add' || act === 'metadata-remove') {

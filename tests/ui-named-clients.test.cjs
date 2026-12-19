@@ -13,14 +13,16 @@ const fn = (name) => { const at = app.indexOf(`function ${name}(`); assert.ok(at
 const helpers = [line("const esc = (v) =>"), line("const HIDDEN = '"), line('const secret = (key) =>'), line('const copyBtn = (text, label, note) =>'),
   fn('ago'), line('const liveAgo = (iso) =>')].join('\n');
 
-function clients(values, { private: hidden = false, usage = null } = {}) {
+function clients(values, { private: hidden = false, usage = null, extra = {} } = {}) {
   const saves = [];
+  const location = { hash: '#/config/clients' };
   const context = {
     S: {
       private: hidden, route: 'config',
       overview: { client_keys: values['api-keys'] || [], named_clients: (values['named-clients'] || []).length },
       config: { values, saved: JSON.parse(JSON.stringify(values)), busy: false, errors: {}, section: 'clients', clientUsage: usage },
     },
+    location,
     ICON: { copy: '' }, document: { addEventListener() {}, activeElement: null }, crypto: globalThis.crypto, CSS: { escape: (v) => v },
     fmt: String, render() {}, patch() {}, refreshAccounts() {}, $: () => null, $$: () => [],
     endpointItemHTML: () => '',
@@ -32,6 +34,7 @@ function clients(values, { private: hidden = false, usage = null } = {}) {
       saves.push(changes);
       return { values: { ...context.S.config.values, ...JSON.parse(JSON.stringify(changes)) }, defaults: {}, revision: `r${saves.length}` };
     },
+    ...extra,
   };
   vm.createContext(context);
   vm.runInContext(`${helpers}\n${source}`, context);
@@ -40,6 +43,7 @@ function clients(values, { private: hidden = false, usage = null } = {}) {
   return {
     named: context.S.config.named,
     saves,
+    location,
     values: () => context.S.config.values,
     html,
     // What a person sees, and what a screen reader reads out.
@@ -296,4 +300,115 @@ test('learned identity inspection escapes values and respects privacy mode', () 
   assert.ok(!html.includes('<script>'));
   page.run('S.private = true');
   assert.ok(!page.run('clientIdentitiesHTML()').includes('private-client'));
+});
+
+test('blocked budgets explain unpriced monthly requests, unknown daily tokens, accounting states and caps', () => {
+  const monthly = { ...laptop, 'usd-per-month': 100 };
+  const daily = { ...whombat, 'tokens-per-day': 5000000 };
+  const both = { id: 'ci-bot', label: 'CI Bot', key: 'fbx_cibot0123456789abcdef', 'tokens-per-day': 100000, 'usd-per-month': 50 };
+  const rpmOnly = { id: 'rate-only', label: 'Rate Only', key: 'fbx_rateonly0123456789abcd', 'requests-per-minute': 30 };
+
+  // Unpriced monthly request with $0 priced spend: must not show misleading "$0.00 of $100 this month".
+  let page = clients({ 'named-clients': [monthly] }, {
+    usage: { clients: { laptop: { tokens_today: 14, usd_month: 0, unpriced_month: 1, unknown_tokens_today: 0, accounting: 'ready' } } },
+  });
+  assert.ok(!page.visible().includes('$0.00 of $100'), page.visible());
+  assert.ok(page.visible().includes('$100 this month'));
+  assert.ok(page.visible().includes('Budget blocked · 1 unpriced request this month'));
+  assert.ok(page.html().includes('data-config-act="named-usage" data-id="laptop" data-scope="month"'));
+  assert.ok(page.visible().includes('Inspect in Usage'));
+
+  // Non-zero priced spend plus unpriced requests marks the known total as a lower bound.
+  page = clients({ 'named-clients': [monthly] }, {
+    usage: { clients: { laptop: { tokens_today: 5000, usd_month: 12.5, unpriced_month: 2, unknown_tokens_today: 0, accounting: 'ready' } } },
+  });
+  assert.ok(page.visible().includes('≥$12.50 of $100 this month'));
+  assert.ok(page.visible().includes('Budget blocked · 2 unpriced requests this month'));
+
+  // Daily-only unknown tokens vs monthly-only unpriced are strictly scoped to their configured cap.
+  page = clients({ 'named-clients': [monthly, daily, rpmOnly] }, {
+    usage: {
+      clients: {
+        laptop: { tokens_today: 0, usd_month: 4, unpriced_month: 0, unknown_tokens_today: 3, accounting: 'ready' },
+        'whombat-cybex': { tokens_today: 200, usd_month: 0, unpriced_month: 4, unknown_tokens_today: 0, accounting: 'ready' },
+        'rate-only': { tokens_today: 0, usd_month: 0, unpriced_month: 5, unknown_tokens_today: 5, accounting: 'disabled' },
+      },
+    },
+  });
+  assert.ok(!page.visible().includes('Budget blocked'), 'unrelated missing counts and non-budget clients stay unblocked');
+  assert.ok(page.visible().includes('$4.00 of $100 this month'));
+  assert.ok(page.visible().includes('200 of 5000000 tokens today'));
+
+  // Unknown tokens on a daily token limit block daily only and point to Usage for today.
+  page = clients({ 'named-clients': [daily] }, {
+    usage: { clients: { 'whombat-cybex': { tokens_today: 0, usd_month: 0, unpriced_month: 0, unknown_tokens_today: 2, accounting: 'ready' } } },
+  });
+  assert.ok(!page.visible().includes('0 of 5000000'), page.visible());
+  assert.ok(page.visible().includes('Budget blocked · 2 requests with unknown tokens today'));
+  assert.ok(page.html().includes('data-config-act="named-usage" data-id="whombat-cybex" data-scope="day"'));
+
+  // Both caps with both missing counts show both reasons and inspect the month.
+  page = clients({ 'named-clients': [both] }, {
+    usage: { clients: { 'ci-bot': { tokens_today: 500, usd_month: 1, unpriced_month: 1, unknown_tokens_today: 1, accounting: 'ready' } } },
+  });
+  assert.ok(page.visible().includes('Budget blocked · 1 request with unknown tokens today · 1 unpriced request this month'));
+  assert.ok(page.html().includes('data-scope="month"'));
+
+  // Accounting states: disabled, unavailable, stale, refreshing (warn).
+  for (const [state, phrase, cls, hasCollection] of [
+    ['disabled', 'Usage accounting is disabled', 'err', false],
+    ['unavailable', 'Usage database is unavailable', 'err', true],
+    ['stale', 'Usage totals are stale', 'err', true],
+    ['refreshing', 'Refreshing usage totals', 'warn', false],
+  ]) {
+    page = clients({ 'named-clients': [monthly] }, {
+      usage: { clients: { laptop: { tokens_today: 0, usd_month: 0, unpriced_month: 0, unknown_tokens_today: 0, accounting: state } } },
+    });
+    assert.ok(!page.visible().includes('$0.00 of $100'), `${state}: must not show $0.00`);
+    assert.ok(page.visible().includes(`Budget blocked · ${phrase}`), state);
+    assert.ok(page.html().includes(`class="named-budget ${cls}"`), state);
+    assert.equal(page.html().includes('data-config-act="named-collection"'), hasCollection, state);
+  }
+
+  // Reached caps show the real total and why the key is blocked.
+  page = clients({ 'named-clients': [monthly, daily] }, {
+    usage: {
+      clients: {
+        laptop: { tokens_today: 100, usd_month: 100, unpriced_month: 0, unknown_tokens_today: 0, accounting: 'ready' },
+        'whombat-cybex': { tokens_today: 5000000, usd_month: 0, unpriced_month: 0, unknown_tokens_today: 0, accounting: 'ready' },
+      },
+    },
+  });
+  assert.ok(page.visible().includes('$100.00 of $100 this month'));
+  assert.ok(page.visible().includes('Budget blocked · Monthly budget reached'));
+  assert.ok(page.visible().includes('5000000 of 5000000 tokens today'));
+  assert.ok(page.visible().includes('Budget blocked · Daily token limit reached'));
+  assert.ok(page.visible().includes('View in Usage'));
+});
+
+test('jumping to Usage from a blocked budget keeps client identity out of the URL and respects privacy mode', () => {
+  const calls = [];
+  const monthly = { ...whombat, 'usd-per-month': 100 };
+  const page = clients({ 'named-clients': [monthly] }, {
+    private: true,
+    usage: { clients: { 'whombat-cybex': { tokens_today: 0, usd_month: 0, unpriced_month: 1, unknown_tokens_today: 0, accounting: 'ready' } } },
+    extra: {
+      usageOpenClient: (id, scope) => calls.push({ fn: 'client', id, scope }),
+      usageOpenCollection: () => calls.push({ fn: 'collection' }),
+    },
+  });
+  // Privacy mode hides client label and id from visible text and aria-label.
+  const text = page.visible();
+  assert.ok(text.includes('Budget blocked · 1 unpriced request this month'));
+  assert.ok(text.includes('Inspect in Usage for ••••••'));
+  assert.ok(!text.includes(whombat.label) && !text.includes(whombat.id));
+  // Navigation passes client id in memory and keeps URL clean (#/usage only).
+  page.run(`namedAction('named-usage', 'whombat-cybex', { dataset: { scope: 'month' } })`);
+  assert.equal(page.location.hash, '#/usage');
+  assert.ok(!page.location.hash.includes(whombat.id) && !page.location.hash.includes('Whombat'));
+  assert.deepEqual(calls, [{ fn: 'client', id: 'whombat-cybex', scope: 'month' }]);
+
+  page.run(`namedAction('named-collection', '')`);
+  assert.equal(page.location.hash, '#/usage');
+  assert.deepEqual(calls[1], { fn: 'collection' });
 });

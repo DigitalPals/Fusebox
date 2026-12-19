@@ -179,7 +179,9 @@ const usageAccountName = (id, label) => {
   if (a && typeof acctLabel === 'function') return ux(acctLabel(a));
   return id == null && !label ? 'No account reported' : usageSensitive(label || id);
 };
-const usageClientLabel = (id) => (Usage.summary?.facets?.clients || []).find((c) => c.id === id)?.label || id;
+const usageClientLabel = (id) => (Usage.summary?.facets?.clients || []).find((c) => c.id === id)?.label
+  || (typeof S !== 'undefined' && (S.config?.values?.['named-clients'] || []).find((c) => c.id === id)?.label)
+  || id;
 const usageStack = (k) => k === UsageTools.OTHER ? 'Other' : Usage.stack === 'model' ? k || 'Unknown model' : usageProvName(k);
 const usageDollarsShort = (v) => v >= 10 ? `$${Math.round(v).toLocaleString('en-US')}` : v > 0 ? `$${v.toFixed(2)}` : '$0';
 const usageToday = () => UsageTools.date(new Date());
@@ -1050,6 +1052,32 @@ function usageCloseDrawer() {
   usageRender(usageDrawerOpener?.dataset?.usageAct ? `[data-usage-act="${usageDrawerOpener.dataset.usageAct}"]` : '[data-usage-act="open-collection"]');
   usageDrawerOpener = null;
 }
+// Opens Usage focused on one client without placing its name or ID in the URL.
+function usageOpenClient(clientId, scope = 'month', now = new Date()) {
+  if (!clientId) return;
+  const today = UsageTools.date(now);
+  const monthStart = `${today.slice(0, 7)}-01`;
+  const isDay = scope === 'day' || monthStart === today;
+  Usage.preset = isDay ? '1' : 'custom';
+  Usage.range = isDay ? UsageTools.range(1, now) : { start: monthStart, through: today, end: UsageTools.shift(today, 1) };
+  Usage.filters = { provider: '', model: '', account: '', client: clientId, entrypoint: '' };
+  Usage.dim = 'model';
+  Usage.period = '';
+  Usage.showAll = false;
+  Usage.hoverDay = null;
+  Usage.customError = '';
+  Usage.drawerOpen = false;
+  Usage.summary = null;
+  Usage.entrypoints = null;
+  Usage.speed = null;
+  Usage.loaded = false;
+  Usage.loading = false;
+}
+function usageOpenCollection() {
+  Usage.drawerOpen = true;
+  Usage.actionError = '';
+  Usage.confirm = null;
+}
 function bindUsage() {
   if (usageShell && typeof document !== 'undefined' && document.getElementById) {
     for (const [name, html] of Object.entries(usageShell)) {
@@ -1058,6 +1086,7 @@ function bindUsage() {
     }
   }
   usageShell = null;
+  if (Usage.drawerOpen && typeof document !== 'undefined' && document.body) document.body.style.overflow = 'hidden';
   if (!Usage.loaded && !Usage.loading) usageLoad();
 }
 
