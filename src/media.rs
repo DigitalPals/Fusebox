@@ -305,6 +305,10 @@ async fn send_checked(
         let status = resp.status().as_u16();
         let response_headers = resp.headers().clone();
         let text = crate::proxy::read_bounded_error_body(resp).await.unwrap_or_default();
+        if crate::proxy::ambiguous_upstream_status(status) {
+            let (_, body) = crate::proxy::ambiguous_upstream_error(Format::Chat, status, &text, true);
+            return Err(MediaError { status, body, request_fault: false });
+        }
         let cf_1010 = crate::proxy::cloudflare_signature_block(status, &text);
         let request_fault = cf_1010 || crate::proxy::request_scoped_status(acct.provider, status);
         if !request_fault
@@ -339,6 +343,10 @@ async fn read_json_checked(resp: reqwest::Response) -> MediaOutcome {
         let text = crate::proxy::read_bounded_error_body(resp).await.unwrap_or_default();
         if status < 400 {
             return Err(MediaError::from(fail(502, format!("upstream returned unexpected HTTP {status}"))));
+        }
+        if crate::proxy::ambiguous_upstream_status(status) {
+            let (_, body) = crate::proxy::ambiguous_upstream_error(Format::Chat, status, &text, true);
+            return Err(MediaError { status, body, request_fault: false });
         }
         let cf_1010 = crate::proxy::cloudflare_signature_block(status, &text);
         let request_fault = cf_1010 || status == 405;
@@ -444,6 +452,14 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
                     crate::ir::Event::Error { status, message } => (if status == 500 { 502 } else { status }, message),
                     _ => (502, "image generation failed".into()),
                 };
+                if crate::proxy::ambiguous_upstream_status(status) {
+                    let msg = crate::proxy::ambiguous_upstream_message(status, &msg);
+                    return Some(MediaError {
+                        status,
+                        body: formats::error_body(Format::Chat, status, &msg),
+                        request_fault: false,
+                    });
+                }
                 let cf_1010 = crate::proxy::cloudflare_signature_block(status, &msg);
                 let mut body = formats::error_body(Format::Chat, status, &msg);
                 if cf_1010 && let Some(err) = body.get_mut("error").and_then(Value::as_object_mut) {
@@ -737,6 +753,22 @@ where
                     c.headers(&HeaderMap::new(), status);
                 }
                 let msg = error_message(&body.to_string());
+                if crate::proxy::ambiguous_upstream_status(status) {
+                    let failure =
+                        crate::diagnostics::Failure::classified(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME);
+                    tracker.diagnostic_failure(failure.clone());
+                    tracing::warn!(
+                        request_id = tracker.request_id(),
+                        account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                        status,
+                        failure_kind = failure.kind,
+                        kind,
+                        "upstream timed out with unknown outcome; answering without a retry"
+                    );
+                    acct.state.lock().set_error(format!("{status}: {msg}"));
+                    tracker.finish(status, &Usage::default(), Some(msg));
+                    return Err((status, body));
+                }
                 if request_fault || crate::proxy::request_scoped_status(acct.provider, status) {
                     tracker.not_the_accounts_failure();
                     tracker.finish(status, &Usage::default(), Some(msg));
@@ -780,9 +812,8 @@ where
                             false,
                         );
                     }
-                    // A gateway timeout can leave a generation running upstream.
-                    // Answer it without starting the same work on another account.
-                    400 | 404 | 413 | 422 | 504 => {
+                    // Ambiguous upstream timeouts (504/524) were already answered above.
+                    400 | 404 | 413 | 422 => {
                         tracker.finish(status, &Usage::default(), Some(msg));
                         return Err((status, body));
                     }
@@ -907,7 +938,10 @@ pub async fn video_status(app: Arc<App>, headers: HeaderMap, id: String) -> Outc
             Ok(r) => match read_json_checked(r).await {
                 Ok(v) => return Ok(v),
                 Err(MediaError { status, body, request_fault }) => {
-                    if request_fault || crate::proxy::request_scoped_status(acct.provider, status) {
+                    if request_fault
+                        || crate::proxy::request_scoped_status(acct.provider, status)
+                        || crate::proxy::ambiguous_upstream_status(status)
+                    {
                         return Err((status, body));
                     }
                     last = (status, body);

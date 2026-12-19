@@ -523,7 +523,7 @@ async fn run(
                 return Ok(EmbedReply::Value(v));
             }
             Err(Failure { error: (status, err), completed: false })
-                if status != 504 && (status == 429 || status >= 500) =>
+                if !crate::proxy::ambiguous_upstream_status(status) && (status == 429 || status >= 500) =>
             {
                 let (until, reason) = (Utc::now() + chrono::Duration::seconds(30), format!("{status}: embeddings"));
                 if status == 429 {
@@ -534,7 +534,21 @@ async fn run(
                 last = Some((status, err));
             }
             Err(Failure { error: (status, err), .. }) => {
-                tracker.finish(status, &Usage::default(), Some(crate::proxy::error_message(&err.to_string())));
+                let msg = crate::proxy::error_message(&err.to_string());
+                if crate::proxy::ambiguous_upstream_status(status) {
+                    let failure =
+                        crate::diagnostics::Failure::classified(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME);
+                    tracker.diagnostic_failure(failure.clone());
+                    tracing::warn!(
+                        request_id = tracker.request_id(),
+                        account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                        status,
+                        failure_kind = failure.kind,
+                        "upstream embeddings timed out with unknown outcome; answering without a retry"
+                    );
+                    acct.state.lock().set_error(format!("{status}: {msg}"));
+                }
+                tracker.finish(status, &Usage::default(), Some(msg));
                 return Err((status, err));
             }
         }

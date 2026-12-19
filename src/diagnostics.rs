@@ -120,6 +120,10 @@ pub fn cause_chain(error: &(dyn Error + 'static)) -> Vec<&'static str> {
     causes
 }
 
+/// Diagnostic classification for ambiguous upstream timeouts (HTTP 504/524) where
+/// the request reached the upstream and may still be running, so the outcome is unknown.
+pub const UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME: &str = "upstream_timeout_unknown_outcome";
+
 pub fn failure_kind(status: u16, message: Option<&str>) -> Option<&'static str> {
     if status < 400 {
         return None;
@@ -140,6 +144,8 @@ pub fn failure_kind(status: u16, message: Option<&str>) -> Option<&'static str> 
         "upstream_invalid_response"
     } else if message.starts_with("token refresh failed:") {
         "credential_refresh"
+    } else if crate::proxy::ambiguous_upstream_status(status) {
+        UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME
     } else {
         match status {
             401 | 403 => "authentication_or_permission",
@@ -162,18 +168,24 @@ pub fn model_label(model: &str) -> &str {
     }
 }
 
+pub(crate) fn request_outcome(log: &crate::state::RequestLog) -> &'static str {
+    if log.status == 499 {
+        "cancelled"
+    } else if log.status < 400 {
+        "success"
+    } else if log.failure_kind == Some(UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME) {
+        "unknown"
+    } else {
+        "failed"
+    }
+}
+
 pub fn record(
     log: &crate::state::RequestLog,
     capture: Option<&crate::usage::types::Observation>,
     failure: Option<&Failure>,
 ) {
-    let outcome = if log.status == 499 {
-        "cancelled"
-    } else if log.status < 400 {
-        "success"
-    } else {
-        "failed"
-    };
+    let outcome = request_outcome(log);
     let account = fingerprint(Some(&log.account_id));
     let session = fingerprint(log.session_id.as_deref());
     let upstream_request = fingerprint(capture.and_then(|o| o.provider_request_id.as_deref()));

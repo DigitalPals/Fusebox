@@ -1276,9 +1276,34 @@ async fn native_turn(
                 &v
             };
             let code = detail["code"].as_str().or(detail["type"].as_str()).unwrap_or_default();
-            let status = if code == "auth_unavailable" { 401 } else { status };
+            let status =
+                if code == "auth_unavailable" && !proxy::ambiguous_upstream_status(status) { 401 } else { status };
             let uncommitted = !handshake.committed;
             let mut fallback = None;
+            if proxy::ambiguous_upstream_status(status) {
+                let clean = proxy::ambiguous_upstream_message(status, &msg);
+                let failure =
+                    crate::diagnostics::Failure::classified(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME);
+                tracker.diagnostic_failure(failure.clone());
+                tracing::warn!(
+                    request_id = tracker.request_id(),
+                    connection_id = sess.connection_id,
+                    account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                    status,
+                    failure_kind = failure.kind,
+                    "codex upstream websocket timed out with unknown outcome; answering without fallback"
+                );
+                acct.state.lock().set_error(format!("{status}: {clean}"));
+                let body = crate::formats::error_body(Format::Responses, status, &clean);
+                if handshake.forward(tx, error_event(status, &body).into(), false).await.is_err() {
+                    sess.discard_upstream();
+                    tracker.finish(499, &usage, Some("client disconnected".into()));
+                    return Native::Gone;
+                }
+                sess.upstream = Some((acct.clone(), up));
+                tracker.finish(status, &usage, Some(clean));
+                return Native::Done;
+            }
             if msg == responses::EMPTY_INCOMPLETE_ERROR && status == 502 {
                 sess.discard_upstream();
                 close_upstream(&mut up, &sess.connection_id, "empty_incomplete").await;
@@ -1409,7 +1434,9 @@ async fn native_turn(
                     return Native::Retry;
                 }
                 tracker.diagnostic_failure(crate::diagnostics::Failure::classified("response_protection_unavailable"));
-            } else if proxy::at_capacity(status, &text) || (status >= 500 && code == "server_is_overloaded") {
+            } else if proxy::at_capacity(status, &text)
+                || (status >= 500 && !proxy::ambiguous_upstream_status(status) && code == "server_is_overloaded")
+            {
                 // A bare 5xx is ambiguous. A specific overload rejection before any output,
                 // even as the very first frame, ran no work and can safely move to HTTP.
                 acct.state.lock().set_temporary_error(

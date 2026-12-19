@@ -1254,7 +1254,10 @@ fn finish_of(resp: &Value) -> Finish {
 }
 
 fn parse_http_status(v: &Value) -> Option<u16> {
-    v.as_u64().and_then(|s| u16::try_from(s).ok()).filter(|s| (400..=599).contains(s))
+    v.as_u64()
+        .and_then(|s| u16::try_from(s).ok())
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+        .filter(|s| (400..=599).contains(s))
 }
 
 pub(crate) fn parse_error_event(envelope: &Value, default_message: &str) -> Event {
