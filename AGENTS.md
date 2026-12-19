@@ -11,7 +11,7 @@
 - Commit in small commits, merge your branch into `main` here (`git merge --no-ff`) and push `main`.
 - Then deploy it to the development environment.
 - Once your work is merged, remove your worktree and branch.
-- Never deploy to production.
+- Only deploy to production after the user explicitly approves it.
 
 ## Testing (fast testing)
 - After a change, run `fast-test` in the repository folder. It tests only what changed since `main` (commits,
