@@ -900,4 +900,116 @@ mod tests {
             assert!(validate(&json!({"input":input,"dimensions":3,"encoding_format":"base64"})).is_ok());
         }
     }
+
+    #[tokio::test]
+    async fn embeddings_do_not_replay_after_524_or_504_while_522_and_503_fail_over() {
+        let calls: Arc<parking_lot::Mutex<Vec<&'static str>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mode: Arc<parking_lot::Mutex<&'static str>> = Arc::new(parking_lot::Mutex::new("cf_524_html"));
+        let cf_html = "<!DOCTYPE html><html><head><title>524: A timeout occurred</title></head></html>";
+        let gw_html = "<html><head><title>504 Gateway Time-out</title></head></html>";
+
+        let primary = {
+            let (calls, mode) = (calls.clone(), mode.clone());
+            move || {
+                let (calls, mode) = (calls.clone(), mode.clone());
+                async move {
+                    calls.lock().push("primary");
+                    match *mode.lock() {
+                        "cf_524_html" => {
+                            (StatusCode::from_u16(524).unwrap(), [(header::CONTENT_TYPE, "text/html")], cf_html)
+                                .into_response()
+                        }
+                        "504_html" => (StatusCode::GATEWAY_TIMEOUT, [(header::CONTENT_TYPE, "text/html")], gw_html)
+                            .into_response(),
+                        "522" => (StatusCode::from_u16(522).unwrap(), "connection timed out").into_response(),
+                        "503" => (StatusCode::SERVICE_UNAVAILABLE, "temporarily unavailable").into_response(),
+                        other => panic!("unexpected embeddings mode {other}"),
+                    }
+                }
+            }
+        };
+        let backup = {
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    calls.lock().push("backup");
+                    axum::Json(json!({
+                        "object": "list",
+                        "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.5]}],
+                        "model": "text-embedding-3-small",
+                        "usage": {"prompt_tokens": 2, "total_tokens": 2}
+                    }))
+                    .into_response()
+                }
+            }
+        };
+
+        let router = axum::Router::new()
+            .route("/primary/v1/embeddings", axum::routing::post(primary))
+            .route("/backup/v1/embeddings", axum::routing::post(backup));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let alias = crate::config::ModelAlias { name: "text-embedding-3-small".into(), alias: None };
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            request_retry: 3,
+            openai_compatibility: vec![
+                crate::config::CompatEntry {
+                    name: "primary".into(),
+                    base_url: format!("{origin}/primary/v1"),
+                    priority: 10,
+                    models: vec![alias.clone()],
+                    ..Default::default()
+                },
+                crate::config::CompatEntry {
+                    name: "backup".into(),
+                    base_url: format!("{origin}/backup/v1"),
+                    priority: 0,
+                    models: vec![alias],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        let req = || json!({"model": "text-embedding-3-small", "input": "hello"});
+
+        for (case, want_status) in [("cf_524_html", 524), ("504_html", 504)] {
+            calls.lock().clear();
+            *mode.lock() = case;
+            let Err((status, body)) = run(app.clone(), HeaderMap::new(), req(), false).await else {
+                panic!("{case}: expected error reply");
+            };
+            assert_eq!(status, want_status, "{case}: {body}");
+            assert_eq!(*calls.lock(), ["primary"], "{case} replayed embeddings");
+            let msg = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(msg.contains("outcome unknown"), "{case}: {msg}");
+            assert!(!msg.contains("<!DOCTYPE") && !msg.contains("<html"), "{case} leaked HTML: {msg}");
+            let log = app.stats.recent.lock().back().cloned().unwrap();
+            assert_eq!(log.status, want_status);
+            assert_eq!(log.failure_kind, Some(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME));
+            for acct in app.pool.all() {
+                assert!(acct.cooling_until("text-embedding-3-small").is_none(), "{case} cooled account");
+            }
+        }
+
+        for case in ["522", "503"] {
+            calls.lock().clear();
+            *mode.lock() = case;
+            if let Err((status, body)) = run(app.clone(), HeaderMap::new(), req(), false).await {
+                panic!("embeddings control {case} failed: {status}: {body}");
+            }
+            assert_eq!(*calls.lock(), ["primary", "backup"], "embeddings control {case}");
+            for acct in app.pool.all() {
+                let mut st = acct.state.lock();
+                st.cooldowns.clear();
+                st.quota_cooldowns.clear();
+            }
+        }
+
+        server.abort();
+    }
 }

@@ -1283,4 +1283,161 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn ambiguous_524_and_504_never_replay_media_or_compact_while_ordinary_failover_works() {
+        use axum::response::IntoResponse;
+
+        let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("cf_524_html"));
+        let cf_html = "<!DOCTYPE html><html><head><title>524: A timeout occurred</title></head></html>";
+        let gw_html = "<html><head><title>504 Gateway Time-out</title></head></html>";
+
+        let primary_handler = {
+            let (calls, mode) = (calls.clone(), mode.clone());
+            move |axum::extract::Path(path): axum::extract::Path<String>| {
+                let (calls, mode) = (calls.clone(), mode.clone());
+                async move {
+                    calls.lock().push(("primary".into(), path));
+                    match *mode.lock() {
+                        "cf_524_html" => (
+                            axum::http::StatusCode::from_u16(524).unwrap(),
+                            [(axum::http::header::CONTENT_TYPE, "text/html")],
+                            cf_html,
+                        )
+                            .into_response(),
+                        "504_html" => (
+                            axum::http::StatusCode::GATEWAY_TIMEOUT,
+                            [(axum::http::header::CONTENT_TYPE, "text/html")],
+                            gw_html,
+                        )
+                            .into_response(),
+                        "codex_sse_524" => (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"status\":524,\"message\":\"<!DOCTYPE html><html>524</html>\"}}}\n\n",
+                        )
+                            .into_response(),
+                        "522" => (axum::http::StatusCode::from_u16(522).unwrap(), "connection timed out").into_response(),
+                        "503" => (axum::http::StatusCode::SERVICE_UNAVAILABLE, "unavailable").into_response(),
+                        other => panic!("unexpected media mode {other}"),
+                    }
+                }
+            }
+        };
+        let backup_handler = {
+            let calls = calls.clone();
+            move |axum::extract::Path(path): axum::extract::Path<String>| {
+                let calls = calls.clone();
+                async move {
+                    calls.lock().push(("backup".into(), path));
+                    axum::Json(json!({"data": [{"b64_json": "synthetic"}], "output": []})).into_response()
+                }
+            }
+        };
+
+        let router = axum::Router::new()
+            .route("/primary/{*path}", axum::routing::post(primary_handler))
+            .route("/backup/{*path}", axum::routing::post(backup_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            request_retry: 3,
+            codex_api_key: vec![
+                crate::config::KeyEntry {
+                    api_key: "k1".into(),
+                    base_url: Some(format!("{origin}/primary")),
+                    priority: 10,
+                    ..Default::default()
+                },
+                crate::config::KeyEntry {
+                    api_key: "k2".into(),
+                    base_url: Some(format!("{origin}/backup")),
+                    priority: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+
+        // 1. HTTP 524 and HTML 504 never fail over across accounts for image generate, edit, or compact.
+        for (case, want_status) in [("cf_524_html", 524), ("504_html", 504)] {
+            *mode.lock() = case;
+            for kind in ["gen", "edit", "compact"] {
+                calls.lock().clear();
+                let (status, body) = match kind {
+                    "gen" => images(
+                        app.clone(),
+                        HeaderMap::new(),
+                        json!({"model": "gpt-image-2", "prompt": "synthetic"}),
+                        false,
+                    )
+                    .await
+                    .unwrap_err(),
+                    "edit" => images(
+                        app.clone(),
+                        HeaderMap::new(),
+                        json!({"model": "gpt-image-2", "prompt": "synthetic", "image": "data:image/png;base64,AA"}),
+                        true,
+                    )
+                    .await
+                    .unwrap_err(),
+                    _ => compact(app.clone(), HeaderMap::new(), json!({"model": "gpt-6.1-sol", "input": []}))
+                        .await
+                        .unwrap_err(),
+                };
+                assert_eq!(status, want_status, "{case}/{kind}: {body}");
+                assert_eq!(calls.lock().len(), 1, "{case}/{kind} replayed: {:?}", *calls.lock());
+                assert_eq!(calls.lock()[0].0, "primary");
+                let msg = body["error"]["message"].as_str().unwrap_or_default();
+                assert!(msg.contains("outcome unknown"), "{case}/{kind}: {msg}");
+                assert!(!msg.contains("<!DOCTYPE") && !msg.contains("<html"), "{case}/{kind} leaked HTML: {msg}");
+                let log = app.stats.recent.lock().back().cloned().unwrap();
+                assert_eq!(log.status, want_status);
+                assert_eq!(log.failure_kind, Some(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME));
+            }
+        }
+
+        // 2. Ordinary failover control: 522 and 503 still fail over to backup on images and compact.
+        for case in ["522", "503"] {
+            *mode.lock() = case;
+            calls.lock().clear();
+            let ok =
+                images(app.clone(), HeaderMap::new(), json!({"model": "gpt-image-2", "prompt": "synthetic"}), false)
+                    .await;
+            assert!(ok.is_ok(), "images control {case}: {ok:?}");
+            assert_eq!(calls.lock().len(), 2, "images control {case}");
+
+            calls.lock().clear();
+            let ok = compact(app.clone(), HeaderMap::new(), json!({"model": "gpt-6.1-sol", "input": []})).await;
+            assert!(ok.is_ok(), "compact control {case}: {ok:?}");
+            assert_eq!(calls.lock().len(), 2, "compact control {case}");
+        }
+
+        // 3. Codex OAuth image SSE error event with status 524 stops after 1 call with no HTML.
+        for (idx, a) in app.pool.all().into_iter().enumerate() {
+            let suffix = if idx == 0 { "primary" } else { "backup" };
+            *a.cred.write() = Credential::OAuth(crate::accounts::OAuth {
+                access_token: "tok".into(),
+                base_url: Some(format!("{origin}/{suffix}")),
+                ..Default::default()
+            });
+            a.state.lock().credential_identity = a.cred.read().identity(a.provider);
+        }
+        calls.lock().clear();
+        *mode.lock() = "codex_sse_524";
+        let (status, body) =
+            images(app.clone(), HeaderMap::new(), json!({"model": "gpt-image-2", "prompt": "synthetic"}), false)
+                .await
+                .unwrap_err();
+        assert_eq!(status, 524, "{body}");
+        assert_eq!(calls.lock().len(), 1, "codex image SSE 524 replayed");
+        let msg = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("outcome unknown") && !msg.contains("<html"), "{msg}");
+
+        server.abort();
+    }
 }

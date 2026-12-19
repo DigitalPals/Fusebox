@@ -8732,4 +8732,81 @@ mod fast_relay_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ambiguous_upstream_status_helpers_and_html_sanitization() {
+        assert!(ambiguous_upstream_status(504));
+        assert!(ambiguous_upstream_status(524));
+        for status in [400, 408, 429, 500, 502, 503, 522, 529] {
+            assert!(!ambiguous_upstream_status(status), "status {status} must not be ambiguous");
+        }
+
+        // Overload and soft-failure classification must never fire on 504/524.
+        let empty = reqwest::header::HeaderMap::new();
+        for status in [504, 524] {
+            assert!(!overloaded(status, r#"{"error":{"type":"overloaded_error"}}"#));
+            assert!(soft_failure(Provider::Claude, status, &empty, "overloaded_error").is_none());
+            assert!(!protection_refused(Provider::Codex, status, "response protection is unavailable"));
+            assert!(!group_moves_on(&Reply::Error(status, json!({"error":{"message":"timeout"}}))));
+        }
+        assert!(overloaded(529, ""));
+        assert!(overloaded(503, "overloaded_error"));
+        assert!(soft_failure(Provider::Codex, 503, &empty, "").is_some());
+        assert!(soft_failure(Provider::Claude, 529, &empty, "").is_some());
+        for status in [429, 503, 522, 529] {
+            assert!(group_moves_on(&Reply::Error(status, json!({"error":{"message":"retryable"}}))), "{status}");
+        }
+
+        // Cloudflare HTML 524 and nginx HTML 504 never forward raw HTML.
+        let cf_html = "<!DOCTYPE html>\n<!--[if lt IE 7]><html><head><title>api.example.com | 524: A timeout occurred</title></head><body><h1>Error 524</h1></body></html>";
+        let (msg_524, body_524) = ambiguous_upstream_error(Format::Chat, 524, cf_html, true);
+        assert!(msg_524.contains("HTTP 524") && msg_524.contains("outcome unknown"), "{msg_524}");
+        assert!(!msg_524.contains("<!DOCTYPE") && !msg_524.contains("<html") && !msg_524.contains("<title"));
+        assert_eq!(body_524["error"]["code"], 524);
+        assert_eq!(body_524["error"]["message"], msg_524);
+
+        let nginx_html = "<html><head><title>504 Gateway Time-out</title></head><body>504</body></html>";
+        let (msg_504_html, body_504_html) = ambiguous_upstream_error(Format::Claude, 504, nginx_html, true);
+        assert!(msg_504_html.contains("HTTP 504") && msg_504_html.contains("outcome unknown"), "{msg_504_html}");
+        assert!(!msg_504_html.contains("<html"));
+        assert_eq!(body_504_html["error"]["message"], msg_504_html);
+
+        // JSON 524 makes unknown outcome clear while keeping the short non-HTML upstream detail.
+        let (msg_524_json, _) =
+            ambiguous_upstream_error(Format::Chat, 524, r#"{"error":{"message":"mock gateway timeout"}}"#, true);
+        assert!(msg_524_json.contains("outcome unknown") && msg_524_json.contains("mock gateway timeout"));
+
+        // Clean structured JSON 504 preserves the upstream's message, while HTML wrapped in JSON is replaced.
+        let (msg_504_json, body_504_json) =
+            ambiguous_upstream_error(Format::Chat, 504, r#"{"error":{"message":"generation still running"}}"#, true);
+        assert_eq!(msg_504_json, "generation still running");
+        assert_eq!(body_504_json["error"]["message"], "generation still running");
+
+        let (msg_504_wrapped_html, _) = ambiguous_upstream_error(
+            Format::Chat,
+            504,
+            r#"{"error":{"message":"<!DOCTYPE html><html>504</html>"}}"#,
+            true,
+        );
+        assert!(msg_504_wrapped_html.contains("outcome unknown") && !msg_504_wrapped_html.contains("<html"));
+
+        // SSE parsers preserve 524 across Responses (numeric & string code), Chat, and Claude.
+        let mut resp_parser = formats::parser(Format::Responses);
+        let mut out = Vec::new();
+        let ev = json!({"type":"error","error":{"code":"524","message":"edge timeout"}});
+        resp_parser.feed_event(None, "", Some(&ev), &mut out);
+        assert!(matches!(out.last(), Some(Event::Error { status: 524, .. })), "{out:?}");
+
+        let mut chat_parser = formats::parser(Format::Chat);
+        out.clear();
+        let ev = json!({"error":{"status":524,"message":"edge timeout"}});
+        chat_parser.feed_event(None, "", Some(&ev), &mut out);
+        assert!(matches!(out.last(), Some(Event::Error { status: 524, .. })), "{out:?}");
+
+        let mut claude_parser = formats::parser(Format::Claude);
+        out.clear();
+        let ev = json!({"type":"error","status":524,"error":{"type":"api_error","message":"edge timeout"}});
+        claude_parser.feed_event(None, "", Some(&ev), &mut out);
+        assert!(matches!(out.last(), Some(Event::Error { status: 524, .. })), "{out:?}");
+    }
 }

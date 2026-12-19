@@ -2092,4 +2092,137 @@ mod tests {
         proxy_task.abort();
         upstream_task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn native_ws_ambiguous_524_and_504_with_overloaded_code_do_not_fallback_to_http() {
+        use axum::extract::ws::{Message as AxumWsMessage, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let http_calls = Arc::new(AtomicUsize::new(0));
+        let ws_turns = Arc::new(AtomicUsize::new(0));
+        let http_cb = http_calls.clone();
+        let ws_cb = ws_turns.clone();
+
+        let upstream_router = axum::Router::new().route(
+            "/responses",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let ws_cb = ws_cb.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let statuses = [524u16, 504u16];
+                        for status in statuses {
+                            let Some(Ok(AxumWsMessage::Text(_))) = socket.next().await else { break };
+                            ws_cb.fetch_add(1, Ordering::SeqCst);
+                            let err = json!({
+                                "type": "error",
+                                "status": status,
+                                "error": {
+                                    "code": "server_is_overloaded",
+                                    "message": format!("<!DOCTYPE html><html><title>{status}</title></html>")
+                                }
+                            });
+                            let _ = socket.send(AxumWsMessage::Text(err.to_string().into())).await;
+                        }
+                    })
+                }
+            })
+            .post(move || {
+                let http_cb = http_cb.clone();
+                async move {
+                    http_cb.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({"id":"resp_http","status":"completed","output":[]})).into_response()
+                }
+            }),
+        );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let upstream_task = tokio::spawn(async move { axum::serve(upstream_listener, upstream_router).await.unwrap() });
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![
+                crate::config::KeyEntry {
+                    api_key: "loopback-a".into(),
+                    base_url: Some(upstream_base.clone()),
+                    priority: 10,
+                    ..Default::default()
+                },
+                crate::config::KeyEntry {
+                    api_key: "loopback-b".into(),
+                    base_url: Some(upstream_base.clone()),
+                    priority: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        for acct in app.pool.all() {
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-tok".into(),
+                base_url: Some(upstream_base.clone()),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = app.clone();
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                crate::server::router(proxy_app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/v1/responses")).await.unwrap();
+        for (idx, want_status) in [524u16, 504u16].into_iter().enumerate() {
+            client
+                .send(tungstenite::Message::Text(
+                    json!({"type":"response.create","model":"gpt-6.1-sol","input":format!("turn-{idx}")})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap().unwrap();
+            let tungstenite::Message::Text(text) = frame else { panic!("expected text error frame") };
+            let err: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(err["type"], "error", "{err}");
+            assert_eq!(err["status"], want_status, "{err}");
+            assert_eq!(err["error"]["code"], "server_error", "{err}");
+            let msg = err["error"]["message"].as_str().unwrap_or_default();
+            assert!(msg.contains("outcome unknown"), "{msg}");
+            assert!(!msg.contains("<!DOCTYPE") && !msg.contains("<html"), "WS leaked HTML: {msg}");
+
+            let expected_len = idx + 1;
+            let log = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let found = {
+                        let recent = app.stats.recent.lock();
+                        (recent.len() >= expected_len).then(|| recent.back().unwrap().clone())
+                    };
+                    if let Some(log) = found {
+                        return log;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("expected request log");
+            assert_eq!(log.status, want_status);
+            assert_eq!(log.failure_kind, Some(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME));
+        }
+
+        assert_eq!(http_calls.load(Ordering::SeqCst), 0, "ambiguous WS timeout must never fall back to HTTP");
+        assert_eq!(ws_turns.load(Ordering::SeqCst), 2, "each turn must execute once");
+
+        proxy_task.abort();
+        upstream_task.abort();
+    }
 }
