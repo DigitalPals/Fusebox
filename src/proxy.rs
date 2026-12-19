@@ -3124,7 +3124,10 @@ pub(crate) fn attempt_shape(input: &PlanInput, acct: &Account) -> Result<Attempt
     let devin = provider == Provider::Devin;
     // Freeform (custom) tools only exist on OpenAI's own Responses backends; Meta lacks
     // `additional_tools`, and Kimi's Responses endpoint lacks `namespace` / `additional_tools`.
-    let needs_tool_translation = if input.format == Format::Responses {
+    let needs_tool_translation = if input.format == Format::Responses
+        && provider.wires().contains(&Format::Responses)
+        && (!native_custom_tools(provider) || matches!(provider, Provider::Meta | Provider::Kimi))
+    {
         let (mut custom_tools, mut has_namespace) =
             input.body["tools"].as_array().map(|t| responses_tools_array_flags(t)).unwrap_or_default();
         let (has_additional, add_custom, add_ns) = responses_input_tool_flags(input);
