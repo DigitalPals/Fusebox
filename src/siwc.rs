@@ -569,7 +569,7 @@ pub fn resolve_callback_client_id(saved: Option<&str>, callback: Option<&str>) -
                 None => Ok(expected.to_string()),
                 Some(got) if got == expected => Ok(expected.to_string()),
                 Some(_) => bail!(
-                    "OpenAI's redirect named a different client_id than this account's saved Sign in with ChatGPT registration"
+                    "OpenAI's redirect named a different client_id than this account's saved Sign in with ChatGPT registration; unbind and sign in again"
                 ),
             }
         }

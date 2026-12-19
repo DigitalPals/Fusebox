@@ -1664,55 +1664,59 @@ pub(crate) fn account_uses_chatgpt_codex_audio_url(acct: &Account) -> bool {
     }
 }
 
+fn normalize_codex_input_audio_part(part: &mut Value) -> bool {
+    let Some(obj) = part.as_object() else { return false };
+    if obj.get("type").and_then(Value::as_str) != Some("input_audio") {
+        return false;
+    }
+    if obj.get("audio_url").and_then(Value::as_str).is_some_and(|u| !u.trim().is_empty()) {
+        return false;
+    }
+    let nested = obj.get("input_audio");
+    let audio_data = nested
+        .and_then(|v| v.get("data"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("data").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(audio_data) = audio_data else { return false };
+    let audio_format = [
+        nested.and_then(|v| v.get("format")).and_then(Value::as_str),
+        nested.and_then(|v| v.get("mime_type")).and_then(Value::as_str),
+        obj.get("format").and_then(Value::as_str),
+        obj.get("mime_type").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let audio_url = if crate::ir::has_data_url_prefix(audio_data) {
+        audio_data.to_string()
+    } else {
+        format!("data:{};base64,{audio_data}", crate::ir::Audio::mime_for_format(audio_format))
+    };
+    let mut rewritten = serde_json::Map::with_capacity(2);
+    rewritten.insert("type".into(), "input_audio".into());
+    rewritten.insert("audio_url".into(), audio_url.into());
+    if let Some(bp) = obj.get("prompt_cache_breakpoint") {
+        rewritten.insert("prompt_cache_breakpoint".into(), bp.clone());
+    }
+    *part = Value::Object(rewritten);
+    true
+}
+
 fn normalize_codex_input_audio_parts(parts: &mut [Value]) -> bool {
     let mut changed = false;
     for part in parts {
-        let Some(obj) = part.as_object() else { continue };
-        if obj.get("type").and_then(Value::as_str) != Some("input_audio") {
-            continue;
-        }
-        if obj.get("audio_url").and_then(Value::as_str).is_some_and(|u| !u.trim().is_empty()) {
-            continue;
-        }
-        let nested = obj.get("input_audio");
-        let audio_data = nested
-            .and_then(|v| v.get("data"))
-            .and_then(Value::as_str)
-            .or_else(|| obj.get("data").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let Some(audio_data) = audio_data else { continue };
-        let audio_format = [
-            nested.and_then(|v| v.get("format")).and_then(Value::as_str),
-            nested.and_then(|v| v.get("mime_type")).and_then(Value::as_str),
-            obj.get("format").and_then(Value::as_str),
-            obj.get("mime_type").and_then(Value::as_str),
-        ]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
-        let audio_url = if audio_data.len() >= 5 && audio_data[..5].eq_ignore_ascii_case("data:") {
-            audio_data.to_string()
-        } else {
-            format!("data:{};base64,{audio_data}", crate::ir::Audio::mime_for_format(audio_format))
-        };
-        let mut rewritten = serde_json::Map::with_capacity(2);
-        rewritten.insert("type".into(), "input_audio".into());
-        rewritten.insert("audio_url".into(), audio_url.into());
-        if let Some(bp) = obj.get("prompt_cache_breakpoint") {
-            rewritten.insert("prompt_cache_breakpoint".into(), bp.clone());
-        }
-        *part = Value::Object(rewritten);
-        changed = true;
+        changed |= normalize_codex_input_audio_part(part);
     }
     changed
 }
 
 /// Rewrites inline `input_audio` content parts in `input[*].content[*]` (and
-/// array tool outputs) into the sibling `audio_url` data URL shape accepted by
-/// the ChatGPT Codex backend, preserving part order and audio bytes.
+/// array or single-object tool outputs) into the sibling `audio_url` data URL
+/// shape accepted by the ChatGPT Codex backend, preserving part order and bytes.
 pub(crate) fn normalize_codex_input_audio(body: &mut Value) -> bool {
     let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return false;
@@ -1722,8 +1726,12 @@ pub(crate) fn normalize_codex_input_audio(body: &mut Value) -> bool {
         if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
             changed |= normalize_codex_input_audio_parts(parts);
         }
-        if let Some(parts) = item.get_mut("output").and_then(Value::as_array_mut) {
-            changed |= normalize_codex_input_audio_parts(parts);
+        if let Some(output) = item.get_mut("output") {
+            if let Some(parts) = output.as_array_mut() {
+                changed |= normalize_codex_input_audio_parts(parts);
+            } else if output.is_object() {
+                changed |= normalize_codex_input_audio_part(output);
+            }
         }
     }
     changed
@@ -5364,5 +5372,19 @@ mod tests {
         let audio_raw = bytes::Bytes::from(audio_body().to_string());
         let audio_lazy = crate::lazy_json::LazyBody::parse(audio_raw).unwrap();
         assert!(deferred_fields(Provider::Codex, true, &cfg, &headers, Format::Responses, &audio_lazy).is_empty());
+
+        // 6. Single-object tool output, MIME parameters, and multibyte UTF-8 never panic.
+        let mut edge_body = json!({
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "c2",
+                "output": {"type": "input_audio", "input_audio": {"data": "ééé", "format": "audio/ogg; codecs=opus"}}
+            }]
+        });
+        assert!(normalize_codex_input_audio(&mut edge_body));
+        assert_eq!(
+            edge_body["input"][0]["output"],
+            json!({"type": "input_audio", "audio_url": "data:audio/ogg;base64,ééé"})
+        );
     }
 }

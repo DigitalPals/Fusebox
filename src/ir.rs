@@ -150,10 +150,14 @@ pub enum Audio {
     Url(String),
 }
 
+pub(crate) fn has_data_url_prefix(s: &str) -> bool {
+    s.as_bytes().get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
+}
+
 impl Audio {
     /// Normalize an audio format token or MIME type to a MIME type string.
     pub fn mime_for_format(format: &str) -> String {
-        let normalized = format.trim().to_ascii_lowercase();
+        let normalized = format.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
         if normalized.contains('/') {
             return normalized;
         }
@@ -173,7 +177,7 @@ impl Audio {
 
     /// Normalize a MIME type or format string to an OpenAI `input_audio.format` token.
     pub fn format_for_mime(mime: &str) -> String {
-        let normalized = mime.trim().to_ascii_lowercase();
+        let normalized = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
         match normalized.as_str() {
             "" | "audio/wav" | "audio/x-wav" | "audio/wave" => "wav".into(),
             "audio/mpeg" | "audio/mp3" => "mp3".into(),
@@ -188,28 +192,38 @@ impl Audio {
     }
 
     /// Parse an inline `data:` URL or external URL into an [`Audio`] value.
-    pub fn from_url(url: &str) -> Self {
+    /// Rejects malformed or empty `data:` URLs (must carry `;base64,` and non-empty data).
+    pub fn from_url(url: &str) -> Option<Self> {
         let trimmed = url.trim();
-        if trimmed.len() >= 5
-            && trimmed[..5].eq_ignore_ascii_case("data:")
-            && let Some((meta, data)) = trimmed[5..].split_once(',')
-        {
-            let mime = meta.split(';').next().map(str::trim).unwrap_or_default();
-            return Self::Base64 { format: Self::format_for_mime(mime), data: data.trim().to_string() };
+        if trimmed.is_empty() {
+            return None;
         }
-        Self::Url(trimmed.to_string())
+        if has_data_url_prefix(trimmed) {
+            let (meta, data) = trimmed[5..].split_once(',')?;
+            let data = data.trim();
+            if data.is_empty() {
+                return None;
+            }
+            let is_base64 = meta.split(';').skip(1).any(|p| p.trim().eq_ignore_ascii_case("base64"));
+            if !is_base64 {
+                return None;
+            }
+            let mime = meta.split(';').next().map(str::trim).unwrap_or_default();
+            return Some(Self::Base64 { format: Self::format_for_mime(mime), data: data.to_string() });
+        }
+        Some(Self::Url(trimmed.to_string()))
     }
 
     /// Parse an OpenAI Chat or Responses `input_audio` part object.
     pub fn from_openai_part(part: &Value) -> Option<Self> {
         if let Some(url) = part["audio_url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(Self::from_url(url));
+            return Self::from_url(url);
         }
         let nested = &part["input_audio"];
         let data =
             nested["data"].as_str().or_else(|| part["data"].as_str()).map(str::trim).filter(|s| !s.is_empty())?;
-        if data.len() >= 5 && data[..5].eq_ignore_ascii_case("data:") {
-            return Some(Self::from_url(data));
+        if has_data_url_prefix(data) {
+            return Self::from_url(data);
         }
         let raw_format = [
             nested["format"].as_str(),
@@ -552,6 +566,7 @@ pub struct Aggregate {
     pub error: Option<(u16, String)>,
     tool_index: Vec<(usize, usize)>,
     message_break: bool,
+    message_breaks: std::collections::HashSet<usize>,
 }
 
 impl Aggregate {
@@ -569,14 +584,24 @@ impl Aggregate {
                 let broke = std::mem::take(&mut self.message_break);
                 match self.parts.last_mut() {
                     Some(Part::Text(s)) if !broke => s.push_str(t),
-                    _ => self.parts.push(Part::Text(t.clone())),
+                    _ => {
+                        if broke {
+                            self.message_breaks.insert(self.parts.len());
+                        }
+                        self.parts.push(Part::Text(t.clone()));
+                    }
                 }
             }
             Event::Commentary(t) => {
                 let broke = std::mem::take(&mut self.message_break);
                 match self.parts.last_mut() {
                     Some(Part::Commentary(s)) if !broke => s.push_str(t),
-                    _ => self.parts.push(Part::Commentary(t.clone())),
+                    _ => {
+                        if broke {
+                            self.message_breaks.insert(self.parts.len());
+                        }
+                        self.parts.push(Part::Commentary(t.clone()));
+                    }
                 }
             }
             Event::MessageBreak => {
@@ -641,6 +666,14 @@ impl Aggregate {
 
     pub fn has_tool_calls(&self) -> bool {
         self.parts.iter().any(|p| matches!(p, Part::ToolCall { .. }))
+    }
+
+    pub fn has_message_break(&self, part_index: usize) -> bool {
+        self.message_breaks.contains(&part_index)
+    }
+
+    pub fn mark_message_break(&mut self, part_index: usize) {
+        self.message_breaks.insert(part_index);
     }
 
     #[cfg(test)]

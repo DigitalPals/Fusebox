@@ -464,9 +464,13 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 let mut thinking = String::new();
                 let mut sig = None;
                 let mut calls = Vec::new();
+                let has_commentary = m.parts.iter().any(|p| matches!(p, Part::Commentary(_)));
                 for p in &m.parts {
                     match p {
-                        Part::Text(t) | Part::Commentary(t) => content.push_str(t),
+                        Part::Text(t) | Part::Commentary(t) if has_commentary => {
+                            crate::formats::push_separated(&mut content, t);
+                        }
+                        Part::Text(t) => content.push_str(t),
                         Part::Reasoning { text, sig: s } => {
                             thinking.push_str(text);
                             if let Some(Sig::Devin(d)) = s {

@@ -858,10 +858,33 @@ pub fn render_full(agg: &Aggregate, model: &str) -> Value {
     let mut msg = json!({ "role": "assistant", "content": Value::Null });
     let mut text = String::new();
     let mut reasoning = String::new();
-    for p in &agg.parts {
+    let mut last_reasoning_kind: Option<ReasoningKind> = None;
+    for (i, p) in agg.parts.iter().enumerate() {
         match p {
-            Part::Text(t) => super::push_separated(&mut text, t),
-            Part::Reasoning { text: r, .. } | Part::Commentary(r) => super::push_separated(&mut reasoning, r),
+            Part::Text(t) => {
+                if !text.is_empty() && agg.has_message_break(i) {
+                    super::push_separated(&mut text, t);
+                } else {
+                    text.push_str(t);
+                }
+            }
+            Part::Reasoning { text: r, .. } if !r.is_empty() => {
+                if last_reasoning_kind.is_some_and(|prev| prev != ReasoningKind::Summary || agg.has_message_break(i)) {
+                    super::push_separated(&mut reasoning, r);
+                } else {
+                    reasoning.push_str(r);
+                }
+                last_reasoning_kind = Some(ReasoningKind::Summary);
+            }
+            Part::Commentary(r) if !r.is_empty() => {
+                if last_reasoning_kind.is_some_and(|prev| prev != ReasoningKind::Commentary || agg.has_message_break(i))
+                {
+                    super::push_separated(&mut reasoning, r);
+                } else {
+                    reasoning.push_str(r);
+                }
+                last_reasoning_kind = Some(ReasoningKind::Commentary);
+            }
             _ => {}
         }
     }

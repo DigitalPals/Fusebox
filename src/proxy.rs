@@ -273,6 +273,88 @@ fn uses_official_claude_base(acct: &Account) -> bool {
     }
 }
 
+fn uses_official_codex_base(acct: &Account) -> bool {
+    if acct.provider != Provider::Codex {
+        return false;
+    }
+    let (_, base, oauth, _) = upstream::creds(acct);
+    if oauth {
+        return upstream::uses_chatgpt_codex_audio_url(base.as_deref());
+    }
+    match base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(url) => {
+            let normalized = url.trim_end_matches('/').to_ascii_lowercase();
+            normalized == upstream::OPENAI_API
+                || url::Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                    .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+        }
+    }
+}
+
+fn responses_tools_array_flags(tools: &[Value]) -> (bool, bool) {
+    let mut has_custom = false;
+    let mut has_namespace = false;
+    for t in tools {
+        match t["type"].as_str() {
+            Some("custom") => has_custom = true,
+            Some("namespace") => {
+                has_namespace = true;
+                if let Some(sub) = t["tools"].as_array() {
+                    let (sub_custom, _) = responses_tools_array_flags(sub);
+                    has_custom |= sub_custom;
+                }
+            }
+            _ => {}
+        }
+    }
+    (has_custom, has_namespace)
+}
+
+fn responses_input_tool_flags(input: &PlanInput) -> (bool, bool, bool) {
+    let inspect_items = |items: &[Value]| -> (bool, bool, bool) {
+        let mut has_additional = false;
+        let mut has_custom = false;
+        let mut has_namespace = false;
+        for it in items {
+            if it["type"].as_str() == Some("additional_tools") {
+                has_additional = true;
+                if let Some(tools) = it["tools"].as_array() {
+                    let (c, ns) = responses_tools_array_flags(tools);
+                    has_custom |= c;
+                    has_namespace |= ns;
+                }
+            }
+        }
+        (has_additional, has_custom, has_namespace)
+    };
+    if let Some(raw) = input.raw_body {
+        if raw.raw("input").is_some_and(|s| !s.contains("additional_tools")) {
+            return (false, false, false);
+        }
+        return raw.get("input").as_ref().and_then(Value::as_array).map(|a| inspect_items(a)).unwrap_or_default();
+    }
+    input.body["input"].as_array().map(|a| inspect_items(a)).unwrap_or_default()
+}
+
+fn responses_parts_have_audio(v: &Value) -> bool {
+    match v {
+        Value::Array(parts) => parts.iter().any(|p| p["type"].as_str() == Some("input_audio")),
+        Value::Object(_) => v["type"].as_str() == Some("input_audio"),
+        _ => false,
+    }
+}
+
+fn native_responses_has_audio(body: &Value) -> bool {
+    body["input"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| responses_parts_have_audio(&item["content"]) || responses_parts_have_audio(&item["output"]))
+    })
+}
+
 /// Where a refused gzip body was sent, by account and origin: only that pair stops
 /// compressing (`App::claude_compression_rejected`).
 fn claude_compression_key(acct: &Account, url: &str) -> String {
@@ -3040,10 +3122,24 @@ pub(crate) fn attempt_shape(input: &PlanInput, acct: &Account) -> Result<Attempt
         }));
     }
     let devin = provider == Provider::Devin;
-    // Freeform (custom) tools only exist on OpenAI's own Responses backends.
-    let custom_tools = input.format == Format::Responses
-        && input.body["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["type"] == "custom"));
-    let passthrough = provider.wires().contains(&input.format) && (!custom_tools || native_custom_tools(provider));
+    // Freeform (custom) tools only exist on OpenAI's own Responses backends; Meta lacks
+    // `additional_tools`, and Kimi's Responses endpoint lacks `namespace` / `additional_tools`.
+    let needs_tool_translation = if input.format == Format::Responses
+        && provider.wires().contains(&Format::Responses)
+        && (!native_custom_tools(provider) || matches!(provider, Provider::Meta | Provider::Kimi))
+    {
+        let (mut custom_tools, mut has_namespace) =
+            input.body["tools"].as_array().map(|t| responses_tools_array_flags(t)).unwrap_or_default();
+        let (has_additional, add_custom, add_ns) = responses_input_tool_flags(input);
+        custom_tools |= add_custom;
+        has_namespace |= add_ns;
+        (custom_tools && !native_custom_tools(provider))
+            || (provider == Provider::Meta && has_additional)
+            || (provider == Provider::Kimi && (has_namespace || has_additional))
+    } else {
+        false
+    };
+    let passthrough = provider.wires().contains(&input.format) && !needs_tool_translation;
     let native = if passthrough { input.format } else { provider.wires().first().copied().unwrap_or(Format::Chat) };
     let upstream_stream = !passthrough || input.stream || (provider == Provider::Codex && acct.is_oauth());
     Ok(AttemptShape { passthrough, native, upstream_stream, devin })
@@ -3109,6 +3205,9 @@ pub(crate) fn plan_attempt(
             Some(raw) => raw.clone().into_value(),
             None => input.body.into_owned(),
         };
+        if provider == Provider::Xai && native_responses_has_audio(&b) {
+            return Err(Refusal::new(format, 400, format!("{} does not support audio inputs", provider.as_str())));
+        }
         if let Some(r) = input.suffix {
             apply_native_reasoning(native, &mut b, r, upstream_model);
         }
@@ -3158,6 +3257,9 @@ pub(crate) fn plan_attempt(
         } else {
             parsed
         };
+        if req.has_audio() && (devin || matches!(provider, Provider::Claude | Provider::Xai)) {
+            return Err(Refusal::new(format, 400, format!("{} does not support audio inputs", provider.as_str())));
+        }
         let in_place_claude_system = provider == Provider::Claude
             && native == Format::Claude
             && !devin
@@ -3167,15 +3269,15 @@ pub(crate) fn plan_attempt(
             .then(|| formats::hoist_instructions(req))
             .flatten();
         let req = hoisted.as_ref().unwrap_or(req);
-        if req.has_audio() && (devin || matches!(provider, Provider::Claude | Provider::Xai)) {
-            return Err(Refusal::new(format, 400, format!("{} does not support audio inputs", provider.as_str())));
-        }
         if native == Format::Claude
             && !devin
             && let Err(message) = formats::claude::validate_thinking_budget(req, upstream_model)
         {
             return Err(Refusal::new(format, 400, message));
         }
+        let official_codex = siwc
+            .is_some_and(|_| crate::siwc::credentials(acct).1.trim_end_matches('/') == upstream::OPENAI_API)
+            || (siwc.is_none() && uses_official_codex_base(acct));
         let translated = match native {
             _ if devin => crate::devin::build_request(req, upstream_model),
             Format::Claude => formats::claude::build_request(req, upstream_model),
@@ -3189,10 +3291,8 @@ pub(crate) fn plan_attempt(
                     // Only API-key Codex (`!acct.is_oauth()`) sends native `input_file`; ChatGPT OAuth
                     // backend and non-Codex Responses providers get safe decoded text / placeholders.
                     supports_input_file: provider == Provider::Codex && !acct.is_oauth(),
-                    emit_assistant_phase: formats::responses::should_emit_assistant_phase(
-                        provider == Provider::Codex,
-                        upstream_model,
-                    ),
+                    emit_assistant_phase: official_codex
+                        && formats::responses::should_emit_assistant_phase(provider == Provider::Codex, upstream_model),
                 },
             ),
             Format::Gemini => formats::gemini::build_request(req, upstream_model),
@@ -8384,6 +8484,102 @@ mod fast_relay_tests {
         let err = run(Format::Chat, codex_oauth, "gpt-6-astra", &chat_video).err().expect("must refuse video");
         assert_eq!(err.status, 400);
         assert!(err.body.to_string().contains("video_url"), "{}", err.body);
+
+        // Native Responses -> xAI also refuses input_audio with HTTP 400 (not bypassed by passthrough).
+        let xai_native_err =
+            run(Format::Responses, xai_acct, "grok-4.7", &native_audio).err().expect("xAI must refuse native audio");
+        assert_eq!(xai_native_err.status, 400);
+        assert!(xai_native_err.body.to_string().contains("audio"), "{}", xai_native_err.body);
+
+        // Custom-base Codex API key does not receive inferred assistant `phase`, while official API key does.
+        let custom_cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry {
+                api_key: "sk-custom".into(),
+                base_url: Some("https://azure-gateway.example.com/v1".into()),
+                ..Default::default()
+            }],
+            meta_api_key: vec![crate::config::KeyEntry { api_key: "meta-key".into(), ..Default::default() }],
+            kimi_api_key: vec![crate::config::KeyEntry { api_key: "kimi-key".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let custom_app = App::new(custom_cfg.clone(), dir.join("custom-config.yaml"));
+        let custom_all = custom_app.pool.all();
+        let codex_custom = custom_all.iter().find(|a| a.provider == Provider::Codex).unwrap();
+        let meta_acct = custom_all.iter().find(|a| a.provider == Provider::Meta).unwrap();
+        let kimi_acct = custom_all.iter().find(|a| a.provider == Provider::Kimi).unwrap();
+        let chat_replay = json!({
+            "model": "gpt-6-astra",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        let official_phase_json: Value = serde_json::from_slice(
+            &run(Format::Chat, codex_key, "gpt-6-astra", &chat_replay)
+                .unwrap_or_else(|e| panic!("unexpected refusal {}: {}", e.status, e.body))
+                .wire
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(official_phase_json["input"][1]["phase"], "final_answer");
+        let custom_phase_json: Value = serde_json::from_slice(
+            &run(Format::Chat, codex_custom, "gpt-6-astra", &chat_replay)
+                .unwrap_or_else(|e| panic!("unexpected refusal {}: {}", e.status, e.body))
+                .wire
+                .payload,
+        )
+        .unwrap();
+        assert!(custom_phase_json["input"][1].get("phase").is_none());
+
+        // Nested custom tools in namespace / additional_tools disable passthrough on xAI, Meta and Kimi.
+        let nested_custom = json!({
+            "model": "grok-4.7",
+            "tools": [{
+                "type": "namespace",
+                "name": "editor",
+                "tools": [{"type": "custom", "name": "apply_patch", "description": "patch"}]
+            }],
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        let add_tools = json!({
+            "model": "muse-spark-1.3",
+            "input": [
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "ping", "parameters": {"type": "object"}}]},
+                {"type": "message", "role": "user", "content": "hi"}
+            ]
+        });
+        for (acct, model, payload) in [
+            (xai_acct, "grok-4.7", &nested_custom),
+            (meta_acct, "muse-spark-1.3", &add_tools),
+            (kimi_acct, "kimi-k3", &add_tools),
+        ] {
+            let requested_cache = crate::cache::Requested::of(payload);
+            let raw_bytes = bytes::Bytes::from(payload.to_string());
+            let lazy = crate::lazy_json::LazyBody::parse(raw_bytes).unwrap();
+            let shape = attempt_shape(
+                &PlanInput {
+                    format: Format::Responses,
+                    body: Cow::Owned(lazy.project(|k| matches!(k, "model" | "tools" | "previous_response_id"))),
+                    raw_body: Some(&lazy),
+                    headers: &headers,
+                    stream: false,
+                    model,
+                    suffix: None,
+                    cfg: &cfg,
+                    requested_cache: &requested_cache,
+                    cache_key: None,
+                    cache_scope: "none",
+                    residency: false,
+                    advisor_owners: None,
+                    ag_signatures: None,
+                },
+                acct,
+            )
+            .unwrap_or_else(|e| panic!("unexpected refusal {}: {}", e.status, e.body));
+            assert!(!shape.passthrough, "{model} must translate nested custom / additional_tools");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
