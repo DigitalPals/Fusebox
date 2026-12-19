@@ -1,7 +1,18 @@
-# Same layout and variables as CLIProxyAPI's docker-compose.yml.
-# Already running CLIProxyAPI with Docker? You don't need this file: set
-#   CLI_PROXY_IMAGE=ghcr.io/digitalpals/fusebox:latest
-# in the .env next to your existing compose file and run `docker compose up -d`.
+# Uses CLIProxyAPI's image, config and auth variables so existing host files keep working,
+# and mounts `/data` so the usage database (`usage.sqlite3`, `-wal`, `-shm`, `.lock`) and
+# `config.yaml.bak` survive container replacement.
+#
+# Before the first `docker compose up -d`:
+#   1. Create `config.yaml` (or point `CLI_PROXY_CONFIG_PATH` at an existing file) with a
+#      `management-key` and at least one client under `named-clients`. Do not start with a
+#      blank file; `create_host_path: false` refuses to start if the file is missing.
+#   2. Upgrading from an older container that mounted only `config.yaml` and `auths`?
+#      Back up the usage database from the running container BEFORE replacing it, or prior
+#      usage history in the container layer will be lost (see docs/install.md, docs/moving.md).
+#
+# Already running CLIProxyAPI with your own docker-compose.yml? Keep that file, set
+# `CLI_PROXY_IMAGE=ghcr.io/digitalpals/fusebox:latest` in `.env`, add a persistent `/data`
+# mount and set `usage.database: /data/usage.sqlite3` in `config.yaml`.
 services:
   fusebox:
     image: ${CLI_PROXY_IMAGE:-ghcr.io/digitalpals/fusebox:latest}
@@ -9,13 +20,26 @@ services:
     build:
       context: .
     container_name: fusebox
+    environment:
+      - FUSEBOX_CONFIG=/data/config.yaml
     ports:
-      - "8317:8317"
-      - "1455:1455"
-      - "54545:54545"
-      - "51121:51121"
+      # Loopback by default. Set FUSEBOX_BIND_HOST=0.0.0.0 (or a host IP) in `.env`
+      # to expose Fusebox on a server after configuring keys in `config.yaml`.
+      - "${FUSEBOX_BIND_HOST:-127.0.0.1}:8317:8317"
+      # OAuth callback ports stay on loopback.
+      - "127.0.0.1:1455:1455"
+      - "127.0.0.1:54545:54545"
+      - "127.0.0.1:51121:51121"
     volumes:
-      # In-container paths match CLIProxyAPI's image.
-      - ${CLI_PROXY_CONFIG_PATH:-./config.yaml}:/CLIProxyAPI/config.yaml
+      # Persistent directory for usage.sqlite3 (plus -wal/-shm/.lock) and config.yaml.bak.
+      - ${FUSEBOX_DATA_PATH:-./data}:/data
+      # Existing host config file mounted at FUSEBOX_CONFIG (set CLI_PROXY_CONFIG_PATH=./data/config.yaml
+      # if you keep config.yaml inside ./data).
+      - type: bind
+        source: ${CLI_PROXY_CONFIG_PATH:-./config.yaml}
+        target: /data/config.yaml
+        bind:
+          create_host_path: false
+      # Auth directory path matching CLIProxyAPI's image.
       - ${CLI_PROXY_AUTH_PATH:-./auths}:/root/.cli-proxy-api
     restart: unless-stopped

@@ -10,14 +10,26 @@ The [README](../README.md#install) has a prompt that lets an AI agent do this fo
 cargo install --git https://github.com/DigitalPals/Fusebox
 ```
 
-Or run it with Docker (for amd64 and arm64):
+Or run it with Docker (for amd64 and arm64). In Docker, browser requests reach the container over Docker's network rather than `localhost`, so set a `management-key` for the dashboard and at least one client under `named-clients` before starting it or connecting accounts. Mount a persistent directory at `/data` with `FUSEBOX_CONFIG=/data/config.yaml` so `usage.sqlite3` (plus its `-wal`, `-shm` and `.lock` sidecars) and `config.yaml.bak` survive container replacement, and bind to `127.0.0.1` by default:
 
 ```sh
-touch config.yaml && mkdir -p auths
-docker run -d --name fusebox -p 8317:8317 \
-  -v ./config.yaml:/CLIProxyAPI/config.yaml -v ./auths:/root/.cli-proxy-api \
+mkdir -p data auths
+cat > data/config.yaml <<'EOF'
+management-key: "replace-with-a-random-management-key"
+named-clients:
+  - id: local
+    label: Local client
+    key: "replace-with-a-random-client-key"
+EOF
+docker run -d --name fusebox -p 127.0.0.1:8317:8317 \
+  -e FUSEBOX_CONFIG=/data/config.yaml \
+  -v ./data:/data -v ./auths:/root/.cli-proxy-api \
   ghcr.io/digitalpals/fusebox
 ```
+
+Do not start from a blank `config.yaml` or mount only a single config file without a persistent database directory: replacing a container whose `usage.sqlite3` sits in the container's writable layer discards prior usage history and client budget totals. If you want to expose Fusebox beyond this machine, opt in explicitly (for example `-p 8317:8317` or a specific host IP) after configuring keys.
+
+With the repository's `docker-compose.yml`, create `config.yaml` first (with `management-key` and `named-clients`), then run `docker compose up -d`. It mounts `./data:/data` (`FUSEBOX_DATA_PATH`) with `FUSEBOX_CONFIG=/data/config.yaml`, keeps `CLI_PROXY_CONFIG_PATH` (`./config.yaml`) and `CLI_PROXY_AUTH_PATH` (`./auths`), and binds port `8317` and the OAuth callback ports (`1455`, `54545`, `51121`) to `127.0.0.1` by default (set `FUSEBOX_BIND_HOST` in `.env` to expose port `8317` on a server). If you are upgrading an earlier single-file-mount container, back up its usage database before replacing it (see [Moving Fusebox](moving.md#replacing-or-moving-a-docker-container)).
 
 **2. Start it.**
 
@@ -46,14 +58,30 @@ API keys (Anthropic, OpenAI, Gemini, Vertex, Kimi, xAI, Meta, OpenRouter, Ollama
 
 Your config, your sign-ins and your Docker setup carry over as they are.
 
-**Docker.** Keep your `docker-compose.yml`, `config.yaml` and `auths/` folder. Add one line to the `.env` next to the compose file and restart:
+**Docker.** Keep your `docker-compose.yml`, `config.yaml` and `auths/` folder. Add one line to the `.env` next to the compose file:
 
 ```sh
 echo "CLI_PROXY_IMAGE=ghcr.io/digitalpals/fusebox:latest" >> .env
-docker compose up -d
 ```
 
-The image uses the same paths (`/CLIProxyAPI/config.yaml`, `/root/.cli-proxy-api`) and port, and `./CLIProxyAPI` still works inside the container. To go back, delete the line.
+The default image keeps CLIProxyAPI's paths (`/CLIProxyAPI/config.yaml`, `/root/.cli-proxy-api`) and port, and `./CLIProxyAPI` still works inside the container. Because Fusebox puts `usage.sqlite3` beside `config.yaml` by default, keeping a single-file `/CLIProxyAPI/config.yaml` mount leaves the usage database in the container's writable layer where replacing the container will discard it. Before you start or recreate the container, add a persistent directory mount (such as `- ./data:/data`) to your compose file and set an explicit absolute container path in `config.yaml`:
+
+```yaml
+usage:
+  database: /data/usage.sqlite3
+```
+
+Then run `docker compose up -d`. Keep published ports on `127.0.0.1` unless you explicitly expose Fusebox on a server with a `management-key` and client keys set. If you already ran Fusebox in Docker without a persistent database mount, back up the usage database from the running container **before** replacing it — adding a new mount alone will not recover the old data:
+
+```sh
+docker exec fusebox /usr/local/bin/fusebox \
+  --config /CLIProxyAPI/config.yaml \
+  usage backup /root/.cli-proxy-api/usage-backup.sqlite3
+docker stop fusebox
+mkdir -p data && mv auths/usage-backup.sqlite3 data/usage.sqlite3
+```
+
+Then add `- ./data:/data` and `usage.database: /data/usage.sqlite3` (or switch to `FUSEBOX_CONFIG=/data/config.yaml`), recreate the container with `docker compose up -d`, and verify your usage history before removing any backup copies. See [Moving Fusebox](moving.md#replacing-or-moving-a-docker-container) for full migration steps. To go back to CLIProxyAPI, delete the `CLI_PROXY_IMAGE` line.
 
 **Binary.** Point it at your existing file: `fusebox --config /path/to/config.yaml`. CLIProxyAPI's flags work too: `-config`, `-claude-login`, `-codex-login`, `-antigravity-login`, `-kimi-login`, `-xai-login`, `-meta-login`, `-devin-login`, `-vertex-import`, `-no-browser`.
 
@@ -133,16 +161,37 @@ Metrics also expose separate input, cache-read, cache-write, output and reasonin
 
 `log-format: json` (or `FUSEBOX_LOG_FORMAT=json`) writes one JSON object per line for log collectors. `fusebox usage backup ~/usage-backup.sqlite3` copies the usage database safely while Fusebox runs and checks the copy. `fusebox --version` names the commit it was built from.
 
-**Docker without root.** The `-nonroot` tags (`ghcr.io/digitalpals/fusebox:latest-nonroot`) run as uid 65532 instead of root. Mount the config at `/home/nonroot/config.yaml` and sign-ins at `/home/nonroot/.fusebox`, owned by that uid:
+**Docker without root.** The `-nonroot` tags (`ghcr.io/digitalpals/fusebox:latest-nonroot`) run as uid `65532` (gid `65532`) instead of root. Create `data/config.yaml` with a `management-key` and at least one client under `named-clients`, give uid `65532` ownership of both `data` and `auths`, and mount `/data` with `FUSEBOX_CONFIG=/data/config.yaml` plus sign-ins at `/home/nonroot/.fusebox`:
 
 ```sh
-mkdir -p auths && touch config.yaml && sudo chown -R 65532 auths config.yaml
-docker run -d --name fusebox -p 8317:8317 -e FUSEBOX_DEFAULT_HOST=0.0.0.0 \
-  -v ./config.yaml:/home/nonroot/config.yaml -v ./auths:/home/nonroot/.fusebox \
+mkdir -p data auths
+cat > data/config.yaml <<'EOF'
+management-key: "replace-with-a-random-management-key"
+named-clients:
+  - id: local
+    label: Local client
+    key: "replace-with-a-random-client-key"
+EOF
+sudo chown -R 65532:65532 data auths
+docker run -d --name fusebox -p 127.0.0.1:8317:8317 \
+  -e FUSEBOX_CONFIG=/data/config.yaml \
+  -v ./data:/data -v ./auths:/home/nonroot/.fusebox \
   ghcr.io/digitalpals/fusebox:latest-nonroot
 ```
 
-The default tags keep CLIProxyAPI's layout (root, `/CLIProxyAPI`), so they stay a drop-in.
+Change `-p 127.0.0.1:8317:8317` to `-p 8317:8317` (or a specific host IP) only when you explicitly want wider server access. If you are migrating an existing `-nonroot` container that mounted `/home/nonroot/config.yaml` without `/data`, back up its database while it is still running before replacing it:
+
+```sh
+docker exec fusebox /usr/local/bin/fusebox \
+  --config /home/nonroot/config.yaml \
+  usage backup /home/nonroot/.fusebox/usage-backup.sqlite3
+docker stop fusebox
+mkdir -p data && sudo mv auths/usage-backup.sqlite3 data/usage.sqlite3
+sudo cp config.yaml data/config.yaml && sudo chown -R 65532:65532 data auths
+docker rename fusebox fusebox-old
+```
+
+Then start the new container with the `/data` command above, confirm your usage history appears, and remove the old container (`docker rm fusebox-old`). The default tags keep CLIProxyAPI's layout (root, `/CLIProxyAPI`), so they stay a drop-in.
 
 ## HTTPS with Tailscale, nginx or Caddy
 
