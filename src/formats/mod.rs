@@ -2386,8 +2386,14 @@ mod tests {
         assert_eq!(output[1]["namespace"], "github");
         assert_eq!(output[1]["name"], "patch");
         assert_eq!(output[1]["input"], "@@ -1 +1 @@");
-        assert_eq!(completed["response"]["tool_choice"]["tools"][0], json!({"type": "function", "namespace": "github", "name": "list"}));
-        assert_eq!(completed["response"]["tool_choice"]["tools"][2], json!({"type": "custom", "namespace": "github", "name": "patch"}));
+        assert_eq!(
+            completed["response"]["tool_choice"]["tools"][0],
+            json!({"type": "function", "namespace": "github", "name": "list"})
+        );
+        assert_eq!(
+            completed["response"]["tool_choice"]["tools"][2],
+            json!({"type": "custom", "namespace": "github", "name": "patch"})
+        );
 
         // Non-streaming render_full restores namespace + original name identically.
         let mut agg = Aggregate::default();
@@ -2420,20 +2426,76 @@ mod tests {
         let feed = |p: &mut responses::Parser, v: Value, out: &mut Vec<Event>| {
             p.feed_event(None, "", Some(&v), out);
         };
-        feed(&mut p, json!({"type": "response.created", "response": {"id": "resp_1", "model": "gpt-6-astra"}}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "rs_0", "type": "reasoning", "summary": []}}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "Thinking through options."}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_item.done", "output_index": 0, "item": {"id": "rs_0", "type": "reasoning", "summary": [{"type": "summary_text", "text": "Thinking through options."}], "encrypted_content": "enc_1"}}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_item.added", "output_index": 1, "item": {"id": "msg_c1", "type": "message", "role": "assistant", "phase": "commentary", "content": []}}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_text.delta", "output_index": 1, "item_id": "msg_c1", "content_index": 0, "delta": "Checking "}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_text.delta", "output_index": 1, "item_id": "msg_c1", "content_index": 0, "delta": "file A."}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_item.done", "output_index": 1, "item": {"id": "msg_c1", "type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "Checking file A."}]}}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_item.added", "output_index": 2, "item": {"id": "msg_c2", "type": "message", "role": "assistant", "phase": "commentary", "content": []}}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_text.delta", "output_index": 2, "item_id": "msg_c2", "content_index": 0, "delta": "Checking file B."}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_item.added", "output_index": 3, "item": {"id": "msg_f1", "type": "message", "role": "assistant", "phase": "final_answer", "content": []}}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_text.delta", "output_index": 3, "item_id": "msg_f1", "content_index": 0, "delta": "First paragraph."}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_item.added", "output_index": 4, "item": {"id": "msg_f2", "type": "message", "role": "assistant", "phase": "final_answer", "content": []}}), &mut stream_events);
-        feed(&mut p, json!({"type": "response.output_text.delta", "output_index": 4, "item_id": "msg_f2", "content_index": 0, "delta": "Second paragraph."}), &mut stream_events);
+        feed(
+            &mut p,
+            json!({"type": "response.created", "response": {"id": "resp_1", "model": "gpt-6-astra"}}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "rs_0", "type": "reasoning", "summary": []}}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "Thinking through options."}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"id": "rs_0", "type": "reasoning", "summary": [{"type": "summary_text", "text": "Thinking through options."}], "encrypted_content": "enc_1"}}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_item.added", "output_index": 1, "item": {"id": "msg_c1", "type": "message", "role": "assistant", "phase": "commentary", "content": []}}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_text.delta", "output_index": 1, "item_id": "msg_c1", "content_index": 0, "delta": "Checking "}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_text.delta", "output_index": 1, "item_id": "msg_c1", "content_index": 0, "delta": "file A."}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"id": "msg_c1", "type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "Checking file A."}]}}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_item.added", "output_index": 2, "item": {"id": "msg_c2", "type": "message", "role": "assistant", "phase": "commentary", "content": []}}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_text.delta", "output_index": 2, "item_id": "msg_c2", "content_index": 0, "delta": "Checking file B."}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_item.added", "output_index": 3, "item": {"id": "msg_f1", "type": "message", "role": "assistant", "phase": "final_answer", "content": []}}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_text.delta", "output_index": 3, "item_id": "msg_f1", "content_index": 0, "delta": "First paragraph."}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_item.added", "output_index": 4, "item": {"id": "msg_f2", "type": "message", "role": "assistant", "phase": "final_answer", "content": []}}),
+            &mut stream_events,
+        );
+        feed(
+            &mut p,
+            json!({"type": "response.output_text.delta", "output_index": 4, "item_id": "msg_f2", "content_index": 0, "delta": "Second paragraph."}),
+            &mut stream_events,
+        );
         let completed_response = json!({
             "id": "resp_1",
             "model": "gpt-6-astra",
@@ -2516,7 +2578,10 @@ mod tests {
             assert_eq!(blocks[0]["type"], "thinking");
             assert_eq!(blocks[0]["thinking"], "Thinking through options.");
             assert_eq!(blocks[1]["type"], "text");
-            assert_eq!(blocks[1]["text"], "Checking file A.\n\nChecking file B.\n\nFirst paragraph.\n\nSecond paragraph.");
+            assert_eq!(
+                blocks[1]["text"],
+                "Checking file A.\n\nChecking file B.\n\nFirst paragraph.\n\nSecond paragraph."
+            );
 
             // Gemini streaming & non-streaming keep commentary visible with blank-line separation.
             let mut gem_r = gemini::Renderer::new("gpt-6-astra");
@@ -2539,7 +2604,10 @@ mod tests {
             assert_eq!(gem_text, "Checking file A.\n\nChecking file B.\n\nFirst paragraph.\n\nSecond paragraph.");
             let gem_full = gemini::render_full(&agg, "gpt-6-astra");
             let gem_parts = gem_full["candidates"][0]["content"]["parts"].as_array().unwrap();
-            assert_eq!(gem_parts[1]["text"], "Checking file A.\n\nChecking file B.\n\nFirst paragraph.\n\nSecond paragraph.");
+            assert_eq!(
+                gem_parts[1]["text"],
+                "Checking file A.\n\nChecking file B.\n\nFirst paragraph.\n\nSecond paragraph."
+            );
 
             // Responses non-streaming preserves separate message items and commentary phase.
             let resp_full = responses::render_full(&agg, "gpt-6-astra", &Request::default());
@@ -2602,5 +2670,100 @@ mod tests {
         let xai_items = xai_out["input"].as_array().unwrap();
         assert!(xai_items[1].get("phase").is_none());
         assert!(xai_items[4].get("phase").is_none());
+    }
+
+    #[test]
+    fn audio_translates_across_chat_responses_and_gemini_and_video_rejects() {
+        // Chat mixed text + image + audio preserves order and spec-compliant nested input_audio.
+        let chat_body = json!({
+            "model": "gpt-6-astra",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "listen"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+                    {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+                ]
+            }]
+        });
+        let ir = chat::parse_request(&chat_body).unwrap();
+        assert!(ir.has_audio());
+
+        let resp_out = responses::build_request(&ir, "muse-spark-1.3", &responses::BuildOpts::default());
+        let resp_parts = resp_out["input"][0]["content"].as_array().unwrap();
+        assert_eq!(resp_parts.len(), 3);
+        assert_eq!(resp_parts[0], json!({"type": "input_text", "text": "listen"}));
+        assert_eq!(resp_parts[1]["type"], "input_image");
+        assert_eq!(resp_parts[2], json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}));
+
+        let gem_out = gemini::build_request(&ir, "gemini-4-neon");
+        let gem_parts = gem_out["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(gem_parts[2], json!({"inlineData": {"mimeType": "audio/wav", "data": "UklGRg=="}}));
+
+        // Gemini inline audio translates to nested input_audio for Chat and Responses.
+        let gem_ir = gemini::parse_request(&json!({
+            "contents": [{"role": "user", "parts": [
+                {"text": "transcribe"},
+                {"inlineData": {"mimeType": "audio/mpeg", "data": "SUQzAw=="}}
+            ]}]
+        }))
+        .unwrap();
+        assert!(gem_ir.has_audio());
+        let chat_from_gem = chat::build_request(&gem_ir, "kimi-k3");
+        assert_eq!(
+            chat_from_gem["messages"][0]["content"][1],
+            json!({"type": "input_audio", "input_audio": {"data": "SUQzAw==", "format": "mp3"}})
+        );
+
+        // Responses audio_url data URL parses cleanly into IR Audio and translates to Gemini.
+        let resp_ir = responses::parse_request(&json!({
+            "model": "gemini-4-neon",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_audio", "audio_url": "data:audio/ogg;base64,T2dnUw=="}]
+            }]
+        }))
+        .unwrap();
+        let gem_from_resp = gemini::build_request(&resp_ir, "gemini-4-neon");
+        assert_eq!(
+            gem_from_resp["contents"][0]["parts"][0],
+            json!({"inlineData": {"mimeType": "audio/ogg", "data": "T2dnUw=="}})
+        );
+
+        // Unsupported video_url / input_video parts fail with an explicit error even alongside text.
+        let chat_video = json!({
+            "model": "gpt-6-astra",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "watch this"},
+                    {"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}}
+                ]
+            }]
+        });
+        let err = chat::parse_request(&chat_video).unwrap_err();
+        assert!(err.contains("video_url"), "{err}");
+
+        let resp_video = json!({
+            "model": "claude-opus-5-5",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "watch this"},
+                    {"type": "input_video", "video_url": "https://example.com/v.mp4"}
+                ]
+            }]
+        });
+        let err = responses::parse_request(&resp_video).unwrap_err();
+        assert!(err.contains("input_video"), "{err}");
+
+        // Empty/malformed input_audio fails instead of silently disappearing.
+        let bad_audio = json!({
+            "model": "gpt-6-astra",
+            "messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]
+        });
+        assert!(chat::parse_request(&bad_audio).is_err());
     }
 }

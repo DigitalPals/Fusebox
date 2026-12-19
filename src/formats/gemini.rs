@@ -98,9 +98,14 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     .unwrap_or("image/png")
                     .to_string();
                 let data = inline["data"].as_str().unwrap_or_default().to_string();
-                if mime.to_ascii_lowercase().starts_with("image/") {
+                let mime_lower = mime.to_ascii_lowercase();
+                if mime_lower.starts_with("image/") {
                     if !data.is_empty() {
                         parts.push(Part::Image(Image::Base64 { mime, data }));
+                    }
+                } else if mime_lower.starts_with("audio/") {
+                    if !data.is_empty() {
+                        parts.push(Part::Audio(Audio::Base64 { format: Audio::format_for_mime(&mime), data }));
                     }
                 } else if !data.is_empty() {
                     parts.push(Part::Document(Document::Base64 {
@@ -445,6 +450,12 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 Part::Image(Image::Url(u)) => {
                     parts.push(json!({ "fileData": { "mimeType": "image/*", "fileUri": u } }))
                 }
+                Part::Audio(Audio::Base64 { format, data }) if !data.is_empty() => parts.push(json!({
+                    "inlineData": { "mimeType": Audio::mime_for_format(format), "data": data }
+                })),
+                Part::Audio(Audio::Url(u)) => {
+                    parts.push(json!({ "fileData": { "mimeType": "audio/*", "fileUri": u } }))
+                }
                 Part::Document(doc) => match doc {
                     Document::Base64 { mime, data, .. }
                         if !data.is_empty()
@@ -485,6 +496,11 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                         match c {
                             Part::Image(Image::Base64 { mime, data }) if multimodal_fr && !data.is_empty() => {
                                 media_parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }));
+                            }
+                            Part::Audio(Audio::Base64 { format, data }) if multimodal_fr && !data.is_empty() => {
+                                media_parts.push(json!({
+                                    "inlineData": { "mimeType": Audio::mime_for_format(format), "data": data }
+                                }));
                             }
                             Part::Document(doc @ Document::Base64 { mime, data, .. })
                                 if multimodal_fr

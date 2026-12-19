@@ -3167,6 +3167,9 @@ pub(crate) fn plan_attempt(
             .then(|| formats::hoist_instructions(req))
             .flatten();
         let req = hoisted.as_ref().unwrap_or(req);
+        if req.has_audio() && (devin || matches!(provider, Provider::Claude | Provider::Xai)) {
+            return Err(Refusal::new(format, 400, format!("{} does not support audio inputs", provider.as_str())));
+        }
         if native == Format::Claude
             && !devin
             && let Err(message) = formats::claude::validate_thinking_budget(req, upstream_model)
@@ -8227,6 +8230,161 @@ mod fast_relay_tests {
         let devin_plan = plan_with(devin_acct, "claude-opus-5-5", &body);
         let raw_devin = String::from_utf8_lossy(&devin_plan.wire.payload);
         assert!(raw_devin.contains("leading") && raw_devin.contains("mid-rule"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_attempt_handles_codex_audio_and_rejects_unsupported_audio_and_video() {
+        let dir = std::env::temp_dir().join(format!("fusebox-audio-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("codex-oauth.json"),
+            json!({
+                "type": "codex",
+                "email": "codex@example.com",
+                "access_token": "codex-oat",
+                "refresh_token": "codex-rt",
+                "account_id": "acct-1",
+                "expired": (Utc::now() + chrono::Duration::hours(2)).to_rfc3339()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("devin.json"), json!({"type": "devin", "access_token": "devin-tok"}).to_string())
+            .unwrap();
+        let cfg = Config {
+            auth_dir: dir.display().to_string(),
+            claude_api_key: vec![crate::config::KeyEntry { api_key: "sk-claude".into(), ..Default::default() }],
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "sk-openai".into(), ..Default::default() }],
+            xai_api_key: vec![crate::config::KeyEntry { api_key: "xai-key".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = App::new(cfg.clone(), dir.join("config.yaml"));
+        let all = app.pool.all();
+        let codex_oauth = all.iter().find(|a| a.provider == Provider::Codex && a.is_oauth()).unwrap();
+        let codex_key = all.iter().find(|a| a.provider == Provider::Codex && !a.is_oauth()).unwrap();
+        let claude_acct = all.iter().find(|a| a.provider == Provider::Claude).unwrap();
+        let xai_acct = all.iter().find(|a| a.provider == Provider::Xai).unwrap();
+        let devin_acct = all.iter().find(|a| a.provider == Provider::Devin).unwrap();
+        let headers = HeaderMap::new();
+
+        let chat_audio = json!({
+            "model": "gpt-6-astra",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "transcribe"},
+                    {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+                ]
+            }]
+        });
+        let run = |format: Format, acct: &Account, model: &str, body: &Value| {
+            let mut memo = PlanMemo::default();
+            let mut turns = crate::devin::RequestTurns::default();
+            let requested_cache = crate::cache::Requested::of(body);
+            let input = PlanInput {
+                format,
+                body: Cow::Borrowed(body),
+                raw_body: None,
+                headers: &headers,
+                stream: false,
+                model,
+                suffix: None,
+                cfg: &cfg,
+                requested_cache: &requested_cache,
+                cache_key: None,
+                cache_scope: "none",
+                residency: false,
+                advisor_owners: None,
+                ag_signatures: None,
+            };
+            plan_attempt(input, acct, model, "sess-audio", &mut memo, &mut turns)
+        };
+
+        // Chat -> Codex OAuth rewrites to audio_url data URL.
+        let oauth_plan = run(Format::Chat, codex_oauth, "gpt-6-astra", &chat_audio)
+            .unwrap_or_else(|e| panic!("unexpected refusal {}: {}", e.status, e.body));
+        let oauth_json: Value = serde_json::from_slice(&oauth_plan.wire.payload).unwrap();
+        assert_eq!(
+            oauth_json["input"][0]["content"][1],
+            json!({"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="})
+        );
+
+        // Chat -> Codex API key keeps nested input_audio.
+        let key_plan = run(Format::Chat, codex_key, "gpt-6-astra", &chat_audio)
+            .unwrap_or_else(|e| panic!("unexpected refusal {}: {}", e.status, e.body));
+        let key_json: Value = serde_json::from_slice(&key_plan.wire.payload).unwrap();
+        assert_eq!(
+            key_json["input"][0]["content"][1],
+            json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}})
+        );
+
+        // Native Responses lazy HTTP -> Codex OAuth materializes and normalizes to audio_url.
+        let native_audio = json!({
+            "model": "gpt-6-astra",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}]
+            }]
+        });
+        let raw_bytes = bytes::Bytes::from(native_audio.to_string());
+        let lazy = crate::lazy_json::LazyBody::parse(raw_bytes).unwrap();
+        let mut memo = PlanMemo::default();
+        let mut turns = crate::devin::RequestTurns::default();
+        let requested_cache = crate::cache::Requested::of(&native_audio);
+        let native_plan = plan_attempt(
+            PlanInput {
+                format: Format::Responses,
+                body: Cow::Borrowed(&native_audio),
+                raw_body: Some(&lazy),
+                headers: &headers,
+                stream: false,
+                model: "gpt-6-astra",
+                suffix: None,
+                cfg: &cfg,
+                requested_cache: &requested_cache,
+                cache_key: None,
+                cache_scope: "none",
+                residency: false,
+                advisor_owners: None,
+                ag_signatures: None,
+            },
+            codex_oauth,
+            "gpt-6-astra",
+            "sess-audio-native",
+            &mut memo,
+            &mut turns,
+        )
+        .unwrap_or_else(|e| panic!("unexpected refusal {}: {}", e.status, e.body));
+        let native_json: Value = serde_json::from_slice(&native_plan.wire.payload).unwrap();
+        assert_eq!(
+            native_json["input"][0]["content"][0],
+            json!({"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="})
+        );
+
+        // Unsupported audio targets (Claude, Devin, xAI) refuse with HTTP 400 instead of dropping audio.
+        for (acct, model) in [(claude_acct, "claude-opus-5-5"), (devin_acct, "swe-2"), (xai_acct, "grok-4.7")] {
+            let err = run(Format::Chat, acct, model, &chat_audio).err().expect("must refuse audio");
+            assert_eq!(err.status, 400, "{model}");
+            assert!(err.body.to_string().contains("audio"), "{}", err.body);
+        }
+
+        // Mixed text + video_url refuses with HTTP 400.
+        let chat_video = json!({
+            "model": "gpt-6-astra",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}}
+                ]
+            }]
+        });
+        let err = run(Format::Chat, codex_oauth, "gpt-6-astra", &chat_video).err().expect("must refuse video");
+        assert_eq!(err.status, 400);
+        assert!(err.body.to_string().contains("video_url"), "{}", err.body);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

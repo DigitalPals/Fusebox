@@ -492,7 +492,8 @@ pub fn deferred_fields(
                     || (input.starts_with('[')
                         && !body.field_has_id_key("input")
                         && !body.field_has_system_role("input")
-                        && !body.field_has_cpx_value("input"))
+                        && !body.field_has_cpx_value("input")
+                        && !body.field_has_input_audio("input"))
             });
             if can_defer { vec!["input"] } else { Vec::new() }
         }
@@ -1636,6 +1637,98 @@ fn sanitize_translated_codex(body: &mut Value) {
     }
 }
 
+/// True when a Codex OAuth account targets the ChatGPT Codex backend (or a
+/// loopback mock in tests), where inline `input_audio` parts must use a
+/// sibling `audio_url` data URL instead of nested `input_audio: {data, format}`.
+pub(crate) fn uses_chatgpt_codex_audio_url(base: Option<&str>) -> bool {
+    let Some(base) = base.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let normalized = base.trim_end_matches('/').to_ascii_lowercase();
+    if normalized == CODEX_BACKEND || normalized == "https://chat.openai.com/backend-api/codex" {
+        return true;
+    }
+    url::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+}
+
+pub(crate) fn account_uses_chatgpt_codex_audio_url(acct: &Account) -> bool {
+    if acct.provider != Provider::Codex {
+        return false;
+    }
+    match &*acct.cred.read() {
+        crate::accounts::Credential::OAuth(o) => uses_chatgpt_codex_audio_url(o.base_url.as_deref()),
+        crate::accounts::Credential::ApiKey { .. } => false,
+    }
+}
+
+fn normalize_codex_input_audio_parts(parts: &mut [Value]) -> bool {
+    let mut changed = false;
+    for part in parts {
+        let Some(obj) = part.as_object() else { continue };
+        if obj.get("type").and_then(Value::as_str) != Some("input_audio") {
+            continue;
+        }
+        if obj.get("audio_url").and_then(Value::as_str).is_some_and(|u| !u.trim().is_empty()) {
+            continue;
+        }
+        let nested = obj.get("input_audio");
+        let audio_data = nested
+            .and_then(|v| v.get("data"))
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("data").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(audio_data) = audio_data else { continue };
+        let audio_format = [
+            nested.and_then(|v| v.get("format")).and_then(Value::as_str),
+            nested.and_then(|v| v.get("mime_type")).and_then(Value::as_str),
+            obj.get("format").and_then(Value::as_str),
+            obj.get("mime_type").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+        let audio_url = if audio_data.len() >= 5 && audio_data[..5].eq_ignore_ascii_case("data:") {
+            audio_data.to_string()
+        } else {
+            format!("data:{};base64,{audio_data}", crate::ir::Audio::mime_for_format(audio_format))
+        };
+        let mut rewritten = serde_json::Map::with_capacity(2);
+        rewritten.insert("type".into(), "input_audio".into());
+        rewritten.insert("audio_url".into(), audio_url.into());
+        if let Some(bp) = obj.get("prompt_cache_breakpoint") {
+            rewritten.insert("prompt_cache_breakpoint".into(), bp.clone());
+        }
+        *part = Value::Object(rewritten);
+        changed = true;
+    }
+    changed
+}
+
+/// Rewrites inline `input_audio` content parts in `input[*].content[*]` (and
+/// array tool outputs) into the sibling `audio_url` data URL shape accepted by
+/// the ChatGPT Codex backend, preserving part order and audio bytes.
+pub(crate) fn normalize_codex_input_audio(body: &mut Value) -> bool {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for item in items {
+        if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
+            changed |= normalize_codex_input_audio_parts(parts);
+        }
+        if let Some(parts) = item.get_mut("output").and_then(Value::as_array_mut) {
+            changed |= normalize_codex_input_audio_parts(parts);
+        }
+    }
+    changed
+}
+
 fn codex(t: &Target, mut body: Value, (token, base, oauth, account_id): Credentials) -> Prepared {
     if !t.passthrough {
         sanitize_translated_codex(&mut body);
@@ -1644,9 +1737,13 @@ fn codex(t: &Target, mut body: Value, (token, base, oauth, account_id): Credenti
         return codex_siwc(t, body, route);
     }
     codex_effort(&mut body, t.model);
+    let normalize_audio = oauth && uses_chatgpt_codex_audio_url(base.as_deref());
     let base = base.unwrap_or_else(|| if oauth { CODEX_BACKEND.into() } else { OPENAI_API.into() });
     if oauth {
         sanitize_codex_body(&mut body, t.model, false);
+        if normalize_audio {
+            normalize_codex_input_audio(&mut body);
+        }
         body["stream"] = true.into();
     } else {
         body["model"] = t.model.into();
@@ -5160,5 +5257,112 @@ mod tests {
         assert_eq!(body1["messages"][0], body2["messages"][0], "cloaked first user turn must stay byte-identical");
         assert_eq!(body2["messages"][3]["role"], "system");
         assert_eq!(body2["messages"][3]["content"][0]["text"], "new mid-session instruction");
+    }
+
+    #[test]
+    fn codex_oauth_normalizes_input_audio_only_for_chatgpt_codex_backend() {
+        let cfg = Config::default();
+        let headers = HeaderMap::new();
+        let audio_body = || {
+            json!({
+                "model": "gpt-6-astra",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "listen"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,QUJD"},
+                            {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+                            {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,SUQzAw=="}
+                        ]
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "c1",
+                        "output": [{"type": "input_audio", "data": "T2dnUw==", "format": "ogg"}]
+                    }
+                ]
+            })
+        };
+
+        let run_prepare = |acct: &Account, model: &'static str, siwc: Option<crate::siwc::Route>| {
+            let mut t = test_target(acct, &cfg, &headers);
+            t.model = model;
+            t.wire = Format::Responses;
+            t.siwc = siwc;
+            prepare(&t, audio_body())
+        };
+
+        // 1. Official ChatGPT Codex OAuth rewrites inline input_audio -> sibling audio_url, preserving order.
+        let oauth_acct = oauth_account(Provider::Codex);
+        let prepared = run_prepare(&oauth_acct, "gpt-6-astra", None);
+        let parts = prepared.body["input"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[0], json!({"type": "input_text", "text": "listen"}));
+        assert_eq!(parts[1]["type"], "input_image");
+        assert_eq!(parts[2], json!({"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}));
+        assert_eq!(parts[3], json!({"type": "input_audio", "audio_url": "data:audio/mpeg;base64,SUQzAw=="}));
+        assert_eq!(
+            prepared.body["input"][1]["output"][0],
+            json!({"type": "input_audio", "audio_url": "data:audio/ogg;base64,T2dnUw=="})
+        );
+
+        // 2. Codex OAuth pointing to a custom non-ChatGPT remote base keeps nested input_audio untouched.
+        let custom_oauth = oauth_account(Provider::Codex);
+        if let crate::accounts::Credential::OAuth(o) = &mut *custom_oauth.cred.write() {
+            o.base_url = Some("https://custom-openai.example.com/v1".into());
+        }
+        let custom_prepared = run_prepare(&custom_oauth, "gpt-6-astra", None);
+        assert_eq!(
+            custom_prepared.body["input"][0]["content"][2],
+            json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}})
+        );
+
+        // 3. OpenAI API-key Codex account and Meta Muse keep nested input_audio untouched.
+        let key_cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "sk-test".into(), ..Default::default() }],
+            meta_api_key: vec![crate::config::KeyEntry { api_key: "meta-key".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&key_cfg);
+        let all = pool.all();
+        let api_key_acct = all.iter().find(|a| a.provider == Provider::Codex).unwrap();
+        let meta_acct = all.iter().find(|a| a.provider == Provider::Meta).unwrap();
+
+        let api_prepared = run_prepare(api_key_acct, "gpt-6-astra", None);
+        assert_eq!(
+            api_prepared.body["input"][0]["content"][2],
+            json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}})
+        );
+
+        let meta_prepared = run_prepare(meta_acct, "muse-spark-1.3", None);
+        assert_eq!(
+            meta_prepared.body["input"][0]["content"][2],
+            json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}})
+        );
+
+        // 4. Codex SIWC keeps nested input_audio untouched.
+        let siwc_prepared = run_prepare(&oauth_acct, "gpt-6-astra", Some(crate::siwc::Route { keep_effort: false }));
+        assert_eq!(
+            siwc_prepared.body["input"][0]["content"][2],
+            json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}})
+        );
+
+        // 5. LazyBody defers `input` on plain Codex OAuth requests but materializes when `input_audio` is present.
+        let plain_raw = bytes::Bytes::from(
+            json!({"model":"gpt-6-astra","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]})
+                .to_string(),
+        );
+        let plain_lazy = crate::lazy_json::LazyBody::parse(plain_raw).unwrap();
+        assert_eq!(
+            deferred_fields(Provider::Codex, true, &cfg, &headers, Format::Responses, &plain_lazy),
+            vec!["input"]
+        );
+
+        let audio_raw = bytes::Bytes::from(audio_body().to_string());
+        let audio_lazy = crate::lazy_json::LazyBody::parse(audio_raw).unwrap();
+        assert!(deferred_fields(Provider::Codex, true, &cfg, &headers, Format::Responses, &audio_lazy).is_empty());
     }
 }

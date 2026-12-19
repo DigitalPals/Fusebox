@@ -325,13 +325,13 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
 
     match &v["input"] {
         Value::String(s) => req.messages.push(Message { role: Role::User, parts: vec![Part::Text(s.clone())] }),
-        Value::Array(items) => parse_items(items, &mut req, &registry),
+        Value::Array(items) => parse_items(items, &mut req, &registry)?,
         _ => {}
     }
     Ok(req)
 }
 
-fn parse_items(items: &[Value], req: &mut Request, registry: &ToolRegistry) {
+fn parse_items(items: &[Value], req: &mut Request, registry: &ToolRegistry) -> Result<(), String> {
     for it in items {
         let kind = it["type"].as_str().unwrap_or(if it.get("role").is_some() { "message" } else { "" });
         match kind {
@@ -344,12 +344,12 @@ fn parse_items(items: &[Value], req: &mut Request, registry: &ToolRegistry) {
                     } else {
                         req.messages.push(Message {
                             role: if role == "developer" { Role::Developer } else { Role::System },
-                            parts: content_parts(&it["content"]),
+                            parts: content_parts(&it["content"])?,
                         });
                     }
                     continue;
                 }
-                let mut parts = content_parts(&it["content"]);
+                let mut parts = content_parts(&it["content"])?;
                 let role = if role == "assistant" { Role::Assistant } else { Role::User };
                 if role == Role::Assistant && it["phase"].as_str() == Some("commentary") {
                     for part in &mut parts {
@@ -389,9 +389,9 @@ fn parse_items(items: &[Value], req: &mut Request, registry: &ToolRegistry) {
             "function_call_output" | "custom_tool_call_output" => {
                 let content = match &it["output"] {
                     Value::String(s) => vec![Part::Text(s.clone())],
-                    Value::Array(_) => content_parts(&it["output"]),
+                    Value::Array(_) => content_parts(&it["output"])?,
                     Value::Object(_) => {
-                        let parsed = content_parts(&Value::Array(vec![it["output"].clone()]));
+                        let parsed = content_parts(&Value::Array(vec![it["output"].clone()]))?;
                         if !parsed.is_empty() {
                             parsed
                         } else if matches!(it["output"]["type"].as_str(), Some("input_file" | "input_image")) {
@@ -429,20 +429,29 @@ fn parse_items(items: &[Value], req: &mut Request, registry: &ToolRegistry) {
             _ => {}
         }
     }
+    Ok(())
 }
 
-fn content_parts(v: &Value) -> Vec<Part> {
+fn content_parts(v: &Value) -> Result<Vec<Part>, String> {
     match v {
-        Value::String(s) => vec![Part::Text(s.clone())],
-        Value::Array(items) => items
-            .iter()
-            .flat_map(|c| {
+        Value::String(s) => Ok(vec![Part::Text(s.clone())]),
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for c in items {
                 let part = match c["type"].as_str() {
                     Some("input_text") | Some("output_text") | Some("text") => {
                         c["text"].as_str().map(|t| Part::Text(t.to_string()))
                     }
                     Some("refusal") => c["refusal"].as_str().map(|t| Part::Text(t.to_string())),
                     Some("input_image") => c["image_url"].as_str().map(|u| Part::Image(Image::from_url(u))),
+                    Some("input_audio") => Some(Part::Audio(Audio::from_openai_part(c).ok_or_else(|| {
+                        "invalid `input_audio` content part: missing audio data or `audio_url`".to_string()
+                    })?)),
+                    Some(kind @ ("video_url" | "input_video")) => {
+                        return Err(format!(
+                            "unsupported content part type `{kind}`: target does not support video inputs"
+                        ));
+                    }
                     Some("input_file") => {
                         let filename = c["filename"].as_str().filter(|s| !s.is_empty()).map(String::from);
                         if let Some(data) = c["file_data"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -463,14 +472,26 @@ fn content_parts(v: &Value) -> Vec<Part> {
                     }
                     _ => None,
                 };
-                let mut parts: Vec<Part> = part.into_iter().collect();
-                if !parts.is_empty() && c["prompt_cache_breakpoint"]["mode"] == "explicit" {
-                    parts.push(Part::CacheBreakpoint(c["prompt_cache_breakpoint"].clone()));
+                if let Some(p) = part {
+                    out.push(p);
+                    if c["prompt_cache_breakpoint"]["mode"] == "explicit" {
+                        out.push(Part::CacheBreakpoint(c["prompt_cache_breakpoint"].clone()));
+                    }
                 }
-                parts
-            })
-            .collect(),
-        _ => vec![],
+            }
+            Ok(out)
+        }
+        _ => Ok(vec![]),
+    }
+}
+
+fn input_audio_part(audio: &Audio) -> Value {
+    match audio {
+        Audio::Base64 { format, data } => super::object([
+            ("type", "input_audio".into()),
+            ("input_audio", super::object([("data", data.as_str().into()), ("format", format.as_str().into())])),
+        ]),
+        Audio::Url(url) => super::object([("type", "input_audio".into()), ("audio_url", url.as_str().into())]),
     }
 }
 
@@ -628,6 +649,9 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                 Part::Image(i) if m.role == Role::User => {
                     content.push(super::object([("type", "input_image".into()), ("image_url", i.to_url().into())]));
                 }
+                Part::Audio(a) if m.role == Role::User => {
+                    content.push(input_audio_part(a));
+                }
                 Part::Document(d) if m.role == Role::User => {
                     content.push(input_file_part(d, opts.supports_input_file));
                 }
@@ -683,6 +707,9 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                                     ("image_url", i.to_url().into()),
                                 ]));
                             }
+                            Part::Audio(a) => {
+                                media.push(input_audio_part(a));
+                            }
                             Part::Document(d) => {
                                 if let Some(native) = native_input_file_part(d, opts.supports_input_file) {
                                     media.push(native);
@@ -705,6 +732,7 @@ pub fn build_request(req: &Request, model: &str, opts: &BuildOpts) -> Value {
                                     ("type", "input_image".into()),
                                     ("image_url", image.to_url().into()),
                                 ])),
+                                Part::Audio(audio) => content.push(input_audio_part(audio)),
                                 Part::Document(doc) => content.push(input_file_part(doc, opts.supports_input_file)),
                                 Part::CacheBreakpoint(metadata) => {
                                     super::mark_openai_breakpoint(&mut content, metadata)
@@ -1055,7 +1083,8 @@ impl Parser {
     fn emit_message_parts(&mut self, output_index: usize, item: &Value, first_message: bool, out: &mut Vec<Event>) {
         self.record_commentary(Some(output_index), item);
         let item_id = item["id"].as_str().filter(|s| !s.is_empty());
-        let commentary = item["phase"].as_str() == Some("commentary") || self.is_commentary(Some(output_index), item_id);
+        let commentary =
+            item["phase"].as_str() == Some("commentary") || self.is_commentary(Some(output_index), item_id);
         for (cidx, c) in item["content"].as_array().into_iter().flatten().enumerate() {
             let is_refusal = c["type"].as_str() == Some("refusal");
             let text = if is_refusal { c["refusal"].as_str() } else { c["text"].as_str() };
@@ -1424,11 +1453,7 @@ pub(crate) fn full_to_events_checked(v: &Value, reject_empty_incomplete: bool) -
                         c["refusal"].as_str().filter(|t| !t.is_empty()).map(|t| Event::Text(t.to_string()))
                     } else {
                         c["text"].as_str().filter(|t| !t.is_empty()).map(|t| {
-                            if commentary {
-                                Event::Commentary(t.to_string())
-                            } else {
-                                Event::Text(t.to_string())
-                            }
+                            if commentary { Event::Commentary(t.to_string()) } else { Event::Text(t.to_string()) }
                         })
                     };
                     if let Some(ev) = ev {
@@ -1475,8 +1500,16 @@ pub(crate) fn full_to_events_checked(v: &Value, reject_empty_incomplete: bool) -
 
 enum Item {
     None,
-    Reasoning { id: String, text: String, sig: Option<Sig> },
-    Message { id: String, text: String, phase: Option<&'static str> },
+    Reasoning {
+        id: String,
+        text: String,
+        sig: Option<Sig>,
+    },
+    Message {
+        id: String,
+        text: String,
+        phase: Option<&'static str>,
+    },
     Tool {
         key: usize,
         id: String,

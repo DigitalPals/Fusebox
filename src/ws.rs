@@ -1041,6 +1041,9 @@ async fn native_turn(
         crate::siwc::sanitize_body(&mut payload, &upstream_model, true, suffix.is_some());
     } else {
         crate::upstream::sanitize_codex_body(&mut payload, &upstream_model, true);
+        if crate::upstream::account_uses_chatgpt_codex_audio_url(&acct) {
+            crate::upstream::normalize_codex_input_audio(&mut payload);
+        }
     }
     if let Some(r) = &suffix
         && let Some(e) = r.effort_level()
