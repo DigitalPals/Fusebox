@@ -10,26 +10,39 @@ The [README](../README.md#install) has a prompt that lets an AI agent do this fo
 cargo install --git https://github.com/DigitalPals/Fusebox
 ```
 
-Or run it with Docker (for amd64 and arm64). In Docker, browser requests reach the container over Docker's network rather than `localhost`, so set a `management-key` for the dashboard and at least one client under `named-clients` before starting it or connecting accounts. Mount a persistent directory at `/data` with `FUSEBOX_CONFIG=/data/config.yaml` so `usage.sqlite3` (plus its `-wal`, `-shm` and `.lock` sidecars) and `config.yaml.bak` survive container replacement, and bind to `127.0.0.1` by default:
+**Docker (amd64 and arm64).** Already running Fusebox? [Back up your history before replacing the container](moving.md#replacing-or-moving-a-docker-container). A config file mount alone leaves the usage database and client budgets in the old container.
+
+For a new install, create two different keys. Docker forwards requests over its network, so even a local browser needs the dashboard management key. Save both keys from `data/config.yaml` in your password manager.
 
 ```sh
-mkdir -p data auths
-cat > data/config.yaml <<'EOF'
-management-key: "replace-with-a-random-management-key"
+(
+  set -euC
+  umask 077
+  mkdir -p data auths
+  admin=$(openssl rand -hex 32)
+  client=$(openssl rand -hex 32)
+  cat > data/config.yaml <<EOF
+management-key: "$admin"
 named-clients:
   - id: local
     label: Local client
-    key: "replace-with-a-random-client-key"
+    key: "$client"
 EOF
+)
+```
+
+Start the container with a persistent data directory and publish the port on loopback.
+
+```sh
 docker run -d --name fusebox -p 127.0.0.1:8317:8317 \
   -e FUSEBOX_CONFIG=/data/config.yaml \
   -v ./data:/data -v ./auths:/root/.cli-proxy-api \
   ghcr.io/digitalpals/fusebox
 ```
 
-Do not start from a blank `config.yaml` or mount only a single config file without a persistent database directory: replacing a container whose `usage.sqlite3` sits in the container's writable layer discards prior usage history and client budget totals. If you want to expose Fusebox beyond this machine, opt in explicitly (for example `-p 8317:8317` or a specific host IP) after configuring keys.
+For the repository's Compose file, run `CLI_PROXY_CONFIG_PATH=./data/config.yaml docker compose up -d` instead. Keep that setting in `.env` for future runs. Existing installs can keep `./config.yaml` as the default. Set `FUSEBOX_DATA_PATH` and `CLI_PROXY_AUTH_PATH` to change the default `./data` and `./auths` directories.
 
-With the repository's `docker-compose.yml`, create `config.yaml` first (with `management-key` and `named-clients`), then run `docker compose up -d`. It mounts `./data:/data` (`FUSEBOX_DATA_PATH`) with `FUSEBOX_CONFIG=/data/config.yaml`, keeps `CLI_PROXY_CONFIG_PATH` (`./config.yaml`) and `CLI_PROXY_AUTH_PATH` (`./auths`), and binds port `8317` and the OAuth callback ports (`1455`, `54545`, `51121`) to `127.0.0.1` by default (set `FUSEBOX_BIND_HOST` in `.env` to expose port `8317` on a server). If you are upgrading an earlier single-file-mount container, back up its usage database before replacing it (see [Moving Fusebox](moving.md#replacing-or-moving-a-docker-container)).
+Compose binds all four ports to loopback. To allow remote clients after setting keys, set `FUSEBOX_BIND_HOST` to a host IP in `.env`. Only port 8317 changes. The OAuth callbacks stay local.
 
 **2. Start it.**
 
@@ -71,14 +84,14 @@ usage:
   database: /data/usage.sqlite3
 ```
 
-Then run `docker compose up -d`. Keep published ports on `127.0.0.1` unless you explicitly expose Fusebox on a server with a `management-key` and client keys set. If you already ran Fusebox in Docker without a persistent database mount, back up the usage database from the running container **before** replacing it — adding a new mount alone will not recover the old data:
+For a first install, run `docker compose up -d`. Keep published ports on `127.0.0.1` unless you explicitly expose Fusebox on a server with a `management-key` and client keys set. If you already ran Fusebox in Docker without a persistent database mount, back up the usage database from the running container **before** replacing it — adding a new mount alone will not recover the old data:
 
 ```sh
 docker exec fusebox /usr/local/bin/fusebox \
   --config /CLIProxyAPI/config.yaml \
   usage backup /root/.cli-proxy-api/usage-backup.sqlite3
 docker stop fusebox
-mkdir -p data && mv auths/usage-backup.sqlite3 data/usage.sqlite3
+mkdir -p data && sudo cp -n auths/usage-backup.sqlite3 data/usage.sqlite3
 ```
 
 Then add `- ./data:/data` and `usage.database: /data/usage.sqlite3` (or switch to `FUSEBOX_CONFIG=/data/config.yaml`), recreate the container with `docker compose up -d`, and verify your usage history before removing any backup copies. See [Moving Fusebox](moving.md#replacing-or-moving-a-docker-container) for full migration steps. To go back to CLIProxyAPI, delete the `CLI_PROXY_IMAGE` line.
@@ -164,14 +177,6 @@ Metrics also expose separate input, cache-read, cache-write, output and reasonin
 **Docker without root.** The `-nonroot` tags (`ghcr.io/digitalpals/fusebox:latest-nonroot`) run as uid `65532` (gid `65532`) instead of root. Create `data/config.yaml` with a `management-key` and at least one client under `named-clients`, give uid `65532` ownership of both `data` and `auths`, and mount `/data` with `FUSEBOX_CONFIG=/data/config.yaml` plus sign-ins at `/home/nonroot/.fusebox`:
 
 ```sh
-mkdir -p data auths
-cat > data/config.yaml <<'EOF'
-management-key: "replace-with-a-random-management-key"
-named-clients:
-  - id: local
-    label: Local client
-    key: "replace-with-a-random-client-key"
-EOF
 sudo chown -R 65532:65532 data auths
 docker run -d --name fusebox -p 127.0.0.1:8317:8317 \
   -e FUSEBOX_CONFIG=/data/config.yaml \
@@ -186,7 +191,7 @@ docker exec fusebox /usr/local/bin/fusebox \
   --config /home/nonroot/config.yaml \
   usage backup /home/nonroot/.fusebox/usage-backup.sqlite3
 docker stop fusebox
-mkdir -p data && sudo mv auths/usage-backup.sqlite3 data/usage.sqlite3
+mkdir -p data && sudo cp -n auths/usage-backup.sqlite3 data/usage.sqlite3
 sudo cp config.yaml data/config.yaml && sudo chown -R 65532:65532 data auths
 docker rename fusebox fusebox-old
 ```

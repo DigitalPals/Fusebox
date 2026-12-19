@@ -14,3 +14,8 @@ __pycache__/
 /ios/build/
 /ios/DerivedData/
 *.xcuserstate
+
+# Local Docker state and credentials
+/data/
+/auths/
+/.env

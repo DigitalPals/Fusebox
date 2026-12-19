@@ -77,6 +77,7 @@ discards them**, including the history used for client budget totals. Adding a
 new mount after the fact will not recover data from the old container — back up
 the database **before** stopping and replacing it.
 
+Pause incoming traffic and let active requests finish before taking the snapshot.
 The Fusebox images are distroless (there is no shell inside), so invoke
 `/usr/local/bin/fusebox` directly with absolute container paths and write the
 snapshot into an already-mounted directory (such as the auth directory) while
@@ -106,13 +107,11 @@ docker exec fusebox /usr/local/bin/fusebox \
 Then switch to a persistent `/data` mount before discarding the old container:
 
 1. **Stop the old container** (`docker stop fusebox`, or stop your Compose
-   service) so no new requests write after the backup. Do not delete the old
-   container until the new one shows your history.
-2. **Move the snapshot out of `auths/`** into `./data/usage.sqlite3` (use
-   `sudo mv` if `auths/` is owned by root or uid `65532`):
+   service) so no new requests write after the backup. Keep the snapshot safe. Compose may remove the old container as soon as you run `up -d`.
+2. **Copy the snapshot from `auths/`** into `./data/usage.sqlite3` (start with a fresh data directory and keep the original snapshot until verification):
    ```sh
    mkdir -p data
-   mv auths/usage-backup.sqlite3 data/usage.sqlite3
+   sudo cp -n auths/usage-backup.sqlite3 data/usage.sqlite3
    ```
 3. **Prepare the persistent layout** using absolute container paths:
    - **New `/data` layout (`docker run` or `-nonroot`):** put `config.yaml` in
