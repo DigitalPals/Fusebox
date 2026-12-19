@@ -28,6 +28,19 @@ use crate::sse::ByteEvent;
 #[cfg(test)]
 use crate::sse::SseEvent;
 
+/// Explicit HTTP errors can occur inside successful JSON or SSE responses.
+/// A symbolic status such as "failed" must not hide a numeric timeout code.
+pub(crate) fn error_http_status(envelope: &Value) -> Option<u16> {
+    let error = envelope.get("error").filter(|v| v.is_object()).unwrap_or(envelope);
+    [&envelope["status"], &error["status"], &error["code"]].into_iter().find_map(|value| {
+        value
+            .as_u64()
+            .and_then(|s| u16::try_from(s).ok())
+            .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+            .filter(|s| (400..=599).contains(s))
+    })
+}
+
 fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
     let mut map = Map::with_capacity(N);
     for (key, value) in entries {

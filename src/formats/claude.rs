@@ -949,13 +949,7 @@ impl StreamParser for Parser {
             }
             "error" => {
                 let e = &v["error"];
-                let explicit = v["status"]
-                    .as_u64()
-                    .or_else(|| e["status"].as_u64())
-                    .or_else(|| e["code"].as_u64())
-                    .or_else(|| e["code"].as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-                    .and_then(|s| u16::try_from(s).ok())
-                    .filter(|s| (400..=599).contains(s));
+                let explicit = super::error_http_status(v);
                 out.push(Event::Error {
                     status: explicit.unwrap_or_else(|| status_of_error(e["type"].as_str().unwrap_or_default())),
                     message: e["message"].as_str().unwrap_or("upstream error").to_string(),

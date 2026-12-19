@@ -2158,9 +2158,6 @@ fn looks_like_html(text: &str) -> bool {
 pub(crate) fn ambiguous_upstream_message(status: u16, raw_body: &str) -> String {
     let detail = error_message(raw_body);
     let detail = detail.trim();
-    if detail.contains("outcome unknown") {
-        return detail.to_string();
-    }
     let prefix = match status {
         524 => {
             "upstream timed out after connecting (HTTP 524); outcome unknown — the provider may still be processing this request, so Fusebox did not retry automatically"
@@ -2169,6 +2166,9 @@ pub(crate) fn ambiguous_upstream_message(status: u16, raw_body: &str) -> String 
             "upstream gateway timed out (HTTP 504); outcome unknown — the provider may still be processing this request, so Fusebox did not retry automatically"
         }
     };
+    if detail.starts_with(prefix) && !looks_like_html(detail) {
+        return detail.chars().take(400).collect();
+    }
     let useful = (!detail.is_empty() && detail != "upstream error" && !looks_like_html(detail))
         .then(|| detail.split_whitespace().collect::<Vec<_>>().join(" "))
         .map(|s| s.chars().take(200).collect::<String>())
@@ -2191,11 +2191,14 @@ pub(crate) fn ambiguous_upstream_error(
     // while replacing HTML pages, empty/plain bodies, and HTTP 524 responses with an
     // actionable message that makes the unknown outcome explicit.
     if status == 504
-        && let Ok(parsed) = serde_json::from_str::<Value>(raw_body)
+        && let Ok(mut parsed) = serde_json::from_str::<Value>(raw_body)
         && let Some(raw_msg) = parsed["error"]["message"].as_str().map(str::trim).map(str::to_string)
         && !raw_msg.is_empty()
         && !looks_like_html(&raw_msg)
     {
+        if let Some(fields) = parsed.as_object_mut() {
+            fields.retain(|key, _| !key.starts_with(PRIVATE_KEYS));
+        }
         let body = if passthrough { parsed } else { formats::error_body(format, status, &raw_msg) };
         return (raw_msg, body);
     }
@@ -5080,12 +5083,7 @@ fn checked_full_events(format: Format, body: &Value, reject_empty_incomplete: bo
     if response["error"].is_object() || (format == Format::Responses && response["status"] == "failed") {
         events.retain(|e| !matches!(e, Event::Finish(_) | Event::Error { .. }));
         events.push(Event::Error {
-            status: response["error"]["status"]
-                .as_u64()
-                .or_else(|| response["error"]["code"].as_u64())
-                .or_else(|| response["error"]["code"].as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-                .filter(|s| (400..=599).contains(s))
-                .unwrap_or(502) as u16,
+            status: formats::error_http_status(response).unwrap_or(502),
             message: if response["error"].is_object() {
                 error_message(&response.to_string())
             } else {
@@ -8757,6 +8755,15 @@ mod fast_relay_tests {
             assert!(group_moves_on(&Reply::Error(status, json!({"error":{"message":"retryable"}}))), "{status}");
         }
 
+        let clean = ambiguous_upstream_message(524, "<html>outcome unknown</html>");
+        assert!(!clean.contains("<html>"));
+        let (_, clean) = ambiguous_upstream_error(
+            Format::Chat,
+            504,
+            r#"{"error":{"message":"timeout"},"__fusebox_retry_after":1}"#,
+            true,
+        );
+        assert!(retry_after_of(&clean).is_none());
         // Cloudflare HTML 524 and nginx HTML 504 never forward raw HTML.
         let cf_html = "<!DOCTYPE html>\n<!--[if lt IE 7]><html><head><title>api.example.com | 524: A timeout occurred</title></head><body><h1>Error 524</h1></body></html>";
         let (msg_524, body_524) = ambiguous_upstream_error(Format::Chat, 524, cf_html, true);
@@ -8803,9 +8810,15 @@ mod fast_relay_tests {
         chat_parser.feed_event(None, "", Some(&ev), &mut out);
         assert!(matches!(out.last(), Some(Event::Error { status: 524, .. })), "{out:?}");
 
+        let mut gemini_parser = formats::parser(Format::Gemini);
+        out.clear();
+        let ev = json!({"error":{"status":"GATEWAY_TIMEOUT", "code":"524","message":"edge timeout"}});
+        gemini_parser.feed_event(None, "", Some(&ev), &mut out);
+        assert!(matches!(out.last(), Some(Event::Error { status: 524, .. })), "{out:?}");
+
         let mut claude_parser = formats::parser(Format::Claude);
         out.clear();
-        let ev = json!({"type":"error","status":524,"error":{"type":"api_error","message":"edge timeout"}});
+        let ev = json!({"type":"error","status":"524","error":{"type":"api_error","message":"edge timeout"}});
         claude_parser.feed_event(None, "", Some(&ev), &mut out);
         assert!(matches!(out.last(), Some(Event::Error { status: 524, .. })), "{out:?}");
     }
