@@ -1012,6 +1012,18 @@ impl Drop for ConcurrencyPermit {
     }
 }
 
+/// Only aggregate counts of these states may appear on public health checks.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Availability {
+    Ready,
+    Disabled,
+    SignIn,
+    Paused,
+    NoModels,
+    WatchOnly,
+}
+
 pub struct Account {
     pub id: String,
     pub provider: Provider,
@@ -1342,30 +1354,34 @@ impl Account {
         self.cooling_until_locked(&st, Utc::now(), model, &quota_model)
     }
 
-    /// Whether this account can currently serve at least one of its known public models
-    /// (excluding pool-wide holds checked on [`crate::state::App`]).
-    ///
-    /// Acquires `self.state`; callers must not hold `self.state` when calling this.
-    pub(crate) fn has_available_model(&self) -> bool {
+    /// Local availability, before pool-wide holds. Resolve outside the state
+    /// lock, in the same order as cooling_until, and stop at the first usable model.
+    pub(crate) fn availability(&self) -> Availability {
         if self.watch.is_some() {
-            return false;
-        }
-        // Resolve before locking `self.state` to match `cooling_until`'s lock ordering
-        // and avoid reentrant locks.
-        let routable: Vec<(String, String)> = self
-            .public_models()
-            .into_iter()
-            .filter_map(|model| self.resolve(&model).map(|upstream| (model, upstream)))
-            .collect();
-        if routable.is_empty() {
-            return false;
+            return Availability::WatchOnly;
         }
         let now = Utc::now();
-        let st = self.state.lock();
-        if st.disabled || self.held_out_locked(&st, now) || st.pauses(now).contains_key("*") {
-            return false;
+        {
+            let st = self.state.lock();
+            if st.disabled {
+                return Availability::Disabled;
+            }
+            if self.held_out_locked(&st, now) {
+                return Availability::SignIn;
+            }
+            if st.pauses(now).contains_key("*") {
+                return Availability::Paused;
+            }
         }
-        routable.iter().any(|(model, upstream)| self.cooling_until_locked(&st, now, model, upstream).is_none())
+        let mut reason = Availability::NoModels;
+        for model in self.public_models() {
+            let Some(upstream) = self.resolve(&model) else { continue };
+            if self.cooling_until_locked(&self.state.lock(), now, &model, &upstream).is_none() {
+                return Availability::Ready;
+            }
+            reason = Availability::Paused;
+        }
+        reason
     }
 
     pub fn exhausted_until(&self, model: &str) -> Option<DateTime<Utc>> {
@@ -4802,7 +4818,7 @@ claude-api-key:
             }],
             ..Default::default()
         });
-        assert!(!pool.all()[0].has_available_model());
+        assert!(pool.all()[0].availability() != Availability::Ready);
 
         // 2. Two models: pausing one keeps it ready; pausing both makes it unready; unpausing one restores it.
         pool.reload(&Config {
@@ -4819,29 +4835,29 @@ claude-api-key:
             ..Default::default()
         });
         let compat = pool.all().pop().unwrap();
-        assert!(compat.has_available_model());
+        assert!(compat.availability() == Availability::Ready);
         compat.rate_limit("m-a", until, "429");
-        assert!(compat.has_available_model(), "m-b is still routable");
+        assert!(compat.availability() == Availability::Ready, "m-b is still routable");
         compat.rate_limit("m-b", until, "429");
-        assert!(!compat.has_available_model(), "all models paused means not ready");
+        assert!(compat.availability() != Availability::Ready, "all models paused means not ready");
         compat.state.lock().cooldowns.remove("m-a");
-        assert!(compat.has_available_model(), "unpausing one model restores readiness");
+        assert!(compat.availability() == Availability::Ready, "unpausing one model restores readiness");
 
         // 3. Marking all public models unoffered (404) makes it unready until offers_again().
         compat.not_offered("m-a", until, "404");
         compat.not_offered("m-b", until, "404");
-        assert!(!compat.has_available_model());
+        assert!(compat.availability() != Availability::Ready);
         compat.offers_again();
-        assert!(compat.has_available_model());
+        assert!(compat.availability() == Availability::Ready);
 
         // 4. Disabled and full-account pause ("*") make it unready.
         compat.state.lock().disabled = true;
-        assert!(!compat.has_available_model());
+        assert!(compat.availability() != Availability::Ready);
         compat.state.lock().disabled = false;
         compat.cool(None, until, "403");
-        assert!(!compat.has_available_model());
+        assert!(compat.availability() != Availability::Ready);
         compat.state.lock().cooldowns.clear();
-        assert!(compat.has_available_model());
+        assert!(compat.availability() == Availability::Ready);
 
         // 5. Model-scoped quota window exhausting the only served model family makes it unready.
         pool.reload(&Config {
@@ -4854,7 +4870,7 @@ claude-api-key:
             ..Default::default()
         });
         let claude = pool.all().pop().unwrap();
-        assert!(claude.has_available_model());
+        assert!(claude.availability() == Availability::Ready);
         claude.state.lock().set_quota(
             vec![crate::quota::Window {
                 name: "week".into(),
@@ -4864,7 +4880,7 @@ claude-api-key:
             }],
             None,
         );
-        assert!(claude.has_available_model(), "sonnet window does not block opus model");
+        assert!(claude.availability() == Availability::Ready, "sonnet window does not block opus model");
         claude.state.lock().set_quota(
             vec![crate::quota::Window {
                 name: "week".into(),
@@ -4874,7 +4890,7 @@ claude-api-key:
             }],
             None,
         );
-        assert!(!claude.has_available_model(), "exhausted opus window blocks opus-only account");
+        assert!(claude.availability() != Availability::Ready, "exhausted opus window blocks opus-only account");
         claude.state.lock().set_quota(
             vec![crate::quota::Window {
                 name: "week".into(),
@@ -4884,7 +4900,7 @@ claude-api-key:
             }],
             None,
         );
-        assert!(claude.has_available_model(), "clearing opus exhaustion restores availability");
+        assert!(claude.availability() == Availability::Ready, "clearing opus exhaustion restores availability");
 
         // 6. Antigravity family quota cooldowns and model-family Limits respect resolved families.
         std::fs::write(
@@ -4901,12 +4917,12 @@ claude-api-key:
         pool.reload(&Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() });
         let ag = pool.get("file:antigravity-a.json").unwrap();
         *ag.discovered.write() = vec!["gemini-4-neon-high".into(), "gemini-4-neon-low".into()];
-        assert!(ag.has_available_model());
+        assert!(ag.availability() == Availability::Ready);
         ag.exhaust_antigravity_family("gemini-4-neon-high", until, "quota spent");
-        assert!(!ag.has_available_model(), "family quota cooldown covers sibling gemini-4-neon-low");
+        assert!(ag.availability() != Availability::Ready, "family quota cooldown covers sibling gemini-4-neon-low");
         // Adding a model in another quota family makes the account routable again.
         ag.discovered.write().push("claude-opus-5-5-high".into());
-        assert!(ag.has_available_model());
+        assert!(ag.availability() == Availability::Ready);
         // Exhausting that family via a scoped Limit makes the whole account unready again.
         ag.state.lock().quota.limits.push(crate::quota::Limit {
             id: "antigravity:3p".into(),
@@ -4921,7 +4937,7 @@ claude-api-key:
             enabled: Some(true),
             resets_at: Some(until),
         });
-        assert!(!ag.has_available_model());
+        assert!(ag.availability() != Availability::Ready);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

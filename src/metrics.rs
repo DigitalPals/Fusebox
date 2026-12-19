@@ -11,27 +11,26 @@ use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use serde_json::json;
 
+use crate::accounts::Availability;
 use crate::state::App;
 pub mod performance;
 
 /// `0.4.0 (1a2b3c4)`, or `0.4.0` when the commit isn't known (see build.rs).
 pub const VERSION: &str = env!("FUSEBOX_VERSION");
 
-/// Whether `acct` can currently take a request: not watch-only, disabled, held out,
-/// globally paused by the Antigravity TOS breaker, or account-wide paused, and at least
-/// one of its known public models resolves and is not cooling down (including model-scoped
-/// quota limits).
-///
-/// Acquires `acct.state` and `app.antigravity_tos_pause_until`; callers must not hold
-/// `acct.state` when calling this.
-pub(crate) fn account_ready(app: &App, acct: &crate::accounts::Account) -> bool {
+/// Shared by client status, readiness and metrics. Call before locking account state.
+pub(crate) fn availability(app: &App, acct: &crate::accounts::Account) -> Availability {
     if acct.provider == crate::accounts::Provider::Antigravity
         && acct.watch.is_none()
         && app.antigravity_tos_paused_until().is_some()
     {
-        return false;
+        return Availability::Paused;
     }
-    acct.has_available_model()
+    acct.availability()
+}
+
+fn account_ready(app: &App, acct: &crate::accounts::Account) -> bool {
+    availability(app, acct) == Availability::Ready
 }
 
 /// Short fixed reason for a 503 `/readyz` response, without account identifiers,
@@ -51,7 +50,11 @@ fn readyz_reason(total: usize, ready: usize, usage_ok: bool) -> Option<&'static 
 /// enabled account can route a model right now. Liveness stays `/healthz`.
 pub async fn readyz(State(app): State<Arc<App>>) -> Response {
     let accounts = app.pool.all();
-    let ready = accounts.iter().filter(|a| account_ready(&app, a)).count();
+    let mut counts = std::collections::BTreeMap::new();
+    for account in &accounts {
+        *counts.entry(availability(&app, account)).or_insert(0usize) += 1;
+    }
+    let ready = counts.remove(&Availability::Ready).unwrap_or_default();
     let usage = match (&app.usage, &app.usage_error) {
         (Some(store), _) => {
             let state = store.health()["state"].as_str().unwrap_or("unknown").to_string();
@@ -70,6 +73,7 @@ pub async fn readyz(State(app): State<Arc<App>>) -> Response {
     });
     if let Some(reason) = readyz_reason(accounts.len(), ready, usage_ok) {
         body["reason"] = json!(reason);
+        body["not_ready"] = json!(counts);
     }
     (status, axum::Json(body)).into_response()
 }

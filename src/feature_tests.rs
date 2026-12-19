@@ -1569,7 +1569,9 @@ async fn an_account_held_out_until_a_sign_in_is_not_ready() {
     assert!(held.held_out());
     let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
     assert_eq!(ready.status(), 503);
-    assert_eq!(ready.json::<Value>().await.unwrap()["accounts"]["ready"], 0);
+    let body = ready.json::<Value>().await.unwrap();
+    assert_eq!(body["accounts"]["ready"], 0);
+    assert_eq!(body["not_ready"]["sign_in"], 1);
     let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
     let line = metrics.lines().find(|l| l.starts_with("fusebox_account_ready{")).unwrap();
     assert!(line.ends_with(" 0"), "{line}");
@@ -3007,6 +3009,9 @@ async fn readiness_and_metrics_follow_model_pauses_and_recovery() {
         text.lines().find(|l| l.starts_with(&needle)).unwrap().to_string()
     };
 
+    let status = async || {
+        client.get(format!("{}/v1/fusebox/status", proxy.url)).send().await.unwrap().json::<Value>().await.unwrap()
+    };
     // Initially: `pair` is ready (serves two models), `empty` is not (serves no models).
     let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
     assert_eq!(ready.status(), 200);
@@ -3038,6 +3043,8 @@ async fn readiness_and_metrics_follow_model_pauses_and_recovery() {
     assert_eq!(body["accounts"], json!({"ready": 0, "total": 2}), "{body}");
     assert_eq!(body["usage"], "off", "{body}");
     assert_eq!(body["reason"], "no ready accounts", "{body}");
+    assert_eq!(body["not_ready"], json!({"paused": 1, "no_models": 1}));
+    assert_eq!(status().await["accounts"]["ready"], 0);
     for forbidden in [&pair.id, &pair.label, &empty.id, &empty.label, "demo-a", "demo-b"] {
         assert!(!text.contains(forbidden), "readyz must not leak {forbidden}: {text}");
     }
@@ -3056,6 +3063,7 @@ async fn readiness_and_metrics_follow_model_pauses_and_recovery() {
     assert_eq!(body["status"], "ready", "{body}");
     assert_eq!(body["accounts"]["ready"], 1, "{body}");
     assert!(body.get("reason").is_none(), "{body}");
+    assert_eq!(status().await["accounts"]["ready"], 1);
     let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
     assert!(gauge(&metrics, &pair.id).ends_with(" 1"), "{metrics}");
 
@@ -3100,6 +3108,10 @@ async fn readiness_and_metrics_track_model_scoped_quota_and_antigravity_global_p
     let body: Value = ready.json().await.unwrap();
     assert_eq!(body["accounts"]["ready"], 0, "{body}");
     assert_eq!(body["reason"], "no ready accounts", "{body}");
+    let status =
+        client.get(format!("{}/v1/fusebox/status", proxy.url)).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(status["accounts"]["ready"], 0);
+    assert_eq!(status["accounts"]["cooling"], 1);
     let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
     let line = metrics.lines().find(|l| l.starts_with("fusebox_account_ready{")).unwrap();
     assert!(line.ends_with(" 0"), "{line}");

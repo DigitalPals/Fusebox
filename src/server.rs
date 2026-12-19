@@ -113,7 +113,7 @@ impl ClientAuth {
 
     pub(crate) fn valid(&self, cfg: &crate::config::Config) -> bool {
         match self {
-            Self::Open => cfg.api_keys.is_empty() && cfg.named_clients.is_empty(),
+            Self::Open => crate::client_keys_open(cfg),
             Self::Shared(key) => cfg.api_keys.iter().any(|k| crate::mgmt::constant_eq(k, key)),
             Self::Named { id, key } => {
                 cfg.named_clients.iter().any(|c| &c.id == id && crate::mgmt::constant_eq(&c.key, key))
@@ -176,7 +176,7 @@ async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) 
     // Collector credentials are ingestion-only even on an otherwise open proxy.
     let collector_key = provided.as_deref().is_some_and(|k| k.starts_with("fbxc_"));
     let named = provided.as_ref().and_then(|k| cfg.named_clients.iter().find(|c| crate::mgmt::constant_eq(&c.key, k)));
-    let open = cfg.api_keys.is_empty() && cfg.named_clients.is_empty();
+    let open = crate::client_keys_open(&cfg);
     if !collector_key
         && (open
             || named.is_some()
@@ -275,7 +275,7 @@ async fn status_auth(State(app): State<Arc<App>>, req: Request, next: Next) -> R
         return refused(401, "invalid or missing API key");
     }
     let named = provided.as_ref().and_then(|k| cfg.named_clients.iter().find(|c| crate::mgmt::constant_eq(&c.key, k)));
-    let open = cfg.api_keys.is_empty() && cfg.named_clients.is_empty();
+    let open = crate::client_keys_open(&cfg);
     let shared = provided.as_ref().is_some_and(|k| cfg.api_keys.iter().any(|a| crate::mgmt::constant_eq(a, k)));
     if !open && named.is_none() && !shared {
         return refused(401, "invalid or missing API key");
@@ -309,18 +309,14 @@ async fn fusebox_status(
         std::collections::BTreeMap::new();
     let mut lone_windows: std::collections::BTreeMap<&str, Vec<Value>> = std::collections::BTreeMap::new();
     for acct in &accounts {
-        // Before the state lock, which `held_out` takes too.
+        // Availability resolves models and checks quota under its own locks.
+        let availability = crate::metrics::availability(&app, acct);
+        let is_ready = availability == crate::accounts::Availability::Ready;
         let is_held = acct.held_out();
-        let models = acct.public_models();
         let st = acct.state.lock();
-        let pauses = st.pauses(now);
-        // Ready means a request can be routed to it: an account serving no
-        // model, or with every one of its models paused, is as unavailable as
-        // an account-wide pause.
-        let routable = models.iter().any(|m| !pauses.contains_key(m.as_str()));
-        let is_ready = !is_held && !st.disabled && !pauses.contains_key("*") && routable;
+        let paused = availability == crate::accounts::Availability::Paused || !st.pauses(now).is_empty();
         ready += usize::from(is_ready);
-        cooling += usize::from(!st.disabled && !pauses.is_empty());
+        cooling += usize::from(!st.disabled && paused);
         held += usize::from(is_held);
         disabled += usize::from(st.disabled);
         let entry = by_provider.entry(acct.provider.as_str()).or_insert((0, 0, None));

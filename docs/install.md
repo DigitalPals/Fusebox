@@ -98,7 +98,7 @@ Then add `- ./data:/data` and `usage.database: /data/usage.sqlite3` (or switch t
 
 **Binary.** Point it at your existing file: `fusebox --config /path/to/config.yaml`. CLIProxyAPI's flags work too: `-config`, `-claude-login`, `-codex-login`, `-antigravity-login`, `-kimi-login`, `-xai-login`, `-meta-login`, `-devin-login`, `-vertex-import`, `-no-browser`.
 
-**Check before you switch.** This prints the accounts it found per provider, where it will listen, and any settings it will ignore, without starting the server:
+**Check before you switch.** The command lists accounts, named and shared key counts, the listening address and ignored settings without starting Fusebox. It warns if a non-loopback listener has no client keys. Anyone who can reach that port can then use your accounts. The warning leaves the exit code unchanged.
 
 ```sh
 fusebox --config config.yaml check
@@ -160,7 +160,9 @@ To sign in accounts on a server, open the dashboard, click **Connect account**, 
 
 On Ctrl-C or SIGTERM, Fusebox stops taking connections, tells open WebSockets to reconnect, and gives requests in flight up to 10 seconds before it saves sessions, cooldowns and the usage database, well inside `TimeoutStopSec`. A request still open after 9 seconds is ended: a streamed answer stops where it stands with a last error event, a waiting one gets a 503 with `Retry-After: 1`, and a turn running on a WebSocket ends with its socket. Each is recorded with what it used by then, as stopped by Fusebox (`server_shutdown`) and not as a client that left.
 
-**Keeping an eye on it.** `GET /healthz` answers while the process runs. `GET /readyz` answers 200 when at least one account can take requests and the usage database works, and 503 with the reason otherwise. `GET /metrics` serves Prometheus metrics (requests, tokens, each account's readiness, load and quota windows, faults, client spend, private Responses events left out per client program), with the dashboard's authentication: from localhost, or with the management key as a bearer token:
+**Keeping an eye on it.** `GET /healthz` answers while the process runs. `GET /readyz` answers 200 when at least one account can take requests and the usage database works, and 503 with the reason otherwise. The `not_ready` counts on a 503 distinguish accounts that need sign-in (`sign_in`), are disabled, paused, watch-only (`watch_only`), or have no known routable models (`no_models`, including pending discovery). These public counts contain no names or identifiers. A model-specific quota or cooldown blocks the account only if no other model can run. Client status and metrics use the same test.
+
+`GET /metrics` serves Prometheus metrics (requests, tokens, each account's readiness, load and quota windows, faults, client spend, private Responses events left out per client program), with the dashboard's authentication: from localhost, or with the management key as a bearer token:
 
 ```yaml
 scrape_configs:
