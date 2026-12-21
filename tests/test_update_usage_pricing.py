@@ -43,6 +43,12 @@ class DatedListPriceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "LiteLLM prices differ"):
             pricing.compile_catalogue(doc, "2026-11-20", "t")
 
+    def test_published_opus_5_6_rates_preserve_both_cache_lifetimes(self):
+        (row,) = rows(pricing.compile_catalogue({}, "2026-12-21", "t"), "claude-opus-5-6")
+        self.assertEqual(row["cache_write_nanos_per_token"], 5000)
+        self.assertEqual(row["cache_write_1h_nanos_per_token"], 8000)
+        self.assertEqual(row["tier_multipliers"], {})
+
     def test_a_rate_card_fallback_keeps_its_long_prompt_price(self):
         (row,) = rows(pricing.compile_catalogue({}, "2026-11-20", "t"), "gemini-3.1-pro")
         self.assertEqual((row["threshold_input_tokens"], row["above_threshold_input_nanos_per_token"],

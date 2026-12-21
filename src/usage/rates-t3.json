@@ -1,6 +1,6 @@
 {
-  "version": "t3-2026-12-18.1",
-  "verified_at": "2026-12-18",
+  "version": "t3-2026-12-21.1",
+  "verified_at": "2026-12-21",
   "calculation": "t3",
   "rates": [
     {
@@ -193,6 +193,22 @@
           1
         ]
       }
+    },
+    {
+      "provider": "anthropic",
+      "models": [
+        "claude-opus-5-6"
+      ],
+      "effective_from": null,
+      "effective_until": null,
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "input_nanos_per_token": 4000,
+      "cache_read_nanos_per_token": 200,
+      "cache_write_nanos_per_token": 5000,
+      "cache_write_5m_nanos_per_token": null,
+      "cache_write_1h_nanos_per_token": 8000,
+      "output_nanos_per_token": 20000,
+      "tier_multipliers": {}
     },
     {
       "provider": "anthropic",
