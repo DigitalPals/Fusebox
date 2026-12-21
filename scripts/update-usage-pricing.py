@@ -265,7 +265,8 @@ def compile_catalogue(document, date, version):
                          "input_nanos_per_token": row["input_nanos_per_token"],
                          "cache_read_nanos_per_token": row.get("cache_read_nanos_per_token"),
                          "cache_write_nanos_per_token": write,
-                         "cache_write_5m_nanos_per_token": None, "cache_write_1h_nanos_per_token": None,
+                         "cache_write_5m_nanos_per_token": None,
+                         "cache_write_1h_nanos_per_token": row.get("cache_write_1h_nanos_per_token"),
                          "output_nanos_per_token": row["output_nanos_per_token"],
                          "tier_multipliers": {speed: tiers[speed] for speed in SPEEDS if speed in tiers},
                          # A long-prompt price; omitted cache rates keep their ratio to input.

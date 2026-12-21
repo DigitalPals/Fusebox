@@ -1114,6 +1114,25 @@ mod tier_tests {
         assert_eq!(c.price(&o).cost_nanos, Some(200_000_000));
     }
     #[test]
+    fn opus_5_6_prices_both_cache_lifetimes_without_a_fast_premium() {
+        let provider = Catalogue::provider_fixture();
+        let t3 = Catalogue::load(None).unwrap();
+        let mut o = event("anthropic", "claude-opus-5-6");
+        o.event_at_ms = date_ms("2026-12-21").unwrap();
+        o.service_tier = Some("standard".into());
+        let cost = 1000 * 4000 + 200 * 200 + 50 * 5000 + 50 * 8000 + 100 * 20_000;
+        for catalogue in [&provider, &t3] {
+            assert_eq!(catalogue.price(&o).cost_nanos, Some(cost));
+            assert_eq!(catalogue.price_cost_only(&o), Some(cost));
+        }
+        o.service_tier = Some("batch".into());
+        assert_eq!(provider.price(&o).cost_nanos, Some(cost / 2));
+        o.service_tier = Some("fast".into());
+        assert_eq!(provider.price(&o).basis, "unsupported_service_tier");
+        assert_eq!(t3.price(&o).cost_nanos, Some(cost));
+    }
+
+    #[test]
     fn fable_and_mythos_5_2_cost_less_than_5_1_and_fast_doubles_them() {
         // 1,000 input, 200 cache reads, 50 five-minute and 50 one-hour writes, 100 output.
         let provider = Catalogue::provider_fixture();

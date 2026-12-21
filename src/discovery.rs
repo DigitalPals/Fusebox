@@ -1172,7 +1172,7 @@ mod tests {
         assert!(!lacks_effort("claude-test-plain", "xhigh"), "no levels listed: no opinion");
         let mut body = json!({ "thinking": { "type": "disabled" } });
         crate::formats::claude::normalize_disabled_thinking(&mut body, snapshot);
-        assert_eq!(body["thinking"]["type"], "disabled", "explicit discovery beats provisional rules");
+        assert_eq!(body["thinking"]["type"], "disabled", "explicit discovery beats built-in defaults");
 
         // Lists come back after a restart and reach the accounts.
         let reloaded = Store::load(&dir);

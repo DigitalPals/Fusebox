@@ -650,6 +650,17 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
     }
     // Include configured runtime headers in the device identity.
     push_custom(t.acct, t.client_headers, &mut headers);
+    if crate::formats::claude::is_opus_5_6(&t.model.to_ascii_lowercase()) {
+        // Anthropic's migration guide removes the Fast beta as well as speed.
+        headers.retain_mut(|(name, value)| {
+            if name != "anthropic-beta" || !value.contains("fast-mode-2026-02-01") {
+                return true;
+            }
+            *value =
+                value.split(',').filter(|flag| flag.trim() != "fast-mode-2026-02-01").collect::<Vec<_>>().join(",");
+            !value.trim().is_empty()
+        });
+    }
     if oauth {
         ensure_claude_beta(&mut headers, "oauth-2025-04-20");
         let session = t.provider_session.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -690,7 +701,7 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
 /// the request then goes at standard speed. A subscription bills fast mode to usage
 /// credits only, and without them Anthropic refuses it with a 429 that reads like a spent
 /// account, so subscriptions get it only with `claude-subscription-fast-mode`. Only
-/// Fable 5.2, Mythos 5.2, Opus 5.5, Opus 5 and Opus 4.8 have fast mode; other models
+/// Fable 5.2, Mythos 5.2, Opus 5.5 and Opus 5 have fast mode. Other models
 /// refuse the field. The `fast-mode` beta flag stays, as on Claude Code's own
 /// standard-speed retries.
 pub fn claude_speed_downgrade(acct: &Account, cfg: &Config, model: &str, body: &Value) -> Option<&'static str> {
@@ -708,7 +719,11 @@ pub fn claude_speed_downgrade(acct: &Account, cfg: &Config, model: &str, body: &
 fn claude_fast_model(model: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     let model = model.to_ascii_lowercase();
     let opus_4_8_until = chrono::DateTime::from_timestamp(1_795_996_800, 0).unwrap_or_default(); // 2026-11-30 UTC
-    ["claude-opus-5", "claude-fable-5-2", "claude-mythos-5-2"].iter().any(|prefix| model.starts_with(prefix))
+    // Opus 5.6 launched without Fast mode. Match exact versions and dated snapshots.
+    let model = model.strip_suffix("[1m]").unwrap_or(&model);
+    ["claude-opus-5", "claude-opus-5-5", "claude-opus-5.5", "claude-fable-5-2", "claude-mythos-5-2"]
+        .iter()
+        .any(|prefix| crate::formats::claude::exact_or_dated(model, prefix))
         || (model.starts_with("claude-opus-4-8") && now < opus_4_8_until)
 }
 
@@ -3136,7 +3151,13 @@ mod tests {
                         }
                     }
                     for acct in [&subscription, &api_key] {
+                        let opus = send(acct, &enabled, "claude-opus-5-6");
+                        assert!(
+                            !get_header(&opus.headers, "anthropic-beta").unwrap_or_default().contains("fast-mode-")
+                        );
                         for model in [
+                            "claude-opus-5-6",
+                            "claude-opus-5.6",
                             "claude-sonnet-5-5",
                             "claude-haiku-4-5-20251001",
                             "claude-opus-4-7",
