@@ -811,17 +811,21 @@ fn session_id(req: &Value, account_id: Option<&str>, session_salt: Option<&str>)
 }
 
 /// Recognize effort variants if Google reports them, without advertising any.
-pub(crate) fn opus_5_6_variant(lower: &str) -> bool {
+pub(crate) fn claude_5_6_variant(lower: &str) -> bool {
     lower.rsplit_once('-').is_some_and(|(base, effort)| {
-        matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") && crate::formats::claude::is_opus_5_6(base)
+        matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") && crate::formats::claude::is_claude_5_6(base)
     })
 }
 
-/// Cloud Code turns a response schema into a forced tool, which Opus 5.5, Sonnet 5.5,
+/// Cloud Code turns a response schema into a forced tool, which Opus and Sonnet 5.5 and 5.6,
 /// Fable and Mythos reject. They get the schema as an instruction instead, so the JSON is not guaranteed.
 fn schema_as_instruction(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
-    if m.contains("fable") || m.contains("mythos") || crate::formats::claude::is_opus_5_6(&m) || opus_5_6_variant(&m) {
+    if m.contains("fable")
+        || m.contains("mythos")
+        || crate::formats::claude::is_claude_5_6(&m)
+        || claude_5_6_variant(&m)
+    {
         return true;
     }
     ["opus-5-5", "sonnet-5-5"].iter().any(|name| {
@@ -1225,6 +1229,8 @@ pub(crate) mod tests {
         };
         for model in [
             "claude-opus-5-6-high",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5.6-max",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "claude-opus-5-5-max",
@@ -1238,7 +1244,9 @@ pub(crate) mod tests {
             assert_eq!(instructed(r, 1), schema, "{model}: the schema is sent as written");
             assert_eq!(r["toolConfig"]["functionCallingConfig"], json!({ "mode": "AUTO" }), "{model}");
         }
-        for model in ["claude-sonnet-4-6", "claude-haiku-5-5", "claude-opus-5-50", "claude-opus-5-60"] {
+        for model in
+            ["claude-sonnet-4-6", "claude-haiku-5-5", "claude-opus-5-50", "claude-opus-5-60", "claude-sonnet-5-60"]
+        {
             let r = &envelope(req.clone(), model, None)["request"];
             assert!(r["generationConfig"]["responseJsonSchema"].is_object(), "{model}");
             assert_eq!(r["generationConfig"]["responseMimeType"], "application/json");

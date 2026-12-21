@@ -108,6 +108,8 @@ When more than one provider has a model, the vendor's own accounts answer first 
 
 ## New models
 
+For [Claude Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/overview), request `claude-sonnet-5-6` or `claude-sonnet-5.6`. Use the hyphenated ID in explicit model lists. It has a 1M context window and a 128K output limit. [Prices](https://platform.claude.com/docs/en/about-claude/pricing) match Sonnet 5.5. The default effort drops from `high` to `medium`. Adaptive thinking is always on, so Fusebox translates `none`, `disabled` and `between_tools` to low effort. Keep earlier turns unchanged when replaying signed thinking. See [Anthropic’s migration guide](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide) for tool and structured output changes.
+
 For [Claude Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/overview), request `claude-opus-5-6` or `claude-opus-5.6`. Include the hyphenated ID on keys with an explicit model list. The model has a 1M context window and a 128K output limit. Adaptive thinking is always on. Effort defaults to `medium` and ranges from `low` to `max`. Fusebox uses low effort for `none` and removes Fast mode requests on Claude accounts.
 
 Review [Anthropic’s migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide) before switching. Anthropic requires 30-day retention unless your organization qualifies for zero data retention. Keep earlier messages, tools and system prompts unchanged when replaying signed thinking. Check the native stop reason for `schema_enforcement_failed` before using structured output.
