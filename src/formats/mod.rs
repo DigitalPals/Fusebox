@@ -1329,9 +1329,15 @@ mod tests {
             "messages": [{ "role": "user", "content": "hi" }]
         });
         let req = parse_request(Format::Chat, &body).unwrap();
-        for model in
-            ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-2"]
-        {
+        for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+        ] {
             let out = claude::build_request(&req, model);
             assert!(out["temperature"].is_null(), "{model}");
             assert_eq!(out["tool_choice"], json!({ "type": "auto", "disable_parallel_tool_use": true }), "{model}");
@@ -2014,6 +2020,8 @@ mod tests {
             "claude-opus-5-5-20261101",
             "claude-opus-5-6",
             "claude-opus-5.6[1m]",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5.6-20261221[1m]",
             "claude-fable-5",
             "claude-fable-5-2",
             "claude-fable-5.2-20261201",
@@ -2039,6 +2047,7 @@ mod tests {
             "claude-opus-50",
             "claude-opus-5-custom",
             "claude-opus-5-60",
+            "claude-sonnet-5-60",
             "claude-sonnet-5-5-legacy",
             "claude-opus-5-5-2026",
             "claude-opus-5-5[1m]extra",

@@ -33,6 +33,7 @@ fn chat_request(effort: &str, tool_turn: bool) -> Value {
 #[test]
 fn adaptive_tool_turns_preserve_thinking_effort_and_prefix() {
     for model in [
+        "claude-sonnet-5-6",
         "claude-sonnet-5-5",
         "claude-opus-5-5",
         "claude-fable-5-1",
@@ -57,6 +58,7 @@ fn adaptive_tool_turns_preserve_thinking_effort_and_prefix() {
 #[test]
 fn explicit_none_uses_valid_thinking_and_preserves_structured_output() {
     for model in [
+        "claude-sonnet-5-6",
         "claude-sonnet-5-5",
         "claude-opus-5-5",
         "claude-fable-5-1",
@@ -89,6 +91,7 @@ fn legacy_models_keep_explicit_disabled_thinking() {
     for model in [
         "claude-sonnet-5",
         "claude-opus-5-60",
+        "claude-sonnet-5-60",
         "claude-opus-5",
         "claude-opus-4-8",
         "claude-sonnet-4-6",
@@ -232,26 +235,52 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn opus_5_6_reaches_claude_by_name_and_keeps_the_requested_tool() {
+async fn claude_5_6_reaches_claude_by_name_and_keeps_the_requested_tool() {
     let fixture = Fixture::new().await;
-    let mut body = chat_request("high", false);
-    body.as_object_mut().unwrap().remove("reasoning_effort");
-    body["model"] = "anthropic/claude-opus-5.6".into();
-    body["temperature"] = 0.2.into();
-    body["tool_choice"] = json!({"type":"function","function":{"name":"read_file"}});
-    body["tools"].as_array_mut().unwrap().push(json!({"type":"function","function":{"name":"write_file"}}));
-    let out = fixture.request("/v1/chat/completions", body).await;
-    assert_eq!(out["model"], "claude-opus-5-6");
-    assert!(out.get("temperature").is_none());
-    assert_eq!(out["tool_choice"]["type"], "auto");
-    assert_eq!(out["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(out["tools"][0]["name"], "read_file");
+    for family in ["opus", "sonnet"] {
+        let mut body = chat_request("high", false);
+        body.as_object_mut().unwrap().remove("reasoning_effort");
+        body["model"] = format!("anthropic/claude-{family}-5.6").into();
+        body["temperature"] = 0.2.into();
+        body["tool_choice"] = json!({"type":"function","function":{"name":"read_file"}});
+        body["tools"].as_array_mut().unwrap().push(json!({"type":"function","function":{"name":"write_file"}}));
+        let out = fixture.request("/v1/chat/completions", body).await;
+        assert_eq!(out["model"], format!("claude-{family}-5-6"));
+        assert!(out.get("temperature").is_none());
+        assert_eq!(out["tool_choice"]["type"], "auto");
+        assert_eq!(out["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(out["tools"][0]["name"], "read_file");
+    }
+}
+
+#[tokio::test]
+async fn sonnet_5_6_replaces_between_tools_without_losing_output_settings() {
+    let fixture = Fixture::new().await;
+    for (model, mode, effort) in
+        [("claude-sonnet-5-5", "between_tools", "high"), ("claude-sonnet-5-6", "adaptive", "low")]
+    {
+        let body = json!({"model":model, "max_tokens":4096,
+            "thinking":{"type":"between_tools", "display":"summarized"},
+            "output_config":{"effort":"high","format":{"type":"json_schema","schema":{"type":"object"}}},
+            "messages":[{"role":"user","content":"Reply OK."}]});
+        let out = fixture.request("/v1/messages", body.clone()).await;
+        assert_eq!(out["thinking"], json!({"type":mode,"display":"summarized"}));
+        assert_eq!(out["output_config"]["effort"], effort);
+        assert_eq!(out["output_config"]["format"], body["output_config"]["format"]);
+    }
 }
 
 #[tokio::test]
 async fn http_tool_replays_keep_adaptive_thinking_and_effort() {
     let fixture = Fixture::new().await;
-    for model in ["claude-sonnet-5-5", "claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-1", "claude-fable-5-2"] {
+    for model in [
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-5",
+        "claude-opus-5-6",
+        "claude-opus-5-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+    ] {
         for effort in ["high", "xhigh", "max"] {
             let mut body = chat_request(effort, true);
             body["model"] = model.into();
@@ -273,7 +302,14 @@ async fn http_tool_replays_keep_adaptive_thinking_and_effort() {
 #[tokio::test]
 async fn http_explicit_disable_and_native_suffix_use_supported_modes() {
     let fixture = Fixture::new().await;
-    for model in ["claude-sonnet-5-5", "claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-1", "claude-fable-5-2"] {
+    for model in [
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-5",
+        "claude-opus-5-6",
+        "claude-opus-5-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+    ] {
         for native in [false, true] {
             let mut body = if native {
                 json!({"model":model,"max_tokens":64,"thinking":{"type":"disabled"},

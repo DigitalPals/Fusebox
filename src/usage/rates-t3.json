@@ -1,5 +1,5 @@
 {
-  "version": "t3-2026-12-21.1",
+  "version": "t3-2026-12-21.2",
   "verified_at": "2026-12-21",
   "calculation": "t3",
   "rates": [
@@ -263,7 +263,8 @@
     {
       "provider": "anthropic",
       "models": [
-        "claude-sonnet-5-5"
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6"
       ],
       "effective_from": null,
       "effective_until": null,

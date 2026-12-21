@@ -232,7 +232,7 @@ impl Provider {
             if self == Provider::Claude {
                 let lower = model.to_ascii_lowercase();
                 let h = hyphen_versions(&lower);
-                if crate::antigravity::opus_5_6_variant(&lower) || (h != lower && is_aggregator_model(&h)) {
+                if crate::antigravity::claude_5_6_variant(&lower) || (h != lower && is_aggregator_model(&h)) {
                     return true;
                 }
             }
@@ -279,6 +279,7 @@ impl Provider {
                 "claude-fable-5-1",
                 crate::formats::claude::OPUS_5_6,
                 "claude-opus-5-5",
+                crate::formats::claude::SONNET_5_6,
                 "claude-sonnet-5-5",
                 "claude-haiku-5-5",
                 "claude-opus-5",
@@ -2785,8 +2786,13 @@ impl Pool {
             return model.to_string();
         }
         // A configured dotted alias wins above. Otherwise use Anthropic's API spelling.
-        let model =
-            if model.eq_ignore_ascii_case("claude-opus-5.6") { crate::formats::claude::OPUS_5_6 } else { model };
+        let model = if model.eq_ignore_ascii_case("claude-opus-5.6") {
+            crate::formats::claude::OPUS_5_6
+        } else if model.eq_ignore_ascii_case("claude-sonnet-5.6") {
+            crate::formats::claude::SONNET_5_6
+        } else {
+            model
+        };
         let mut bases = vec![model.to_ascii_lowercase()];
         for strip in ["google-", "google/", "models/", "anthropic/", "openai/"] {
             if let Some(rest) = bases[0].strip_prefix(strip) {
@@ -4229,7 +4235,7 @@ oauth-model-alias:
     }
 
     #[test]
-    fn opus_5_6_is_listed_once_and_effort_variants_stay_on_antigravity() {
+    fn claude_5_6_is_listed_once_and_effort_variants_stay_on_antigravity() {
         let dir = std::env::temp_dir().join(format!("fusebox-opus-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cred = serde_json::json!({"type":"antigravity","access_token":"t","project_id":"p"});
@@ -4242,22 +4248,25 @@ oauth-model-alias:
         let pool = Pool::default();
         pool.reload(&cfg);
         std::fs::remove_dir_all(dir).unwrap();
-        let base = "claude-opus-5-6";
-        let high = "claude-opus-5-6-high";
-        let claude = pool.all().into_iter().find(|a| a.provider == Provider::Claude).unwrap();
-        let google = pool.get("file:antigravity-a.json").unwrap();
-        assert!(pool.models().contains(&(base.into(), Provider::Claude)));
-        assert!(!pool.models().iter().any(|(id, _)| id == high));
-        assert_eq!(claude.resolve(base).as_deref(), Some(base));
-        assert!(claude.resolve(high).is_none());
-        assert!(google.resolve(high).is_none());
-        google.discovered.write().push(high.into());
-        assert_eq!(pool.canonical(base, None), base);
-        assert_eq!(pool.canonical("claude-opus-5.6", None), base);
-        assert_eq!(pool.canonical(base, Some(&Only::Provider(Provider::Antigravity))), high);
-        assert_eq!(google.resolve(high).as_deref(), Some(high));
-        claude.discovered.write().push(base.into());
-        assert_eq!(claude.public_models().iter().filter(|id| *id == base).count(), 1);
+        for (base, dotted, high) in [
+            ("claude-opus-5-6", "claude-opus-5.6", "claude-opus-5-6-high"),
+            ("claude-sonnet-5-6", "claude-sonnet-5.6", "claude-sonnet-5-6-high"),
+        ] {
+            let claude = pool.all().into_iter().find(|a| a.provider == Provider::Claude).unwrap();
+            let google = pool.get("file:antigravity-a.json").unwrap();
+            assert!(pool.models().contains(&(base.into(), Provider::Claude)));
+            assert!(!pool.models().iter().any(|(id, _)| id == high));
+            assert_eq!(claude.resolve(base).as_deref(), Some(base));
+            assert!(claude.resolve(high).is_none());
+            assert!(google.resolve(high).is_none());
+            google.discovered.write().push(high.into());
+            assert_eq!(pool.canonical(base, None), base);
+            assert_eq!(pool.canonical(dotted, None), base);
+            assert_eq!(pool.canonical(base, Some(&Only::Provider(Provider::Antigravity))), high);
+            assert_eq!(google.resolve(high).as_deref(), Some(high));
+            claude.discovered.write().push(base.into());
+            assert_eq!(claude.public_models().iter().filter(|id| *id == base).count(), 1);
+        }
     }
 
     #[test]

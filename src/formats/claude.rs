@@ -303,10 +303,16 @@ pub(crate) fn drop_rejected_prefill(body: &mut Value) -> bool {
 }
 
 pub(crate) const OPUS_5_6: &str = "claude-opus-5-6";
+pub(crate) const SONNET_5_6: &str = "claude-sonnet-5-6";
 
-pub(crate) fn is_opus_5_6(lower: &str) -> bool {
+fn is_sonnet_5_6(lower: &str) -> bool {
     let base = lower.strip_suffix("[1m]").unwrap_or(lower);
-    exact_or_dated(base, OPUS_5_6) || exact_or_dated(base, "claude-opus-5.6")
+    exact_or_dated(base, SONNET_5_6) || exact_or_dated(base, "claude-sonnet-5.6")
+}
+
+pub(crate) fn is_claude_5_6(lower: &str) -> bool {
+    let base = lower.strip_suffix("[1m]").unwrap_or(lower);
+    exact_or_dated(base, OPUS_5_6) || exact_or_dated(base, "claude-opus-5.6") || is_sonnet_5_6(lower)
 }
 
 pub(crate) fn exact_or_dated(base: &str, prefix: &str) -> bool {
@@ -320,7 +326,7 @@ fn is_date(s: &str) -> bool {
 /// Models that reject forced tool use (`tool_choice` `any` or `tool`) even with thinking off.
 fn rejects_forced_tool_use(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
-    is_opus_5_6(&m)
+    is_claude_5_6(&m)
         || ["opus-5-5", "sonnet-5-5", "fable-5-1", "mythos-5-1", "fable-5-2", "mythos-5-2"]
             .iter()
             .any(|k| m.contains(k))
@@ -474,15 +480,19 @@ fn document_block(doc: &Document) -> Value {
 }
 
 /// Map explicit disable requests to the lowest supported thinking configuration.
-/// Sonnet 5.5 can disable up-front thinking; Opus 5.5, Fable and Mythos cannot
-/// disable thinking, so use adaptive thinking at low effort instead. Newer models
-/// follow Anthropic's model list (`discovery`).
+/// Sonnet 5.5 supports between_tools. Sonnet 5.6 replaces it with adaptive thinking at low effort.
 pub fn normalize_disabled_thinking(body: &mut Value, model: &str) {
-    if body["thinking"]["type"] != "disabled" {
+    let mode = body["thinking"]["type"].as_str();
+    if !matches!(mode, Some("disabled" | "between_tools")) {
         return;
     }
     let model = model.to_ascii_lowercase();
-    if model.contains("sonnet-5-5") {
+    if mode == Some("between_tools") {
+        if is_sonnet_5_6(&model) {
+            body["thinking"]["type"] = "adaptive".into();
+            body["output_config"]["effort"] = "low".into();
+        }
+    } else if model.contains("sonnet-5-5") {
         body["thinking"] = json!({ "type": "between_tools" });
         // between_tools only accepts low, medium and high effort.
         if matches!(body["output_config"]["effort"].as_str(), Some("xhigh" | "max")) {
@@ -492,7 +502,7 @@ pub fn normalize_disabled_thinking(body: &mut Value, model: &str) {
         || model.contains("fable-5")
         || model.contains("mythos-5")
         || model.contains("mythos-preview")
-        || crate::discovery::thinking_always_on(&model).unwrap_or_else(|| is_opus_5_6(&model))
+        || crate::discovery::thinking_always_on(&model).unwrap_or_else(|| is_claude_5_6(&model))
     {
         body["thinking"] = json!({ "type": "adaptive" });
         body["output_config"]["effort"] = "low".into();
@@ -543,6 +553,7 @@ pub fn supports_mid_session_system(model: &str) -> bool {
         || minor_or_dated("claude-mythos-5")
         || exact_or_dated("claude-mythos-preview")
         || exact_or_dated("claude-sonnet-5-5")
+        || exact_or_dated(SONNET_5_6)
         || exact_or_dated("claude-haiku-5-5")
 }
 

@@ -650,7 +650,7 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
     }
     // Include configured runtime headers in the device identity.
     push_custom(t.acct, t.client_headers, &mut headers);
-    if crate::formats::claude::is_opus_5_6(&t.model.to_ascii_lowercase()) {
+    if crate::formats::claude::is_claude_5_6(&t.model.to_ascii_lowercase()) {
         // Anthropic's migration guide removes the Fast beta as well as speed.
         headers.retain_mut(|(name, value)| {
             if name != "anthropic-beta" || !value.contains("fast-mode-2026-02-01") {
@@ -767,7 +767,7 @@ fn stainless_arch(arch: &str) -> String {
 }
 
 /// Models whose signed thinking blocks Anthropic binds to the conversation prefix they
-/// were made under (Opus, Sonnet and Haiku 5.5, Fable 5.1 and 5.2; not Mythos 5.1).
+/// were made under (Opus and Sonnet 5.5 and 5.6, Haiku 5.5, Fable 5.1 and 5.2; not Mythos 5.1).
 pub(crate) fn claude_preserved_thinking_model(model: &str) -> bool {
     let model = model.to_ascii_lowercase().replace('.', "-");
     let version = |family: &str| {
@@ -776,7 +776,7 @@ pub(crate) fn claude_preserved_thinking_model(model: &str) -> bool {
                 && (at == 0 || !model[..at].ends_with(|c: char| c.is_ascii_alphanumeric()))
         })
     };
-    crate::formats::claude::is_opus_5_6(&model)
+    crate::formats::claude::is_claude_5_6(&model)
         || ["opus-5-5", "sonnet-5-5", "haiku-5-5", "fable-5-1", "fable-5-2"].iter().any(|family| version(family))
 }
 
@@ -3151,12 +3151,17 @@ mod tests {
                         }
                     }
                     for acct in [&subscription, &api_key] {
-                        let opus = send(acct, &enabled, "claude-opus-5-6");
-                        assert!(
-                            !get_header(&opus.headers, "anthropic-beta").unwrap_or_default().contains("fast-mode-")
-                        );
+                        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+                            let prepared = send(acct, &enabled, model);
+                            assert!(
+                                !get_header(&prepared.headers, "anthropic-beta")
+                                    .unwrap_or_default()
+                                    .contains("fast-mode-")
+                            );
+                            assert!(prepared.body.get("speed").is_none());
+                        }
                         for model in [
-                            "claude-opus-5-6",
+                            "claude-sonnet-5.6",
                             "claude-opus-5.6",
                             "claude-sonnet-5-5",
                             "claude-haiku-4-5-20251001",
@@ -4454,6 +4459,7 @@ mod tests {
         for acct in [claude_subscription(), claude_account()] {
             for model in [
                 "claude-opus-5-6",
+                "claude-sonnet-5-6",
                 "claude-opus-5-5",
                 "claude-sonnet-5-5",
                 "claude-haiku-5-5",
