@@ -761,7 +761,8 @@ pub(crate) fn claude_preserved_thinking_model(model: &str) -> bool {
                 && (at == 0 || !model[..at].ends_with(|c: char| c.is_ascii_alphanumeric()))
         })
     };
-    ["opus-5-5", "sonnet-5-5", "haiku-5-5", "fable-5-1", "fable-5-2"].iter().any(|family| version(family))
+    crate::formats::claude::is_opus_5_6(&model)
+        || ["opus-5-5", "sonnet-5-5", "haiku-5-5", "fable-5-1", "fable-5-2"].iter().any(|family| version(family))
 }
 
 /// Haiku and Sonnet 5.5 take `block_binding` with adaptive thinking only; the others
@@ -4430,9 +4431,14 @@ mod tests {
         let third_party = request_headers(&[("user-agent", "third-party/1.0")]);
         let drop_block = json!({"prefix_mismatch_behavior":"drop_block"});
         for acct in [claude_subscription(), claude_account()] {
-            for model in
-                ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1", "claude-fable-5-2"]
-            {
+            for model in [
+                "claude-opus-5-6",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5",
+                "claude-fable-5-1",
+                "claude-fable-5-2",
+            ] {
                 // Omitted thinking runs adaptive on these models: spelled out, with the binding.
                 let omitted =
                     prepare_claude(&acct, &cfg, &third_party, true, model, json!({"messages": signed_history()}));
@@ -4470,7 +4476,9 @@ mod tests {
                 binding(&prepare_claude(&acct, &cfg, &third_party, true, "claude-opus-5-5", unsigned)),
                 (Value::Null, false)
             );
-            for model in ["claude-mythos-5-1", "claude-sonnet-4-6", "claude-opus-5", "claude-fable-5-10"] {
+            for model in
+                ["claude-mythos-5-1", "claude-sonnet-4-6", "claude-opus-5", "claude-fable-5-10", "claude-opus-5-60"]
+            {
                 let body = json!({"messages": signed_history()});
                 assert_eq!(
                     binding(&prepare_claude(&acct, &cfg, &third_party, true, model, body)),

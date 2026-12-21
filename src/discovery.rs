@@ -48,9 +48,9 @@ pub struct Listed {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Thinking can't be turned off (Claude says `thinking.types.disabled` is unsupported).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub thinking_always_on: bool,
+    /// Claude's `thinking.types.disabled` rule. Missing means the provider hasn't said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_always_on: Option<bool>,
     /// Effort levels the model takes, when the provider says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
@@ -173,9 +173,9 @@ impl Drop for RefreshPermit<'_> {
 /// What the provider lists say about Claude models, for request building.
 static CAPS: LazyLock<RwLock<HashMap<String, Arc<Listed>>>> = LazyLock::new(Default::default);
 
-/// The provider says thinking can't be turned off for `model`.
-pub fn thinking_always_on(model: &str) -> bool {
-    CAPS.read().get(&model.to_ascii_lowercase()).is_some_and(|m| m.thinking_always_on)
+/// Whether the provider lists thinking as mandatory. None until the provider reports this capability.
+pub fn thinking_always_on(model: &str) -> Option<bool> {
+    CAPS.read().get(&model.to_ascii_lowercase()).and_then(|m| m.thinking_always_on)
 }
 
 /// The provider lists `model`'s effort levels and `effort` isn't one of them.
@@ -687,7 +687,7 @@ fn parse_claude(page: &Value, now: DateTime<Utc>) -> Vec<Listed> {
             Some(Listed {
                 id: id.to_string(),
                 name: m["display_name"].as_str().map(String::from),
-                thinking_always_on: supported(&caps["thinking"]["types"]["disabled"]) == Some(false),
+                thinking_always_on: supported(&caps["thinking"]["types"]["disabled"]).map(|disabled| !disabled),
                 efforts,
                 capabilities: crate::model_catalog::claude(m),
                 codex: None,
@@ -714,7 +714,7 @@ fn parse_codex(v: &Value) -> Vec<Listed> {
             Some(Listed {
                 id: id.to_string(),
                 name: m["display_name"].as_str().map(String::from),
-                thinking_always_on: false,
+                thinking_always_on: None,
                 efforts,
                 capabilities: crate::model_catalog::codex(m),
                 codex: (m["context_window"].is_number()
@@ -1014,9 +1014,10 @@ mod tests {
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["claude-haiku-5-5", "claude-opus-5-5", "claude-haiku-4-5-20251001"]);
         assert_eq!(models[0].name.as_deref(), Some("Claude Haiku 5.5"));
-        assert!(!models[0].thinking_always_on);
+        assert_eq!(models[0].thinking_always_on, Some(false));
         assert_eq!(models[0].efforts, ["low", "xhigh"]);
-        assert!(models[1].thinking_always_on);
+        assert_eq!(models[1].thinking_always_on, Some(true));
+        assert_eq!(models[2].thinking_always_on, None);
         assert_eq!(models[1].efforts, ["high"]);
         assert!(models[2].efforts.is_empty());
     }
@@ -1145,12 +1146,20 @@ mod tests {
         let rules = |id: &str, always_on, efforts: &[&str]| Listed {
             id: id.into(),
             name: None,
-            thinking_always_on: always_on,
+            thinking_always_on: Some(always_on),
             efforts: efforts.iter().map(|e| e.to_string()).collect(),
             ..Default::default()
         };
-        let caps =
-            vec![rules("claude-test-thinks", true, &["low", "high", "max"]), rules("claude-test-plain", false, &[])];
+        // Use a distinct snapshot so the published test caps don't affect other requests.
+        let snapshot = "claude-opus-5-6-20990101";
+        let mut body = json!({ "thinking": { "type": "disabled" } });
+        crate::formats::claude::normalize_disabled_thinking(&mut body, snapshot);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        let caps = vec![
+            rules("claude-test-thinks", true, &["low", "high", "max"]),
+            rules("claude-test-plain", false, &[]),
+            rules(snapshot, false, &[]),
+        ];
         store.record(&claude, at(EVERY * 2), Ok((caps, None))).unwrap();
         store.publish_caps();
         let mut body = json!({ "thinking": { "type": "disabled" } });
@@ -1161,11 +1170,14 @@ mod tests {
         assert_eq!(body["thinking"]["type"], "disabled");
         assert!(lacks_effort("CLAUDE-TEST-THINKS", "xhigh") && !lacks_effort("claude-test-thinks", "max"));
         assert!(!lacks_effort("claude-test-plain", "xhigh"), "no levels listed: no opinion");
+        let mut body = json!({ "thinking": { "type": "disabled" } });
+        crate::formats::claude::normalize_disabled_thinking(&mut body, snapshot);
+        assert_eq!(body["thinking"]["type"], "disabled", "explicit discovery beats provisional rules");
 
         // Lists come back after a restart and reach the accounts.
         let reloaded = Store::load(&dir);
         reloaded.apply(&pool);
-        assert_eq!(*claude.discovered.read(), ["claude-test-thinks", "claude-test-plain"]);
+        assert_eq!(*claude.discovered.read(), ["claude-test-thinks", "claude-test-plain", snapshot]);
         assert!(pool.knows(Provider::Codex, "gpt-9"));
         claude.state.lock().disabled = true;
         assert!(!reloaded.due(&claude, at(EVERY * 2)), "disabled accounts are left alone");

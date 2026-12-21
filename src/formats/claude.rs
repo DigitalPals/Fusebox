@@ -302,10 +302,30 @@ pub(crate) fn drop_rejected_prefill(body: &mut Value) -> bool {
     true
 }
 
+/// Provisional API ID. Keep it out of the built-in catalog until Anthropic lists it.
+/// Use Opus 5.5 request rules for this version only, including dated snapshots.
+pub(crate) const OPUS_5_6: &str = "claude-opus-5-6";
+
+pub(crate) fn is_opus_5_6(lower: &str) -> bool {
+    let base = lower.strip_suffix("[1m]").unwrap_or(lower);
+    exact_or_dated(base, OPUS_5_6) || exact_or_dated(base, "claude-opus-5.6")
+}
+
+fn exact_or_dated(base: &str, prefix: &str) -> bool {
+    base == prefix || base.strip_prefix(prefix).and_then(|s| s.strip_prefix('-')).is_some_and(is_date)
+}
+
+fn is_date(s: &str) -> bool {
+    s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Models that reject forced tool use (`tool_choice` `any` or `tool`) even with thinking off.
 fn rejects_forced_tool_use(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
-    ["opus-5-5", "sonnet-5-5", "fable-5-1", "mythos-5-1", "fable-5-2", "mythos-5-2"].iter().any(|k| m.contains(k))
+    is_opus_5_6(&m)
+        || ["opus-5-5", "sonnet-5-5", "fable-5-1", "mythos-5-1", "fable-5-2", "mythos-5-2"]
+            .iter()
+            .any(|k| m.contains(k))
 }
 
 pub fn default_max_tokens(model: &str) -> u64 {
@@ -474,7 +494,7 @@ pub fn normalize_disabled_thinking(body: &mut Value, model: &str) {
         || model.contains("fable-5")
         || model.contains("mythos-5")
         || model.contains("mythos-preview")
-        || crate::discovery::thinking_always_on(&model)
+        || crate::discovery::thinking_always_on(&model).unwrap_or_else(|| is_opus_5_6(&model))
     {
         body["thinking"] = json!({ "type": "adaptive" });
         body["output_config"]["effort"] = "low".into();
@@ -506,10 +526,7 @@ pub fn supports_mid_session_system(model: &str) -> bool {
         }
     }
     let base = normalized_base.as_str();
-    let is_date = |s: &str| s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit());
-    let exact_or_dated = |prefix: &str| {
-        base == prefix || base.strip_prefix(prefix).and_then(|r| r.strip_prefix('-')).is_some_and(is_date)
-    };
+    let exact_or_dated = |prefix: &str| exact_or_dated(base, prefix);
     let minor_or_dated = |prefix: &str| {
         if exact_or_dated(prefix) {
             return true;
