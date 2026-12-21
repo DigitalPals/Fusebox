@@ -302,8 +302,6 @@ pub(crate) fn drop_rejected_prefill(body: &mut Value) -> bool {
     true
 }
 
-/// Provisional API ID. Keep it out of the built-in catalog until Anthropic lists it.
-/// Use Opus 5.5 request rules for this version only, including dated snapshots.
 pub(crate) const OPUS_5_6: &str = "claude-opus-5-6";
 
 pub(crate) fn is_opus_5_6(lower: &str) -> bool {
@@ -311,7 +309,7 @@ pub(crate) fn is_opus_5_6(lower: &str) -> bool {
     exact_or_dated(base, OPUS_5_6) || exact_or_dated(base, "claude-opus-5.6")
 }
 
-fn exact_or_dated(base: &str, prefix: &str) -> bool {
+pub(crate) fn exact_or_dated(base: &str, prefix: &str) -> bool {
     base == prefix || base.strip_prefix(prefix).and_then(|s| s.strip_prefix('-')).is_some_and(is_date)
 }
 
@@ -540,6 +538,7 @@ pub fn supports_mid_session_system(model: &str) -> bool {
     exact_or_dated("claude-opus-4-8")
         || exact_or_dated("claude-opus-5")
         || exact_or_dated("claude-opus-5-5")
+        || exact_or_dated(OPUS_5_6)
         || minor_or_dated("claude-fable-5")
         || minor_or_dated("claude-mythos-5")
         || exact_or_dated("claude-mythos-preview")

@@ -277,6 +277,7 @@ impl Provider {
             Provider::Claude => &[
                 "claude-fable-5-2",
                 "claude-fable-5-1",
+                crate::formats::claude::OPUS_5_6,
                 "claude-opus-5-5",
                 "claude-sonnet-5-5",
                 "claude-haiku-5-5",
@@ -2783,13 +2784,9 @@ impl Pool {
         if known(model) {
             return model.to_string();
         }
-        // Before Claude lists Opus 5.6, a discovered Antigravity effort variant
-        // must not replace the bare name on a Claude account. Exact aliases win above.
-        use crate::formats::claude::OPUS_5_6;
-        let model = if model.eq_ignore_ascii_case("claude-opus-5.6") { OPUS_5_6 } else { model };
-        if model.eq_ignore_ascii_case(OPUS_5_6) && vendor_served(OPUS_5_6) {
-            return OPUS_5_6.to_string();
-        }
+        // A configured dotted alias wins above. Otherwise use Anthropic's API spelling.
+        let model =
+            if model.eq_ignore_ascii_case("claude-opus-5.6") { crate::formats::claude::OPUS_5_6 } else { model };
         let mut bases = vec![model.to_ascii_lowercase()];
         for strip in ["google-", "google/", "models/", "anthropic/", "openai/"] {
             if let Some(rest) = bases[0].strip_prefix(strip) {
@@ -4232,7 +4229,7 @@ oauth-model-alias:
     }
 
     #[test]
-    fn opus_5_6_routes_before_discovery_without_advertising_access() {
+    fn opus_5_6_is_listed_once_and_effort_variants_stay_on_antigravity() {
         let dir = std::env::temp_dir().join(format!("fusebox-opus-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cred = serde_json::json!({"type":"antigravity","access_token":"t","project_id":"p"});
@@ -4249,7 +4246,8 @@ oauth-model-alias:
         let high = "claude-opus-5-6-high";
         let claude = pool.all().into_iter().find(|a| a.provider == Provider::Claude).unwrap();
         let google = pool.get("file:antigravity-a.json").unwrap();
-        assert!(!pool.models().iter().any(|(id, _)| id.starts_with(base)));
+        assert!(pool.models().contains(&(base.into(), Provider::Claude)));
+        assert!(!pool.models().iter().any(|(id, _)| id == high));
         assert_eq!(claude.resolve(base).as_deref(), Some(base));
         assert!(claude.resolve(high).is_none());
         assert!(google.resolve(high).is_none());
@@ -4259,7 +4257,7 @@ oauth-model-alias:
         assert_eq!(pool.canonical(base, Some(&Only::Provider(Provider::Antigravity))), high);
         assert_eq!(google.resolve(high).as_deref(), Some(high));
         claude.discovered.write().push(base.into());
-        assert!(pool.models().contains(&(base.into(), Provider::Claude)));
+        assert_eq!(claude.public_models().iter().filter(|id| *id == base).count(), 1);
     }
 
     #[test]

@@ -108,9 +108,9 @@ When more than one provider has a model, the vendor's own accounts answer first 
 
 ## New models
 
-**Opus 5.6 (pre-release, 21 December 2026).** Fusebox accepts the provisional ID `claude-opus-5-6` and the spelling `claude-opus-5.6`. Access depends on Anthropic. The model appears in `/v1/models` after discovery or manual configuration. For a key with a model allowlist, add the upstream ID there.
+For [Claude Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/overview), request `claude-opus-5-6` or `claude-opus-5.6`. Include the hyphenated ID on keys with an explicit model list. The model has a 1M context window and a 128K output limit. Adaptive thinking is always on. Effort defaults to `medium` and ranges from `low` to `max`. Fusebox uses low effort for `none` and removes Fast mode requests on Claude accounts.
 
-Until [Anthropic publishes the model](https://platform.claude.com/docs/en/about-claude/models/overview), Fusebox assumes Opus 5.5 behavior for forced tools in translated requests, signed thinking history and requests to disable thinking. Discovery takes precedence for disabled thinking. Usage stays unpriced without a configured rate. An unpriced request can block further requests from a client with a monthly dollar limit.
+Review [Anthropic’s migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide) before switching. Anthropic requires 30-day retention unless your organization qualifies for zero data retention. Keep earlier messages, tools and system prompts unchanged when replaying signed thinking. Check the native stop reason for `schema_enforcement_failed` before using structured output.
 
 For [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), request `gpt-6.3-astra` or `openai/gpt-6-3-astra` with an eligible Codex account or OpenAI API key. If the key has an explicit model list, include the new ID. Choose `low`, `medium`, `high`, `xhigh` or `max`, for example `gpt-6.3-astra(high)`. Fusebox maps `none` and `minimal` to `low`. For Fast mode, use `service_tier: "fast"` in Responses. Remove Ultrafast, Flex and Pro settings when switching to this model.
 
