@@ -232,7 +232,7 @@ impl Provider {
             if self == Provider::Claude {
                 let lower = model.to_ascii_lowercase();
                 let h = hyphen_versions(&lower);
-                if h != lower && is_aggregator_model(&h) {
+                if crate::antigravity::opus_5_6_variant(&lower) || (h != lower && is_aggregator_model(&h)) {
                     return true;
                 }
             }
@@ -2783,6 +2783,13 @@ impl Pool {
         if known(model) {
             return model.to_string();
         }
+        // Before Claude lists Opus 5.6, a discovered Antigravity effort variant
+        // must not replace the bare name on a Claude account. Exact aliases win above.
+        use crate::formats::claude::OPUS_5_6;
+        let model = if model.eq_ignore_ascii_case("claude-opus-5.6") { OPUS_5_6 } else { model };
+        if model.eq_ignore_ascii_case(OPUS_5_6) && vendor_served(OPUS_5_6) {
+            return OPUS_5_6.to_string();
+        }
         let mut bases = vec![model.to_ascii_lowercase()];
         for strip in ["google-", "google/", "models/", "anthropic/", "openai/"] {
             if let Some(rest) = bases[0].strip_prefix(strip) {
@@ -4222,6 +4229,37 @@ oauth-model-alias:
         acct.discovered.write().clear();
         assert!(pool.knows(Provider::Antigravity, "gemini-4-neon-low"));
         assert!(!pool.knows(Provider::Antigravity, "gemini-pro-orchestrator"));
+    }
+
+    #[test]
+    fn opus_5_6_routes_before_discovery_without_advertising_access() {
+        let dir = std::env::temp_dir().join(format!("fusebox-opus-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cred = serde_json::json!({"type":"antigravity","access_token":"t","project_id":"p"});
+        std::fs::write(dir.join("antigravity-a.json"), cred.to_string()).unwrap();
+        let cfg = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![crate::config::KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        std::fs::remove_dir_all(dir).unwrap();
+        let base = "claude-opus-5-6";
+        let high = "claude-opus-5-6-high";
+        let claude = pool.all().into_iter().find(|a| a.provider == Provider::Claude).unwrap();
+        let google = pool.get("file:antigravity-a.json").unwrap();
+        assert!(!pool.models().iter().any(|(id, _)| id.starts_with(base)));
+        assert_eq!(claude.resolve(base).as_deref(), Some(base));
+        assert!(claude.resolve(high).is_none());
+        assert!(google.resolve(high).is_none());
+        google.discovered.write().push(high.into());
+        assert_eq!(pool.canonical(base, None), base);
+        assert_eq!(pool.canonical("claude-opus-5.6", None), base);
+        assert_eq!(pool.canonical(base, Some(&Only::Provider(Provider::Antigravity))), high);
+        assert_eq!(google.resolve(high).as_deref(), Some(high));
+        claude.discovered.write().push(base.into());
+        assert!(pool.models().contains(&(base.into(), Provider::Claude)));
     }
 
     #[test]
