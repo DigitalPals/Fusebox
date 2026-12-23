@@ -159,7 +159,7 @@ Self-hosted from `ui/fonts/` (latin subset, SIL OFL 1.1), served at `/ui/fonts/*
 
 Fluid and full width (no max-width container). Desktop: a 56px header with the wordmark (the mark below 900px), five tabs (Overview, Accounts, Requests, Models, Config), the search button (⌘K), the faults button, the privacy toggle and Live / Reconnecting. Phones (below 760px): a 52px header (the wordmark on Overview, otherwise the mark and the page title) and a 64px bottom tab bar with an amber 16×2px indicator. Both headers grow by the top safe area and the tab bar by the bottom one, so an installed iPhone app (black-translucent status bar) draws under neither.
 
-Overview, top to bottom: Load · last 60 min across the full width, Subscriptions, Other circuits, Latest requests. Until this browser has seen Fusebox serve a request, the main line (endpoint, key, model count and how to set up a client) comes first; after that it lives in Config, Clients and the ⌘K palette. Tripped accounts are listed by the faults button in the top bar, not on the page. On phones the order is main line (first run only), subscriptions, load, other circuits, latest requests, and the faults button sits in the header on every page.
+Overview, top to bottom: Load · last 60 min across the full width, Subscriptions, Other circuits, Latest requests. Until this browser has seen Fusebox serve a request, the main line (endpoint, key, model count and how to set up a client) comes first; after that it lives in Config, Clients and the ⌘K palette. Tripped accounts are listed by the faults button in the top bar, not on the page. The notifications prompt, when it shows, comes before everything else. On phones the order is main line (first run only), subscriptions, load, other circuits, latest requests, and the faults button sits in the header on every page.
 
 Column tiers: Requests adds First token at 1100px and In / Out / Cached at 1360px; Accounts adds Traffic at 1100px and # / Last used at 1380px; Overview's subscriptions add # and Requests at 1180px and latest requests add First token at 1240px; Models shows route order beside the ids from 1180px; Config's section nav becomes chips below 980px.
 
@@ -192,6 +192,7 @@ Flat. Panels are `surface` with a 1px `line` hairline. The only shadow is on flo
 - **Toast.** Bottom centre, `fg` on `bg`, for 1.6s.
 - **Fresh rows.** A new request row shows `row-fresh` for 1.5s, then fades (no transition with reduced motion).
 - **Notifications.** Config, Notifications: "This device" (status line, Turn on / Send test / Turn off), the other subscribed devices with Remove, then a switch per event. The device controls act at once; the events save with the page.
+- **Notifications prompt.** Overview, a notice above the rest while this device can get notifications and doesn't: "Turn on notifications?", one line of why, **Not now** (ghost) and **Turn on** (primary). On phones the buttons share a row under the text. Never during the first run, and never where the browser blocks or can't do push.
 - **App badge.** An installed app shows the fault count on its icon.
 - **Privacy.** Emails read `••••••@••••••`, key ends `••••…••••`, the client key `fbx_••••••••`; copy buttons still copy the real value.
 
