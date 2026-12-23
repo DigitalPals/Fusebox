@@ -79,7 +79,7 @@ const S = {
   resets: {}, // account-specific confirmations and errors
   errorClears: {}, // pending error dismissals and action failures, separate from provider errors
   resetModal: null,
-  push: { loaded: false, loading: false, status: null, endpoint: null, busy: false, msg: null }, // Config, Notifications
+  push: { loaded: false, loading: false, status: null, endpoint: null, busy: false, msg: null, later: false }, // Config, Notifications and the overview's prompt
   config: { values: null, saved: null, defaults: {}, revision: '', path: '', ignored: [], restart_fields: [],
     msg: null, busy: false, loading: false, section: 'clients', provider: 'claude', oauthProvider: 'claude',
     errors: {}, opens: {}, secrets: {}, reloadConfirm: false, reveal: false, raw: { text: null, saved: null, revision: '', loading: false }, named: namedIdle(),
@@ -1456,15 +1456,16 @@ function overviewHTML() {
       <div class="load-head"><h2 class="label" id="load-title">Load · last 60 min</h2><dl class="stats" id="figures">${figuresHTML()}</dl></div>
       <div class="bars" id="bars">${barsHTML()}</div>
       <div class="axis" aria-hidden="true"><span>60 min ago</span><span>now</span></div></section>`;
+  const ask = `<div id="ov-push">${pushAskHTML()}</div>`;
   const subs = `<section class="sec" id="ov-subs" aria-label="Subscriptions">${ovSubsHTML()}</section>`;
   const other = `<section class="sec" id="ov-other" aria-label="Other circuits">${ovOtherHTML()}</section>`;
   const latest = `<section class="sec" aria-labelledby="latest-title"><div class="sec-head"><h2 class="h-sec" id="latest-title">Latest requests</h2><span class="grow"></span><a class="link" href="#/requests">All requests →</a></div>
       <div id="recent">${recentHTML()}</div></section>`;
   if (mob()) {
     const loadSec = `<section class="sec" aria-labelledby="load-title-m"><h2 class="h-sec" id="load-title-m">Load · last 60 min</h2>${load.replace(' aria-labelledby="load-title"', '').replace('<h2 class="label" id="load-title">Load · last 60 min</h2>', '')}</section>`;
-    return main + subs + loadSec + other + latest;
+    return ask + main + subs + loadSec + other + latest;
   }
-  return `${main}${load}${subs}${other}${latest}`;
+  return `${ask}${main}${load}${subs}${other}${latest}`;
 }
 
 function figuresHTML() {
@@ -1768,6 +1769,7 @@ function firstRun() {
 function patchMainline() {
   if (firstRun()) patch('ov-main', mainlineHTML);
   else $('#ov-main')?.remove();
+  patchChanged('ov-push', pushAskHTML); // it waits for the first run to end
 }
 
 const copyBtn = (text, label, note) => `<button class="icon-btn copy" type="button" data-act="copy" data-text="${esc(text)}" data-toast="${note}" aria-label="${label}" title="${label}">${ICON.copy}</button>`;
@@ -3827,7 +3829,39 @@ async function loadPush() {
   }
   p.loading = false;
   p.loaded = true;
+  patchPush();
+}
+
+function patchPush() {
   patch('push-device', pushDeviceInner);
+  patchChanged('ov-push', pushAskHTML);
+}
+
+// The overview asks to turn notifications on while this device can get them and doesn't.
+// "Not now" waits 30 days; turning them off under Config, Notifications ends the asking.
+const PUSH_ASK_AGAIN = 30 * 86400e3;
+function pushAskable() {
+  if (!pushReady() || Notification.permission === 'denied' || S.push.later) return false;
+  const answer = store.get('push-ask');
+  return answer !== 'off' && Date.now() - Number(answer) >= PUSH_ASK_AGAIN;
+}
+
+function pushAskHTML() {
+  const p = S.push;
+  // Until the server has answered it isn't known, and connecting a first client comes first.
+  if (!p.status || pushMine() || !pushAskable() || firstRun()) return '';
+  const off = p.busy ? 'disabled' : '';
+  return `<section class="notice push-ask" aria-labelledby="push-ask-title"><div class="cell2"><h2 id="push-ask-title">Turn on notifications?</h2>
+      <p>Fusebox can tell this device when something needs you, such as an expired sign-in, even when it isn\u2019t open.</p>
+      ${p.msg ? `<p class="err" role="alert">${esc(p.msg)}</p>` : ''}</div>
+    <div class="push-actions"><button type="button" class="btn ghost" data-act="push-later" ${off}>Not now</button><button type="button" class="btn primary" data-act="push-on" ${off}>Turn on</button></div></section>`;
+}
+
+function pushLater() {
+  S.push.later = true;
+  store.set('push-ask', String(Date.now()));
+  patchPush();
+  toast('You can turn them on under Config, Notifications');
 }
 
 function pushDeviceHTML() {
@@ -3881,6 +3915,8 @@ async function pushOn() {
   const { endpoint, keys } = sub.toJSON();
   await api('/push/subscriptions', { method: 'POST', body: JSON.stringify({ endpoint, keys, origin: location.origin, label: deviceLabel() }) });
   S.push.endpoint = endpoint;
+  S.push.later = false;
+  store.del('push-ask'); // should this device lose its subscription, it is asked again
   toast('Notifications are on');
 }
 
@@ -3890,6 +3926,7 @@ async function pushOff() {
   const reg = await navigator.serviceWorker.getRegistration('/');
   await (await reg?.pushManager.getSubscription())?.unsubscribe();
   S.push.endpoint = null;
+  store.set('push-ask', 'off');
   toast('Notifications are off');
 }
 
@@ -3898,7 +3935,7 @@ async function pushAction(act, id) {
   if (p.busy) return;
   p.busy = true;
   p.msg = null;
-  patch('push-device', pushDeviceInner);
+  patchPush();
   try {
     if (act === 'push-on') await pushOn();
     else if (act === 'push-off') await pushOff();
@@ -4176,6 +4213,7 @@ document.addEventListener('click', (e) => {
       store.set('removedSeen', (S.routes?.removed_models || []).map((r) => r.at).sort().pop() || new Date().toISOString());
       return patchModelsPanel();
     case 'privacy': return togglePrivacy();
+    case 'push-later': return pushLater();
     case 'push-on': case 'push-off': case 'push-test': case 'push-remove': return pushAction(act, id);
     case 'palette': return openPalette();
     case 'close-palette': return closePalette();
@@ -4683,6 +4721,7 @@ async function boot() {
   }
   render();
   if (!ws || ws.readyState > 1) connectLive();
+  if (pushAskable() && !S.push.loaded && !S.push.loading) loadPush();
 }
 
 $('#layer').innerHTML = '<div id="lay-faults"></div><div id="lay-drawer"></div><div id="lay-pal"></div>';
