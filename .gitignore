@@ -9,12 +9,6 @@
 
 __pycache__/
 
-# iOS app (ios/): the Xcode project is generated from ios/project.yml by XcodeGen
-/ios/Fusebox.xcodeproj/
-/ios/build/
-/ios/DerivedData/
-*.xcuserstate
-
 # Local Docker state and credentials
 /data/
 /auths/
