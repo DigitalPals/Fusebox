@@ -945,9 +945,6 @@ async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
         "active": active_in_flight(&app),
         "series": app.stats.series(),
         "accounts": { "total": accounts.len(), "active": active, "cooling": cooling, "disabled": disabled, "signin": signin, "providers": providers },
-        // Each provider's subscriptions together, per window, as the pace faults see them.
-        // Older iOS and Android builds still draw them.
-        "pools": crate::push::current_pools(&app),
         "models": seen_models.len(),
         "config_path": app.cfg_path.display().to_string(),
         "auth_dir": cfg.auth_dir().display().to_string(),
@@ -3228,7 +3225,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_overview_pools_subscriptions_as_the_pace_faults_do() {
+    async fn subscriptions_are_pooled_as_the_pace_faults_do() {
         // Keys reporting usage limits count as subscriptions, as on the dashboard.
         let key = |k: &str| crate::config::KeyEntry { api_key: k.into(), ..Default::default() };
         let cfg = Config {
@@ -3242,8 +3239,8 @@ mod tests {
             a.state.lock().quota.windows =
                 vec![crate::quota::Window { name: "week".into(), used, resets_at: Some(resets), model: None }];
         }
-        let Json(view) = overview(State(app.clone())).await;
-        let [pool] = view["pools"].as_array().unwrap().as_slice() else { panic!("one pool: {}", view["pools"]) };
+        let pools = crate::push::current_pools(&app);
+        let [pool] = pools.as_array().unwrap().as_slice() else { panic!("one pool: {pools}") };
         assert_eq!((pool["provider"].as_str(), pool["window"].as_str()), (Some("codex"), Some("week")));
         assert_eq!(
             (pool["accounts"].as_u64(), pool["reported"].as_u64(), pool["used"].as_f64()),
