@@ -11,7 +11,7 @@ The dashboard can be installed as an app and send push notifications when someth
 
 ## Turning them on
 
-Open **Config, Notifications** on the device that should get them and click **Turn on**, then allow notifications when the browser asks. **Send test** checks the whole path. Each device is turned on separately; the section lists the others, and **Remove** stops notifications to one of them.
+Open **Config, Notifications** on the device that should get them and click **Turn on**, then allow notifications when the browser asks. **Send test** checks the whole path. The overview also asks, on a device that can get notifications and has them off: **Turn on** does the same, **Not now** hides the question on that device for 30 days, and turning notifications off under Config stops it asking. Each device is turned on separately; the section lists the others, and **Remove** stops notifications to one of them.
 
 The events are shared by every device and saved in `config.yaml`:
 

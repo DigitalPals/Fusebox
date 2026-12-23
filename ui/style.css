@@ -627,6 +627,15 @@ html.ios-pull-refresh, .ios-pull-refresh body { overscroll-behavior-y: none; }
 .notice .cell2 > * { white-space: normal; }
 .notice .mono { font-size: 13px; }
 .notice .small { font-size: 12px; }
+#ov-push:empty { display: none; }
+.push-ask { padding: 14px 18px; background: var(--surface); }
+.push-ask h2 { font-size: 14px; font-weight: 500; }
+.push-ask p { font-size: 13px; color: var(--fg-3); }
+.push-ask p.err { color: var(--err); }
+@media (max-width: 759px) {
+  .push-ask { flex-direction: column; align-items: stretch; padding: 14px; }
+  .push-ask .btn { flex: 1; height: 44px; font-size: 14px; }
+}
 .errbox { font: 400 12px/1.55 var(--mono); color: var(--err); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; overflow-wrap: anywhere; }
 .block { display: flex; flex-direction: column; gap: 10px; }
 .account-error { min-width: 0; gap: 8px; }
