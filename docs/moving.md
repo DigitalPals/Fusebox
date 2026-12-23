@@ -50,11 +50,10 @@ until it is signed in again. Run one proxy per auth directory.
    snapshot. Put the snapshot where the new installation's config expects the
    database.
 4. **Files the config names**: the TLS certificate and key if `tls` is
-   configured, and the Apple push key (`apns.key-file`, a `.p8` file) if push
-   notifications go through APNs directly.
+   configured.
 
-Paths in `config.yaml` (`auth-dir`, the TLS files, `apns.key-file`, the usage
-database) are used as written. Relative ones follow the config file; absolute
+Paths in `config.yaml` (`auth-dir`, the TLS files, the usage database) are
+used as written. Relative ones follow the config file; absolute
 ones must exist on the new machine too, or be edited before the first start.
 
 ## Then

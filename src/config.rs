@@ -115,16 +115,6 @@ pub struct Config {
     /// Which faults send a push notification to the devices that turned them on.
     #[serde(skip_serializing_if = "Notifications::is_default")]
     pub notifications: Notifications,
-    /// Native push for the Fusebox iPhone app, through Apple's push service.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub apns: Option<Apns>,
-    /// Native push for the Fusebox Android app, through Firebase Cloud Messaging.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fcm: Option<Fcm>,
-    /// The push relay mobile apps without direct push keys get their notifications through;
-    /// empty turns it off.
-    #[serde(skip_serializing_if = "is_default_push_relay")]
-    pub push_relay: String,
     /// Only route unprefixed model names to accounts without a `prefix`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub force_model_prefix: bool,
@@ -433,35 +423,6 @@ impl Notifications {
     }
 }
 
-/// The Apple Push Notification service key that sends to the iPhone app: a token
-/// signing key (`AuthKey_<key-id>.p8`) from the developer account the app is signed with.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct Apns {
-    pub team_id: String,
-    pub key_id: String,
-    pub key_file: String,
-    /// The app's bundle ID.
-    #[serde(default = "default_apns_topic")]
-    pub topic: String,
-}
-
-/// Direct Firebase Cloud Messaging push for the Android app, using a Firebase Admin SDK
-/// service account JSON key file.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct Fcm {
-    pub service_account_file: String,
-}
-
-fn is_default_push_relay(url: &String) -> bool {
-    url == crate::push::relay::DEFAULT_URL
-}
-
-fn default_apns_topic() -> String {
-    "com.digitalpals.fusebox".into()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "kebab-case", default)]
 pub struct OAuthAlias {
@@ -603,9 +564,6 @@ impl Default for Config {
             log_format: LogFormat::Text,
             tls: Tls::default(),
             notifications: Notifications::default(),
-            apns: None,
-            fcm: None,
-            push_relay: crate::push::relay::DEFAULT_URL.into(),
             force_model_prefix: false,
             oauth_model_alias: BTreeMap::new(),
             oauth_excluded_models: BTreeMap::new(),
@@ -727,23 +685,6 @@ usage:
 #   renewals-day-before: false # the same a day before
 #   webhooks:                  # the same notifications in chat: Discord, Slack, Teams, Telegram, ntfy or any URL
 #     - https://discord.com/api/webhooks/...
-
-# The same notifications for the Fusebox iPhone app, sent through Apple's push service
-# with a key from the Apple developer account the app is signed with.
-# apns:
-#   team-id: ABCDE12345
-#   key-id: KEY1234567
-#   key-file: /path/to/AuthKey_KEY1234567.p8
-#   topic: com.digitalpals.fusebox   # the app's bundle ID
-#
-# Direct notifications for the Fusebox Android app, sent through Firebase Cloud Messaging
-# with a Firebase service account JSON key.
-# fcm:
-#   service-account-file: /path/to/firebase-service-account.json
-#
-# Without apns or fcm, the apps get them through the Fusebox push relay, sealed so the relay
-# can't read them. Another relay, or "" to turn it off:
-# push-relay: https://push.whombat.com
 
 # Models released after this Fusebox version, served until it knows them. The dashboard's
 # "Add model" writes here; an entry is removed once Fusebox or the provider lists the model.
@@ -1088,23 +1029,6 @@ impl Config {
         for hook in &cfg.notifications.webhooks {
             check_webhook_url(hook).map_err(|e| anyhow::anyhow!("notifications.webhooks: {e}"))?;
         }
-        if let Some(apns) = &cfg.apns {
-            let id = |s: &str| s.len() == 10 && s.chars().all(|c| c.is_ascii_alphanumeric());
-            anyhow::ensure!(id(&apns.team_id), "apns.team-id: use the 10-character team ID");
-            anyhow::ensure!(id(&apns.key_id), "apns.key-id: use the 10-character key ID");
-            anyhow::ensure!(!apns.key_file.trim().is_empty(), "apns.key-file: name the .p8 key file");
-            anyhow::ensure!(!apns.topic.trim().is_empty(), "apns.topic: name the app's bundle ID");
-        }
-        if let Some(fcm) = &cfg.fcm {
-            anyhow::ensure!(
-                !fcm.service_account_file.trim().is_empty(),
-                "fcm.service-account-file: name the Firebase service account JSON file"
-            );
-        }
-        if !cfg.push_relay.is_empty() {
-            let url = url::Url::parse(&cfg.push_relay).map_err(|_| anyhow::anyhow!("push-relay: not a URL"))?;
-            anyhow::ensure!(url.scheme() == "https" || url.host_str() == Some("127.0.0.1"), "push-relay: use https");
-        }
         for (name, caps) in &cfg.model_capabilities {
             anyhow::ensure!(!name.trim().is_empty(), "model-capabilities: empty model name");
             caps.validate()?;
@@ -1320,36 +1244,12 @@ mod tests {
     }
 
     #[test]
-    fn apns_settings_are_checked() {
+    fn settings_of_the_removed_phone_apps_still_load() {
         let cfg = Config::parse(
-            "apns:\n  team-id: ABCDE12345\n  key-id: KEY1234567\n  key-file: /etc/fusebox/AuthKey_KEY1234567.p8\n",
+            "port: 8400\napns:\n  team-id: ABCDE12345\n  key-id: KEY1234567\n  key-file: k.p8\nfcm:\n  service-account-file: f.json\npush-relay: ''\n",
         )
         .unwrap();
-        let apns = cfg.apns.as_ref().unwrap();
-        assert_eq!((apns.team_id.as_str(), apns.topic.as_str()), ("ABCDE12345", "com.digitalpals.fusebox"));
-        assert!(Config::parse("").unwrap().apns.is_none());
-        assert!(!crate::yaml::to_string(&Config::default()).unwrap().contains("apns"), "unset, it isn't written");
-        for (text, problem) in [
-            ("apns: {team-id: ABC, key-id: KEY1234567, key-file: k.p8}", "team-id"),
-            ("apns: {team-id: ABCDE12345, key-id: KEY1234567, key-file: ''}", "key-file"),
-            ("apns: {team-id: ABCDE12345, key-id: KEY1234567, key-file: k.p8, topic: ' '}", "topic"),
-        ] {
-            assert!(format!("{:#}", Config::parse(text).unwrap_err()).contains(problem), "{text}");
-        }
-        assert!(Config::parse("apns: {team-id: ABCDE12345, key-id: KEY1234567, key-file: k.p8, key: x}").is_err());
-    }
-
-    #[test]
-    fn fcm_settings_are_checked() {
-        let cfg = Config::parse("fcm:\n  service-account-file: /etc/fusebox/firebase.json\n").unwrap();
-        assert_eq!(cfg.fcm.as_ref().unwrap().service_account_file, "/etc/fusebox/firebase.json");
-        assert!(Config::parse("").unwrap().fcm.is_none());
-        assert!(!crate::yaml::to_string(&Config::default()).unwrap().contains("fcm"), "unset, it isn't written");
-        assert!(
-            format!("{:#}", Config::parse("fcm: {service-account-file: ' '}").unwrap_err())
-                .contains("service-account-file")
-        );
-        assert!(Config::parse("fcm: {service-account-file: f.json, extra: 1}").is_err());
+        assert_eq!(cfg.port, 8400, "an old config.yaml keeps working; the settings do nothing");
     }
 
     #[test]

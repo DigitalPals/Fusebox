@@ -1,17 +1,13 @@
 //! Push notifications for faults. Devices subscribe from the dashboard (Config,
-//! Notifications) or the iPhone app; a background check works out the faults every 30
-//! seconds and sends each new one, end-to-end encrypted through the browser's push
-//! service, or through Apple's push service to the app.
+//! Notifications); a background check works out the faults every 30 seconds and sends
+//! each new one, end-to-end encrypted through the browser's push service.
 //!
 //! State lives in `<auth-dir>/.web-push.state` (0600): the VAPID key, the subscriptions,
 //! the faults already sent, so a restart does not send them again, and the faults dismissed
-//! from the dashboard's and the app's lists.
+//! from the dashboard's lists.
 
-mod apns;
 mod crypto;
 mod faults;
-mod fcm;
-pub mod relay;
 mod renewals;
 mod webhooks;
 
@@ -89,15 +85,6 @@ pub struct Subscription {
     pub origin: String,
     pub label: String,
     pub created_at: DateTime<Utc>,
-    /// The iPhone app, reached through Apple's push service; Web Push otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub apns: Option<apns::Device>,
-    /// The Android app, reached directly through Firebase Cloud Messaging.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fcm: Option<fcm::Device>,
-    /// A mobile app (iPhone or Android), reached through the push relay with notifications sealed for it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay: Option<relay::Relayed>,
 }
 
 #[derive(Default)]
@@ -112,8 +99,6 @@ pub struct Push {
     path: PathBuf,
     stored: Mutex<Stored>,
     vapid: Mutex<Option<Arc<crypto::Vapid>>>,
-    apns: apns::Tokens,
-    fcm: fcm::Tokens,
     tracker: Mutex<Tracker>,
     /// Since when each dismissed fault has been missing from the faults.
     absent: Mutex<HashMap<String, Instant>>,
@@ -122,19 +107,26 @@ pub struct Push {
 impl Push {
     pub fn load(auth_dir: &Path) -> Self {
         let path = auth_dir.join(STATE_FILE);
-        let stored = match std::fs::read(&path) {
+        let mut stored = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
                 tracing::warn!("{} is unreadable ({e}); push notifications start over", path.display());
                 Stored::default()
             }),
             Err(_) => Stored::default(),
         };
+        // The iPhone and Android apps, which are gone, registered without a browser's keys.
+        let devices = stored.subscriptions.len();
+        stored.subscriptions.retain(|s| !s.p256dh.is_empty());
+        let apps = devices - stored.subscriptions.len();
+        if apps > 0 {
+            tracing::info!(
+                "left out {apps} iPhone or Android app device(s): the apps are no longer supported; install the dashboard on the phone for notifications"
+            );
+        }
         Self {
             path,
             stored: Mutex::new(stored),
             vapid: Mutex::new(None),
-            apns: apns::Tokens::default(),
-            fcm: fcm::Tokens::default(),
             tracker: Mutex::default(),
             absent: Mutex::default(),
         }
@@ -641,40 +633,10 @@ async fn notify(app: &App, fault: &Fault, badge: usize) {
     }
 }
 
-/// One push to one device: through Apple's push service to the iPhone app, or
-/// encrypted through the browser's push service. The Web Push payload uses the
-/// Declarative Web Push shape, which Safari can show by itself; the dashboard's service
+/// One push to one device, encrypted through the browser's push service. The payload uses
+/// the Declarative Web Push shape, which Safari can show by itself; the dashboard's service
 /// worker reads the same fields elsewhere.
 async fn deliver(app: &App, sub: &Subscription, fault: &Fault, badge: usize, urgency: &str) -> Result<StatusCode> {
-    if let Some(device) = &sub.relay {
-        let client = app.http.control(None);
-        let relay_url = app.cfg().push_relay.clone();
-        return relay::send(&client, &relay_url, device, fault, badge, urgency == "high", TTL_SECONDS).await;
-    }
-    if let Some(device) = &sub.apns {
-        let cfg = app.cfg();
-        let client = app.http.control(None);
-        let (base, high) = (device.environment.base(), urgency == "high");
-        return apns::send(&client, base, &app.push.apns, cfg.apns.as_ref(), device, fault, badge, high, TTL_SECONDS)
-            .await;
-    }
-    if let Some(device) = &sub.fcm {
-        let cfg = app.cfg();
-        let client = app.http.control(None);
-        let high = urgency == "high";
-        return fcm::send(
-            &client,
-            fcm::base_url(),
-            &app.push.fcm,
-            cfg.fcm.as_ref(),
-            device,
-            fault,
-            badge,
-            high,
-            TTL_SECONDS,
-        )
-        .await;
-    }
     let payload = json!({
         "web_push": 8030,
         "notification": {
@@ -716,8 +678,6 @@ pub fn router() -> Router<Arc<App>> {
     Router::new()
         .route("/push", get(status))
         .route("/push/subscriptions", post(subscribe))
-        .route("/push/apns", post(subscribe_apns))
-        .route("/push/fcm", post(subscribe_fcm))
         .route("/push/subscriptions/{id}", delete(unsubscribe))
         .route("/push/test", post(test))
         .route("/push/webhooks/test", post(test_webhook))
@@ -794,39 +754,18 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         .subscriptions()
         .iter()
         .map(|s| {
-            let kind = if s.fcm.is_some() || s.relay.as_ref().and_then(|r| r.platform.as_deref()) == Some("fcm") {
-                "fcm"
-            } else if s.apns.is_some() || s.relay.is_some() {
-                "apns"
-            } else {
-                "web"
-            };
-            let via = if s.relay.is_some() {
-                Some("relay")
-            } else if s.apns.is_some() || s.fcm.is_some() {
-                Some("direct")
-            } else {
-                None
-            };
             json!({
                 "id": s.id,
                 "label": s.label,
                 "origin": s.origin,
                 "endpoint": s.endpoint,
                 "created_at": s.created_at,
-                "kind": kind,
-                "via": via,
             })
         })
         .collect();
-    let cfg = app.cfg();
-    let relay = (!cfg.push_relay.is_empty()).then(|| cfg.push_relay.clone());
     Json(json!({
         "public_key": vapid.public_key,
         "subscriptions": devices,
-        "apns": cfg.apns.is_some(),
-        "fcm": cfg.fcm.is_some(),
-        "relay": relay,
     }))
     .into_response()
 }
@@ -847,9 +786,9 @@ struct Keys {
 }
 
 /// A device label as people typed or the device named itself.
-fn clean_label(label: &str, fallback: &str) -> String {
+fn clean_label(label: &str) -> String {
     let label: String = label.trim().chars().filter(|c| !c.is_control()).take(80).collect();
-    if label.is_empty() { fallback.into() } else { label }
+    if label.is_empty() { "Browser".into() } else { label }
 }
 
 fn validate(new: NewSubscription) -> Result<Subscription> {
@@ -870,11 +809,8 @@ fn validate(new: NewSubscription) -> Result<Subscription> {
         p256dh: new.keys.p256dh,
         auth: new.keys.auth,
         origin: origin.origin().ascii_serialization(),
-        label: clean_label(&new.label, "Browser"),
+        label: clean_label(&new.label),
         created_at: Utc::now(),
-        apns: None,
-        fcm: None,
-        relay: None,
     })
 }
 
@@ -883,131 +819,6 @@ async fn subscribe(State(app): State<Arc<App>>, Json(new): Json<NewSubscription>
         Ok(sub) => add(&app, sub),
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
-}
-
-#[derive(Deserialize)]
-struct NewApnsDevice {
-    /// Direct: the device token, for a Fusebox holding the app's APNs key.
-    #[serde(default)]
-    token: Option<String>,
-    #[serde(default)]
-    environment: Option<apns::Environment>,
-    /// Through the push relay: the handle the relay gave the device, and its key.
-    #[serde(default)]
-    relay: Option<NewRelayed>,
-    #[serde(default)]
-    label: String,
-}
-
-#[derive(Deserialize)]
-struct NewRelayed {
-    handle: String,
-    key: String,
-}
-
-/// The iPhone app registers here, with its device token when this Fusebox holds the
-/// app's APNs key, or with its relay handle and key otherwise. Registering the same
-/// token or handle again updates the device.
-async fn subscribe_apns(State(app): State<Arc<App>>, Json(new): Json<NewApnsDevice>) -> Response {
-    let cfg = app.cfg();
-    let (endpoint, apns, relay) = match (new.relay, new.token, new.environment) {
-        (Some(r), _, _) => {
-            if cfg.push_relay.is_empty() {
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "The push relay is turned off on this Fusebox (push-relay in config.yaml)",
-                );
-            }
-            match relay::Relayed::new(&r.handle, &r.key) {
-                Ok(d) => (d.endpoint(), None, Some(d)),
-                Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (None, Some(token), Some(environment)) => {
-            if cfg.apns.is_none() {
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "This Fusebox can't send to the iPhone app directly: register through the push relay, or set apns in config.yaml with the app's push key",
-                );
-            }
-            match apns::Device::new(&token, environment) {
-                Ok(d) => (d.endpoint(), Some(d), None),
-                Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        _ => return error(StatusCode::BAD_REQUEST, "Send token and environment, or relay with handle and key"),
-    };
-    let sub = Subscription {
-        id: uuid::Uuid::new_v4().simple().to_string(),
-        endpoint,
-        p256dh: String::new(),
-        auth: String::new(),
-        origin: String::new(),
-        label: clean_label(&new.label, "iPhone"),
-        created_at: Utc::now(),
-        apns,
-        fcm: None,
-        relay,
-    };
-    add(&app, sub)
-}
-
-#[derive(Deserialize)]
-struct NewFcmDevice {
-    /// Direct: the FCM registration token, for a Fusebox holding a Firebase service account key.
-    #[serde(default)]
-    token: Option<String>,
-    /// Through the push relay: the handle the relay gave the device, and its key.
-    #[serde(default)]
-    relay: Option<NewRelayed>,
-    #[serde(default)]
-    label: String,
-}
-
-/// The Android app registers here, with its FCM token when this Fusebox holds a Firebase
-/// service account key, or with its relay handle and key otherwise.
-async fn subscribe_fcm(State(app): State<Arc<App>>, Json(new): Json<NewFcmDevice>) -> Response {
-    let cfg = app.cfg();
-    let (endpoint, fcm, relay) = match (new.relay, new.token) {
-        (Some(r), _) => {
-            if cfg.push_relay.is_empty() {
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "The push relay is turned off on this Fusebox (push-relay in config.yaml)",
-                );
-            }
-            match relay::Relayed::with_platform(&r.handle, &r.key, Some("fcm")) {
-                Ok(d) => (d.endpoint(), None, Some(d)),
-                Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (None, Some(token)) => {
-            if cfg.fcm.is_none() {
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "This Fusebox can't send to the Android app directly: register through the push relay, or set fcm in config.yaml",
-                );
-            }
-            match fcm::Device::new(&token) {
-                Ok(d) => (d.endpoint(), Some(d), None),
-                Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        _ => return error(StatusCode::BAD_REQUEST, "Send token, or relay with handle and key"),
-    };
-    let sub = Subscription {
-        id: uuid::Uuid::new_v4().simple().to_string(),
-        endpoint,
-        p256dh: String::new(),
-        auth: String::new(),
-        origin: String::new(),
-        label: clean_label(&new.label, "Android"),
-        created_at: Utc::now(),
-        apns: None,
-        fcm,
-        relay,
-    };
-    add(&app, sub)
 }
 
 fn add(app: &App, sub: Subscription) -> Response {
