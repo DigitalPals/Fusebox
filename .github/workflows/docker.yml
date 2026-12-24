@@ -39,8 +39,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       # The compiled dependencies are all that is worth keeping for the next run: Fusebox itself
-      # changes every time. Tags read this too, and only main and tags write it. A tag's profile
-      # is another one, so nothing compiled for edge goes into a release.
+      # changes every time.
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -84,6 +83,33 @@ jobs:
           name: digest-${{ strategy.job-index }}
           path: /tmp/digests/
           retention-days: 1
+
+  # A version's image starts from the dependencies this keeps for it. Beside main's image, which
+  # doesn't wait for it; it compiles something only when a dependency or the Rust version changed.
+  release-dependencies:
+    name: dependencies for a release (${{ matrix.platform }})
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux/amd64, runner: ubuntu-24.04 }
+          - { platform: linux/arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: dependencies
+          build-args: FUSEBOX_PROFILE=release
+          platforms: ${{ matrix.platform }}
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=release-${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.platform }}
 
   publish:
     needs: build
