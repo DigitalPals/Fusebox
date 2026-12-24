@@ -49,8 +49,8 @@ jobs:
           outputs: type=cacheonly
           cache-from: type=gha,scope=${{ env.PROFILE }}-${{ matrix.platform }}
           cache-to: type=gha,mode=max,scope=${{ env.PROFILE }}-${{ matrix.platform }}
-      # The default image (root, CLIProxyAPI's layout), then the nonroot one; both find what
-      # was built before them in this job's builder.
+      # The default image (root, CLIProxyAPI's layout), then the nonroot one, which reuses the
+      # first's build stage.
       - id: build
         uses: docker/build-push-action@v6
         with:
@@ -60,6 +60,7 @@ jobs:
             FUSEBOX_COMMIT=${{ github.sha }}
             FUSEBOX_PROFILE=${{ env.PROFILE }}
           platforms: ${{ matrix.platform }}
+          cache-from: type=gha,scope=${{ env.PROFILE }}-${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - id: nonroot
         uses: docker/build-push-action@v6
@@ -70,6 +71,7 @@ jobs:
             FUSEBOX_COMMIT=${{ github.sha }}
             FUSEBOX_PROFILE=${{ env.PROFILE }}
           platforms: ${{ matrix.platform }}
+          cache-from: type=gha,scope=${{ env.PROFILE }}-${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - name: Export digests
         run: |
