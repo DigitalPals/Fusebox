@@ -10,7 +10,9 @@ COPY .cargo .cargo
 # A minimal root builds both runtime and build dependencies without UI/source.
 # What that root built of Fusebox itself is removed again, or the next stage would keep
 # its empty build script's result. Cargo keeps a package's own files in
-# target/release/build/<package> since Rust 1.100; an older Rust needs other paths.
+# target/<profile>/build/<package> since Rust 1.100; an older Rust needs other paths.
+# `release`, or `edge` for main's images (Cargo.toml, docker.yml).
+ARG FUSEBOX_PROFILE=release
 RUN mkdir src \
  && printf 'fn main() {}\n' > src/main.rs \
  && printf 'fn main() {}\n' > build.rs
@@ -18,8 +20,8 @@ RUN mkdir src \
 # and log locations, a smaller binary); both stages pass the same flags.
 RUN cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" \
  && export RUSTFLAGS="$(for src in "$CARGO_HOME"/registry/src/*/; do printf -- '--remap-path-prefix=%s= ' "$src"; done)" \
- && cargo build --release --locked \
- && rm -rf target/release/fusebox target/release/fusebox.d target/release/build/fusebox
+ && cargo build --profile "$FUSEBOX_PROFILE" --locked \
+ && cd "target/$FUSEBOX_PROFILE" && rm -rf fusebox fusebox.d build/fusebox
 
 FROM dependencies AS build
 COPY build.rs ./
@@ -32,13 +34,14 @@ ENV FUSEBOX_COMMIT=${FUSEBOX_COMMIT}
 # supports RELR) and fold identical functions. Other architectures keep their
 # usual linker settings.
 RUN export RUSTFLAGS="$(for src in "$CARGO_HOME"/registry/src/*/; do printf -- '--remap-path-prefix=%s= ' "$src"; done)" \
- && cargo build --release --locked \
- && target/release/fusebox --version \
- && if [ "$(uname -m)" = x86_64 ]; then readelf --dynamic target/release/fusebox | grep -q '(RELR)'; fi
+ && cargo build --profile "$FUSEBOX_PROFILE" --locked \
+ && cp "target/$FUSEBOX_PROFILE/fusebox" /fusebox \
+ && /fusebox --version \
+ && if [ "$(uname -m)" = x86_64 ]; then readelf --dynamic /fusebox | grep -q '(RELR)'; fi
 # CLIProxyAPI's image runs ./CLIProxyAPI from /CLIProxyAPI and keeps sign-ins in
 # /root/.cli-proxy-api; keep both paths working.
 RUN mkdir -p /out/CLIProxyAPI /out/root/.cli-proxy-api \
- && cp target/release/fusebox /out/fusebox \
+ && cp /fusebox /out/fusebox \
  && ln -s /usr/local/bin/fusebox /out/CLIProxyAPI/CLIProxyAPI
 
 # Runs as an unprivileged user (uid 65532) instead of root: `--target nonroot`, published

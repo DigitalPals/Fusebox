@@ -12,6 +12,8 @@ permissions:
 
 env:
   IMAGE: ghcr.io/digitalpals/fusebox
+  # main's image (edge) is linked in parallel; a version's image is the release build (Cargo.toml).
+  PROFILE: ${{ github.ref == 'refs/heads/main' && 'edge' || 'release' }}
 
 # Replace superseded main builds; every tag or other dispatch has its own group.
 concurrency:
@@ -36,27 +38,41 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # The default image (root, CLIProxyAPI's layout), then the nonroot one; the
-      # second reuses the first's build stage from the cache.
+      # The compiled dependencies are all that is worth keeping for the next run: Fusebox itself
+      # changes every time.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: dependencies
+          build-args: FUSEBOX_PROFILE=${{ env.PROFILE }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=${{ env.PROFILE }}-${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=${{ env.PROFILE }}-${{ matrix.platform }}
+      # The default image (root, CLIProxyAPI's layout), then the nonroot one, which reuses the
+      # first's build stage.
       - id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           target: default
-          build-args: FUSEBOX_COMMIT=${{ github.sha }}
+          build-args: |
+            FUSEBOX_COMMIT=${{ github.sha }}
+            FUSEBOX_PROFILE=${{ env.PROFILE }}
           platforms: ${{ matrix.platform }}
+          cache-from: type=gha,scope=${{ env.PROFILE }}-${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.platform }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
       - id: nonroot
         uses: docker/build-push-action@v6
         with:
           context: .
           target: nonroot
-          build-args: FUSEBOX_COMMIT=${{ github.sha }}
+          build-args: |
+            FUSEBOX_COMMIT=${{ github.sha }}
+            FUSEBOX_PROFILE=${{ env.PROFILE }}
           platforms: ${{ matrix.platform }}
+          cache-from: type=gha,scope=${{ env.PROFILE }}-${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.platform }}
       - name: Export digests
         run: |
           mkdir -p /tmp/digests/default /tmp/digests/nonroot
@@ -69,6 +85,33 @@ jobs:
           name: digest-${{ strategy.job-index }}
           path: /tmp/digests/
           retention-days: 1
+
+  # A version's image starts from the dependencies this keeps for it. Beside main's image, which
+  # doesn't wait for it; it compiles something only when a dependency or the Rust version changed.
+  release-dependencies:
+    name: dependencies for a release (${{ matrix.platform }})
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux/amd64, runner: ubuntu-24.04 }
+          - { platform: linux/arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: dependencies
+          build-args: FUSEBOX_PROFILE=release
+          platforms: ${{ matrix.platform }}
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=release-${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.platform }}
 
   publish:
     needs: build
