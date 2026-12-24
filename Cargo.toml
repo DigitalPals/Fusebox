@@ -71,6 +71,13 @@ codegen-units = 1
 strip = true
 opt-level = 3
 
+# The Docker image of `main` (edge) only: the same optimisation level, but linked in
+# parallel. It compiles in about two thirds of the time; releases use [profile.release].
+[profile.edge]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
 # Optional size-first build; keep normal releases optimized for runtime speed.
 [profile.compact]
 inherits = "release"

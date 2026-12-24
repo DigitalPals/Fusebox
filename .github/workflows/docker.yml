@@ -12,6 +12,8 @@ permissions:
 
 env:
   IMAGE: ghcr.io/digitalpals/fusebox
+  # main's image (edge) is linked in parallel; a version's image is the release build (Cargo.toml).
+  PROFILE: ${{ github.ref == 'refs/heads/main' && 'edge' || 'release' }}
 
 # Replace superseded main builds; every tag or other dispatch has its own group.
 concurrency:
@@ -36,27 +38,40 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # The default image (root, CLIProxyAPI's layout), then the nonroot one; the
-      # second reuses the first's build stage from the cache.
+      # The compiled dependencies are all that is worth keeping for the next run: Fusebox itself
+      # changes every time. Tags read this too, and only main and tags write it. A tag's profile
+      # is another one, so nothing compiled for edge goes into a release.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: dependencies
+          build-args: FUSEBOX_PROFILE=${{ env.PROFILE }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=${{ env.PROFILE }}-${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=${{ env.PROFILE }}-${{ matrix.platform }}
+      # The default image (root, CLIProxyAPI's layout), then the nonroot one; both find what
+      # was built before them in this job's builder.
       - id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           target: default
-          build-args: FUSEBOX_COMMIT=${{ github.sha }}
+          build-args: |
+            FUSEBOX_COMMIT=${{ github.sha }}
+            FUSEBOX_PROFILE=${{ env.PROFILE }}
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.platform }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
       - id: nonroot
         uses: docker/build-push-action@v6
         with:
           context: .
           target: nonroot
-          build-args: FUSEBOX_COMMIT=${{ github.sha }}
+          build-args: |
+            FUSEBOX_COMMIT=${{ github.sha }}
+            FUSEBOX_PROFILE=${{ env.PROFILE }}
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.platform }}
       - name: Export digests
         run: |
           mkdir -p /tmp/digests/default /tmp/digests/nonroot
