@@ -2741,11 +2741,6 @@ document.addEventListener('click', (e) => {
       e.stopPropagation();
       closeSide({ route: true });
       return openRequests({ sess: id });
-    case 'clear-pill':
-      if (id === 'acc') S.reqAcc = null; else S.reqSess = null;
-      syncRequestsHash();
-      refreshRequests();
-      return $('#req-filter')?.focus();
     case 'req-chip':
       S.reqChip = id;
       syncRequestsHash();
