@@ -121,12 +121,14 @@ fn link_probe(args: &[&str]) -> bool {
 /// until it changes. Assets are listed after every asset they name.
 fn build_assets() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    let mut declarations = String::from("static ASSETS: [(&str, Asset); 11] = [\n");
+    let mut declarations = String::new();
+    let mut count = 0;
     let mut versions: Vec<(String, String)> = Vec::new();
     for (path, file, content_type) in [
         ("app.js", "app.js", "text/javascript; charset=utf-8"),
         ("usage.js", "usage.js", "text/javascript; charset=utf-8"),
         ("playground.js", "playground.js", "text/javascript; charset=utf-8"),
+        ("clients.js", "clients.js", "text/javascript; charset=utf-8"),
         ("config.js", "config.js", "text/javascript; charset=utf-8"),
         ("home.js", "home.js", "text/javascript; charset=utf-8"),
         ("i18n-zh.js", "i18n-zh.js", "text/javascript; charset=utf-8"),
@@ -157,11 +159,12 @@ fn build_assets() {
         declarations.push_str(&format!(
             "({path:?}, Asset::new(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}.gz\")), {content_type:?}, {etag:?}, {gzip_etag:?}, {version:?})),\n"
         ));
+        count += 1;
         if path != "/" {
             versions.push((format!("/ui/{file}"), version));
         }
     }
-    declarations.push_str("];\n");
+    let declarations = format!("static ASSETS: [(&str, Asset); {count}] = [\n{declarations}];\n");
     write_changed(&out.join("ui-assets.rs"), declarations.as_bytes());
 }
 

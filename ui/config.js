@@ -1,31 +1,13 @@
 'use strict';
 
-const CONFIG_SECTIONS = [
-  ['clients', 'Clients'], ['server', 'Server'], ['access', 'Access'], ['routing', 'Routing'], ['connections', 'Connections'],
-  ['providers', 'Providers'], ['models', 'Model rules'], ['notifications', 'Notifications'], ['diagnostics', 'Diagnostics'], ['yaml', 'YAML file'],
-];
-const CONFIG_DESCRIPTIONS = {
-  clients: 'The endpoint, a key for each machine or tool, and how to set each one up.',
-  server: 'Where Fusebox listens and where it keeps sign-in files.',
-  access: 'Who can use the proxy and the dashboard.',
-  routing: 'How Fusebox picks an account for each request.',
-  connections: 'How Fusebox reaches the providers.',
-  providers: 'API keys used alongside your signed-in accounts.',
-  models: 'Rules for signed-in accounts. API key model rules are set under Providers.',
-  notifications: 'Push notifications on your phone or computer, and messages in chat, when something trips. The events apply to all of them.',
-  diagnostics: 'Logging, and settings in the file that Fusebox ignores.',
-  yaml: 'The whole config.yaml, including settings the other sections don\u2019t cover. Changes are checked before they are applied.',
-};
-// Which section shows each setting, for the unsaved-changes dots.
-const CONFIG_KEY_SECTION = {
-  host: 'server', port: 'server', 'auth-dir': 'server', tls: 'server',
-  'api-keys': 'clients', 'named-clients': 'clients', 'management-key': 'access', 'management-allow-remote': 'access',
-  routing: 'routing', 'five-hour-reserve-percent': 'routing', 'banked-reset-policy': 'routing', 'window-starter': 'routing', 'request-retry': 'routing', 'session-affinity': 'routing',
-  'session-affinity-idle-seconds': 'routing', 'provider-session-idle-seconds': 'routing', 'force-model-prefix': 'routing', 'first-token-timeout-seconds': 'routing',
-  'model-groups': 'routing', 'background-model': 'routing', 'prompt-cache': 'routing', 'latency-routing': 'routing', 'translation': 'routing', 'embeddings': 'connections', 'stream-limits': 'connections', 'request-limits': 'connections', 'log-format': 'diagnostics',
-  'proxy-url': 'connections', 'codex-websockets': 'connections', 'claude-cloak': 'connections', 'claude-subscription-fast-mode': 'connections', 'banked-resets': 'connections',
-  'oauth-model-alias': 'models', 'oauth-excluded-models': 'models', 'extra-models': 'models', 'model-capabilities': 'models', notifications: 'notifications', debug: 'diagnostics',
-};
+// Settings: one page with everything that isn't about one account, client or model. Each
+// setting is described once, in SETTING_GROUPS, and the page, its search field, Find
+// anything and the save bar all read it there. The controls, the save bar and the review
+// sheet also work on the other pages that hold settings (CONFIG_PAGES).
+//
+// Edits collect in S.config.values until they are saved; S.config.saved is what the file
+// says. One kind of edit at a time: the form, or the settings file as text.
+
 const CONFIG_OAUTH = [['claude', 'Claude'], ['codex', 'Codex'], ['antigravity', 'Antigravity'], ['kimi', 'Kimi'], ['xai', 'Grok'], ['meta', 'Meta'], ['devin', 'Devin'], ['vertex', 'Vertex AI']];
 const CONFIG_PROVIDERS = [
   ['claude', 'Claude', 'claude-api-key'], ['codex', 'OpenAI / Codex', 'codex-api-key'],
@@ -59,55 +41,73 @@ function configChanges() {
 
 function configDirty() { return Object.keys(configChanges()).length > 0; }
 
+
 function configHelp(path, text) {
   return text ? `<small id="${configId(path)}-help">${esc(text)}</small>` : '';
 }
 
-// A text, number or secret input. `bare` keeps the label for screen readers only (list rows).
-function configField(path, label, opts = {}) {
+// The input of a text, number or secret setting. `scale` shows a value in a larger unit than
+// the file keeps (megabytes for bytes); `private` hides it while emails and keys are hidden.
+function configInput(path, label, opts = {}) {
   const value = configGet(path);
   const id = configId(path);
   const error = S.config.errors[id];
   const secret = opts.type === 'password';
   const editing = S.config.secrets[JSON.stringify(path)];
-  const shown = secret && value && !editing ? '' : value ?? '';
+  const scaled = opts.scale && typeof value === 'number' ? Number((value / opts.scale).toPrecision(12)) : value;
+  const shown = secret && value && !editing ? '' : scaled ?? '';
   const placeholder = secret && value && !editing ? 'Saved key · leave unchanged' : opts.placeholder || '';
-  const input = `<input id="${id}" data-cfg="${configPath(path)}" ${opts.nullable ? 'data-nullable="true"' : ''}
-    type="${opts.type || 'text'}" value="${esc(shown)}" placeholder="${esc(placeholder)}" ${secret ? 'data-secret="true"' : ''}
+  const hide = opts.private && S.private;
+  return `<input id="${id}" data-cfg="${configPath(path)}" ${opts.nullable ? 'data-nullable="true"' : ''} ${opts.scale ? `data-scale="${opts.scale}"` : ''}
+    type="${hide ? 'password' : opts.type || 'text'}" value="${esc(shown)}" placeholder="${esc(placeholder)}" ${secret ? 'data-secret="true"' : ''}
     ${opts.mono === false ? 'style="font-family:var(--sans)"' : 'spellcheck="false"'} ${opts.disabled ? 'disabled' : ''}
     ${opts.required && !(secret && value) ? 'required' : ''} ${opts.min != null ? `min="${opts.min}"` : ''}
-    ${opts.max != null ? `max="${opts.max}"` : ''} ${opts.type === 'number' ? 'step="1"' : ''}
-    ${secret ? 'autocomplete="new-password"' : 'autocomplete="off"'}
+    ${opts.max != null ? `max="${opts.max}"` : ''} ${opts.type === 'number' ? `step="${opts.scale ? 'any' : '1'}"` : ''}
+    ${secret || hide ? 'autocomplete="new-password"' : 'autocomplete="off"'}
     aria-describedby="${opts.help ? `${id}-help ` : ''}${id}-error" ${error ? 'aria-invalid="true"' : ''}>`;
-  const badge = opts.restart ? '<span class="cfg-badge">Needs restart</span>' : '';
-  return `<div class="field ${opts.wide ? 'wide' : ''} ${opts.cls || ''}"><label for="${id}"${opts.bare ? ' class="sr-only"' : ''}>${esc(label)}${badge}</label>
-    ${secret ? `<div class="cfg-secret">${input}<button type="button" class="btn ghost" data-config-act="reveal" data-path="${configPath(path)}" aria-label="Show ${esc(label)}">Show</button>
-      ${value && !opts.bare ? `<button type="button" class="btn ghost" data-config-act="clear-secret" data-path="${configPath(path)}" aria-label="Clear ${esc(label)}">Clear</button>` : ''}</div>` : input}
-    ${configHelp(path, opts.help)}<small id="${id}-error" class="cfg-error" data-error-for="${id}">${esc(error || '')}</small></div>`;
+}
+const configErrorHTML = (path) => `<small id="${configId(path)}-error" class="cfg-error" data-error-for="${configId(path)}">${esc(S.config.errors[configId(path)] || '')}</small>`;
+
+// A secret's input with its Show and Clear buttons.
+function configSecretHTML(path, label, opts = {}) {
+  return `<div class="cfg-secret">${configInput(path, label, opts)}<button type="button" class="btn ghost" data-config-act="reveal" data-path="${configPath(path)}" aria-label="Show ${esc(label)}">Show</button>
+    ${configGet(path) && !opts.bare ? `<button type="button" class="btn ghost" data-config-act="clear-secret" data-path="${configPath(path)}" aria-label="Clear ${esc(label)}">Clear</button>` : ''}</div>`;
 }
 
-// Segmented choice (a few short options) for a setting.
-function configChoice(path, label, options, help = '') {
+// A labelled field. `bare` keeps the label for screen readers only (list rows).
+function configField(path, label, opts = {}) {
+  const badge = opts.restart ? '<span class="cfg-badge">Needs a restart</span>' : '';
+  return `<div class="field ${opts.wide ? 'wide' : ''} ${opts.cls || ''}"><label for="${configId(path)}"${opts.bare ? ' class="sr-only"' : ''}>${esc(label)}${badge}</label>
+    ${opts.type === 'password' ? configSecretHTML(path, label, opts) : configInput(path, label, opts)}
+    ${configHelp(path, opts.help)}${configErrorHTML(path)}</div>`;
+}
+
+// The buttons of a choice between a few short options.
+function configSeg(path, options) {
   const value = JSON.stringify(configGet(path) ?? null);
-  const id = configId(path);
-  return `<div class="cfg-choice wide"><span id="${id}-label">${esc(label)}</span>
-    <div class="seg" role="group" aria-labelledby="${id}-label">${options.map(([v, text]) => `<button type="button" data-config-act="choice" data-path="${configPath(path)}" data-value="${esc(JSON.stringify(v))}" aria-pressed="${value === JSON.stringify(v)}">${esc(text)}</button>`).join('')}</div>
+  return `<div class="seg" role="group" aria-labelledby="${configId(path)}-label">${options.map(([v, text]) => `<button type="button" data-config-act="choice" data-path="${configPath(path)}" data-value="${esc(JSON.stringify(v))}" aria-pressed="${value === JSON.stringify(v)}">${esc(text)}</button>`).join('')}</div>`;
+}
+function configChoice(path, label, options, help = '') {
+  return `<div class="cfg-choice wide"><span id="${configId(path)}-label">${esc(label)}</span>
+    ${configSeg(path, options)}
     ${configHelp(path, help)}</div>`;
 }
 
 // Option cards for a choice whose options need a sentence each (routing strategy).
-function configCards(path, label, options) {
+function configCards(path, options) {
   const value = configGet(path);
-  return `<div class="cfg-choice wide"><span id="${configId(path)}-label">${esc(label)}</span>
-    <div class="opt-cards" role="radiogroup" aria-labelledby="${configId(path)}-label">${options.map(([v, title, desc]) => `<button type="button" class="opt-card" role="radio" aria-checked="${value === v}" data-config-act="choice" data-path="${configPath(path)}" data-value="${esc(JSON.stringify(v))}">
-      <span class="ring" aria-hidden="true"></span><span class="cell2"><span>${esc(title)}</span><span>${esc(desc)}</span></span></button>`).join('')}</div></div>`;
+  return `<div class="opt-cards" role="group" aria-labelledby="${configId(path)}-label">${options.map(([v, title, desc]) => `<button type="button" class="opt-card" aria-pressed="${value === v}" data-config-act="choice" data-path="${configPath(path)}" data-value="${esc(JSON.stringify(v))}"><b>${esc(title)}</b><span>${esc(desc)}</span></button>`).join('')}</div>`;
 }
 
+function configToggle(path, { help = '', disabled = false, on = !!configGet(path) } = {}) {
+  const id = configId(path);
+  return `<button id="${id}" type="button" class="switch" role="switch" aria-checked="${on}" aria-labelledby="${id}-label"
+      ${help ? `aria-describedby="${id}-help"` : ''} data-config-act="switch" data-path="${configPath(path)}"${disabled ? ' disabled' : ''}></button>`;
+}
 function configSwitch(path, label, help = '', restart = false) {
   const id = configId(path);
-  return `<div class="cfg-toggle wide"><div><label id="${id}-label" for="${id}">${esc(label)}${restart ? '<span class="cfg-badge">Needs restart</span>' : ''}</label>${configHelp(path, help)}</div>
-    <button id="${id}" type="button" class="switch" role="switch" aria-checked="${!!configGet(path)}" aria-labelledby="${id}-label"
-      ${help ? `aria-describedby="${id}-help"` : ''} data-config-act="switch" data-path="${configPath(path)}"></button></div>`;
+  return `<div class="cfg-toggle wide"><div><label id="${id}-label" for="${id}">${esc(label)}${restart ? '<span class="cfg-badge">Needs a restart</span>' : ''}</label>${configHelp(path, help)}</div>
+    ${configToggle(path, { help })}</div>`;
 }
 
 function configRemove(path, label = 'Remove row') {
@@ -146,758 +146,356 @@ function configHeaders(path) {
     ${Object.entries(headers).map(([key], i) => `<div class="cfg-row"><div class="field"><label class="sr-only" for="${configId([...path, i, 'key'])}">Header name ${i + 1}</label>
       <input id="${configId([...path, i, 'key'])}" type="text" value="${esc(key)}" data-header-path="${configPath(path)}" data-header-key="${esc(key)}" data-header-index="${i}" required autocomplete="off" spellcheck="false">
       <small class="cfg-error" data-header-error="true">${esc(S.config.errors[configId([...path, i, 'key'])] || '')}</small></div>
-      <span class="arrow" aria-hidden="true">:</span>${configField([...path, key], `${key} value`, { bare: true, placeholder: 'Value' })}
+      <span class="arrow" aria-hidden="true">:</span>${configField([...path, key], `${key} value`, { bare: true, private: true, placeholder: 'Value' })}
       <button type="button" class="btn danger" data-config-act="remove-header" data-path="${configPath(path)}" data-key="${esc(key)}" aria-label="Remove ${esc(key)} header">Remove</button></div>`).join('') || '<p class="cfg-empty">No extra headers configured.</p>'}</div>`;
 }
 
-// Config, Clients: the endpoint and a key for each client, each with a name, so the Usage
-// page shows who used what and limits can apply. Shared keys from before (api-keys) are
-// listed until each is named; none are made here. Changes here are saved at once.
-function configClientsHTML() {
-  loadClientUsage();
-  const open = !sharedKeys().length && !(configGet(['named-clients']) || []).length;
-  const help = open
-    ? 'Fusebox takes requests without a key until you add a client. Give each machine or tool its own, and the Usage page shows each by name.'
-    : 'Each client sends its own key. Give each machine or tool its own, and the Usage page shows each by name.';
-  return `<div class="cfg-clients">${endpointItemHTML()}<p class="cfg-description">${help}</p></div>
-    ${open ? `<div class="setup" data-setup="">${setupHTML()}</div>` : ''}
-    ${sharedKeys().length ? `<div class="cfg-divider"></div><div class="cfg-list" id="shared-keys">${sharedKeysHTML()}</div>` : ''}
-    <div class="cfg-divider"></div>
-    <div class="cfg-list" id="named-clients">${namedClientsHTML()}</div>
-    <div class="cfg-divider"></div>
-    <div class="cfg-list" id="connected-now">${connectedHTML()}</div>`;
-}
 
-const sharedKeys = () => configGet(['api-keys']) || [];
+// ---------------------------------------------------------------- every setting
 
-// Named clients: a key per machine or tool. Other tools (Whombat, for one) add their own
-// through the same settings API. A row has one thing open at a time.
-const NAMED_ROW = { open: null, setup: null, confirm: null, replace: null, rename: null, renameLabel: '', renameError: '', limits: null, limitsError: '', limitsDraft: null, addresses: null };
-const namedIdle = () => ({ adding: false, label: '', error: '', created: null, replaced: false, shown: {}, ...NAMED_ROW,
-  shared: { naming: null, label: '', error: '', confirm: null } });
+const MB = 1048576;
+// One setting. `kind` picks its control; `old` holds what it was called before, for the
+// searches; `on` leaves it out while it has nothing to do.
+const setting = (kind, path, label, help = '', old = '', more = {}) => ({ kind, path, key: path.join('.'), label, help, old, ...more });
+const onOff = (path, label, help, old, more) => setting('switch', path, label, help, old, more);
+const number = (path, label, unit, help, old, more) => setting('number', path, label, help, old, { unit, min: 0, ...more });
+const text = (path, label, help, old, more) => setting('text', path, label, help, old, more);
+const choice = (path, label, help, old, options, more) => setting('choice', path, label, help, old, { options, ...more });
+// Something with a layout of its own: `html` draws it whole.
+const block = (path, label, old, html, more) => setting('block', path, label, '', old, { html, ...more });
 
-// "Whombat · Cybex BV" → "whombat-cybex-bv": lowercase letters, digits and dashes, at most 40, not taken.
-function namedClientId(label, taken) {
-  const base = String(label).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40).replace(/-$/, '') || 'client';
-  let id = base;
-  for (let n = 2; taken.includes(id); n++) id = `${base.slice(0, 39 - String(n).length).replace(/-$/, '')}-${n}`;
-  return id;
-}
-
-const namedName = (client) => (S.private ? '••••••' : client.label || client.id);
-
-// A client's name must be given, and differ from the others' so the Usage page can tell them apart.
-function namedLabelProblem(label, list, except = null) {
-  if (!label) return 'Enter a name.';
-  const same = (x) => x.id !== except && (x.label || x.id).trim().toLowerCase() === label.toLowerCase();
-  return list.some(same) ? 'Another client already has this name.' : '';
-}
-
-// A name field with its id preview; the add form, and naming a shared key, both use it.
-function namedLabelField(id, value, error, help, placeholder, taken) {
-  const preview = value.trim() ? namedClientId(value.trim(), taken) : '';
-  return `<div class="field"><label for="${id}">Name</label>
-      <input id="${id}" type="${S.private ? 'password' : 'text'}" value="${esc(value)}" placeholder="${S.private ? 'Name hidden' : placeholder}" maxlength="100" autocomplete="off" style="font-family:var(--sans)" aria-describedby="${id}-help ${id}-error"${error ? ' aria-invalid="true"' : ''}${S.config.busy ? ' disabled' : ''}>
-      <small id="${id}-help">${help}${S.private || !taken ? '' : `<span id="${id}-id-line"${preview ? '' : ' hidden'}> Id: <span class="mono" id="${id}-id">${esc(preview)}</span></span>`}</small>
-      <small id="${id}-error" class="cfg-error" data-error-for="${id}">${esc(error)}</small></div>`;
-}
-
-function namedClientsHTML() {
-  const c = S.config;
-  const n = c.named;
-  const list = configGet(['named-clients']) || [];
-  const shared = sharedKeys().length > 0;
-  const off = c.busy ? ' disabled' : '';
-  const used = c.clientUsage?.last_used || {};
-  const seen = c.clientUsage?.addresses || {};
-  const row = (client) => {
-    const name = esc(namedName(client));
-    const id = esc(client.id);
-    const btn = (act, text, label, cls = '', extra = '') => `<button type="button" class="btn sm${cls}" data-config-act="${act}" data-id="${id}" aria-label="${label}"${extra}${off}>${text}</button>`;
-    const shown = !S.private && n.shown[client.id];
-    const key = S.private ? secret(client.key) : shown ? client.key : configMask(client.key);
-    const from = seen[client.id]?.[0];
-    const sub = [used[client.id] ? `Last used ${liveAgo(used[client.id])}${from ? ` from <span class="mono">${esc(addrText(from.ip))}</span>` : ''}` : '', S.private ? '' : `<span class="mono">${id}</span>`].filter(Boolean).join(' · ');
-    const limits = namedLimitsText(client);
-    const asking = [n.confirm, n.replace, n.rename, n.limits].includes(client.id);
-    const last = list.length === 1 && !shared; // removing it turns client keys off
-    const confirm = (text, keep, act, doing, done, cls = '') => `<div class="named-confirm${cls}" role="alert"><span>${text}</span>
-        <div class="named-actions">${btn(keep, 'Keep', 'Keep', ' ghost')}${btn(act, c.busy ? doing : done, c.busy ? doing : done, ' danger')}</div></div>`;
-    return `<div class="named-row"><span class="cell2"><span>${name}</span>${sub ? `<span class="meta named-sub">${sub}</span>` : ''}${limits ? `<span class="meta named-limits">${esc(limits)}</span>` : ''}</span>
-      <span class="named-key"><span class="mono">${esc(key)}</span>${copyBtn(client.key, `Copy the key for ${name}`, 'Key copied')}</span>
-      ${asking ? '<span></span>' : `<span class="named-btns">${btn('named-setup', 'Set up', `Set up a tool with the key for ${name}`, '', ` aria-expanded="${n.setup === client.id}"`)}${btn('limits-edit', 'Limits', `Limits for ${name}`)}${btn('named-more', 'More', `More for ${name}`, ' ghost', ` aria-expanded="${n.open === client.id}"`)}</span>`}${namedBudgetHTML(client)}</div>
-      ${n.open === client.id && !asking ? `<div class="named-more" role="group" aria-label="More for ${name}">${S.private ? '' : btn('named-reveal', shown ? 'Hide key' : 'Show key', `${shown ? 'Hide' : 'Show'} the key for ${name}`, ' ghost')}${btn('named-addresses', 'Addresses', `Where the key for ${name} was used from`, ' ghost', ` aria-expanded="${n.addresses === client.id}"`)}${btn('named-trust-identity', client['trust-client-identity'] ? 'Stop identity learning' : 'Allow identity learning', `${client['trust-client-identity'] ? 'Stop' : 'Allow'} identity learning for ${name}`, ' ghost')}${btn('named-rename', 'Rename', `Rename ${name}`, ' ghost')}${btn('named-replace', 'Replace key', `Replace the key for ${name}`, ' ghost')}${btn('named-remove', 'Remove', `Remove ${name}`, ' danger')}</div>` : ''}
-      ${n.setup === client.id ? `<div class="setup named-setup" data-setup="${id}" data-setup-uid="-row">${setupHTML(client.key, '-row')}</div>` : ''}
-      ${n.addresses === client.id ? namedAddressesHTML(client, seen[client.id] || []) : ''}
-      ${n.rename === client.id ? namedRenameForm(client) : ''}
-      ${n.limits === client.id ? namedLimitsForm(client) : ''}
-      ${n.replace === client.id ? confirm(`Replace the key for ${name}? Tools using the current key stop working until you give them the new one.`, 'named-replace-keep', 'named-replace-confirm', 'Replacing…', 'Replace key') : ''}
-      ${n.confirm === client.id ? confirm(`Remove ${name}? Tools using its key stop working.${last ? ' Fusebox will accept requests without a key again.' : ''}`, 'named-keep', 'named-confirm', 'Removing…', 'Remove', last ? ' keyless' : '') : ''}`;
-  };
-  const created = list.find((client) => client.id === n.created);
-  const createdName = created && esc(namedName(created));
-  const form = `<form class="named-add" id="named-add" novalidate>
-      ${namedLabelField('named-label', n.label, n.error, `Shown on the Usage page.${list.length || shared ? '' : '<br>After this, Fusebox only accepts requests with a key.'}`, 'Build server', list.map((client) => client.id))}
-      <div class="named-actions"><button type="submit" class="btn primary"${off}>${c.busy ? 'Adding…' : 'Add client'}</button><button type="button" class="btn ghost" data-config-act="named-cancel"${off}>Cancel</button></div></form>`;
-  return `${configListHead('Clients', 'A key for each machine or tool, so the Usage page shows each by name and limits can apply. Some tools, such as Whombat, add their own.', 'Add client', `data-config-act="named-add" aria-expanded="${n.adding}"${off}`, true)}
-    ${created ? `<div class="named-new" role="status"><span>${n.replaced ? `New key for ${createdName}` : `${createdName} is ready`}</span>
-      <span class="meta">${n.replaced ? 'The old key no longer works. Give this one to the tools that used it.' : 'The key works right away. Copy it, or the setup for your tool.'}</span>
-      <span class="named-key"><span class="mono">${esc(S.private ? secret(created.key) : created.key)}</span>${copyBtn(created.key, `Copy the key for ${createdName}`, 'Key copied')}</span>
-      <div class="setup" data-setup="${esc(created.id)}" data-setup-uid="-new">${setupHTML(created.key, '-new')}</div>
-      <div class="named-actions"><button type="button" class="btn sm ghost" data-config-act="named-done">Done</button></div></div>` : ''}
-    ${n.adding ? form : ''}
-    ${list.length ? `<div class="named-list">${list.map(row).join('')}</div>` : '<p class="cfg-empty">No clients yet.</p>'}`;
-}
-
-function namedRenameForm(client) {
-  const n = S.config.named;
-  const off = S.config.busy ? ' disabled' : '';
-  const id = esc(client.id);
-  return `<form class="named-add named-inline" id="named-rename-form" data-id="${id}" novalidate>
-    ${namedLabelField('named-rename', n.renameLabel, n.renameError, `Shown on the Usage page. The id${S.private ? '' : ` <span class="mono">${id}</span>`} stays, so its history and limits stay with it.`, '', null)}
-    <div class="named-actions"><button type="submit" class="btn primary"${off}>${S.config.busy ? 'Saving…' : 'Save name'}</button><button type="button" class="btn ghost" data-config-act="named-rename-cancel" data-id="${id}"${off}>Cancel</button></div></form>`;
-}
-
-// Shared keys: any tool may send them, so the Usage page can't tell who did. Naming one
-// makes it a client with the same key, so whatever uses it keeps working.
-function sharedKeysHTML() {
-  const c = S.config;
-  const s = c.named.shared;
-  const keys = sharedKeys();
-  const off = c.busy ? ' disabled' : '';
-  const used = c.clientUsage?.shared_last_used || [];
-  const last = keys.length === 1 && !(configGet(['named-clients']) || []).length; // removing it turns keys off
-  const row = (key, i) => {
-    const mask = esc(configMask(key));
-    const label = `shared key ${i + 1}`;
-    const btn = (act, text, aria, cls = '') => `<button type="button" class="btn sm${cls}" data-config-act="${act}" data-index="${i}"${aria ? ` aria-label="${aria}"` : ''}${off}>${text}</button>`;
-    const asking = s.naming === key || s.confirm === key;
-    return `<div class="named-row"><span class="mono shared-key">${mask}</span><span class="meta named-used">${used[i] ? `Last used ${liveAgo(used[i])}` : ''}</span>
-      ${asking ? '<span></span>' : `<span class="named-btns">${btn('shared-name', 'Name it', `Name ${label}`)}${btn('shared-remove', 'Remove', `Remove ${label}`, ' danger')}</span>`}</div>
-      ${s.naming === key ? `<form class="named-add named-inline" id="shared-name-form" novalidate>
-        ${namedLabelField('shared-label', s.label, s.error, 'The machine or tool that uses this key. Shown on the Usage page.', 'MacBook Pro', (configGet(['named-clients']) || []).map((x) => x.id))}
-        <div class="named-actions"><button type="submit" class="btn primary"${off}>${c.busy ? 'Saving…' : 'Save name'}</button>${btn('shared-cancel', 'Cancel', '', ' ghost')}</div></form>` : ''}
-      ${s.confirm === key ? `<div class="named-confirm${last ? ' keyless' : ''}" role="alert"><span>Remove ${mask}? Tools using it stop working.${last ? ' Fusebox will accept requests without a key again.' : ''}</span>
-        <div class="named-actions">${btn('shared-keep', 'Keep', '', ' ghost')}${btn('shared-confirm', c.busy ? 'Removing…' : 'Remove', '', ' danger')}</div></div>` : ''}`;
-  };
-  return `${configListHead('Shared keys', 'Keys without a name, from before each client had its own. The Usage page shows them as “Shared key …”, and limits don’t apply to them. Name each one to make it a client. It keeps its value, so whatever uses it keeps working.')}
-    <div class="named-list">${keys.map(row).join('')}</div>`;
-}
-
-// Where a named client's key was used from: kept for half a year, most recent first.
-function namedAddressesHTML(client, list) {
-  const name = esc(namedName(client));
-  const day = (iso) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
-  const rows = list.map((a) => `<div class="addr-row" role="row"><span class="mono" role="cell">${esc(addrText(a.ip))}</span>
-    <span class="meta" role="cell">${esc(viaText(a))} · ${plural(a.requests, 'request')} · first ${esc(day(a.first))} · last ${liveAgo(a.last)}</span></div>`).join('');
-  const listed = client.addresses?.length ? ` Its key only works from ${esc(client.addresses.map(addrText).join(', '))}.` : ' To refuse other addresses, set Addresses under Limits.';
-  return `<div class="named-addresses">${rows ? `<div role="table" aria-label="Addresses the key for ${name} was used from">${rows}</div>` : '<p class="cfg-empty">No requests with this key yet.</p>'}
-    <p class="meta">The ${fmt(20)} most recent of the last half year. A new one sends a notification when that is on.${listed}</p></div>`;
-}
-
-// Keys and addresses with requests in flight or sockets open, and those seen in the
-// last five minutes, for every key (named, shared, or none).
-function connectedHTML() {
-  const list = S.config.clientUsage?.connected;
-  const head = configListHead('Connected now', 'Which machine is using Fusebox: requests in flight, open sockets, and what was seen in the last five minutes.');
-  if (!list) return `${head}<p class="cfg-empty">Loading…</p>`;
-  if (!list.length) return `${head}<p class="cfg-empty">Nothing in the last five minutes.</p>`;
-  const rows = list.map((c) => {
-    const busy = [c.in_flight ? `${plural(c.in_flight, 'request')} in flight` : '', c.sockets ? plural(c.sockets, 'open socket') : ''].filter(Boolean).join(' · ');
-    return `<div class="named-row conn-row"><span class="cell2"><span>${esc(keyText(c.label))}</span><span class="meta named-sub"><span class="mono">${esc(addrText(c.ip))}</span> · ${esc(viaText(c))}</span></span>
-      <span class="meta named-used">${busy ? `<span class="dot s6 ok"></span> ${busy}` : `Last request ${liveAgo(c.last)}`}</span><span></span></div>`;
-  }).join('');
-  return `${head}<div class="named-list">${rows}</div>`;
-}
-
-// Limits a named client's key can have; each is optional and works on its own.
-const LIMITS = [
-  ['models', 'Models', 'claude-*, gpt-6-astra', 'list', 'Patterns with * wildcards. Empty allows every model.'],
-  ['model-map', 'Model map', 'claude-opus-* = claude-sonnet-5-5', 'map', 'Serve another model instead: pattern = model, comma-separated. The target may carry an effort, as in gpt-6-astra = gpt-6-astra-mini(low). Models above are checked after mapping.'],
-  ['user-agents', 'Programs', 'claude-cli/*, codex*', 'list', 'User-Agent patterns its requests must match. Empty allows any.'],
-  ['addresses', 'Addresses', '10.10.0.0/24, 100.101.7.12', 'list', 'Addresses or ranges its requests must come from. Empty allows any. Behind a proxy, Fusebox must be told the real address: see trusted-proxies and proxy-protocol-port.'],
-  ['requests-per-minute', 'Requests a minute', '60', 'int', ''],
-  ['tokens-per-day', 'Tokens a day', '5000000', 'int', 'Input and output; cache reads don’t count.'],
-  ['usd-per-month', 'Dollars a month', '100', 'num', 'Estimated at API list prices.'],
-  ['expires', 'Last day', '', 'date', 'The key stops working after this day.'],
+// Groups in the order of the page; those with a `note` are folded under Advanced.
+const SETTING_GROUPS = [
+  { id: 'sharing', title: 'Sharing work between accounts', rows: sharingRows },
+  { id: 'notifications', title: 'Notifications', rows: notificationRows },
+  { id: 'access', title: 'Access', rows: () => [
+    setting('secret', ['management-key'], 'Dashboard key', 'Protects this dashboard and its API. Without one, they only open on the computer Fusebox runs on.', 'management key password'),
+    onOff(['management-allow-remote'], 'Open the dashboard from other computers', configGet(['management-key']) ? 'They need the dashboard key.' : 'This needs a dashboard key first.', 'remote dashboard access localhost only', { value: (v) => v !== false }),
+  ] },
+  { id: 'look', title: 'Look', sub: 'Only in this browser, and right away', rows: () => [
+    setting('local', ['theme'], 'Colours', '', 'theme dark light match system', { html: () => localSeg('theme', S.theme, [['system', 'Follow the system'], ['light', 'Light'], ['dark', 'Dark']]) }),
+    setting('local', ['language'], 'Language', '', 'chinese english 中文 语言', { html: () => localSeg('language', window.fuseboxLanguage?.current || 'en', [['en', 'English'], ['zh', '中文']]) }),
+    setting('local', ['private'], 'Hide emails and keys', 'For screenshots and screen sharing. Copy buttons still work.', 'privacy labels paths', { html: () => `<button type="button" class="switch" role="switch" aria-checked="${!!S.private}" aria-labelledby="setting-private-label" aria-describedby="setting-private-help" data-config-act="look-private"></button>` }),
+  ] },
+  { id: 'finetune', title: 'Sharing work, in detail', note: 'What to hold back, and when to forget', rows: finetuneRows },
+  { id: 'server', title: 'Server', note: 'Address, port, HTTPS', rows: () => {
+    const tls = !!configGet(['tls', 'enable']);
+    return [
+      text(['host'], 'Address Fusebox listens on', '127.0.0.1 is for this computer only; 0.0.0.0 also lets other computers in.', 'bind address host listen', { restart: true, private: true, placeholder: '127.0.0.1' }),
+      number(['port'], 'Port', '', '', 'bind', { min: 1, max: 65535, restart: true }),
+      onOff(['tls', 'enable'], 'HTTPS', 'For your tools and this dashboard. It needs a certificate.', 'tls ssl', { restart: true }),
+      text(['tls', 'cert'], 'Certificate file', '', 'tls certificate path', { on: tls, wide: true, private: true, placeholder: '/etc/fusebox/cert.pem' }),
+      text(['tls', 'key'], 'Private key file', '', 'tls private key path', { on: tls, wide: true, private: true, placeholder: '/etc/fusebox/key.pem' }),
+      text(['auth-dir'], 'Folder for sign-ins', 'Fusebox keeps and reads the sign-in of each account here.', 'credentials directory oauth files', { wide: true, private: true, required: true }),
+    ];
+  } },
+  { id: 'reach', title: 'Reaching providers', note: 'Proxy, retries, waiting times', rows: reachRows },
+  { id: 'keys', title: 'Provider keys', note: 'API keys, their addresses and models', rows: () => [
+    block(['provider-keys'], 'Provider keys', `api key base url proxy override prefix headers models excluded models label disable openai compatible openrouter ollama ${CONFIG_PROVIDERS.map((p) => `${p[1]} ${p[2]}`).join(' ')}`, configProvidersHTML),
+  ] },
+  { id: 'cache', title: 'Cache', note: 'How prompts and results are used again', rows: () => [
+    choice(['prompt-cache', 'scope'], 'Share the prompt cache within', 'A client’s conversations can share it, or a workspace a tool names in the x-fusebox-cache-workspace header. A cache key the tool sends itself always wins.', 'prompt cache key scope session', [['session', 'One conversation'], ['client', 'One client'], ['workspace', 'One workspace']]),
+    text(['prompt-cache', 'namespace'], 'Prompt version', 'Optional. Change it to start a fresh cache after changing a prompt or tools that everyone shares.', 'cache namespace', { placeholder: 'None' }),
+    choice(['prompt-cache', 'on-incompatible'], 'When a provider can’t use a tool’s cache marks', 'Leave them out, let the provider cache by its own rules, or refuse the request before it is sent.', 'incompatible cache hints drop automatic reject', [['drop', 'Leave them out'], ['automatic', 'Provider’s own rules'], ['reject', 'Refuse the request']]),
+    number(['embeddings', 'cache-seconds'], 'Keep embedding results for', 'seconds', '0 keeps none. Kept in memory, apart for each client, account and model. Using one again costs no tokens.', 'reuse identical embedding results cache', { max: 86400 }),
+    number(['embeddings', 'cache-bytes'], 'Memory for embedding results', 'MB', '', 'embedding cache capacity bytes', { max: 268435456, scale: MB }),
+  ] },
+  { id: 'sizes', title: 'Sizes and load', note: 'How much Fusebox takes in at once', rows: () => [
+    number(['request-limits', 'max-in-flight'], 'Requests at the same time', '', '0 means no limit. More than this are refused with status 503. Websockets don’t count.', 'concurrent http requests max in flight'),
+    number(['request-limits', 'max-in-flight-body-bytes'], 'All requests together', 'MB', 'The size of what is being handled at one time. 0 means no limit.', 'combined request bodies bytes', { scale: MB }),
+    number(['request-limits', 'text-body-bytes'], 'Largest text request', 'MB', '', 'text request limit body bytes', { min: 1, max: 268435456, scale: MB }),
+    number(['request-limits', 'media-body-bytes'], 'Largest image or video request', 'MB', 'Uploads included.', 'media request limit body bytes', { min: 1, max: 268435456, scale: MB }),
+    number(['stream-limits', 'event-bytes'], 'Largest piece of a text answer', 'MB', '', 'text response event limit bytes stream', { min: 1024, max: 268435456, scale: MB }),
+    number(['stream-limits', 'media-event-bytes'], 'Largest piece of an image, audio or video answer', 'MB', 'Set it at least as high as for text.', 'media response event limit bytes stream', { min: 1024, max: 268435456, scale: MB }),
+    number(['stream-limits', 'bootstrap-bytes'], 'Hold back before passing an answer on', 'MB', 'Fusebox can still move to another account while it holds back the start.', 'buffer before streaming bootstrap bytes', { min: 1024, max: 67108864, scale: MB }),
+    number(['embeddings', 'concurrency'], 'Parts of an embedding request sent at once', '', 'For Google. More is faster and uses more of the provider’s capacity.', 'concurrent embedding chunks', { min: 1, max: 16 }),
+  ] },
+  { id: 'history', title: 'Usage history and logs', note: 'What Fusebox keeps', rows: () => [
+    setting('local', ['usage'], 'Usage history', 'Tokens and cost of each request, never its text. How long it is kept, its size, and history from other computers.', 'collection collector import database storage retention prices enabled', { html: () => '<button type="button" class="btn" data-config-act="named-collection">Open</button>' }),
+    onOff(['debug'], 'Detailed logs', 'For finding a problem.', 'debug logging diagnostics', { restart: true }),
+    choice(['log-format'], 'Write logs as', 'JSON is for programs that collect logs.', 'log format diagnostics', [['text', 'Text'], ['json', 'JSON']], { restart: true }),
+  ] },
+  { id: 'notices', title: 'Compatibility notices', note: 'Settings Fusebox doesn’t use', rows: () => [
+    block(['ignored'], 'Compatibility notices', 'ignored settings cliproxyapi diagnostics', configNoticesHTML),
+  ] },
+  { id: 'file', title: 'Settings file', note: 'config.yaml, for everything else', rows: () => [
+    block(['yaml'], 'Settings file', 'yaml config.yaml edit file text raw reload', configFileHTML),
+  ] },
 ];
 
-// Why a client's configured daily/monthly budget currently blocks requests, or null when clear.
-function namedBudgetState(client, usage = S.config.clientUsage) {
-  const tokenCap = Number(client['tokens-per-day']) > 0 ? Number(client['tokens-per-day']) : 0;
-  const usdCap = Number(client['usd-per-month']) > 0 ? Number(client['usd-per-month']) : 0;
-  if (!tokenCap && !usdCap) return null;
-  const u = usage?.clients?.[client.id];
-  if (!u) return null;
-  const accounting = u.accounting || (usage?.estimates === false ? 'disabled' : 'ready');
-  if (accounting === 'disabled') {
-    return {
-      blocked: true, kind: 'disabled', cls: 'err', trustUsage: false,
-      reasons: ['Usage accounting is disabled'],
-      detail: 'Enable the usage database to enforce budgets.',
-      action: null,
-    };
-  }
-  if (accounting === 'refreshing') {
-    return {
-      blocked: true, kind: 'refreshing', cls: 'warn', trustUsage: false,
-      reasons: ['Refreshing usage totals'],
-      detail: 'Requests resume automatically once totals finish refreshing.',
-      action: null,
-    };
-  }
-  if (accounting === 'stale') {
-    return {
-      blocked: true, kind: 'stale', cls: 'err', trustUsage: false,
-      reasons: ['Usage totals are stale'],
-      detail: 'Waiting for a fresh database snapshot.',
-      action: { kind: 'collection', label: 'Check Collection' },
-    };
-  }
-  if (accounting !== 'ready') {
-    return {
-      blocked: true, kind: 'unavailable', cls: 'err', trustUsage: false,
-      reasons: ['Usage database is unavailable'],
-      detail: 'Check Collection health or server logs.',
-      action: { kind: 'collection', label: 'Check Collection' },
-    };
-  }
-  const unknownToday = tokenCap ? Math.max(0, Number(u.unknown_tokens_today || 0)) : 0;
-  const unpricedMonth = usdCap ? Math.max(0, Number(u.unpriced_month || 0)) : 0;
-  const tokenReached = tokenCap > 0 && unknownToday === 0 && Number(u.tokens_today || 0) >= tokenCap;
-  const usdReached = usdCap > 0 && unpricedMonth === 0 && Number(u.usd_month || 0) >= usdCap;
-  const reasons = [];
-  if (unknownToday > 0) reasons.push(`${fmt(unknownToday)} ${unknownToday === 1 ? 'request' : 'requests'} with unknown tokens today`);
-  if (unpricedMonth > 0) reasons.push(`${fmt(unpricedMonth)} ${unpricedMonth === 1 ? 'unpriced request' : 'unpriced requests'} this month`);
-  if (tokenReached) reasons.push('Daily token limit reached');
-  if (usdReached) reasons.push('Monthly budget reached');
-  if (!reasons.length) {
-    return { blocked: false, kind: 'ok', cls: 'ok', trustUsage: true, unknownToday: 0, unpricedMonth: 0, reasons: [], detail: '', action: null };
-  }
-  const missingData = unknownToday > 0 || unpricedMonth > 0;
-  const scope = unpricedMonth > 0 || (usdReached && !unknownToday) ? 'month' : 'day';
-  let detail = '';
-  if (unknownToday > 0 && unpricedMonth > 0) detail = 'Missing token counts and unpriced requests block budget checks.';
-  else if (unknownToday > 0) detail = 'Missing provider token counts block the daily limit until midnight.';
-  else if (unpricedMonth > 0) detail = 'Check for missing tokens or prices. For missing prices, set usage.pricing-overrides and restart Fusebox.';
-  else if (tokenReached && usdReached) detail = 'Daily limit resets at midnight; monthly budget resets next month.';
-  else if (tokenReached) detail = 'Resets at midnight, server time.';
-  else if (usdReached) detail = 'Resets next month, server time.';
-  const kind = unknownToday > 0 && unpricedMonth > 0 ? 'incomplete'
-    : unknownToday > 0 ? 'unknown_tokens'
-    : unpricedMonth > 0 ? 'unpriced'
-    : 'cap_reached';
-  return {
-    blocked: true, kind, cls: 'err', trustUsage: true, unknownToday, unpricedMonth,
-    reasons, detail,
-    action: { kind: 'usage', scope, label: missingData ? 'Inspect in Usage' : 'View in Usage' },
-  };
+// What sits on another page: found here too, with the way there.
+const SETTINGS_ELSEWHERE = [
+  ['Model groups and fallbacks', 'model-groups spread alias one name for several models', '#/models', 'Models'],
+  ['Claude Code’s background work', 'background-model haiku', '#/models', 'Models'],
+  ['Other names for models', 'model rules oauth-model-alias aliases upstream', '#/models', 'Models'],
+  ['Hidden models', 'model rules oauth-excluded-models excluded', '#/models', 'Models'],
+  ['Added models', 'model rules extra-models newer', '#/models', 'Models'],
+  ['Model limits and abilities', 'model-capabilities metadata overrides context output tokens image tool calls', '#/models', 'Models'],
+  ['Client keys', 'named-clients api-keys shared keys endpoint address set up', '#/clients', 'Clients'],
+  ['Client budgets and limits', 'named-clients usd-per-month tokens-per-day requests-per-minute models addresses user-agents expires codex-usage trust-client-identity', '#/clients', 'Clients'],
+  ['Which account goes first', 'priority order first last', '#/home', 'Home'],
+  ['Connect an account or an API key', 'provider sign in login subscription', '#/home', 'Home'],
+];
+
+const MODEL_SETTINGS = { 'model-groups': 'Model groups', 'background-model': 'Claude Code’s background work', 'oauth-model-alias': 'Other names for models', 'oauth-excluded-models': 'Hidden models', 'extra-models': 'Added models', 'model-capabilities': 'Model limits and abilities' };
+
+function sharingRows() {
+  const keeps = !!configGet(['session-affinity']);
+  const soonest = configGet(['routing']) === 'smart-quota';
+  const resets = !!configGet(['banked-resets']);
+  const auto = !!configGet(['banked-reset-policy', 'auto-redeem']);
+  return [
+    setting('cards', ['routing'], keeps ? 'Which account gets the next conversation' : 'Which account gets the next request', '', 'account selection routing strategy smart quota balancing least used round robin fill first', { options: [
+      ['smart-quota', 'Resets soonest first', 'Uses up what would expire first. Best for most people.'],
+      ['least-used', 'Most left first', 'Keeps all accounts about equally full.'],
+      ['round-robin', 'Take turns', keeps ? 'One conversation each, in order.' : 'One request each, in order.'],
+      ['fill-first', 'One at a time', 'Uses one account until it is empty, then the next.'],
+    ] }),
+    onOff(['session-affinity'], 'Keep a conversation on one account', 'Makes the provider’s cache work, so your limits last longer. It moves when that account runs out or is switched off.', 'session affinity pinned sessions'),
+    onOff(['banked-resets'], 'Show saved resets', 'Some Claude and ChatGPT plans can save a reset of their limits for later. Fusebox looks every 30 minutes, in a way the provider doesn’t officially offer.', 'banked resets'),
+    onOff(['banked-reset-policy', 'auto-redeem'], 'Use saved resets automatically', soonest && resets
+      ? 'One at a time: when every account of a provider has used 95% of its week, or an hour before the reset expires, even if nothing was used.'
+      : `This needs ${[soonest ? '' : '“Resets soonest first”', resets ? '' : '“Show saved resets”'].filter(Boolean).join(' and ')} above.`, 'banked reset policy auto redeem automatically use expiring resets', { disabled: !(soonest && resets) && !auto }),
+    ...windowStarterRows(),
+  ];
 }
 
-function namedBudgetHTML(client) {
-  const b = namedBudgetState(client);
-  if (!b || !b.blocked) return '';
-  const name = esc(namedName(client));
-  const id = esc(client.id);
-  const head = `Budget blocked · ${b.reasons.join(' · ')}`;
-  const act = b.action
-    ? b.action.kind === 'usage'
-      ? `<button type="button" class="linkbtn" data-config-act="named-usage" data-id="${id}" data-scope="${b.action.scope}" aria-label="${esc(b.action.label)} for ${name}">${esc(b.action.label)}</button>`
-      : `<button type="button" class="linkbtn" data-config-act="named-collection" aria-label="${esc(b.action.label)}">${esc(b.action.label)}</button>`
-    : '';
-  return `<div class="named-budget ${b.cls}"><div class="named-budget-head"><span class="dot s7 ${b.cls}" aria-hidden="true"></span><span class="named-budget-text">${esc(head)}</span>${act}</div>${b.detail ? `<span class="meta named-budget-detail">${esc(b.detail)}</span>` : ''}</div>`;
-}
-
-// Jumps to Usage filtered to this client without putting its name or ID in the URL.
-function openNamedClientUsage(id, scope = 'month') {
-  if (!id) return;
-  if (typeof usageOpenClient === 'function') usageOpenClient(id, scope);
-  if (S.route === 'usage' && typeof usageReload === 'function') { usageReload(); return; }
-  if (typeof location !== 'undefined') location.hash = '#/usage';
-}
-
-function openUsageCollection() {
-  if (typeof usageOpenCollection === 'function') usageOpenCollection();
-  if (S.route === 'usage' && typeof usageOpenDrawer === 'function') { usageOpenDrawer(); return; }
-  if (typeof location !== 'undefined') location.hash = '#/usage';
-}
-
-// "60 a minute · 1.2M of 5M tokens today · $3.10 of $100 this month · until 31 Dec 2026".
-function namedLimitsText(client) {
-  const u = S.config.clientUsage?.clients?.[client.id];
-  const budget = namedBudgetState(client);
-  const trust = !!u && (!budget || budget.trustUsage);
-  const parts = [];
-  if (client['requests-per-minute']) parts.push(`${fmt(client['requests-per-minute'])} a minute`);
-  if (client['tokens-per-day']) {
-    const unknown = budget?.unknownToday > 0;
-    const tokens = Number(u?.tokens_today || 0);
-    const used = trust && (!unknown || tokens > 0) ? `${unknown ? '≥' : ''}${fmt(tokens)} of ` : '';
-    parts.push(`${used || 'Limit '}${fmt(client['tokens-per-day'])} tokens today`);
-  }
-  if (client['usd-per-month']) {
-    const unpriced = budget?.unpricedMonth > 0;
-    const usd = Number(u?.usd_month || 0);
-    const used = trust && (!unpriced || usd > 0) ? `${unpriced ? '≥' : ''}$${usd.toFixed(2)} of ` : '';
-    parts.push(`${used || 'Limit '}$${client['usd-per-month']} this month`);
-    if (client['codex-usage']) parts.push('Monthly budget in Codex on');
-  }
-  if (client.expires) {
-    const day = new Date(`${client.expires}T00:00:00`);
-    const text = day.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
-    parts.push(day < new Date(new Date().toDateString()) ? `expired ${text}` : `until ${text}`);
-  }
-  if (client.models?.length) parts.push(client.models.join(', '));
-  for (const [from, to] of Object.entries(client['model-map'] || {})) parts.push(`${from} → ${to}`);
-  if (client['user-agents']?.length) parts.push(`from ${client['user-agents'].join(', ')}`);
-  if (client.addresses?.length) parts.push(`only at ${client.addresses.map(addrText).join(', ')}`);
-  return parts.join(' · ');
-}
-
-function namedLimitsForm(client) {
-  const n = S.config.named;
-  const off = S.config.busy ? ' disabled' : '';
-  const draft = n.limitsDraft && n.limitsDraft.id === client.id ? n.limitsDraft : null;
-  const value = (key, kind) => (draft && Object.hasOwn(draft.fields, key) ? draft.fields[key]
-    : kind === 'list' ? (client[key] || []).join(', ')
-    : kind === 'map' ? Object.entries(client[key] || {}).map(([p, t]) => `${p} = ${t}`).join(', ')
-    : client[key] ?? '');
-  const hasUsd = Number(String(value('usd-per-month', 'num')).trim()) > 0;
-  const codexUsage = draft && draft.codexUsage != null ? !!draft.codexUsage : !!client['codex-usage'];
-  const codexOn = hasUsd && codexUsage;
-  return `<form class="named-limits-form" id="limits-form" data-id="${esc(client.id)}" novalidate>
-    <div class="cfg-grid">${LIMITS.map(([key, label, placeholder, kind, help]) => `<div class="field${kind === 'list' || kind === 'map' ? ' wide' : ''}">
-      <label for="limit-${key}">${esc(label)}</label>
-      <input id="limit-${key}" name="${key}" type="${kind === 'date' ? 'date' : key === 'addresses' && S.private ? 'password' : kind === 'list' || kind === 'map' ? 'text' : 'number'}" ${kind === 'int' ? 'min="1" step="1"' : kind === 'num' ? 'min="0.01" step="0.01"' : ''}
-        value="${esc(String(value(key, kind)))}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${off}>
-      ${help ? `<small>${esc(help)}</small>` : ''}</div>`).join('')}
-      <div class="cfg-toggle wide" id="limit-codex-usage-row"${hasUsd || codexUsage ? '' : ' hidden'}>
-        <div><label id="limit-codex-usage-label" for="limit-codex-usage">Monthly budget in Codex</label>
-          <small id="limit-codex-usage-help">Lets this client’s key read its own monthly spend at /v1/usage/me for Codex 0.178+. Uses API list-price estimates and the server’s local monthly period. Off by default.</small></div>
-        <button id="limit-codex-usage" type="button" class="switch" role="switch" aria-checked="${codexOn}" aria-labelledby="limit-codex-usage-label" aria-describedby="limit-codex-usage-help" data-config-act="limits-codex-usage" data-id="${esc(client.id)}"${off || !hasUsd ? ' disabled' : ''}></button>
-      </div></div>
-    ${n.limitsError ? `<p class="cfg-error" role="alert">${esc(n.limitsError)}</p>` : ''}
-    <div class="named-actions"><button type="submit" class="btn primary"${off}>${S.config.busy ? 'Saving…' : 'Save limits'}</button><button type="button" class="btn ghost" data-config-act="limits-cancel" data-id="${esc(client.id)}"${off}>Cancel</button></div></form>`;
-}
-
-function limitsAction(act, id) {
-  const n = S.config.named;
-  if (act === 'limits-edit') {
-    if (namedBlocked()) return;
-    Object.assign(n, NAMED_ROW, { limits: id, created: null });
-    render();
-    return $('#limit-models')?.focus();
-  }
-  if (act === 'limits-codex-usage') {
-    const form = $('#limits-form');
-    const btn = $('#limit-codex-usage');
-    if (!form || !btn || btn.disabled) return;
-    const next = btn.getAttribute('aria-checked') !== 'true';
-    btn.setAttribute('aria-checked', String(next));
-    const fields = {};
-    for (const [key] of LIMITS) if (form.elements?.[key]) fields[key] = form.elements[key].value;
-    n.limitsDraft = { id, fields, codexUsage: next };
-    return btn.focus();
-  }
-  if (act === 'limits-cancel') {
-    Object.assign(n, NAMED_ROW);
-    render();
-    return $(`[data-config-act="limits-edit"][data-id="${CSS.escape(id)}"]`)?.focus();
-  }
-}
-
-async function saveLimits(form) {
-  const n = S.config.named;
-  const list = configGet(['named-clients']) || [];
-  const client = list.find((x) => x.id === form.dataset.id);
-  if (!client || S.config.busy || namedBlocked()) return;
-  // Start from the client as it is: fields this form doesn't know (now or
-  // later) must survive a limits save, not be dropped by rebuilding it.
-  const updated = configClone(client);
-  const codexEl = form.querySelector?.('#limit-codex-usage') || form.elements?.['codex-usage'] || null;
-  const wantCodex = n.limitsDraft && n.limitsDraft.id === client.id && n.limitsDraft.codexUsage != null
-    ? !!n.limitsDraft.codexUsage
-    : codexEl
-      ? (codexEl.type === 'checkbox' ? !!codexEl.checked : codexEl.getAttribute?.('aria-checked') === 'true')
-      : !!client['codex-usage'];
-  // Validation can redraw the entire form. Keep even the fields after the first error.
-  const fields = Object.fromEntries(LIMITS.map(([key]) => [key, form.elements[key].value]));
-  n.limitsDraft = { id: client.id, fields, codexUsage: wantCodex };
-  n.limitsError = '';
-  for (const [key, label, , kind] of LIMITS) {
-    const raw = fields[key].trim();
-    if (!raw) { delete updated[key]; continue; }
-    if (kind === 'list') updated[key] = raw.split(',').map((p) => p.trim()).filter(Boolean);
-    else if (kind === 'map') {
-      const map = {};
-      for (const pair of raw.split(',').map((p) => p.trim()).filter(Boolean)) {
-        const at = pair.indexOf('=');
-        const from = at > 0 ? pair.slice(0, at).trim() : '';
-        const to = at > 0 ? pair.slice(at + 1).trim() : '';
-        if (!from || !to) {
-          n.limitsError = `${label}: write each mapping as pattern = model, separated by commas.`;
-          render();
-          return form.ownerDocument.getElementById(`limit-${key}`)?.focus();
-        }
-        map[from] = to;
-      }
-      updated[key] = map;
-    }
-    else if (kind === 'date') updated[key] = raw;
-    else {
-      const num = Number(raw);
-      if (!(num > 0) || (kind === 'int' && !Number.isInteger(num))) {
-        n.limitsError = `${label}: enter ${kind === 'int' ? 'a whole number' : 'an amount'} above 0, or leave it empty.`;
-        render();
-        return form.ownerDocument.getElementById(`limit-${key}`)?.focus();
-      }
-      updated[key] = num;
-    }
-  }
-  if (wantCodex && updated['usd-per-month'] > 0) updated['codex-usage'] = true;
-  else delete updated['codex-usage'];
-  const changes = { 'named-clients': list.map((x) => (x === client ? updated : configClone(x))) };
-  const text = `Saved the limits for ${namedName(client)}.`;
-  const onSaved = () => Object.assign(n, { limits: null, limitsError: '', limitsDraft: null });
-  if (!!client['codex-usage'] !== !!updated['codex-usage']) {
-    n.limitsDraft = { id: client.id, fields, codexUsage: !!updated['codex-usage'] };
-    await reviewClients(changes, text, onSaved, '#limits-form [type="submit"]');
-    return;
-  }
-  await saveClients(changes, text, onSaved);
-}
-
-// What named clients used today and this month, for their limits, and when each key was
-// last used; refreshed now and then while the page is open.
-async function loadClientUsage(force = false) {
-  const c = S.config;
-  if (!force && c.clientUsageAt && Date.now() - c.clientUsageAt < 15000) return;
-  c.clientUsageAt = Date.now();
-  try {
-    c.clientUsage = await api('/clients/usage');
-    // Forms and the review dialog keep their state: the lists wait for the next render.
-    if (S.route !== 'config' || c.section !== 'clients' || c.named.limits || c.review || document.activeElement?.closest('#named-clients form, #shared-keys form')) return;
-    patch('named-clients', namedClientsHTML);
-    patch('shared-keys', sharedKeysHTML);
-    patch('connected-now', connectedHTML);
-  } catch { /* the lists still show without their usage */ }
-}
-
-// Other sections' unsaved edits would be lost when this saves, so one kind of edit at a time.
-function namedBlocked() {
-  if (!configDirty()) return false;
-  S.config.msg = { kind: 'err', text: 'Save or discard the changes in the other sections first.' };
-  configUpdateFoot();
-  return true;
-}
-
-async function reviewClients(changes, text, onSaved = () => {}, returnFocus = null) {
-  const c = S.config;
-  if (c.busy || c.review || namedBlocked()) return;
-  c.busy = true; c.msg = null; render();
-  try {
-    const preview = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: c.revision, changes, dry_run: true }) });
-    c.busy = false;
-    openReview(preview.before, preview.after, () => saveClients(changes, text, onSaved), returnFocus);
-  } catch (e) {
-    c.busy = false; c.msg = { kind: 'err', text: e.message }; render();
-  }
-}
-
-// Sets 'codex-usage': true when opting in, or omits the field when opting out; preserves all other fields.
-function namedCodexUsageChanges(list, client, enabled) {
-  return {
-    'named-clients': list.map((x) => {
-      const copy = configClone(x);
-      if (x !== client) return copy;
-      if (enabled) copy['codex-usage'] = true;
-      else delete copy['codex-usage'];
-      return copy;
-    }),
-  };
-}
-
-async function toggleNamedCodexUsage(id) {
-  const list = configGet(['named-clients']) || [];
-  const client = list.find((x) => x.id === id);
-  if (!client || S.config.busy || S.config.review || namedBlocked()) return;
-  const next = !client['codex-usage'];
-  if (next && !(Number(client['usd-per-month']) > 0)) return;
-  const changes = namedCodexUsageChanges(list, client, next);
-  const text = next
-    ? `Enabled Codex monthly budget for ${namedName(client)}.`
-    : `Disabled Codex monthly budget for ${namedName(client)}.`;
-  await reviewClients(changes, text, () => {}, `[data-config-act="named-codex-usage"][data-id="${CSS.escape(id)}"]`);
-}
-
-async function saveClients(changes, text, onSaved = () => {}) {
-  const c = S.config;
-  c.busy = true; c.msg = null; render();
-  try {
-    const result = await configPatch(changes);
-    onSaved();
-    c.msg = { kind: 'ok', text: configSavedText(result, text) };
-    refreshAccounts();
-    loadClientUsage(true);
-  } catch (e) { c.msg = { kind: 'err', text: e.message }; }
-  c.busy = false; render();
-}
-
-const namedEdit = (list, client, change) => ({ 'named-clients': list.map((x) => (x === client ? { ...configClone(x), ...change } : configClone(x))) });
-
-async function addNamedClient() {
-  const n = S.config.named;
-  const label = n.label.trim();
-  if (S.config.busy || namedBlocked()) return;
-  const list = configGet(['named-clients']) || [];
-  const problem = namedLabelProblem(label, list);
-  if (problem) {
-    n.error = problem;
-    render(); $('#named-label')?.focus(); return;
-  }
-  const client = { id: namedClientId(label, list.map((x) => x.id)), label, key: generateClientKey() };
-  await saveClients({ 'named-clients': [...configClone(list), client] }, `Added ${namedName(client)}.`,
-    () => Object.assign(n, NAMED_ROW, { adding: false, label: '', error: '', created: client.id, replaced: false }));
-  if (n.created === client.id) $('.named-new .copy')?.focus();
-}
-
-async function renameNamedClient(form) {
-  const n = S.config.named;
-  const list = configGet(['named-clients']) || [];
-  const client = list.find((x) => x.id === form.dataset.id);
-  const label = n.renameLabel.trim();
-  if (!client || S.config.busy || namedBlocked()) return;
-  const problem = label === client.label ? '' : namedLabelProblem(label, list, client.id);
-  if (problem) {
-    n.renameError = problem;
-    render(); $('#named-rename')?.focus(); return;
-  }
-  const done = () => Object.assign(n, NAMED_ROW);
-  if (label === client.label) { done(); render(); } else await saveClients(namedEdit(list, client, { label }), `Renamed it ${namedName({ label })}.`, done);
-  if (!n.rename) $(`[data-config-act="named-more"][data-id="${CSS.escape(client.id)}"]`)?.focus();
-}
-
-// A new key under the same id, so the client keeps its name, limits and history.
-async function replaceNamedKey(id) {
-  const n = S.config.named;
-  const list = configGet(['named-clients']) || [];
-  const client = list.find((x) => x.id === id);
-  if (!client || namedBlocked()) return;
-  await saveClients(namedEdit(list, client, { key: generateClientKey() }), `Replaced the key for ${namedName(client)}.`,
-    () => Object.assign(n, NAMED_ROW, { adding: false, created: id, replaced: true }));
-  if (n.created === id) $('.named-new .copy')?.focus();
-}
-
-async function removeNamedClient(id) {
-  const list = configGet(['named-clients']) || [];
-  const client = list.find((x) => x.id === id);
-  if (!client || namedBlocked()) return;
-  await saveClients({ 'named-clients': list.filter((x) => x !== client) }, `Removed ${namedName(client)}.`,
-    () => Object.assign(S.config.named, NAMED_ROW, { created: null }));
-  if (!S.config.named.confirm) $('[data-config-act="named-add"]')?.focus();
-}
-
-function namedAction(act, id, button = null) {
-  const n = S.config.named;
-  const focus = (selector) => $(selector)?.focus();
-  const byId = (a) => `[data-config-act="${a}"][data-id="${CSS.escape(id)}"]`;
-  // Opens one thing in a row and closes whatever else was open there.
-  const row = (state, selector) => { Object.assign(n, NAMED_ROW, state); render(); return focus(selector); };
-  if (act === 'named-usage') return openNamedClientUsage(id, button?.dataset?.scope || 'month');
-  if (act === 'named-collection') return openUsageCollection();
-  if (act === 'named-codex-usage') return toggleNamedCodexUsage(id);
-  if (act === 'named-add') {
-    if (namedBlocked()) return;
-    Object.assign(n, { adding: true, error: '', created: null }); render(); return focus('#named-label');
-  }
-  if (act === 'named-cancel') { Object.assign(n, { adding: false, label: '', error: '' }); render(); return focus('[data-config-act="named-add"]'); }
-  if (act === 'named-done') { n.created = null; render(); return focus('[data-config-act="named-add"]'); }
-  if (act === 'named-more') return row({ open: n.open === id ? null : id }, byId('named-more'));
-  if (act === 'named-setup') { n.created = null; return row({ setup: n.setup === id ? null : id }, byId('named-setup')); }
-  if (act === 'named-addresses') return row({ open: id, addresses: n.addresses === id ? null : id }, byId('named-addresses'));
-  if (act === 'named-reveal') { n.shown[id] = !n.shown[id]; render(); return focus(byId('named-reveal')); }
-  if (act === 'named-rename-cancel') return row({ open: id }, byId('named-rename'));
-  if (act === 'named-replace-keep') return row({ open: id }, byId('named-replace'));
-  if (act === 'named-keep') return row({ open: id }, byId('named-remove'));
-  if (act === 'named-replace-confirm') return replaceNamedKey(id);
-  if (act === 'named-confirm') return removeNamedClient(id);
-  if (act === 'named-trust-identity') {
-    const list = configGet(['named-clients']) || [];
-    const client = list.find((x) => x.id === id);
-    if (!client || namedBlocked()) return;
-    return saveClients(namedEdit(list, client, { 'trust-client-identity': !client['trust-client-identity'] }),
-      client['trust-client-identity'] ? 'This client can no longer update learned identities.' : 'This client can now update learned identities.');
-  }
-  if (namedBlocked()) return;
-  if (act === 'named-rename') {
-    const client = (configGet(['named-clients']) || []).find((x) => x.id === id);
-    row({ rename: id, renameLabel: client?.label || id });
-    return $('#named-rename')?.select();
-  }
-  if (act === 'named-replace') return row({ replace: id }, byId('named-replace-keep'));
-  if (act === 'named-remove') { n.created = null; return row({ confirm: id }, byId('named-keep')); }
-}
-
-async function nameSharedKey() {
-  const s = S.config.named.shared;
-  const label = s.label.trim();
-  if (S.config.busy || namedBlocked()) return;
-  const keys = sharedKeys();
-  const list = configGet(['named-clients']) || [];
-  const problem = namedLabelProblem(label, list) || (keys.includes(s.naming) ? '' : 'This key changed in the file. Reload, then try again.');
-  if (problem) {
-    s.error = problem;
-    render(); $('#shared-label')?.focus(); return;
-  }
-  const client = { id: namedClientId(label, list.map((x) => x.id)), label, key: s.naming };
-  // One save moves the key, so there's no moment it doesn't work.
-  const named = list.some((x) => x.key === client.key) ? configClone(list) : [...configClone(list), client];
-  await saveClients({ 'api-keys': keys.filter((k) => k !== client.key), 'named-clients': named },
-    `Named it ${namedName(client)}. Whatever uses the key keeps working.`, () => Object.assign(s, { naming: null, label: '', error: '' }));
-  if (!s.naming) $(`[data-config-act="named-more"][data-id="${CSS.escape(client.id)}"]`)?.focus();
-}
-
-async function removeSharedKey(key) {
-  const s = S.config.named.shared;
-  if (namedBlocked() || !sharedKeys().includes(key)) return;
-  await saveClients({ 'api-keys': sharedKeys().filter((k) => k !== key) }, 'Removed the shared key.', () => { s.confirm = null; });
-  if (!s.confirm) ($('[data-config-act="shared-name"]') || $('[data-config-act="named-add"]'))?.focus();
-}
-
-function sharedAction(act, index) {
-  const s = S.config.named.shared;
-  const key = sharedKeys()[index];
-  const focus = (a) => $(`[data-config-act="${a}"][data-index="${index}"]`)?.focus();
-  if (act === 'shared-cancel') { Object.assign(s, { naming: null, label: '', error: '' }); render(); return focus('shared-name'); }
-  if (act === 'shared-keep') { s.confirm = null; render(); return focus('shared-remove'); }
-  if (act === 'shared-confirm') return removeSharedKey(key);
-  if (key == null || namedBlocked()) return;
-  if (act === 'shared-name') { Object.assign(s, { naming: key, label: '', error: '', confirm: null }); render(); return $('#shared-label')?.focus(); }
-  if (act === 'shared-remove') { Object.assign(s, { confirm: key, naming: null }); render(); return focus('shared-keep'); }
-}
-
-document.addEventListener('submit', (e) => {
-  const form = e.target;
-  const save = { 'named-add': addNamedClient, 'named-rename-form': renameNamedClient, 'shared-name-form': nameSharedKey, 'limits-form': saveLimits }[form.id];
-  if (!save) return;
-  e.preventDefault();
-  save(form);
-});
-
-// Name fields keep their text in state, so a re-render keeps it; the id preview follows.
-const NAME_FIELDS = { 'named-label': [(n) => n, 'label', 'error'], 'named-rename': [(n) => n, 'renameLabel', 'renameError'], 'shared-label': [(n) => n.shared, 'label', 'error'] };
-document.addEventListener('input', (e) => {
-  if (e.target.id === 'limit-usd-per-month') {
-    const hasUsd = Number(e.target.value.trim()) > 0;
-    const row = $('#limit-codex-usage-row');
-    const btn = $('#limit-codex-usage');
-    if (row) row.hidden = !hasUsd;
-    if (btn) {
-      btn.disabled = !hasUsd;
-      if (!hasUsd) {
-        btn.setAttribute('aria-checked', 'false');
-        if (S.config.named.limitsDraft) S.config.named.limitsDraft.codexUsage = false;
-      }
-    }
-    return;
-  }
-  const field = NAME_FIELDS[e.target.id];
-  if (!field) return;
-  const [state, text, error] = field;
-  const s = state(S.config.named);
-  const id = e.target.id;
-  s[text] = e.target.value;
-  if (s[error]) { s[error] = ''; e.target.removeAttribute('aria-invalid'); $(`#${id}-error`).textContent = ''; }
-  const label = s[text].trim();
-  const out = $(`#${id}-id`);
-  if (out) out.textContent = label ? namedClientId(label, (configGet(['named-clients']) || []).map((x) => x.id)) : '';
-  $(`#${id}-id-line`)?.toggleAttribute('hidden', !label);
-});
-
-function configServerHTML() {
-  const tls = !!configGet(['tls', 'enable']);
-  return `<div class="cfg-grid">
-    ${configField(['host'], 'Bind address', { restart: true, placeholder: '127.0.0.1' })}
-    ${configField(['port'], 'Port', { type: 'number', min: 1, max: 65535, required: true, restart: true })}
-    ${configField(['auth-dir'], 'Credentials directory', { required: true, wide: true, help: 'OAuth credential files are read from this directory.' })}
-    <div class="cfg-divider wide"></div>
-    ${configSwitch(['tls', 'enable'], 'HTTPS', 'Serve the endpoint and the dashboard over TLS.', true)}
-    ${configField(['tls', 'cert'], 'Certificate path', { required: tls, disabled: !tls, placeholder: '/etc/fusebox/cert.pem' })}
-    ${configField(['tls', 'key'], 'Private key path', { required: tls, disabled: !tls, placeholder: '/etc/fusebox/key.pem' })}
-  </div>`;
-}
-
-function configAccessHTML() {
-  const clients = '<button type="button" class="linkbtn" data-config-act="section" data-section="clients">Clients</button>';
-  return `<div class="cfg-grid"><div class="cfg-list wide">${configListHead('Client keys', '')}
-      <p class="cfg-description">Each machine or tool has its own key.${sharedKeys().length ? ' Shared keys from before stay listed until you name them.' : ''} Add and manage them under ${clients}.</p></div>
-    <div class="cfg-divider wide"></div>
-    ${configField(['management-key'], 'Dashboard key', { type: 'password', wide: true, help: 'Protects the dashboard and management API. With no key, access is limited to localhost.' })}
-    ${configChoice(['management-allow-remote'], 'Remote dashboard access', [[null, 'Default'], [true, 'Allow'], [false, 'Localhost only']], 'Remote access requires a dashboard key, even when allowed.')}</div>`;
-}
-
-function configRoutingHTML() {
-  const strategy = configGet(['routing']);
-  const affinity = !!configGet(['session-affinity']);
-  const what = affinity ? 'new sessions' : 'requests';
-  return `<div class="cfg-grid">
-    ${configCards(['routing'], 'Account selection', [
-      ['least-used', 'Most quota remaining', `Send ${what} to the account with the most subscription quota remaining. Falls back to round robin when quota is unavailable.`],
-      ['smart-quota', 'Smart quota balancing', `Prefer accounts with banked resets nearing expiry, then the earliest weekly renewal. Below the reserves, prefer other accounts while sessions are active; idle accounts can use their remaining quota. Close deadlines compete on quota and load.`],
-      ['round-robin', 'Round robin', `Rotate ${what} across available accounts.`],
-      ['fill-first', 'Fill first', `Send ${what} to the first available account until it cannot serve them, then the next.`],
-    ])}
-    ${strategy === 'smart-quota' ? configField(['five-hour-reserve-percent'], '5-hour reserve for existing sessions (%)', { type: 'number', min: 0, max: 100, required: true,
-      help: `Below this level (or 5% weekly quota left), prefer other accounts for ${what} while this account has an in-flight request or a session used in the last five minutes. Idle accounts can admit a session to drain remaining quota. If every account needs its reserve, usable quota remains available. Default: 30%. Set 0 to turn off the 5-hour reserve.` }) : ''}
-    ${strategy === 'smart-quota' ? configField(['banked-reset-policy', 'expiry-priority-hours'], 'Prefer resets expiring within (hours)', { type: 'number', min: 0, max: 8760, required: true,
-      help: 'Requires Banked resets under Connections. Prefer new work on an account whose saved reset expires within this time, while preserving active-session reserves. Default: 168 hours (7 days). 0 disables the preference.' }) : ''}
-    ${strategy === 'smart-quota' ? configSwitch(['banked-reset-policy', 'auto-redeem'], 'Automatically use expiring resets', 'Allows Fusebox to spend saved resets within the expiry preference window. It refreshes provider data first and normally waits until every subscription of that provider is at 95% weekly use, then uses one reset at a time. One hour before expiry it redeems regardless of usage, including 0%, even if quota will renew soon. Provider eligibility still applies. Uncertain outcomes stop automatic spending. Off by default.') : ''}
-    ${configField(['request-retry'], 'Account attempts', { type: 'number', min: 0, max: 4294967295, required: true,
-      help: 'Maximum accounts to try before a request fails, up to 10. Zero still tries one account.' })}
-    ${configField(['first-token-timeout-seconds'], 'Wait for a stream to start (seconds)', { type: 'number', min: 0, max: 3600, required: true,
-      help: 'A stream that sends nothing this long moves to the next account, as do errors that arrive before its first word. 0 turns this off.' })}
-    <div class="cfg-divider wide"></div>
-    ${configSwitch(['session-affinity'], 'Keep sessions on one account', 'A coding session stays on the account it started on, so its prompt cache keeps working. It moves when that subscription runs out or the account is disabled; while an account is busy, its requests briefly use another.')}
-    ${configField(['session-affinity-idle-seconds'], 'Forget idle sessions after (seconds)', { type: 'number', min: 60, required: true, disabled: !affinity, help: '86400 is one day.' })}
-    ${configField(['provider-session-idle-seconds'], 'Rotate provider sessions after inactivity (seconds)', { type: 'number', min: 1, max: 86400, required: true, help: 'Default 1800 (30 minutes). Switching subscriptions always creates a fresh provider session; chat history stays intact.' })}
-    ${configChoice(['prompt-cache', 'scope'], 'Prompt cache key scope', [['session', 'Session'], ['client', 'Client'], ['workspace', 'Workspace']],
-      'Session keeps the existing cache key. Client shares a key across that client’s sessions. Workspace uses the x-fusebox-cache-workspace header, falling back to session when absent. Account selection still follows the session; caller cache keys always win.')}
-    ${configField(['prompt-cache', 'namespace'], 'Prompt version', { help: 'Optional cache namespace for a shared prompt or tool schema version. Changing it starts a new derived cache key.' })}
-    ${configChoice(['prompt-cache', 'on-incompatible'], 'Incompatible cache hints', [['drop', 'Drop hints'], ['automatic', 'Use provider defaults'], ['reject', 'Reject request']],
-      'Drop keeps the current behavior. Provider defaults enables automatic Claude caching after explicit boundaries are lost in translation. Explicit mode without boundaries remains uncached. Reject returns an error before contacting the provider.')}
-    <div class="cfg-divider wide"></div>
-    ${configSwitch(['latency-routing'], 'Prefer a faster account when quota scores tie', 'For new sessions under Smart quota balancing. Uses recent comparable first-response timings after at least three cold samples per account. Existing sessions keep their account.')}
-    <div class="cfg-divider wide"></div>
-    ${configWindowStarterHTML()}
-    ${configSwitch(['translation', 'allow-service-tier'], 'Preserve a caller’s OpenAI service tier during translation', 'Off by default. A requested fast or priority tier can cost more. Supported OpenAI targets only; native requests already preserve the caller’s settings.')}
-    ${configSwitch(['force-model-prefix'], 'Require model prefixes', 'Unprefixed requests only use accounts without a prefix. Use prefix/model to select a prefixed account.')}
-    <div class="cfg-divider wide"></div>
-    ${configGroupsHTML()}
-    ${configField(['background-model'], 'Background model', { nullable: true, wide: true, placeholder: 'What Claude Code asks for',
-      help: 'Claude Code asks its Haiku model for titles, summaries and quick checks. Name another model or group to send those calls there.' })}
-  </div>`;
-}
-
-function configWindowStarterHTML() {
+// Starting 5-hour limits early: when, for which accounts, and with which model.
+function windowStarterRows() {
   const path = ['window-starter'];
   const p = configGet(path) || { mode: 'off', accounts: [] };
+  const on = p.mode !== 'off', hours = p.mode === 'working-hours';
+  return [
+    choice([...path, 'mode'], 'Start 5-hour limits early', 'Sends one small Claude request when no limit is running, so the next reset comes sooner. It uses a little of the subscription and does not make the week’s limit larger.', 'window starter idle usage windows working hours timezone weekdays starter accounts model', [['off', 'Off'], ['always', 'Always'], ['working-hours', 'During working hours']]),
+    block([...path, 'accounts'], 'Accounts to start', 'starter accounts', windowAccountsHTML, { on }),
+    block([...path, 'weekdays'], 'Working days', 'weekdays', windowDaysHTML, { on: hours }),
+    text([...path, 'start'], 'From', '24-hour clock, such as 09:00.', 'start time working hours', { on: hours, required: true, placeholder: '09:00' }),
+    text([...path, 'end'], 'Until', '24-hour clock. A night counts for the day it starts on.', 'end time working hours', { on: hours, required: true, placeholder: '17:00' }),
+    text([...path, 'timezone'], 'Time zone', 'Such as Europe/Amsterdam. Summer time is taken into account.', 'working hours timezone iana', { on: hours, required: true }),
+    text([...path, 'model'], 'Model for the small request', 'A Claude model the chosen accounts have, by its own name.', 'starter model', { on, required: true }),
+  ];
+}
+// Its settings as one piece, for a look at them together.
+const configWindowStarterHTML = () => windowStarterRows().filter((r) => r.on !== false).map((r) => settingHTML(r)).join('');
+
+function windowAccountsHTML() {
+  const chosen = configGet(['window-starter', 'accounts']) || [];
   const accounts = (S.accounts || []).filter((a) => a.window_starter_supported);
-  const missing = (p.accounts || []).filter((id) => !accounts.some((a) => a.id === id));
-  const select = (id, name) => `<label class="cfg-starter-account"><input type="checkbox" data-config-act="window-account" data-id="${esc(id)}" ${(p.accounts || []).includes(id) ? 'checked' : ''}><span>${esc(name)}</span></label>`;
-  const days = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [7, 'Sun']];
-  // Text fields, not type=time: the browser's time picker shows AM/PM in some locales.
-  return `${configChoice([...path, 'mode'], 'Start idle usage windows', [['off', 'Off'], ['always', 'Always'], ['working-hours', 'During working hours']],
-    'Sends a small Claude request to start an inactive five-hour window, even without a job. Uses a little subscription quota, brings its next reset forward and does not increase weekly allowance. Manual starting is available on each supported account.')}
-    ${p.mode !== 'off' ? `<div class="cfg-list wide"><span class="label">Starter accounts</span>
-      ${accounts.length ? accounts.map((a) => select(a.id, `${acctLabel(a)}${a.disabled ? ' · disabled' : ''}${noShortLimit(a) ? ' · no 5-hour limit' : ''}`)).join('') : '<p class="cfg-description">Connect a Claude subscription with a verified account ID to select it here.</p>'}
-      ${missing.map((id) => select(id, `Unavailable account · ${id}`)).join('')}
-      <p class="cfg-description">Only selected accounts start automatically. No selection means no automatic requests. Disabled accounts, real work, active windows and exhausted limits are skipped.</p></div>
-      ${configField([...path, 'model'], 'Starter model', { required: true, help: 'A native Claude model available on the selected accounts. Default: claude-haiku-4-5-20251001. No model groups, fallback or premium options.' })}
-      ${p.mode === 'working-hours' ? `${configField([...path, 'timezone'], 'Working hours timezone', { required: true, help: 'IANA timezone, such as Europe/Amsterdam. Daylight saving changes are applied automatically.' })}
-        <div class="cfg-choice wide" id="${configId([...path, 'weekdays'])}"><span id="starter-days-label">Working days</span><div class="seg" role="group" aria-labelledby="starter-days-label">${days.map(([n, name]) => `<button type="button" data-config-act="window-day" data-day="${n}" aria-pressed="${(p.weekdays || []).includes(n)}">${name}</button>`).join('')}</div><small class="cfg-error" id="${configId([...path, 'weekdays'])}-error" data-error-for="${configId([...path, 'weekdays'])}">${esc(S.config.errors[configId([...path, 'weekdays'])] || '')}</small></div>
-        ${configField([...path, 'start'], 'Start time', { required: true, placeholder: '09:00', help: '24-hour clock, HH:MM.' })}
-        ${configField([...path, 'end'], 'End time', { required: true, placeholder: '17:00', help: '24-hour clock, HH:MM. The end is exclusive. Overnight hours belong to the day on which they start.' })}` : ''}` : ''}`;
+  const missing = chosen.filter((id) => !accounts.some((a) => a.id === id));
+  const pick = (id, name) => `<label class="cfg-starter-account"><input type="checkbox" data-config-act="window-account" data-id="${esc(id)}" ${chosen.includes(id) ? 'checked' : ''}><span>${name}</span></label>`;
+  return `<h3>Accounts to start</h3>
+    ${accounts.length ? accounts.map((a) => pick(a.id, `<span>${esc(acctLabel(a))}</span>${a.disabled ? ' <span class="dim">switched off</span>' : ''}${noShortLimit(a) ? ' <span class="dim">no 5-hour limit</span>' : ''}`)).join('') : '<p class="note">Connect a Claude subscription to choose it here.</p>'}
+    ${missing.map((id) => pick(id, `<span class="dim">Not connected any more</span> <span class="mono">${esc(S.private ? HIDDEN : id)}</span>`)).join('')}
+    <p class="note">Nothing is sent for an account you don’t choose, or one that is busy, used up or switched off.</p>`;
+}
+
+const WEEKDAYS = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [7, 'Sun']];
+function windowDaysHTML() {
+  const path = ['window-starter', 'weekdays'];
+  const chosen = configGet(path) || [];
+  return `<h3 id="starter-days-label">Working days</h3><div class="seg" id="${configId(path)}" tabindex="-1" role="group" aria-labelledby="starter-days-label">${WEEKDAYS.map(([n, name]) => `<button type="button" data-config-act="window-day" data-day="${n}" aria-pressed="${chosen.includes(n)}">${name}</button>`).join('')}</div>${configErrorHTML(path)}`;
+}
+
+function finetuneRows() {
+  const soonest = configGet(['routing']) === 'smart-quota';
+  const only = soonest ? '' : ' Only for “Resets soonest first”.';
+  return [
+    number(['five-hour-reserve-percent'], 'Keep some of the 5-hour limit for running conversations', '%', `Below this, new conversations prefer another account while this one is busy. If every account is that low, what is left is still used. 0 keeps nothing back.${only}`, '5-hour reserve for existing sessions percent smart quota', { max: 100 }),
+    number(['banked-reset-policy', 'expiry-priority-hours'], 'Use an account first when its saved reset expires within', 'hours', `168 hours is a week. 0 switches this off.${only}`, 'prefer resets expiring within banked reset policy expiry', { max: 8760 }),
+    onOff(['latency-routing'], 'Choose the faster account when two are equal', `Goes by how fast each answered lately. Running conversations stay where they are.${only}`, 'latency routing prefer faster account quota scores tie'),
+    number(['session-affinity-idle-seconds'], 'Forget a quiet conversation after', 'hours', 'Then it may go to another account.', 'forget idle sessions session affinity idle', { min: 60, scale: 3600, disabled: !configGet(['session-affinity']) }),
+    number(['provider-session-idle-seconds'], 'Start a new session at the provider after', 'minutes', 'When a conversation was quiet this long. The chat itself stays as it was.', 'rotate provider sessions after inactivity idle', { min: 1, max: 86400, scale: 60 }),
+    onOff(['force-model-prefix'], 'Use accounts with a prefix only when asked', 'A tool then writes prefix/model to use them. Other requests go to accounts without a prefix.', 'require model prefixes force'),
+  ];
+}
+
+function reachRows() {
+  return [
+    text(['proxy-url'], 'Proxy', 'For all traffic to providers. HTTP, HTTPS or SOCKS5; a provider key can have its own.', 'upstream proxy url socks5', { wide: true, private: true, placeholder: 'socks5://127.0.0.1:1080' }),
+    number(['request-retry'], 'Accounts to try before giving up', '', 'At most 10. With 0, one account is still tried.', 'request retry account attempts'),
+    number(['first-token-timeout-seconds'], 'Wait for an answer to start', 'seconds', 'After that the next account is tried. 0 waits without end.', 'first token timeout wait for a stream to start', { max: 3600 }),
+    number(['stream-limits', 'pre-output-timeout-seconds'], 'Give up on an answer that hasn’t started after', 'seconds', 'For all tries together. The request then ends, so nothing is paid for twice. 0 switches this off.', 'total wait for response to start pre output timeout', { max: 3600 }),
+    onOff(['codex-websockets'], 'Faster connection for Codex', 'Keeps one websocket open to the provider for each Codex that uses one.', 'native codex websockets'),
+    onOff(['claude-cloak'], 'Make other tools look like Claude Code', 'Only for requests that go to a Claude subscription.', 'claude code compatibility cloak'),
+    onOff(['claude-subscription-fast-mode'], 'Fast mode on Claude subscriptions', 'Claude bills it to usage credits only, so switch it on when every Claude account has them. Off sends these requests at normal speed.', 'claude subscription fast mode speed credits'),
+    onOff(['translation', 'allow-service-tier'], 'Pass on a faster OpenAI tier when translating', 'When a tool asks for one. It can cost more.', 'preserve service tier translation priority'),
+    block(['client-identities'], 'Versions Fusebox reports to providers', 'client identities learned profiles versions runtime', clientIdentitiesHTML),
+  ];
+}
+
+function notificationRows() {
+  const event = (key, label, help, old) => onOff(['notifications', key], label, help, `events ${old}`);
+  return [
+    block(['push'], 'This device', 'push phone browser other devices turn on', pushDeviceHTML),
+    event('sign-in-expired', 'An account was signed out', 'It takes no work until you sign in again.', 'sign-in expired'),
+    event('provider-exhausted', 'All accounts of a provider are empty', 'Used up or unavailable, and again when one is back.', 'provider out of capacity exhausted'),
+    event('account-used-up', 'One account used up a limit', 'Its 5-hour or weekly limit, while others carry on.', 'account limit used up'),
+    event('runs-out-early', 'An account will likely run out before its reset', 'At the pace it is used now.', 'forecast pace early'),
+    event('account-errors', 'An account has errors', 'It reports one, or three of its requests fail within an hour.', 'account errors failed'),
+    event('client-new-address', 'A key is used from a new address', 'Or is refused at one its client doesn’t allow.', 'new client address security'),
+    event('banked-resets', 'A saved reset changes', 'A new one arrives, one is used automatically or expires, or one needs a look.', 'banked resets'),
+    event('renewals', 'A subscription renews in two days', 'Or ends then, after you cancelled it. The date is the provider’s, or the one you set on the account.', 'subscription renewals billing'),
+    event('renewals-day-before', 'A subscription renews tomorrow', 'The same reminder, a day before.', 'subscription renewals a day before billing'),
+    block(['notifications', 'webhooks'], 'Also send to a chat', 'webhook discord slack teams telegram ntfy chat and webhooks', configWebhooksHTML),
+  ];
+}
+
+const settingRows = (group) => group.rows().filter((r) => r.on !== false);
+const settingGroup = (id) => SETTING_GROUPS.find((g) => g.id === id);
+
+// One setting as a row: what it is at the left, its control at the right.
+function settingHTML(r) {
+  const at = `data-setting="${esc(r.key)}" tabindex="-1"`;
+  const hit = S.config.hit === r.key ? ' hit' : '';
+  if (r.kind === 'block') return `<div class="set wide${hit}" ${at}>${r.html()}</div>`;
+  const id = configId(r.path);
+  const badge = r.restart ? ' <span class="cfg-badge">Needs a restart</span>' : '';
+  const opts = { ...r, type: r.kind === 'number' ? 'number' : r.kind === 'secret' ? 'password' : 'text', min: r.scale && r.min ? r.min / r.scale : r.min, max: r.scale && r.max ? r.max / r.scale : r.max };
+  const field = ['number', 'text', 'secret'].includes(r.kind);
+  const label = field ? `<label for="${id}">${esc(r.label)}</label>` : `<span id="${id}-label">${esc(r.label)}</span>`;
+  const words = `<div class="set-text"><span class="set-name">${label}${badge}</span>${configHelp(r.path, r.help)}</div>`;
+  if (r.kind === 'cards') return `<div class="set wide${hit}" ${at}><h3 id="${id}-label">${esc(r.label)}</h3>${configCards(r.path, r.options)}</div>`;
+  const control = r.kind === 'switch' ? configToggle(r.path, { help: r.help, disabled: r.disabled, ...(r.value ? { on: r.value(configGet(r.path)) } : {}) })
+    : r.kind === 'choice' ? configSeg(r.path, r.options)
+    : r.kind === 'local' ? r.html()
+    : r.kind === 'secret' ? `<div class="field">${configSecretHTML(r.path, r.label, opts)}${configErrorHTML(r.path)}</div>`
+    : `<div class="field"><span class="set-input">${configInput(r.path, r.label, opts)}${r.unit ? `<span class="unit">${esc(r.unit)}</span>` : ''}</span>${configErrorHTML(r.path)}</div>`;
+  const cls = r.wide || r.kind === 'secret' ? ' wide' : r.kind === 'number' ? ' num' : r.kind === 'choice' ? ' seg-row' : field ? ' txt' : '';
+  return `<div class="set${cls}${hit}" ${at}>${words}<div class="set-ctl">${control}</div></div>`;
+}
+
+const localSeg = (name, value, options) => `<div class="seg" role="group" aria-labelledby="setting-${name}-label">${options.map(([v, label]) => `<button type="button" data-config-act="look-${name}" data-section="${v}" aria-pressed="${value === v}">${esc(label)}</button>`).join('')}</div>`;
+
+// These act at once and are kept in the browser, so they have nothing to do with saving.
+function lookAction(act, value) {
+  if (act === 'look-private') return togglePrivacy();
+  if (act === 'look-theme') {
+    S.theme = value;
+    if (value === 'system') store.del('theme'); else store.set('theme', value);
+    applyTheme();
+    return render();
+  }
+  if (act === 'look-language' && value !== window.fuseboxLanguage?.current) {
+    // Another language loads the page again.
+    if (configDirty() || rawDirty()) return configSay('err', 'Save or undo your changes first; another language loads the page again.');
+    return window.fuseboxLanguage?.set(value);
+  }
+}
+
+// ---------------------------------------------------------------- finding a setting
+
+const settingWords = (group, r) => plain([r.label, r.help, r.old, r.key, r.key.replace(/\./g, ' '), group.title].join(' '));
+
+// For Find anything (paletteItems in app.js).
+function settingsIndex() {
+  return [
+    ...SETTING_GROUPS.flatMap((g) => settingRows(g).map((r) => ({ label: r.label, words: settingWords(g, r), hash: `#/settings/${encodeURIComponent(r.key)}`, hint: 'Setting' }))),
+    ...SETTINGS_ELSEWHERE.map(([label, words, hash, page]) => ({ label, words: plain(words), hash, hint: `Setting on ${page}` })),
+  ];
+}
+
+// Where an address leads: `#/settings/<setting>` or a group, or a section of the Config page
+// there used to be, which notifications and bookmarks still name.
+const OLD_SECTIONS = { routing: 'sharing', connections: 'reach', providers: 'keys', diagnostics: 'history' };
+function settingPlace(name) {
+  const all = SETTING_GROUPS.flatMap((g) => settingRows(g).map((r) => ({ group: g, key: r.key })));
+  const exact = all.find((x) => x.key === name);
+  if (exact) return exact;
+  const group = settingGroup(OLD_SECTIONS[name] || name);
+  if (group) return { group };
+  const field = String(name).split('.')[0];
+  const provider = CONFIG_PROVIDERS.find(([p, , f]) => f === field || `${p}-keys` === field);
+  if (provider) return { group: settingGroup('keys'), provider: provider[0], entry: `${provider[2]}:${Number(name.split('.')[1]) || 0}` };
+  return all.find((x) => x.key.startsWith(`${name}.`)) || all.find((x) => name.startsWith(`${x.key}.`) || x.key.split('.')[0] === field) || null;
+}
+
+// Opens the page at a setting (onRoute): its fold open, the row marked and in sight.
+function settingsGo(name) {
+  const c = S.config;
+  c.hit = null; c.go = null;
+  if (!name) return;
+  const place = settingPlace(name);
+  if (!place) return;
+  c.q = '';
+  c.hit = place.key || null;
+  c.go = place.key ? `[data-setting="${place.key}"]` : `#settings-${place.group.id}`;
+  if (place.group.note) c.opens[`adv:${place.group.id}`] = true;
+  if (place.provider) { c.provider = place.provider; c.opens[place.entry] = true; }
+}
+
+// Goes to the place asked for once it is on the page.
+function settingsArrive() {
+  const go = S.config.go;
+  if (!go || !$(go)) return;
+  S.config.go = null;
+  // After onRoute, which starts every page at its top.
+  setTimeout(() => {
+    const el = $(go);
+    if (!el) return;
+    el.scrollIntoView({ block: el.matches('.set') && el.offsetHeight < innerHeight * 0.7 ? 'center' : 'start' });
+    el.focus({ preventScroll: true });
+  }, 0);
+}
+
+// An API key's own settings (address, models, headers): where its account's panel can link to.
+function providerKeyHash(a) {
+  if (a?.kind !== 'api-key') return '';
+  for (const [provider, , field] of CONFIG_PROVIDERS) {
+    const entries = configGet([field]) || [];
+    const at = provider === 'compat' ? entries.findIndex((e) => e.name && e.name === a.group) : a.provider === provider ? entries.findIndex((e) => e.label === a.label || maskEnds(e['api-key'], a.label)) : -1;
+    if (at >= 0) return `#/settings/${field}.${at}`;
+  }
+  return '#/settings/keys';
+}
+// "xai-K2…AbCd" is how the server shows a key.
+const maskEnds = (key, mask) => { const [start, end] = String(mask).split('…'); return !!end && String(key).startsWith(start) && String(key).endsWith(end); };
+
+// ---------------------------------------------------------------- the page
+
+function settingsListHTML() {
+  const c = S.config;
+  const q = plain(c.q);
+  const card = (g, rows) => `<div class="card set-list">${rows.map(settingHTML).join('')}</div>`;
+  const section = (g, rows) => `<section class="sec" id="settings-${g.id}" tabindex="-1" aria-labelledby="settings-${g.id}-title"><div class="sec-head"><h2 class="h-sec" id="settings-${g.id}-title">${esc(g.title)}</h2>${g.sub ? `<span class="meta">${esc(g.sub)}</span>` : ''}</div>${card(g, rows)}</section>`;
+  if (q) {
+    const found = SETTING_GROUPS.map((g) => [g, settingRows(g).filter((r) => settingWords(g, r).includes(q))]).filter(([, rows]) => rows.length);
+    const other = SETTINGS_ELSEWHERE.filter(([label, words, , page]) => plain(`${label} ${words} ${page}`).includes(q));
+    return found.map(([g, rows]) => section(g, rows)).join('')
+      + (other.length ? `<section class="sec"><h2 class="h-sec">On another page</h2><ul class="card set-else">${other.map(([label, , hash, page]) => `<li><a href="${hash}"><span>${esc(label)}</span><span class="dim">${esc(page)}</span><span class="chev" aria-hidden="true">${ICON.chev}</span></a></li>`).join('')}</ul></section>` : '')
+      || '<p class="meta" role="status">Nothing found. Every setting is also in config.yaml, under “Settings file”.</p>';
+  }
+  return SETTING_GROUPS.filter((g) => !g.note).map((g) => section(g, settingRows(g))).join('')
+    + `<section class="sec" aria-labelledby="settings-advanced"><div class="sec-head"><h2 class="h-sec" id="settings-advanced">Advanced</h2><span class="meta">Most people never need these</span></div><div class="card set-list">${SETTING_GROUPS.filter((g) => g.note).map(advancedHTML).join('')}</div></section>`;
+}
+
+// A folded group. Its content is only drawn while it is open: the settings file, for one,
+// is read when someone wants to see it.
+function advancedHTML(g) {
+  const id = `adv:${g.id}`;
+  const open = !!S.config.opens[id];
+  return `<details class="adv" id="settings-${g.id}" tabindex="-1" data-cfg-open="${id}"${open ? ' open' : ''}><summary><span>${esc(g.title)}</span><span class="note">${esc(g.note)}</span><span class="unsaved" data-unsaved-in="${g.id}"></span></summary><div class="adv-body">${open ? settingRows(g).map(settingHTML).join('') : ''}</div></details>`;
+}
+
+function configHTML() {
+  const waiting = configWaitHTML('Settings');
+  if (waiting) return waiting;
+  const c = S.config;
+  const restart = { host: 'address', 'bind address': 'address', tls: 'HTTPS', debug: 'detailed logs', 'debug logging': 'detailed logs', 'usage storage': 'usage history' };
+  return `<div class="page-head"><div><h1 class="h-page">Settings</h1><p class="lead">Settings for one account, client or model are on that account, client or model.</p></div></div>
+    ${c.reloadConfirm ? '<div class="notice" role="alert"><p class="grow">Reading the file again drops your unsaved changes.</p><div class="actions"><button class="btn ghost" type="button" data-config-act="cancel-reload">Keep editing</button><button class="btn" type="button" data-config-act="confirm-reload">Read it and drop them</button></div></div>' : ''}
+    ${c.restart_fields.length ? `<div class="notice warn" role="status"><p>Restart Fusebox to apply changes to ${esc(c.restart_fields.map((f) => restart[f] || f).join(', '))}.</p></div>` : ''}
+    <div class="searchbox set-find">${ICON.search}<label class="sr-only" for="settings-q">Find a setting</label><input id="settings-q" type="search" placeholder="Find a setting, by its new or old name" value="${esc(c.q || '')}" autocomplete="off" spellcheck="false"></div>
+    <form id="config-form" aria-label="Settings" novalidate><fieldset id="settings-fields" ${c.busy ? 'disabled' : ''}><div class="settings" id="settings-list">${settingsListHTML()}</div></fieldset></form>
+    ${configEndHTML()}`;
+}
+
+// What a page of settings shows until the settings are there; '' once they are.
+function configWaitHTML(title) {
+  const c = S.config;
+  if (c.values) return '';
+  if (!c.loading && !c.msg) loadConfig();
+  if (!c.msg) return skeletonHTML();
+  return `<div class="lock"><h1>${title}</h1><p class="err" role="alert">${esc(c.msg.text)}</p><button class="btn" type="button" data-config-act="reload">Try again</button></div>`;
 }
 
 // Model groups: one name for several models. A group is a list (tried in order) or,
@@ -969,15 +567,16 @@ document.addEventListener('input', (e) => {
   S.config.msg = null; configUpdateFoot();
 });
 
+// What Fusebox says it is when it speaks to a provider, and which clients it learned that from.
 function clientIdentitiesHTML() {
   const c = S.config;
-  const details = c.identities ? (S.private ? 'Profiles hidden in privacy mode.' : JSON.stringify(c.identities, null, 2)) : 'Load the effective client versions, runtime profile and source.';
-  return `<div class="cfg-list wide"><h3 class="h-sec">Client identities</h3>
-    <p class="meta">Only clients explicitly allowed under Clients can update learned identities. Reset clears learned versions and profiles while retaining configured versions.</p>
-    <div class="named-actions"><button type="button" class="btn sm" data-config-act="identity-reload"${c.identitiesBusy ? ' disabled' : ''}>Refresh profiles</button>
-    <button type="button" class="btn sm" data-config-act="identity-reset"${c.identitiesBusy ? ' disabled' : ''}>Reset learned profiles</button></div>
-    ${c.identitiesError ? `<p class="cfg-error" role="alert">${esc(c.identitiesError)}</p>` : ''}
-    <details><summary>Versions and profile sources</summary><pre>${esc(details)}</pre></details></div>`;
+  const details = c.identities ? (S.private ? 'Hidden while emails and keys are hidden.' : JSON.stringify(c.identities, null, 2)) : 'Not read yet.';
+  return `<h3>Versions Fusebox reports to providers</h3>
+    <p class="note">It learns these from clients that have “Learn from this client” switched on. Forget drops what it learned and keeps the versions set in the file.</p>
+    <div class="actions"><button type="button" class="btn" data-config-act="identity-reload"${c.identitiesBusy ? ' disabled' : ''}>Read again</button>
+    <button type="button" class="btn" data-config-act="identity-reset"${c.identitiesBusy ? ' disabled' : ''}>Forget what it learned</button></div>
+    ${c.identitiesError ? `<p class="note err" role="alert">${esc(c.identitiesError)}</p>` : ''}
+    <details class="cfg-more" data-cfg-open="identities"${c.opens?.identities ? ' open' : ''}><summary>Versions, and where they come from</summary><pre class="code">${esc(details)}</pre></details>`;
 }
 
 async function loadClientIdentities() {
@@ -986,7 +585,7 @@ async function loadClientIdentities() {
   c.identitiesBusy = true; c.identitiesError = '';
   try { c.identities = await api('/client-identities'); }
   catch (e) { c.identitiesError = e.message; }
-  finally { c.identitiesBusy = false; if (S.route === 'config' && c.section === 'connections') render(); }
+  finally { c.identitiesBusy = false; if (S.route === 'config') render(); }
 }
 
 async function resetClientIdentities() {
@@ -996,45 +595,6 @@ async function resetClientIdentities() {
   try { c.identities = await api('/client-identities/reset', { method: 'POST' }); }
   catch (e) { c.identitiesError = e.message; }
   finally { c.identitiesBusy = false; if (S.route === 'config') render(); }
-}
-
-function configConnectionsHTML() {
-  return `<div class="cfg-grid">${configField(['proxy-url'], 'Upstream proxy', { wide: true,
-    placeholder: 'socks5://127.0.0.1:1080', help: 'Default proxy for upstream requests. Supports HTTP, HTTPS and SOCKS5; individual providers can override it.' })}
-    <div class="cfg-divider wide"></div>
-    ${configSwitch(['codex-websockets'], 'Native Codex websockets', 'Keep a native upstream websocket connection for clients using Codex over websockets.')}
-    ${configSwitch(['claude-cloak'], 'Claude Code compatibility', 'Make requests through Claude OAuth accounts resemble Claude Code requests for other clients.')}
-    ${configSwitch(['claude-subscription-fast-mode'], 'Fast mode on Claude subscriptions', 'Send Claude fast mode requests to subscription accounts as asked. Subscriptions bill fast mode to usage credits only, so turn this on only when every Claude account has them. Off: Fusebox sends those requests at standard speed.')}
-    ${clientIdentitiesHTML()}
-    ${configSwitch(['banked-resets'], 'Banked resets', 'Show saved Claude and ChatGPT limit resets beside each subscription and let you spend them. Checks every 30 minutes through unofficial provider endpoints.')}
-    <div class="cfg-divider wide"></div>
-    ${configField(['embeddings', 'concurrency'], 'Concurrent embedding chunks', { type: 'number', min: 1, max: 16, required: true, help: 'Google embedding batches can send up to this many chunks at once. Default: 1. Higher values use more provider capacity.' })}
-    ${configField(['embeddings', 'cache-seconds'], 'Reuse identical embedding results (seconds)', { type: 'number', min: 0, max: 86400, required: true, help: '0 disables reuse. Cached results stay in memory, separate by client, account, model and all request options. Cache hits use no provider tokens.' })}
-    ${configField(['embeddings', 'cache-bytes'], 'Embedding cache capacity (bytes)', { type: 'number', min: 0, max: 268435456, required: true, help: 'Maximum serialized embedding results retained in memory. Default: 16 MiB; memory overhead is additional.' })}
-    ${configField(['stream-limits', 'pre-output-timeout-seconds'], 'Total wait for response to start (seconds)', { type: 'number', min: 0, max: 3600, required: true, help: '0 retains the existing timeouts. Otherwise headers and the first event share this deadline. Expiry ends the request without repeating potentially paid inference.' })}
-    ${configField(['stream-limits', 'event-bytes'], 'Text response event limit (bytes)', { type: 'number', min: 1024, max: 268435456, required: true, help: 'Maximum upstream event or unfinished line. Default: 16 MiB.' })}
-    ${configField(['stream-limits', 'media-event-bytes'], 'Media response event limit (bytes)', { type: 'number', min: 1024, max: 268435456, required: true, help: 'For models whose names contain image, audio or video. Default: 64 MiB. Set at least the text event limit.' })}
-    ${configField(['stream-limits', 'bootstrap-bytes'], 'Buffer before streaming (bytes)', { type: 'number', min: 1024, max: 67108864, required: true, help: 'Once the first event has arrived, release buffered response chunks at this threshold. Before it, the first-token deadline still applies and the event limit bounds buffering. Default: 2 MiB.' })}
-    ${configField(['request-limits', 'text-body-bytes'], 'Text request limit (bytes)', { type: 'number', min: 1, max: 268435456, required: true, help: 'Maximum encoded and decoded body size for text, embedding and token-count requests. Default: 256 MiB.' })}
-    ${configField(['request-limits', 'media-body-bytes'], 'Media request limit (bytes)', { type: 'number', min: 1, max: 268435456, required: true, help: 'Maximum encoded and decoded body size for image and video requests, including multipart uploads. Default: 256 MiB.' })}
-    ${configField(['request-limits', 'max-in-flight'], 'Concurrent HTTP requests', { type: 'number', min: 0, required: true, help: 'Includes reading the body, provider work and the response stream. Excess requests return 503. Zero is unlimited; WebSockets are separate.' })}
-    ${configField(['request-limits', 'max-in-flight-body-bytes'], 'Combined request bodies (bytes)', { type: 'number', min: 0, required: true, help: 'Maximum decoded body bytes across active HTTP requests. Zero is unlimited. Parsed JSON and responses use additional memory.' })}</div>`;
-}
-
-// This device's subscription (app.js) acts at once; the events and webhooks are saved to the file.
-function configNotificationsHTML() {
-  return `<div class="cfg-grid">${pushDeviceHTML()}
-    <div class="cfg-divider wide"></div>
-    ${configWebhooksHTML()}
-    <div class="cfg-divider wide"></div>
-    ${configSwitch(['notifications', 'sign-in-expired'], 'Sign-in expired', 'A signed-in account needs signing in again before it can take requests.')}
-    ${configSwitch(['notifications', 'provider-exhausted'], 'Provider out of capacity', 'Every account of a provider is used up or unavailable, and again when one is back.')}
-    ${configSwitch(['notifications', 'account-used-up'], 'Account limit used up', 'One account used up its 5-hour or weekly limit while others carry on.')}
-    ${configSwitch(['notifications', 'account-errors'], 'Account errors', 'An account reports an error, or three or more of its requests fail within an hour.')}
-    ${configSwitch(['notifications', 'client-new-address'], 'New client address', 'A client’s key is used from an address it wasn’t used from before, or refused at one its address list doesn’t allow.')}
-    ${configSwitch(['notifications', 'banked-resets'], 'Banked resets', 'An account receives a new reset, a reset is used automatically, its outcome needs review, or one expires unused.')}
-    ${configSwitch(['notifications', 'renewals'], 'Subscription renewals', 'Two days before a subscription charges again, or ends after being cancelled: ChatGPT’s own date, or the billing day set on a Claude or Meta account’s page.')}
-    ${configSwitch(['notifications', 'renewals-day-before'], 'Subscription renewals, a day before', 'The same reminder one day before the charge or end. With both on, each date is reminded twice.')}</div>`;
 }
 
 // Where a webhook URL delivers, as the server decides it (src/push/webhooks.rs).
@@ -1059,14 +619,14 @@ function configWebhooksHTML() {
   const kind = webhookKind(w.draft.trim());
   const rows = hooks.map((url, i) => {
     const result = w.results[url];
-    return `<div class="hook-row"><span class="cell2"><span>${esc(webhookKind(url) || 'Webhook')}</span><span class="mono meta">${esc(webhookHost(url))}</span></span>
+    return `<div class="hook-row"><span class="cell2"><span>${esc(webhookKind(url) || 'Webhook')}</span><span class="mono meta">${esc(S.private ? HIDDEN : webhookHost(url))}</span></span>
       <span class="hook-result ${result?.ok ? 'ok' : result ? 'err' : ''}" role="status">${esc(result ? result.text : '')}</span>
-      <span class="named-btns"><button type="button" class="btn sm" data-config-act="hook-test" data-index="${i}"${w.testing === url ? ' disabled' : ''}>${w.testing === url ? 'Sending…' : 'Send test'}</button>
+      <span class="actions"><button type="button" class="btn sm" data-config-act="hook-test" data-index="${i}"${w.testing === url ? ' disabled' : ''}>${w.testing === url ? 'Sending…' : 'Send test'}</button>
       <button type="button" class="btn sm danger" data-config-act="remove" data-path="${configPath(['notifications', 'webhooks', i])}" aria-label="Remove the ${esc(webhookKind(url) || 'webhook')} destination">Remove</button></span></div>`;
   }).join('');
-  return `<div class="cfg-list wide">${configListHead('Chat and webhooks', 'The same notifications in Discord, Slack, Teams, Telegram, ntfy, or anything that takes a JSON POST. Paste the URL the service gives you; for Telegram, the sendMessage URL with ?chat_id=.')}
-    ${rows || '<p class="cfg-empty">No chat or webhook destinations.</p>'}
-    <div class="hook-add"><div class="field"><label class="sr-only" for="hook-draft">Webhook URL</label>
+  return `<div class="cfg-list wide">${configListHead('Also send to a chat', 'Discord, Slack, Teams, Telegram, ntfy, or any address that takes a JSON POST. Paste the address the service gives you; for Telegram, the sendMessage address with ?chat_id=.')}
+    ${rows}
+    <div class="hook-add"><div class="field"><label class="sr-only" for="hook-draft">Address of the chat</label>
       <input id="hook-draft" type="${S.private ? 'password' : 'url'}" value="${esc(w.draft)}" placeholder="https://discord.com/api/webhooks/…" autocomplete="off" spellcheck="false" aria-describedby="hook-draft-note">
       <small id="hook-draft-note" class="${w.error ? 'cfg-error' : ''}">${esc(w.error || (kind ? `Sends as ${kind}.` : ''))}</small></div>
       <button type="button" class="btn" data-config-act="hook-add">Add</button></div></div>`;
@@ -1079,7 +639,7 @@ function webhookAction(act, index) {
     const url = w.draft.trim();
     let ok = false;
     try { const u = new URL(url); ok = ['https:', 'http:'].includes(u.protocol) && !!u.hostname; } catch {}
-    if (!ok) { w.error = 'Paste the full https:// URL the service gave you.'; render(); return $('#hook-draft')?.focus(); }
+    if (!ok) { w.error = 'Paste the whole https:// address the service gave you.'; render(); return $('#hook-draft')?.focus(); }
     const hooks = configGet(['notifications', 'webhooks']) || [];
     if (!hooks.includes(url)) configSet(['notifications', 'webhooks'], [...hooks, url]);
     Object.assign(w, { draft: '', error: '' });
@@ -1093,7 +653,7 @@ function webhookAction(act, index) {
     api('/push/webhooks/test', { method: 'POST', body: JSON.stringify({ url }) })
       .then(() => { w.results[url] = { ok: true, text: 'Sent' }; })
       .catch((e) => { w.results[url] = { ok: false, text: e.message }; })
-      .finally(() => { w.testing = null; if (S.route === 'config' && c.section === 'notifications') render(); });
+      .finally(() => { w.testing = null; if (S.route === 'config') render(); });
   }
 }
 
@@ -1119,15 +679,16 @@ function configProvidersHTML() {
   const [provider, label, field] = CONFIG_PROVIDERS.find(([p]) => p === c.provider);
   const entries = configGet([field]) || [];
   const compatible = provider === 'compat';
-  return `<div class="cfg-tabs" role="group" aria-label="Provider">${CONFIG_PROVIDERS.map(([p, name, f]) => `<button type="button" data-config-act="provider" data-provider="${p}" aria-pressed="${p === provider}">${configLogo(p, null, 14)}${esc(name)}<span class="n">${configGet([f])?.length || 0}</span></button>`).join('')}</div>
+  return `<div class="line"><div class="cell2"><h3>API keys from providers</h3><p class="note">Used beside your subscriptions. Leave a saved key empty to keep it.</p></div><button type="button" class="btn" data-config-act="add-provider">${compatible ? 'Add a provider' : 'Add a key'}</button></div>
+    <div class="cfg-tabs" role="group" aria-label="Provider">${CONFIG_PROVIDERS.map(([p, name, f]) => `<button type="button" data-config-act="provider" data-provider="${p}" aria-pressed="${p === provider}">${configLogo(p, null, 14)}${esc(name)}<span class="n">${configGet([f])?.length || 0}</span></button>`).join('')}</div>
     ${entries.length ? entries.map((entry, i) => {
       const path = [field, i];
       const openKey = `${field}:${i}`;
       const title = compatible ? entry.name || `Provider ${i + 1}` : entry.label || `${label} key ${i + 1}`;
-      const meta = compatible ? `${(entry['api-keys'] || []).length} key${(entry['api-keys'] || []).length === 1 ? '' : 's'} · ${(entry.models || []).length} models` : configMask(entry['api-key']);
+      const meta = compatible ? `${plural((entry['api-keys'] || []).length, 'key')} · ${plural((entry.models || []).length, 'model')}` : configMask(entry['api-key']);
       return `<details class="cfg-provider" data-cfg-open="${openKey}" ${c.opens[openKey] ? 'open' : ''}>
         <summary>${configLogo(provider, entry.name || entry['base-url'])}<span class="nm">${esc(title)}</span>
-          ${compatible && entry.disabled ? '<span class="badge">Disabled</span>' : entry.prefix ? `<span class="badge">${esc(entry.prefix)}/</span>` : ''}
+          ${compatible && entry.disabled ? '<span class="badge">Switched off</span>' : entry.prefix ? `<span class="badge">${esc(entry.prefix)}/</span>` : ''}
           <span class="meta-r">${esc(meta)}</span><span class="cfg-chevron" aria-hidden="true">›</span></summary>
         <div class="cfg-provider-body"><div class="cfg-grid">
           ${compatible ? configField([...path, 'name'], 'Provider name', { required: true, mono: false }) : configField([...path, 'label'], 'Label', { nullable: true, mono: false, placeholder: 'Optional' })}
@@ -1135,17 +696,17 @@ function configProvidersHTML() {
           ${!compatible ? configField([...path, 'api-key'], 'API key', { type: 'password', required: true, wide: true }) : ''}
           ${compatible ? configStrings([...path, 'api-keys'], 'API keys', 'Leave empty for local servers that do not require authentication.', true) : ''}
           ${compatible ? configAliases([...path, 'models']) : ''}
-          ${compatible ? configSwitch([...path, 'disabled'], 'Disable provider', 'Keep its configuration while excluding it from requests.') : ''}
-          <details class="cfg-advanced wide" data-cfg-open="${openKey}:advanced" ${c.opens[`${openKey}:advanced`] ? 'open' : ''}><summary>Advanced options<span class="cfg-chevron" aria-hidden="true">›</span></summary>
-            <div><div class="cfg-grid">${configField([...path, 'prefix'], 'Model prefix', { nullable: true, placeholder: 'team', help: 'Clients use prefix/model to send requests to this key.' })}
-              ${configField([...path, 'proxy-url'], 'Proxy override', { nullable: true, placeholder: 'Use default proxy' })}</div>
+          ${compatible ? configSwitch([...path, 'disabled'], 'Switch this provider off', 'It stays here but gets no requests.') : ''}
+          <details class="cfg-advanced wide" data-cfg-open="${openKey}:advanced" ${c.opens[`${openKey}:advanced`] ? 'open' : ''}><summary>More options<span class="cfg-chevron" aria-hidden="true">›</span></summary>
+            <div><div class="cfg-grid">${configField([...path, 'prefix'], 'Model prefix', { nullable: true, placeholder: 'team', help: 'A tool writes prefix/model to use this key.' })}
+              ${configField([...path, 'proxy-url'], 'Its own proxy', { nullable: true, private: true, placeholder: 'The proxy for all providers' })}</div>
             ${compatible ? '' : configAliases([...path, 'models'])}
-            ${configStrings([...path, 'excluded-models'], 'Excluded models', 'Model names or patterns this provider must not serve. Use * as a wildcard.')}
+            ${configStrings([...path, 'excluded-models'], 'Hidden models', 'Models this key must not be used for; * stands for anything.')}
             ${configHeaders([...path, 'headers'])}</div>
           </details></div>
           <div class="cfg-provider-foot"><button type="button" class="btn danger" data-config-act="remove" data-path="${configPath(path)}">Remove ${esc(title)}</button></div>
         </div></details>`;
-    }).join('') : `<div class="cfg-empty-state"><h3>No ${compatible ? 'compatible providers' : `${esc(label)} keys`} configured</h3><p>${compatible ? 'Connect OpenRouter, Ollama, or another OpenAI-compatible endpoint.' : 'Add an API key to use alongside your signed-in accounts.'}</p></div>`}`;
+    }).join('') : `<p class="note">${compatible ? 'None yet. OpenRouter, Ollama and other services that work like OpenAI’s go here.' : 'None yet.'}</p>`}`;
 }
 
 function configModelsHTML() {
@@ -1178,30 +739,33 @@ function configModelMetadataHTML() {
     }).join('')}</div>`;
 }
 
-function configDiagnosticsHTML() {
-  return `${configSwitch(['debug'], 'Debug logging', 'Write detailed server logs for troubleshooting.', true)}
-    <div class="cfg-divider"></div>
-    ${configChoice(['log-format'], 'Log format', [['text', 'Text'], ['json', 'JSON']], 'JSON writes one object per line, for log collectors. Needs a restart.')}
-    <div class="cfg-divider"></div>
-    <div class="cfg-list">${configListHead('Compatibility notices', S.config.ignored.length ? 'These settings are kept in the file but have no effect in Fusebox.' : 'No ignored CLIProxyAPI features were detected.')}
-    ${S.config.ignored.length ? `<ul class="cfg-notices">${S.config.ignored.map((s) => `<li>${esc(s)}</li>`).join('')}</ul>` : ''}</div>`;
+
+function configNoticesHTML() {
+  const list = S.config.ignored;
+  return list.length ? `<p class="note">These are in the file but do nothing in Fusebox.</p><ul class="cfg-notices">${list.map((s) => `<li>${esc(s)}</li>`).join('')}</ul>`
+    : '<p class="note">None. Every setting in the file is one Fusebox knows.</p>';
 }
 
-// The whole file, for settings the sections don't cover. One kind of edit at a time:
-// form drafts and YAML drafts never pile up on top of each other.
+// The whole file, for settings the page doesn't cover.
 const rawDirty = () => S.config.raw.text != null && S.config.raw.text !== S.config.raw.saved;
+
+function configFileHTML() {
+  const c = S.config;
+  return `<div class="line"><div class="cell2"><h3>Edit config.yaml as text</h3><p class="note">${S.private ? '' : `<span class="mono">${esc(home(c.path))}</span> · `}<span>Fusebox checks it before using it.</span></p></div>
+      <button type="button" class="btn" data-config-act="reload"${c.busy ? ' disabled' : ''}>Read the file again</button></div>
+    <p class="note warn" id="file-wait" hidden>Save or undo your other changes first.</p>${configYamlHTML()}`;
+}
 
 function configYamlHTML() {
   const c = S.config;
   const r = c.raw;
-  if (configDirty()) return '<p class="cfg-empty">Save or discard the changes in the other sections first.</p>';
   if (S.private && !c.reveal) {
-    return `<div class="cfg-empty-state"><h3>Hidden while emails and keys are hidden</h3><p>config.yaml holds your API keys in plain text.</p>
-      <button type="button" class="btn" data-act="reveal-config">Show file</button></div>`;
+    return `<div class="line"><p class="note grow">The file holds your keys in plain text, so it stays hidden while emails and keys are.</p>
+      <button type="button" class="btn" data-act="reveal-config">Show it</button></div>`;
   }
   if (r.text == null) {
-    loadRawConfig();
-    return `<div class="skel-rows" aria-busy="true" aria-label="Loading">${'<div class="skel"></div>'.repeat(4)}</div>`;
+    if (!r.failed) loadRawConfig();
+    return r.failed ? `<p class="note err" role="alert">${esc(r.failed)}</p>` : `<div class="skel-rows" aria-busy="true" aria-label="Loading">${'<div class="skel"></div>'.repeat(4)}</div>`;
   }
   return `<label class="sr-only" for="cfg-yaml">config.yaml</label>
     <textarea id="cfg-yaml" class="editor" spellcheck="false" autocapitalize="off" autocomplete="off">${esc(r.text)}</textarea>`;
@@ -1214,9 +778,9 @@ async function loadRawConfig() {
   try {
     const res = await api('/config');
     Object.assign(r, { text: res.text, saved: res.text, revision: res.revision });
-  } catch (e) { S.config.msg = { kind: 'err', text: e.message }; }
+  } catch (e) { r.failed = e.message; }
   r.loading = false;
-  if (S.route === 'config' && S.config.section === 'yaml') render();
+  if (S.route === 'config' && S.config.raw === r) render();
 }
 
 // ------------------------------------------------------------ review before saving
@@ -1267,9 +831,11 @@ function diffHTML(ops) {
   return out.join('');
 }
 
-function openReview(before, after, run, returnFocus = '[data-config-act="save"]') {
+// The changes as lines of config.yaml. `notes` say what they mean when that isn't obvious
+// (a restart, who gets in); `title` asks the question.
+function openReview(before, after, run, { returnFocus = '[data-config-act="save"]', notes = [], title = 'Save these changes?' } = {}) {
   const ops = lineDiff(before, after);
-  S.config.review = { ops, run, returnFocus, added: ops.filter(([t]) => t === '+').length, removed: ops.filter(([t]) => t === '-').length };
+  S.config.review = { ops, run, returnFocus, notes, title, added: ops.filter(([t]) => t === '+').length, removed: ops.filter(([t]) => t === '-').length };
   render();
   $('[data-config-act="review-save"]')?.focus();
 }
@@ -1292,116 +858,124 @@ function configReviewHTML() {
   const r = S.config.review;
   if (!r) return '';
   const summary = r.added || r.removed ? [r.added && plural(r.added, 'line') + ' added', r.removed && plural(r.removed, 'line') + ' removed'].filter(Boolean).join(', ') : 'No change to the file';
-  return `<div class="scrim" data-config-act="review-cancel"></div>
+  return `<div class="scrim light" data-config-act="review-cancel"></div>
     <div class="review" role="dialog" aria-modal="true" aria-labelledby="review-title">
-      <div class="review-head"><h2 id="review-title">Save these changes to config.yaml?</h2><span class="meta">${esc(summary)}</span></div>
-      <pre class="diff">${S.private ? '<span class="dl fold">Hidden while emails and keys are hidden.</span>' : diffHTML(r.ops)}</pre>
+      <div class="review-head"><h2 id="review-title">${esc(r.title)}</h2><span class="meta">${esc(summary)}</span></div>
+      ${r.notes.length ? `<ul class="review-notes">${r.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
+      <pre class="diff" tabindex="0" aria-label="Changes in config.yaml">${S.private ? '<span class="dl fold">Hidden while emails and keys are hidden.</span>' : diffHTML(r.ops)}</pre>
       <div class="review-foot"><button type="button" class="btn ghost" data-config-act="review-cancel">Keep editing</button><button type="button" class="btn primary" data-config-act="review-save">Save</button></div>
     </div>`;
 }
 
 document.addEventListener('keydown', (e) => {
-  if (S.config.review && e.key === 'Escape') { e.preventDefault(); closeReview(); }
+  if (!S.config.review) return;
+  if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeReview(); } else if (e.key === 'Tab') trapFocus(e, $('.review'));
 });
 
 async function saveRawConfig() {
   const c = S.config;
-  if (c.busy || !rawDirty()) return;
-  openReview(c.raw.saved, c.raw.text, writeRawConfig);
+  if (c.busy || c.review || !rawDirty()) return;
+  openReview(c.raw.saved, c.raw.text, writeRawConfig, { title: 'Save the settings file?' });
 }
 
 async function writeRawConfig() {
   const c = S.config;
   const ta = $('#cfg-yaml');
   const pos = ta ? [ta.selectionStart, ta.scrollTop] : null;
+  const [oldKey, text] = [c.saved['management-key'], c.raw.text];
   c.busy = true; c.msg = null; render();
   try {
-    const res = await api('/config', { method: 'PUT', body: JSON.stringify({ text: c.raw.text, revision: c.raw.revision }) });
-    c.raw.saved = c.raw.text;
-    c.raw.revision = res.revision;
+    const res = await api('/config', { method: 'PUT', body: JSON.stringify({ text, revision: c.raw.revision }) });
     acceptConfig(await api('/config/settings'));
-    c.msg = { kind: 'ok', text: res.restart_required ? 'Saved. Some changes need a server restart.' : 'Saved and applied.' };
+    Object.assign(c.raw, { text, saved: text, revision: res.revision });
+    keepDashboardKey(oldKey);
+    configSaved(res);
     refreshAccounts();
-  } catch (e) { c.msg = { kind: 'err', text: e.message }; }
+  } catch (e) { configFailed(e); }
   c.busy = false; render();
   const ta2 = $('#cfg-yaml');
-  if (ta2 && pos) { ta2.focus(); ta2.selectionStart = ta2.selectionEnd = pos[0]; ta2.scrollTop = pos[1]; }
+  if (ta2 && pos) { ta2.focus({ preventScroll: true }); ta2.selectionStart = ta2.selectionEnd = pos[0]; ta2.scrollTop = pos[1]; }
 }
 
-// The footer's message, and whether there is anything to save.
+// ------------------------------------------------------------ what isn't saved yet
+
+// Every changed setting: what it is called and the group it is in (none for those of the
+// Models page). A changed key nothing here describes goes by its own name.
+function changedSettings() {
+  const c = S.config;
+  const changed = configChanges();
+  if (!Object.keys(changed).length) return [];
+  const out = [], seen = new Set();
+  const differs = (path) => !configEqual(configGet(path) ?? null, configGet(path, c.saved) ?? null);
+  for (const g of SETTING_GROUPS) {
+    for (const r of g.rows()) if (r.kind !== 'local' && Object.hasOwn(changed, r.path[0]) && differs(r.path)) { out.push({ label: r.label, group: g.id, row: r }); seen.add(r.path[0]); }
+  }
+  for (const [, name, field] of CONFIG_PROVIDERS) if (Object.hasOwn(changed, field)) { out.push({ label: `${name} keys`, group: 'keys' }); seen.add(field); }
+  for (const key of Object.keys(changed)) if (!seen.has(key)) out.push({ label: MODEL_SETTINGS[key] || key, group: null });
+  return out;
+}
+
+// The bar only shows while there is something to save or to say.
 function configFootState() {
   const c = S.config;
-  if (c.section === 'yaml') {
-    const dirty = rawDirty();
-    return { dirty, save: 'Save file', discard: 'Revert',
-      msg: c.msg || (dirty ? { kind: '', text: 'The file has unsaved changes.' } : { kind: 'dim', text: 'Saved changes apply immediately.' }) };
-  }
-  const count = Object.keys(configChanges()).length;
-  const error = Object.values(c.errors).find(Boolean);
-  const msg = error ? { kind: 'err', text: error }
-    : c.msg || (count ? { kind: '', text: `${count} ${count === 1 ? 'setting has' : 'settings have'} unsaved changes.` } : { kind: 'dim', text: 'Changes are saved to your config file.' });
-  return { dirty: count > 0, save: 'Save changes', discard: 'Discard changes', msg };
+  if (rawDirty()) return { dirty: true, file: true, msg: c.msg || { kind: '', text: 'The settings file has changes that aren’t saved' } };
+  const n = changedSettings().length;
+  const id = Object.keys(c.errors).find((k) => c.errors[k]);
+  const row = id && SETTING_GROUPS.flatMap((g) => g.rows()).find((r) => configId(r.path) === id);
+  const msg = id ? { kind: 'err', text: row ? `${row.label}: ${c.errors[id]}` : c.errors[id] } : c.msg || (n ? { kind: '', text: `${n} ${n === 1 ? 'change' : 'changes'} not saved` } : null);
+  return { dirty: n > 0, msg };
 }
 
 function configFootHTML() {
   const c = S.config;
   const f = configFootState();
-  const dot = { err: 'err', ok: 'ok', dim: 'dim', '': 'pending' }[f.msg.kind] || 'pending';
-  const can = f.dirty && !c.busy;
-  return `<span class="dot s7 ${dot}"></span><span class="msg ${f.msg.kind}" role="status">${esc(f.msg.text)}</span><span class="grow"></span>
-    <kbd class="kbd">${MOD}S</kbd>
-    <button type="button" class="btn ghost" data-config-act="discard" ${can ? '' : 'disabled'}>${mob() ? 'Discard' : f.discard}</button>
-    <button type="button" class="btn primary" data-config-act="save" ${can ? '' : 'disabled'}>${c.busy ? 'Saving…' : mob() ? 'Save' : f.save}</button>`;
-}
-
-// On phones, and in Clients (which has no settings of its own), the save bar only
-// shows while there is something to save or report.
-function configFootClass() {
-  const f = configFootState();
-  if (f.dirty || ['ok', 'err'].includes(f.msg.kind)) return 'cfg-foot';
-  return `cfg-foot idle${S.config.section === 'clients' ? ' quiet' : ''}`;
-}
-
-function configDirtySections() {
-  const out = new Set(Object.keys(configChanges()).map((k) => CONFIG_KEY_SECTION[k] || 'providers'));
-  if (rawDirty()) out.add('yaml');
-  return out;
+  if (!f.msg) return '';
+  const off = c.busy ? ' disabled' : '';
+  return `<span class="msg ${f.msg.kind}" role="status">${esc(f.msg.text)}</span><span class="grow"></span>
+    ${f.msg.reload ? `<button type="button" class="btn" data-config-act="confirm-reload"${off}>Read the file again</button>` : ''}
+    ${f.dirty ? `<button type="button" class="linkbtn" data-config-act="changes"${off}>See changes</button><button type="button" class="btn" data-config-act="discard"${off}>Undo</button>
+    <button type="button" class="btn primary" data-config-act="save" title="${MOD}S"${off}>${c.busy ? 'Saving…' : 'Save'}</button>`
+      : '<button type="button" class="btn" data-config-act="dismiss">OK</button>'}`;
 }
 
 // The pages that hold settings. Each wraps its controls in `<form id="config-form">` and
 // ends with configEndHTML(): the save bar and the review sheet. render() binds the form.
 const CONFIG_PAGES = ['config', 'clients', 'models'];
-const configEndHTML = () => `<div class="${configFootClass()}" id="config-foot" aria-live="polite">${configFootHTML()}</div>
+const configEndHTML = () => `<div class="cfg-foot" id="config-foot" aria-live="polite"${configFootState().msg ? '' : ' hidden'}>${configFootHTML()}</div>
     ${configReviewHTML()}`;
 
-function configHTML() {
-  const c = S.config;
-  if (!c.values) {
-    if (!c.loading && !c.msg) loadConfig();
-    if (c.msg) return `<div class="lock"><h1>Config</h1><p class="err" role="alert">${esc(c.msg.text)}</p><button class="btn" type="button" data-config-act="reload">Try again</button></div>`;
-    return skeletonHTML();
+function configSay(kind, text, more = {}) {
+  S.config.msg = text ? { kind, text, ...more } : null;
+  configUpdateFoot();
+}
+
+// The bar, the marks on folded groups and on the Settings tab, and which half of the page
+// can be used, after any edit.
+function configUpdateFoot() {
+  const foot = $('#config-foot');
+  if (foot) { foot.innerHTML = configFootHTML(); foot.hidden = !foot.innerHTML.trim(); }
+  configMarks();
+}
+
+function configMarks() {
+  const changed = changedSettings();
+  const file = rawDirty();
+  for (const el of $$('[data-unsaved-in]')) {
+    const n = el.dataset.unsavedIn === 'file' ? Number(file) : changed.filter((x) => x.group === el.dataset.unsavedIn).length;
+    el.textContent = n ? 'Not saved' : '';
   }
-  const sections = { server: configServerHTML, access: configAccessHTML, routing: configRoutingHTML,
-    connections: configConnectionsHTML, providers: configProvidersHTML, models: configModelsHTML, notifications: configNotificationsHTML,
-    diagnostics: configDiagnosticsHTML, yaml: configYamlHTML };
-  const dirty = configDirtySections();
-  const name = CONFIG_SECTIONS.find(([id]) => id === c.section)[1];
-  const restart = { host: 'bind address', port: 'port', tls: 'HTTPS', debug: 'debug logging' };
-  const sectionAction = c.section === 'providers' ? `<button type="button" class="btn" data-config-act="add-provider">Add ${c.provider === 'compat' ? 'provider' : 'key'}</button>` : '';
-  const reload = `<button type="button" class="btn" data-config-act="reload" ${c.busy ? 'disabled' : ''}>Reload from file</button>`;
-  const head = `<div class="cfg-sec-head"><div class="cell2"><h2 class="h-sec">${esc(name)}</h2><p class="meta">${esc(CONFIG_DESCRIPTIONS[c.section])}</p></div>${sectionAction}</div>`;
-  // Clients has nothing to save, so it isn't a form.
-  const content = c.section === 'clients'
-    ? `<section class="card cfg-content" aria-label="Clients">${head}${configClientsHTML()}</section>`
-    : `<form id="config-form" class="card cfg-content" aria-label="${esc(name)} settings" novalidate>${head}
-      <fieldset ${c.busy ? 'disabled' : ''}>${sections[c.section]()}</fieldset></form>`;
-  return `<div class="page-head">${mob() ? `<span class="mono meta ellipsis" style="font-size:12px">${esc(home(c.path))}</span>` : `<div><h1 class="h-page">Config</h1><span class="mono meta" style="font-size:12.5px">${esc(home(c.path))}</span></div>`}<span class="grow"></span>${reload}</div>
-    ${c.reloadConfirm ? '<div class="banner plain"><span class="grow">Reloading will discard your unsaved changes.</span><button class="btn sm" type="button" data-config-act="confirm-reload">Reload and discard</button><button class="btn sm ghost" type="button" data-config-act="cancel-reload">Keep editing</button></div>' : ''}
-    ${c.restart_fields.length ? `<div class="banner warn" role="status"><span class="dot warn"></span><span class="grow">Restart Fusebox to apply changes to ${esc(c.restart_fields.map((f) => restart[f] || f).join(', '))}.</span></div>` : ''}
-    <div class="cfg-chips" role="group" aria-label="Config sections">${CONFIG_SECTIONS.map(([id, label]) => `<button type="button" data-config-act="section" data-section="${id}" ${c.section === id ? 'aria-current="page"' : ''}><span class="cfg-label">${label}</span><span class="cfg-dot${dirty.has(id) ? ' on' : ''}" aria-label="${dirty.has(id) ? 'Unsaved changes' : ''}"></span></button>`).join('')}</div>
-    <div class="cfg-layout"><nav class="cfg-nav" aria-label="Config sections">${CONFIG_SECTIONS.map(([id, label]) => `<button type="button" data-config-act="section" data-section="${id}" ${c.section === id ? 'aria-current="page"' : ''}><span class="cfg-label">${label}</span><span class="cfg-dot${dirty.has(id) ? ' on' : ''}"${dirty.has(id) ? ' title="Unsaved changes"' : ''}></span></button>`).join('')}</nav>
-    ${content}</div>
-    ${configEndHTML()}`;
+  // The form or the file: the other one waits. On Models everything waits for the file.
+  for (const el of $$('#settings-list .set')) {
+    const isFile = el.dataset.setting === 'yaml';
+    el.inert = isFile ? false : file;
+    if (isFile) { const ta = $('#cfg-yaml'), wait = $('#file-wait'); if (ta) ta.readOnly = changed.length > 0; if (wait) wait.hidden = !changed.length; }
+  }
+  if (S.route === 'models') { const form = $('#config-form'); if (form) form.inert = file; }
+  for (const tab of $$('.tabs [data-tab="config"], .mtabs [data-tab="config"]')) {
+    const on = file || changed.length > 0;
+    let mark = tab.querySelector('.unsaved-mark');
+    if (on && !mark) { mark = document.createElement('b'); mark.className = 'unsaved-mark'; mark.innerHTML = '<span class="sr-only">Unsaved changes</span>'; tab.append(mark); } else if (!on) mark?.remove();
+  }
 }
 
 function acceptConfig(result) {
@@ -1410,28 +984,21 @@ function acceptConfig(result) {
     path: result.path, ignored: result.ignored || [], restart_fields: result.restart_fields || [], errors: {}, secrets: {}, reloadConfirm: false,
     raw: { text: null, saved: null, revision: '', loading: false } });
   // In place: a save's follow-up holds on to this object.
-  Object.assign(c.named, { confirm: null, replace: null });
-  c.named.shared.confirm = null;
+  if (c.named) c.named.confirm = null;
 }
 
-async function loadConfig() {
+// `quiet` keeps what is shown until the new settings are there.
+async function loadConfig(quiet = false) {
   const c = S.config;
   if (c.loading || c.busy) return;
   c.loading = true;
-  c.msg = null;
-  try { acceptConfig(await api('/config/settings')); if (c.section === 'connections') await loadClientIdentities(); }
-  catch (e) { c.msg = { kind: 'err', text: e.message }; }
+  if (!quiet) c.msg = null;
+  try { acceptConfig(await api('/config/settings')); if (c.opens['adv:reach']) loadClientIdentities(); }
+  catch (e) { if (!quiet) c.msg = { kind: 'err', text: e.message }; }
   c.loading = false;
-  if (CONFIG_PAGES.includes(S.route)) render();
-}
-
-function configUpdateFoot() {
-  const foot = $('#config-foot');
-  if (foot) { foot.innerHTML = configFootHTML(); foot.className = configFootClass(); }
-  const dirty = configDirtySections();
-  for (const dot of $$('.cfg-nav [data-section] .cfg-dot, .cfg-chips [data-section] .cfg-dot')) {
-    dot.classList.toggle('on', dirty.has(dot.closest('[data-section]').dataset.section));
-  }
+  if (quiet && S.route === 'clients') clientsPaint(); else if (CONFIG_PAGES.includes(S.route)) render();
+  if (['client', 'new-client'].includes(S.side?.kind)) clientSidePaint();
+  configMarks();
 }
 
 function configError(path, message) {
@@ -1453,28 +1020,31 @@ function configValidate() {
   for (const input of document.querySelectorAll('[data-header-path]')) {
     if (!input.checkValidity()) invalid([...JSON.parse(input.dataset.headerPath), Number(input.dataset.headerIndex), 'key'], input.validationMessage);
   }
-  if ('port' in changed && (!Number.isInteger(v.port) || v.port < 1 || v.port > 65535)) invalid(['port'], 'Enter a port between 1 and 65535.');
+  // Numbers by the range the setting itself names.
+  for (const r of SETTING_GROUPS.flatMap((g) => settingRows(g))) {
+    if (r.kind === 'number' && !r.disabled && r.path[0] in changed && !configEqual(configGet(r.path), configGet(r.path, c.saved))) {
+      const n = configGet(r.path);
+      const [min, max] = [r.min || 0, r.max ?? Infinity].map((x) => (r.scale ? Number((x / r.scale).toPrecision(3)) : x));
+      const least = min > 0 && min < 0.01 ? 'above 0' : `from ${min}`;
+      if (!Number.isInteger(n) || n < (r.min || 0) || n > (r.max ?? Infinity)) invalid(r.path, max === Infinity ? `Enter ${min === 0 ? 'a number, 0 or more' : `${min} or more`}.` : `Enter a number ${least} to ${max}.`);
+    } else if (r.kind === 'text' && r.required && r.path[0] in changed && r.path[0] !== 'window-starter' && !String(configGet(r.path) ?? '').trim()) invalid(r.path, 'Fill this in.');
+  }
   if ('host' in changed && v.host) {
     let valid = false;
     if (v.host.includes(':')) { try { valid = !!new URL(`http://[${v.host}]/`).hostname; } catch {} }
     else { const parts = v.host.split('.'); valid = parts.length === 4 && parts.every((p) => /^(0|[1-9]\d{0,2})$/.test(p) && Number(p) <= 255); }
     if (!valid) invalid(['host'], 'Enter an IPv4 or IPv6 address.');
   }
-  if ('auth-dir' in changed && !v['auth-dir']?.trim()) invalid(['auth-dir'], 'Enter a credentials directory.');
-  if ('request-retry' in changed && (!Number.isInteger(v['request-retry']) || v['request-retry'] < 0 || v['request-retry'] > 4294967295)) invalid(['request-retry'], 'Enter a nonnegative whole number.');
-  if ('provider-session-idle-seconds' in changed && (!Number.isInteger(v['provider-session-idle-seconds']) || v['provider-session-idle-seconds'] < 1 || v['provider-session-idle-seconds'] > 86400)) invalid(['provider-session-idle-seconds'], 'Enter 1 to 86400 seconds.');
-  if ('five-hour-reserve-percent' in changed && (!Number.isInteger(v['five-hour-reserve-percent']) || v['five-hour-reserve-percent'] < 0 || v['five-hour-reserve-percent'] > 100)) invalid(['five-hour-reserve-percent'], 'Enter a whole percentage between 0 and 100.');
+  if ('banked-reset-policy' in changed && v['banked-reset-policy']['auto-redeem'] && !v['banked-reset-policy']['expiry-priority-hours']) invalid(['banked-reset-policy', 'expiry-priority-hours'], 'Enter 1 or more: resets are used automatically.');
   if ('window-starter' in changed) {
     const p = v['window-starter'];
-    if (!/^claude-[a-zA-Z0-9._-]+$/.test(p.model || '')) invalid(['window-starter', 'model'], 'Enter a native Claude model name without options or a prefix.');
-    try { new Intl.DateTimeFormat('en', { timeZone: p.timezone }).format(); } catch { invalid(['window-starter', 'timezone'], 'Enter a valid IANA timezone.'); }
+    if (!/^claude-[a-zA-Z0-9._-]+$/.test(p.model || '')) invalid(['window-starter', 'model'], 'Enter a Claude model’s own name, without options or a prefix.');
+    try { new Intl.DateTimeFormat('en', { timeZone: p.timezone }).format(); } catch { invalid(['window-starter', 'timezone'], 'Enter a time zone, such as Europe/Amsterdam.'); }
     if (!p.weekdays?.length) invalid(['window-starter', 'weekdays'], 'Choose at least one working day.');
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(p.start || '')) invalid(['window-starter', 'start'], 'Enter a 24-hour time, such as 09:00.');
     else if (p.start === p.end) invalid(['window-starter', 'start'], 'Enter a start time different from the end time.');
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(p.end || '')) invalid(['window-starter', 'end'], 'Enter a 24-hour time, such as 17:00.');
   }
-  if ('session-affinity-idle-seconds' in changed && (!Number.isInteger(v['session-affinity-idle-seconds']) || v['session-affinity-idle-seconds'] < 60)) invalid(['session-affinity-idle-seconds'], 'Enter at least 60 seconds.');
-  if ('first-token-timeout-seconds' in changed && (!Number.isInteger(v['first-token-timeout-seconds']) || v['first-token-timeout-seconds'] < 0 || v['first-token-timeout-seconds'] > 3600)) invalid(['first-token-timeout-seconds'], 'Enter 0 to 3600 seconds.');
   if ('model-groups' in changed) {
     for (const [name, g] of Object.entries(v['model-groups'] || {})) {
       if (!name || /\s/.test(name) || !groupModels(g).length) { invalid(['model-groups'], `Give the group ${name || 'without a name'} a name without spaces and at least one model.`); break; }
@@ -1482,7 +1052,7 @@ function configValidate() {
   }
   const checkURL = (path, proxy = false, required = false) => {
     const value = configGet(path);
-    if (!value) { if (required) invalid(path, 'Enter a base URL.'); return; }
+    if (!value) { if (required) invalid(path, 'Enter its address.'); return; }
     // CLIProxyAPI's spelling for "no proxy, not even the default one".
     if (proxy && ['direct', 'none'].includes(value.trim())) return;
     try { const u = new URL(value); if (!u.hostname || !(proxy ? ['http:', 'https:', 'socks5:', 'socks5h:'] : ['http:', 'https:']).includes(u.protocol)) throw new Error(); }
@@ -1519,85 +1089,136 @@ function configValidate() {
   if ('extra-models' in changed) for (const [provider, models] of Object.entries(v['extra-models'] || {})) models.forEach((model, i) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(model.trim())) invalid(['extra-models', provider, i], 'Enter a model id like claude-opus-6, or remove this row.');
   });
-  if (Object.keys(c.errors).length) {
-    const id = Object.keys(c.errors)[0];
-    const path = invalidPaths[0];
-    if (path[0].startsWith('oauth-')) { c.section = 'models'; c.oauthProvider = path[1]; }
-    else {
-      const provider = CONFIG_PROVIDERS.find(([, , field]) => path[0] === field);
-      if (provider) { c.section = 'providers'; c.provider = provider[0];
-        for (let i = 0; i < v[provider[2]].length; i++) { c.opens[`${provider[2]}:${i}`] = true; c.opens[`${provider[2]}:${i}:advanced`] = true; }
-      } else if (['request-retry', 'session-affinity-idle-seconds', 'five-hour-reserve-percent', 'first-token-timeout-seconds', 'model-groups', 'background-model', 'window-starter'].includes(path[0])) c.section = 'routing';
-      else if (path[0] === 'proxy-url') c.section = 'connections';
-      else c.section = 'server';
-    }
-    render(); document.getElementById(id)?.focus(); return false;
-  }
+  if (Object.keys(c.errors).length) { configShowError(invalidPaths[0]); return false; }
   return true;
 }
 
+// Goes to the setting that can't be saved as it is, whatever page or fold it is in.
+function configShowError(path) {
+  const c = S.config;
+  const id = configId(path);
+  const onModels = path[0] in MODEL_SETTINGS;
+  if (path[0] === 'oauth-model-alias' || path[0] === 'oauth-excluded-models' || path[0] === 'extra-models') c.oauthProvider = path[1];
+  const provider = CONFIG_PROVIDERS.find(([, , field]) => path[0] === field);
+  if (provider) {
+    c.provider = provider[0];
+    c.opens[`${provider[2]}:${path[1]}`] = c.opens[`${provider[2]}:${path[1]}:advanced`] = true;
+  }
+  const group = provider ? settingGroup('keys') : SETTING_GROUPS.find((g) => settingRows(g).some((r) => configId(r.path) === id || r.path[0] === path[0]));
+  if (!onModels) c.q = '';
+  if (group?.note) c.opens[`adv:${group.id}`] = true;
+  const go = () => { const el = document.getElementById(id); el?.scrollIntoView({ block: 'center' }); el?.focus({ preventScroll: true }); };
+  const page = onModels ? 'models' : 'config';
+  if (S.route !== page) { location.hash = PAGE_HASH[page]; return setTimeout(go, 100); }
+  render(); go();
+}
+
 // Sends changes with the revision they were made against; the server refuses (409) if the file moved on.
+// Edits to other settings that aren't saved yet stay as they are.
 async function configPatch(changes) {
-  const result = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: S.config.revision, changes }) });
+  const c = S.config;
+  const result = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: c.revision, changes }) });
+  const rest = Object.entries(configChanges()).filter(([key]) => !Object.hasOwn(changes, key));
+  const secrets = rest.length ? c.secrets : {};
   acceptConfig(result);
-  // The main line and setup snippets read the keys from the overview; keep them current until it refreshes.
+  for (const [key, value] of rest) c.values[key] = value;
+  c.secrets = secrets;
+  // The setup texts read the keys from the overview; keep them current until it refreshes.
   Object.assign(S.overview, { client_keys: result.values['api-keys'] || [], named_clients: (result.values['named-clients'] || []).length });
   return result;
 }
 
-function configSavedText(result, text = 'Saved and applied.') {
-  return [result.restart_required ? 'Saved. Some changes need a server restart.' : text,
-    result.rewritten ? 'This file\'s layout couldn\'t be kept, so its comments were removed; the original is in config.yaml.bak.' : ''].filter(Boolean).join(' ');
+// What a save says: a plain "Saved" in passing, or in the bar what is worth reading.
+function configSaved(result) {
+  const text = [result.restart_required ? 'Saved. Restart Fusebox to use every change.' : '',
+    result.rewritten ? 'The layout of config.yaml couldn’t be kept, so its comments are gone. The original is in config.yaml.bak.' : ''].filter(Boolean).join(' ');
+  S.config.msg = text ? { kind: 'ok', text } : null;
+  if (!text) toast('Saved');
+}
+function configFailed(e) { S.config.msg = { kind: 'err', text: e.message, reload: e.status === 409 }; }
+
+// A changed dashboard key must also open the dashboard for this browser's next request.
+function keepDashboardKey(old) {
+  const key = S.config.values['management-key'];
+  if (old === key) return;
+  S.key = key;
+  if (key) store.set('key', key); else store.del('key');
+  ws?.close();
+}
+
+// What a change means when that isn't plain from the setting itself: a restart, or who gets
+// in. Such changes are looked at once more before they are saved.
+function configConsequences(changes) {
+  const v = S.config.values, was = S.config.saved;
+  const moved = 'host' in changes || 'port' in changes || ('tls' in changes && v.tls?.enable !== was.tls?.enable);
+  const away = !dashboardIsLocal();
+  const notes = [];
+  if (moved) notes.push('After a restart, this dashboard and all your tools need the new address.');
+  if (moved || 'tls' in changes || 'debug' in changes || 'log-format' in changes) notes.push('It takes effect after you restart Fusebox.');
+  if ('management-key' in changes) {
+    notes.push(v['management-key'] ? 'Other browsers and tools that use the dashboard have to enter the new key. This browser stays signed in.'
+      : 'Without a dashboard key, the dashboard only opens on the computer Fusebox runs on.');
+    if (!v['management-key'] && away) notes.push('You are on another computer now, so you will be locked out.');
+  }
+  if ('management-allow-remote' in changes) {
+    notes.push(v['management-allow-remote'] === false ? 'The dashboard will only open on the computer Fusebox runs on.' : 'Anyone with the dashboard key can open the dashboard from another computer.');
+    if (v['management-allow-remote'] === false && away) notes.push('You are on another computer now, so you will be locked out.');
+  }
+  if ('auth-dir' in changes) notes.push('Accounts whose sign-ins aren’t in the new folder disappear from Fusebox.');
+  return [...new Set(notes)];
 }
 
 async function saveConfig() {
   const c = S.config;
-  if (c.section === 'yaml') return saveRawConfig();
+  if (rawDirty()) return saveRawConfig();
   if (c.busy || c.review || !configDirty() || !configValidate()) return;
+  const notes = configConsequences(configChanges());
+  if (notes.length) return reviewConfig(notes);
+  return commitConfig(configChanges());
+}
+
+// The changes as lines of the file, before saving or just to see them.
+async function reviewConfig(notes = configConsequences(configChanges()), returnFocus = '[data-config-act="save"]') {
+  const c = S.config;
+  if (c.busy || c.review) return;
+  if (rawDirty()) return openReview(c.raw.saved, c.raw.text, writeRawConfig, { returnFocus, title: 'Save the settings file?' });
+  if (!configDirty() || !configValidate()) return;
   const changes = configChanges();
   c.busy = true; c.msg = null; render();
   try {
     const preview = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: c.revision, changes, dry_run: true }) });
     c.busy = false;
-    openReview(preview.before, preview.after, () => commitConfig(changes));
-  } catch (e) {
-    c.busy = false; c.msg = { kind: 'err', text: e.message }; render();
-  }
+    openReview(preview.before, preview.after, () => commitConfig(changes), { returnFocus, notes });
+  } catch (e) { c.busy = false; configFailed(e); render(); }
 }
 
 async function commitConfig(changes) {
   const c = S.config;
   const oldKey = c.saved['management-key'];
-  const newKey = c.values['management-key'];
   c.busy = true; c.msg = null; render();
   try {
     const result = await configPatch(changes);
-    c.msg = { kind: 'ok', text: configSavedText(result) };
-    // A newly configured dashboard key must also authenticate this browser's next request.
-    if (oldKey !== newKey) {
-      S.key = newKey;
-      if (newKey) store.set('key', newKey); else store.del('key');
-      ws?.close();
-    }
+    configSaved(result);
+    keepDashboardKey(oldKey);
     refreshAccounts();
-  } catch (e) { c.msg = { kind: 'err', text: e.message }; }
+  } catch (e) { configFailed(e); }
   c.busy = false; render();
 }
 
 function discardConfig() {
-  if (S.config.busy) return;
-  if (S.config.section === 'yaml') {
-    Object.assign(S.config.raw, { text: S.config.raw.saved });
-    S.config.msg = null;
-    return render();
-  }
-  Object.assign(S.config, { values: configClone(S.config.saved), errors: {}, msg: null, secrets: {}, reloadConfirm: false });
+  const c = S.config;
+  if (c.busy) return;
+  if (rawDirty()) Object.assign(c.raw, { text: c.raw.saved });
+  else Object.assign(c, { values: configClone(c.saved), secrets: {} });
+  Object.assign(c, { errors: {}, msg: null, reloadConfirm: false });
   render();
 }
 
 function bindConfig() {
   const form = $('#config-form');
+  configMarks();
   if (!form) return;
+  settingsArrive();
   const ta = $('#cfg-yaml');
   ta?.addEventListener('input', () => { S.config.raw.text = ta.value; S.config.msg = null; configUpdateFoot(); });
   ta?.addEventListener('keydown', (e) => {
@@ -1613,6 +1234,7 @@ function bindConfig() {
     if (!input) return;
     const path = JSON.parse(input.dataset.cfg);
     let value = input.type === 'number' ? (input.value === '' ? null : Number(input.value)) : input.value;
+    if (input.dataset.scale && value != null) value = Math.round(value * Number(input.dataset.scale));
     if (input.dataset.nullable && value === '') value = null;
     if (input.dataset.secret) S.config.secrets[JSON.stringify(path)] = true;
     configSet(path, value);
@@ -1654,12 +1276,30 @@ function bindConfig() {
   form.addEventListener('input', updateHeaderName);
   form.addEventListener('change', updateHeaderName);
   form.addEventListener('toggle', (e) => {
-    if (e.target.dataset.cfgOpen) S.config.opens[e.target.dataset.cfgOpen] = e.target.open;
+    const id = e.target.dataset.cfgOpen;
+    if (!id || !!S.config.opens[id] === e.target.open) return;
+    S.config.opens[id] = e.target.open;
+    if (id.startsWith('adv:')) openSettingsFold(id.slice(4), e.target);
   }, true);
 }
 
+// Draws a folded group as it opens, and drops it again as it closes.
+function openSettingsFold(id, el) {
+  $('.adv-body', el).innerHTML = el.open ? settingRows(settingGroup(id)).map(settingHTML).join('') : '';
+  if (el.open && id === 'reach' && !S.config.identities) loadClientIdentities();
+  configMarks();
+}
+
+document.addEventListener('input', (e) => {
+  if (e.target.id !== 'settings-q') return;
+  S.config.q = e.target.value;
+  S.config.hit = null;
+  patch('settings-list', settingsListHTML);
+  configMarks();
+});
+
 document.addEventListener('keydown', (e) => {
-  if (CONFIG_PAGES.includes(S.route) && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveConfig(); }
+  if ($('#config-form') && CONFIG_PAGES.includes(S.route) && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveConfig(); }
 });
 
 document.addEventListener('click', (e) => {
@@ -1672,8 +1312,10 @@ document.addEventListener('click', (e) => {
   if (act === 'identity-reset') return resetClientIdentities();
   if (act === 'save') return saveConfig();
   if (act === 'discard') return discardConfig();
+  if (act === 'changes') return reviewConfig(undefined, '[data-config-act="changes"]');
+  if (act === 'dismiss') return configSay('', '');
+  if (act.startsWith('look-')) return lookAction(act, button.dataset.section);
   if (act.startsWith('named-')) return namedAction(act, button.dataset.id, button);
-  if (act.startsWith('shared-')) return sharedAction(act, Number(button.dataset.index));
   if (act.startsWith('group-')) return groupAction(act, button.dataset.name);
   if (act === 'metadata-add' || act === 'metadata-remove') {
     const entries = { ...(configGet(['model-capabilities']) || {}) };
@@ -1687,27 +1329,14 @@ document.addEventListener('click', (e) => {
     return render();
   }
   if (act.startsWith('hook-')) return webhookAction(act, button.dataset.index);
-  if (act.startsWith('limits-')) return limitsAction(act, button.dataset.id);
   if (act === 'review-save') return confirmReview();
   if (act === 'review-cancel') return closeReview();
   if (act === 'reload') {
-    if (configDirty() || rawDirty()) { c.reloadConfirm = true; render(); return; }
+    if (configDirty() || rawDirty()) { c.reloadConfirm = true; render(); scrollTo(0, 0); return $('[data-config-act="cancel-reload"]')?.focus(); }
     return loadConfig();
   }
   if (act === 'confirm-reload') return loadConfig();
-  if (act === 'cancel-reload') { c.reloadConfirm = false; render(); return; }
-  if (act === 'section') {
-    if (c.section === 'yaml' && button.dataset.section !== 'yaml' && rawDirty()) {
-      c.msg = { kind: 'err', text: 'Save or revert the file first.' }; configUpdateFoot(); return;
-    }
-    c.section = button.dataset.section; c.msg = null;
-    if (c.section === 'connections') loadClientIdentities();
-    history.replaceState(null, '', `#/config/${c.section}`);
-    render();
-    $(`.cfg-nav [data-section="${c.section}"], .cfg-chips [data-section="${c.section}"]`)?.focus({ preventScroll: true });
-    if (mob()) $(`.cfg-chips [data-section="${c.section}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    return;
-  }
+  if (act === 'cancel-reload') { c.reloadConfirm = false; render(); return $('[data-config-act="reload"]')?.focus(); }
   if (act === 'provider') { c.provider = button.dataset.provider; render(); $(`[data-config-act="provider"][data-provider="${c.provider}"]`)?.focus(); return; }
   if (act === 'oauth-provider') { c.oauthProvider = button.dataset.provider; render(); $(`[data-config-act="oauth-provider"][data-provider="${CSS.escape(c.oauthProvider)}"]`)?.focus(); return; }
   if (act === 'choice') {
@@ -1716,13 +1345,15 @@ document.addEventListener('click', (e) => {
     return;
   }
   if (act === 'switch') {
-    configSet(path, !configGet(path)); c.msg = null; render(); document.getElementById(configId(path))?.focus(); return;
+    // What the switch shows, which is "on" for a setting that is on unless the file says otherwise.
+    configSet(path, button.getAttribute('aria-checked') !== 'true'); c.msg = null; render(); document.getElementById(configId(path))?.focus(); return;
   }
   if (act === 'window-account' || act === 'window-day') {
     const key = act === 'window-account' ? 'accounts' : 'weekdays';
     const value = act === 'window-account' ? button.dataset.id : Number(button.dataset.day);
     const selected = configGet(['window-starter', key]) || [];
-    configSet(['window-starter', key], selected.includes(value) ? selected.filter((v) => v !== value) : [...selected, value]);
+    const next = selected.includes(value) ? selected.filter((v) => v !== value) : [...selected, value];
+    configSet(['window-starter', key], act === 'window-day' ? next.sort() : next);
     c.msg = null; render();
     const attr = act === 'window-account' ? 'data-id' : 'data-day';
     $(`[data-config-act="${act}"][${attr}="${CSS.escape(String(value))}"]`)?.focus();
@@ -1765,12 +1396,6 @@ document.addEventListener('click', (e) => {
     inputs?.focus();
   }
 });
-
-function generateClientKey() {
-  const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
-  const bytes = crypto.getRandomValues(new Uint8Array(24));
-  return `fbx_${[...bytes].map((b) => alphabet[b % alphabet.length]).join('')}`;
-}
 
 function formInputsForAddedRow(act, path) {
   if (act === 'add-provider') return $$('.cfg-provider[open]').at(-1)?.querySelector('input');
