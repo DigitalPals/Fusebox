@@ -325,11 +325,15 @@ impl App {
         // Tests opt in with an explicit isolated database; never touch a user's default DB.
         let usage_enabled = cfg.usage.enabled && (!cfg!(test) || cfg.usage.database.is_some());
         let (usage, usage_error) = if usage_enabled {
-            match crate::usage::store::Store::open_keeping(
+            match crate::usage::store::Store::open_configured(
                 &crate::usage::database_path(&cfg, &cfg_path),
                 cfg.usage.queue_capacity,
-                cfg.usage.retention_days,
-                cfg.usage.totals_retention_days,
+                crate::usage::store::RetentionPolicy {
+                    retention_days: cfg.usage.retention_days,
+                    totals_retention_days: cfg.usage.totals_retention_days,
+                    max_bytes: cfg.usage.max_database_mb.saturating_mul(1_000_000),
+                    min_retention_days: cfg.usage.min_retention_days,
+                },
                 cfg.usage.pricing_overrides.as_deref().map(std::path::Path::new),
             ) {
                 Ok(store) => (Some(store), None),

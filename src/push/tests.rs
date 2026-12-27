@@ -284,9 +284,10 @@ async fn devices_subscribe_and_receive_encrypted_notifications() {
 
 #[test]
 fn a_large_usage_database_or_a_full_disk_is_a_fault() {
-    use crate::usage::store::DatabaseStats;
+    use crate::usage::store::{DatabaseStats, TrimBlocked};
     let stats = |bytes: u64, free: u64| DatabaseStats {
         bytes,
+        live_bytes: bytes,
         growth_bytes_per_day: 14_000_000,
         disk_free_bytes: Some(free),
         ..Default::default()
@@ -301,11 +302,53 @@ fn a_large_usage_database_or_a_full_disk_is_a_fault() {
     let detail = faults::storage(Some(&settled), 2048).unwrap().detail.unwrap();
     assert!(detail.contains("90 days of records level off near 3100 MB"), "{detail}");
     assert!(detail.contains("kept as totals"), "{detail}");
+    assert!(detail.contains("usage.max-database-mb"), "{detail}");
     assert!(faults::storage(Some(&stats(3 << 30, 100 << 30)), 0).is_none(), "0 turns the size warning off");
     let full = faults::storage(Some(&stats(1 << 20, 500 << 20)), 0).unwrap();
     assert_eq!(full.level, "err");
     assert_eq!(faults::badge(std::slice::from_ref(&full)), 1);
     assert_eq!(full.json()["badge"], true);
+
+    // When a size cap is enabled, warn_database_mb is ignored and alerts follow trimmer state.
+    let capped = DatabaseStats {
+        max_bytes: 4_096_000_000,
+        retention_days: 90,
+        min_retention_days: 14,
+        ..stats(3_900_000_000, 100 << 30)
+    };
+    assert!(faults::storage(Some(&capped), 2048).is_none(), "under cap stays quiet even above warn_mb");
+    let trimming = DatabaseStats { bytes: 4_500_000_000, live_bytes: 4_400_000_000, trimming: true, ..capped.clone() };
+    assert!(faults::storage(Some(&trimming), 2048).is_none(), "quiet while actively trimming");
+    let floor = DatabaseStats {
+        bytes: 4_500_000_000,
+        live_bytes: 4_420_000_000,
+        trim_blocked: Some(TrimBlocked::AtRetentionFloor),
+        ..capped.clone()
+    };
+    let floor_fault = faults::storage(Some(&floor), 2048).unwrap();
+    assert_eq!(floor_fault.title, "Usage database is large");
+    assert!(floor_fault.detail.as_deref().unwrap().contains("4420 MB live (4500 MB on disk)"));
+    assert!(floor_fault.detail.as_deref().unwrap().contains("14 days of records exceeds the 4096 MB cap"));
+    assert!(floor_fault.detail.as_deref().unwrap().contains("Lower usage.min-retention-days"));
+    // When retention_days == min_retention_days, suggest lowering usage.retention-days instead.
+    let floor_eq = DatabaseStats { retention_days: 1, min_retention_days: 1, ..floor };
+    let eq_detail = faults::storage(Some(&floor_eq), 2048).unwrap().detail.unwrap();
+    assert!(eq_detail.contains("last 1 day of records"), "{eq_detail}");
+    assert!(eq_detail.contains("Lower usage.retention-days"), "{eq_detail}");
+    let vacuum = DatabaseStats {
+        bytes: 4_800_000_000,
+        live_bytes: 3_500_000_000,
+        trim_blocked: Some(TrimBlocked::NeedsVacuum),
+        ..capped.clone()
+    };
+    let vac_fault = faults::storage(Some(&vacuum), 2048).unwrap();
+    assert_eq!(vac_fault.title, "Usage database cannot shrink on disk");
+    assert!(vac_fault.detail.as_deref().unwrap().contains("4800 MB on disk (3500 MB live)"));
+    let stalled = DatabaseStats { bytes: 4_500_000_000, trim_blocked: Some(TrimBlocked::Failed), ..capped.clone() };
+    assert_eq!(faults::storage(Some(&stalled), 2048).unwrap().title, "Usage database trimming stalled");
+    // Low disk still errs unconditionally even while capped and trimming.
+    let low_disk = DatabaseStats { disk_free_bytes: Some(500 << 20), ..trimming };
+    assert_eq!(faults::storage(Some(&low_disk), 2048).unwrap().level, "err");
 }
 
 #[test]

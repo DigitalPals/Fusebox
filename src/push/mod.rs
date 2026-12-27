@@ -13,6 +13,8 @@ mod renewals;
 mod webhooks;
 
 pub(crate) use faults::signin_error;
+#[cfg(test)]
+pub(crate) use faults::storage as storage_fault;
 pub use webhooks::webhook_name;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
