@@ -13,7 +13,7 @@ function load() {
     S: { play: null, models: [{ id: 'claude-sonnet-5-5', provider: 'claude' }, { id: 'gemini-3.8-flash', provider: 'gemini' }], accounts: [], requests: [], config: { values: null }, key: '', private: false },
     PROVIDER: { claude: 'Claude', codex: 'Codex' }, HIDDEN: '••', DROPPED_CONTROL: { verbosity_unsupported: 'Verbosity' },
     esc: (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
-    who: (s) => s, hideEmails: (s) => s, acctLabel: (a) => a.label,
+    isErr: (r) => r.status >= 400, who: (s) => s, hideEmails: (s) => s, acctLabel: (a) => a.label,
     fmt: (n) => String(n), tokRate: (n, t) => Math.round(n * 1000 / t),
     ms: (n) => `${n} ms`,
     foldHTML: (id, title, body) => `<details><summary>${title}</summary>${body}</details>`,
@@ -50,7 +50,7 @@ test('trying a model offers both ways at once, with a request of its own maker t
 
 test('without a model the search’s “Try a model” leads to connecting an account; else to the one used last', () => {
   const { context } = load();
-  context.S.requests = [{ model: 'gone' }, { model: 'gemini-3.8-flash' }];
+  context.S.requests = [{ model: 'gone', status: 200 }, { model: 'claude-sonnet-5-5', status: 503 }, { model: 'gemini-3.8-flash', status: 200 }];
   context.openPlay();
   assert.deepEqual(context.opened, ['model', 'gemini-3.8-flash']);
   context.S.models = [];
@@ -80,7 +80,7 @@ test('an inspection shows the model, account, path, route and redacted request',
   });
   assert.match(html, /big<\/span> → /);
   assert.match(html, /Renamed by client <b>agent<\/b>/);
-  assert.match(html, /data-id="file:a.json">Work<\/button> <span class="meta">Claude subscription · <span class="mono">claude-sonnet-5-5/);
+  assert.match(html, /data-id="file:a.json">Work<\/button> <span class="meta"><span>Claude subscription<\/span> · <span class="mono">claude-sonnet-5-5/);
   assert.match(html, /Translated<\/span> <span class="meta">messages · streamed/);
   assert.match(html, /Left out.*Verbosity/);
   assert.match(html, /After that.*Second<\/span> <span class="meta">paused/, 'the next account in line, by its name');

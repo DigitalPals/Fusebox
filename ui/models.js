@@ -795,7 +795,7 @@ function modelFailuresHTML(id) {
   const list = failuresByModel()[id] || [];
   if (!list.length) return '';
   const why = String(hideEmails(list[0].error || '')).replace(/^\d{3}[^:]*:\s*/, '').slice(0, 160);
-  return `<section class="notice${list.length >= 3 ? ' bad' : ''}"><div class="cell2"><span>${list.length === 1 ? 'Failed once in the last hour' : `Failed ${list.length} times in the last hour`}</span><span class="note">Last: ${list[0].status}${why ? ` · <span>${esc(why)}</span>` : ''}</span></div><button class="btn sm" type="button" data-act="view-model" data-id="${esc(id)}">See requests</button></section>`;
+  return `<section class="notice${list.length >= 3 ? ' bad' : ''}"><div class="cell2"><span>${list.length === 1 ? 'Failed once in the last hour' : `Failed ${list.length} times in the last hour`}</span><span class="note"><span>Last: ${list[0].status}</span>${why ? ` · <span>${esc(why)}</span>` : ''}</span></div><button class="btn sm" type="button" data-act="view-model" data-id="${esc(id)}">See requests</button></section>`;
 }
 
 function fallbackPartHTML(id) {

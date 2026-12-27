@@ -1622,6 +1622,7 @@
       [/^(\d+) failing$/, '$1 个失败'],
       [/^Failed (\d+) times this hour$/, '最近一小时失败 $1 次'],
       [/^Failed (\d+) times in the last hour$/, '最近一小时失败 $1 次'],
+      [/^([A-Z][\w ]*) subscription$/, '$1 订阅'],
       [/^Last: (\d+)$/, '最近一次：$1'],
       [/^only accounts with (.+)\/$/, '仅限带 $1/ 前缀的账号'],
       [/^Paused until (.+)$/, (m, t) => `暂停至 ${day(t)}`],

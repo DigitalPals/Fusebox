@@ -36,12 +36,12 @@ function stopPlay() {
   S.play?.abort?.abort();
 }
 
-// "Try a model" from the search: the model used last that can answer now, else a first one.
+// "Try a model" from the search: the model that answered last and still can, else a first one.
 function openPlay() {
   // Who can answer is only known once the routes are read, on the Models page or in a panel.
   const can = (id) => modelListed(id) && (!S.routes || !!modelNow(id).next);
   const listed = S.models.filter((m) => m.provider !== 'fusebox');
-  const id = S.requests.find((r) => can(r.model))?.model
+  const id = S.requests.find((r) => !isErr(r) && can(r.model))?.model
     || (listed.find((m) => m.id.startsWith('claude-') && can(m.id)) || listed.find((m) => can(m.id)) || listed[0])?.id;
   if (!id) return openPanel('connect');
   openSide('model', id);
@@ -102,7 +102,7 @@ function inspectedHTML(r) {
   const model = [r.requested_model && r.requested_model !== r.model ? `${chip(r.requested_model)} → ` : '', r.model ? chip(r.model) : '', r.reasoning_suffix ? ` <span class="meta">${esc(r.reasoning_suffix)}</span>` : ''].join('');
   const how = [r.mapped && `<span>Renamed by client <b>${esc(S.private ? HIDDEN : r.mapped.client)}</b></span>`, r.group && `<span>Fallback ${chip(r.group.name)}</span> ${r.group.order.map(chip).join(' → ')}`, r.background_model && '<span>Claude Code’s background work</span>'].filter(Boolean).join('<br>');
   const label = (id) => { const a = accountById(id); return a ? acctLabel(a) : who(id); };
-  const acct = r.account ? `<button class="linkbtn" type="button" data-act="open-acc" data-id="${esc(r.account.id)}">${esc(accountById(r.account.id) ? label(r.account.id) : who(r.account.label || r.account.id))}</button> <span class="meta">${esc(PROVIDER[r.account.provider] || r.account.provider)}${r.account.subscription ? ' subscription' : ''} · <span class="mono">${esc(r.account.upstream_model)}</span></span>` : '';
+  const acct = r.account ? `<button class="linkbtn" type="button" data-act="open-acc" data-id="${esc(r.account.id)}">${esc(accountById(r.account.id) ? label(r.account.id) : who(r.account.label || r.account.id))}</button> <span class="meta"><span>${esc(PROVIDER[r.account.provider] || r.account.provider)}${r.account.subscription ? ' subscription' : ''}</span> · <span class="mono">${esc(r.account.upstream_model)}</span></span>` : '';
   const shape = r.shape ? `<span>${SENT_AS[r.shape.path] || esc(r.shape.path)}</span> <span class="meta">${esc(r.shape.wire)}${r.shape.upstream_stream ? ' · streamed' : ''}</span>` : '';
   const others = (r.route || []).filter((s) => s.account !== r.account?.id);
   const route = others.map((s) => `<span class="inspect-step"><span>${esc(label(s.account))}</span> <span class="meta">${ROUTE_STATE[s.state] || esc(s.state)}${s.fallback ? ' · only if the others can’t' : ''}</span></span>`).join('');
