@@ -492,7 +492,7 @@ html.ios-pull-refresh, .ios-pull-refresh body { overscroll-behavior-y: none; }
 .notice .cell2 > * { white-space: normal; }
 .notice .mono { font-size: 13px; }
 .notice .small { font-size: 12px; }
-#ov-push:empty, #home-needs:empty, #home-today:empty, #home-other:empty, #home-subs:empty { display: none; }
+#ov-push:empty, #home-needs:empty, #home-today:empty, #home-start:empty, #home-other:empty, #home-subs:empty { display: none; }
 .push-ask { padding: 14px 18px; background: var(--surface); }
 .push-ask h2 { font-size: 14px; font-weight: 500; }
 .push-ask p { font-size: 13px; color: var(--fg-3); }

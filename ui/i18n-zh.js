@@ -1892,6 +1892,12 @@
       "Address, models, headers": "地址、模型、标头",
       "Change in Settings": "在“设置”中更改",
       "Until": "到",
+      "Connecting…": "正在连接…",
+      "Since Fusebox started:": "自 Fusebox 启动以来：",
+      "This makes way as soon as the first request arrives.": "收到第一个请求后，这里会自动消失。",
+      "in": "输入",
+      "no reading": "没有读数",
+      "Anthropic, OpenAI, Gemini, OpenRouter and others": "Anthropic、OpenAI、Gemini、OpenRouter 等",
     },
     patterns: [
       // Watch-only Antigravity accounts
@@ -2239,6 +2245,8 @@
       [/^(Claude|Gemini|Kimi|Meta|Vertex AI|OpenAI \/ Codex|Grok \/ xAI|OpenAI-compatible) keys$/, '$1 密钥'],
       [/^Remove (.+)\?$/, '移除 $1？'],
       [/^(Upstream model|Alias|Model pattern|Header name) (\d+)$/, (m, a, n) => `${{ 'Upstream model': '上游模型', Alias: '别名', 'Model pattern': '模型规则', 'Header name': '标头名称' }[a]} ${n}`],
+      [/^(.+) has used its tokens for today$/, '$1 已用完今天的 token'],
+      [/^Weekly, (.+)$/, '每周，$1'],
     ],
     sentenceJoin: '',
   };

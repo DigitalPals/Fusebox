@@ -41,7 +41,7 @@ test('points read as a share of the window, never rounding onto 0% or 100%', () 
 test('windows are named and keyed as the server writes them', () => {
   const run = load();
   assert.equal(run('shareKey({ name: "week" })'), 'week');
-  assert.equal(run('shareKey({ name: "week opus", model: "opus" })'), 'week opus · opus');
+  assert.equal(run('shareKey({ name: "week opus", model: "opus" })'), 'week opus');
   assert.equal(run('windowName("week opus", "opus")'), 'week opus');
   assert.equal(run('windowName("week", "opus")'), 'week opus');
   assert.equal(run('windowName("5h", null)'), '5h');
@@ -56,7 +56,7 @@ test('the last window of a kind is the newest previous share with its key', () =
   ] };
   assert.equal(run(`previousShare(${JSON.stringify(attribution)}, 'week').used`), 64);
   assert.equal(run(`previousShare(${JSON.stringify(attribution)}, '5h').resets_at`), '2026-10-17T10:00:00Z');
-  assert.equal(run(`previousShare(${JSON.stringify(attribution)}, 'week opus · opus')`), null);
+  assert.equal(run(`previousShare(${JSON.stringify(attribution)}, 'week opus')`), null);
   assert.equal(run('previousShare(undefined, "week")'), null);
   assert.equal(run('previousShare({ current: [] }, "week")'), null);
 });
@@ -82,9 +82,9 @@ test('a window lists its clients, then use from outside Fusebox and from before 
 
 test('a session says what it used of each current window, in the account\'s order', () => {
   const run = load();
-  const account = { quota_attribution: { current: [{ key: '5h', name: '5h' }, { key: 'week', name: 'week' }, { key: 'week opus · opus', name: 'week opus', model: 'opus' }] } };
+  const account = { quota_attribution: { current: [{ key: '5h', name: '5h' }, { key: 'week', name: 'week' }, { key: 'week opus', name: 'week opus', model: 'opus' }] } };
   const text = (quota) => run(`sessionQuotaText(${JSON.stringify(account)}, { quota: ${JSON.stringify(quota)} })`);
-  assert.equal(text({ week: 4.2, '5h': 11, 'week opus · opus': 0.2 }), '11% of 5h · 4% of week · <1% of week opus');
+  assert.equal(text({ week: 4.2, '5h': 11, 'week opus': 0.2 }), '11% of 5h · 4% of week · <1% of week opus');
   assert.equal(text({ week: 0 }), '');
   assert.equal(text({}), '');
   assert.equal(run(`sessionQuotaText(${JSON.stringify(account)}, {})`), '');

@@ -12,10 +12,18 @@ const sub = (id, windows, extra = {}) => ({ id, label: `${id}@quietloop.dev`, pr
 const week = (used, resets_at = WED, model) => ({ name: 'week', used, resets_at, ...(model ? { name: `week ${model}`, model } : {}) });
 const five = (used, resets_at = FIVE) => ({ name: '5h', used, resets_at });
 const overview = (extra = {}) => ({ totals: { requests: 5 }, series: [], active: 0, client_keys: [], named_clients: 0, models: 3, ...extra });
-const limit = (name, resets_at, left, extra = {}) => ({ name, model: null, resets_at, used: 0, left_at_reset: left, low: Math.max(0, left - 8), high: Math.min(100, left + 8), out_at: null, ahead: [], readings: [], ...extra });
+const limit = (name, resets_at, left, extra = {}) => ({ name, model: null, resets_at, used: null, left_at_reset: left, low: Math.max(0, left - 8), high: Math.min(100, left + 8), out_at: null, ahead: [], readings: [], ...extra });
 
 function home(accounts, state = {}, options = {}) {
   const d = dashboard({ now: NOW, ...options });
+  // A forecast is about the use it was made from: the tests' take it from the account.
+  const set = d.set;
+  let current = accounts;
+  d.set = (values) => {
+    current = values.accounts || current;
+    for (const [id, list] of Object.entries(values.forecast?.limits || {})) for (const l of list) l.used ??= current.find((a) => a.id === id)?.quota?.windows.find((w) => w.name === l.name)?.used ?? 0;
+    set({ forecastTried: Date.parse(NOW), ...values });
+  };
   d.set({ accounts, overview: overview(), faultList: [], live: 'live', served: true, forecast: { ready: false, reason: 'history', limits: {}, clients: {} }, forecastAt: Date.parse(NOW), route: 'overview', ...state });
   return d;
 }
@@ -131,20 +139,29 @@ test('before the server’s list arrives, the page works out the same from what 
 });
 
 test('a client whose budget is spent needs you, with its spending one click away', () => {
-  const d = home([sub('a', [week(5)])], { forecast: { ready: true, limits: {}, clients: { ci: { blocked: true, so_far: 400e9, likely: 400e9 }, ok: { blocked: false } } } });
+  const d = home([sub('a', [week(5)])]); // no forecast needed
   d.raw(`S.config.values = { 'named-clients': [{ id: 'ci', label: 'CI runner', key: 'k', 'usd-per-month': 400 }, { id: 'ok', label: 'Fine', key: 'k2' }] }`);
+  const totals = (ci) => { d.context.__u = { clients: { ci, ok: { usd_month: 1, accounting: 'ready' } } }; d.raw('S.config.clientUsage = __u'); };
+  totals({ usd_month: 400, accounting: 'ready' });
   const html = d.run('needsHTML()');
   assert.match(text(html), /CI runner has used its budget for this month .* See spending Change budget/);
-  assert.match(html, /data-act="client-spending" data-id="ci"/);
-  d.raw('S.forecast.clients.ci.so_far = 1e9');
-  assert.match(text(d.run('needsHTML()')), /CI runner is refused: its budget can’t be counted It used a model without a known price/);
+  assert.match(html, /data-act="client-spending" data-id="ci" data-scope="month"/);
+  totals({ usd_month: 399, unpriced_month: 2, accounting: 'ready' });
+  assert.match(text(d.run('needsHTML()')), /CI runner is refused: its budget can’t be counted 2 requests this month have no known price/, 'the reason Clients gives');
+  // It can be hidden here, and shown again.
+  const key = d.run('needsList()[0].key');
+  d.raw(`hideNeed(${JSON.stringify(key)})`);
+  assert.equal(d.run('needsList().length'), 0);
+  assert.match(text(d.run('needsHTML()')), /^1 message hidden until solved/);
+  d.raw('showNeeds()');
+  assert.equal(d.run('needsList().length'), 1);
   d.set({ private: true });
   assert.doesNotMatch(d.run('needsHTML()'), /CI runner/);
 });
 
 test('the head counts what can take work and names the first to run out', () => {
   const d = home([sub('ops', [week(82, FRI)]), sub('p', [five(100)], { cooldowns: { '*': FIVE }, cooldown_kinds: { '*': 'quota' } }), sub('off', [], { disabled: true })],
-    { forecast: { ready: true, clients: {}, limits: { ops: [limit('week', FRI, 0, { out_at: '2026-12-28T13:00:00Z' })] }, day: { so_far: 15.63e9, likely: 22.7e9 } } });
+    { forecast: { ready: true, clients: {}, limits: { ops: [limit('week', FRI, 0, { out_at: '2026-12-28T13:00:00Z' })] }, day: { date: '2026-12-27', so_far: 15.63e9, likely: 22.7e9 } } });
   const head = text(d.run('homeHeadHTML()'));
   assert.match(head, /1 of 2 subscriptions can take work\. ops@quietloop\.dev will likely be the first to run out, about Mon 14:00\./);
   assert.match(head, /\$15\.63 today, likely \$23 by midnight/);
@@ -173,17 +190,25 @@ test('today says how it compares with a usual day, or that it needs more history
   assert.equal(d.run('homeTodayHTML()'), '');
 });
 
-test('the first day leads with two steps, and makes way when a request arrives', () => {
-  const d = home([], { served: false, overview: overview({ totals: { requests: 0 } }) });
+test('the first day leads with two steps; with accounts Home shows, with the step that is left', () => {
+  const d = home([], { served: false, faultList: null, overview: overview({ totals: { requests: 0 } }), forecast: null });
   assert.match(text(d.run('homeHTML()')), /Two steps and you’re running/);
   assert.match(d.run('homeHTML()'), /class="btn primary" type="button" data-act="open-panel" data-panel="connect"/);
-  d.set({ accounts: [sub('a', [])] });
-  assert.match(text(d.run('homeHTML()')), /One more step and you’re running/);
+  d.set({ accounts: [sub('a', [], { last_error: 'invalid_grant' })] });
+  const first = d.run('homeHTML()');
+  assert.match(text(first), /a@quietloop\.dev was signed out of Claude/, 'accounts and what they need are never hidden');
+  assert.match(text(first), /Point a tool at Fusebox/);
+  assert.doesNotMatch(first, /btn primary/, 'no big button once there is an account');
+  assert.match(first, /class="linkbtn" type="button" data-act="open-panel" data-panel="connect">Connect an account/);
   d.raw('S.overview.totals.requests = 1');
-  const html = d.run('homeHTML()');
-  assert.doesNotMatch(html, /first-steps/);
-  assert.doesNotMatch(html, /btn primary/, 'no big button on Home');
-  assert.match(html, /class="linkbtn" type="button" data-act="open-panel" data-panel="connect">Connect an account/);
+  assert.doesNotMatch(d.run('homeHTML()'), /first-steps/);
+});
+
+test('a new browser on a Fusebox that was used before doesn’t start over', () => {
+  for (const state of [{ forecast: { ready: false, reason: 'history', history_days: 2, limits: {}, clients: {} } }, { accounts: [sub('a', [], { last_used: '2026-12-20T10:00:00Z' })] }]) {
+    const d = home([sub('a', [])], { served: false, overview: overview({ totals: { requests: 0 } }), forecast: null, ...state });
+    assert.doesNotMatch(d.run('homeHTML()'), /first-steps/);
+  }
 });
 
 test('API keys and accounts without limits have a list of their own', () => {
@@ -276,4 +301,79 @@ test('no two scripts of the dashboard declare the same name', () => {
       seen[name] = file;
     }
   }
+});
+
+test('hiding names reaches the open panel, what is being typed there, and the address', () => {
+  const d = home([sub('maya', [week(5)])]);
+  d.context.location.hash = '#/accounts/maya%40quietloop.dev';
+  d.raw(`S.accounts[0].id = 'maya@quietloop.dev'; openSide('account', 'maya@quietloop.dev', { route: true }); S.billing = { id: 'maya@quietloop.dev', date: '' }`);
+  d.raw(`S.config.named.shown = { x: true }; togglePrivacy()`);
+  assert.equal(d.context.location.hash, '#/home', 'the address no longer names the account');
+  assert.deepEqual(d.run('S.config.named.shown'), {}, 'a key that was shown is hidden again');
+  assert.doesNotMatch(d.run('sideHeadHTML()'), /quietloop/);
+  assert.equal(d.run('SIDES.account.keep(S.side.id)'), true, 'the form is still being filled in');
+  d.context.location.hash = '#/home';
+  d.raw(`closeSide(); openSide('account', 'maya@quietloop.dev')`);
+  assert.equal(d.context.location.hash, '#/home', 'opening one leaves the address alone');
+  d.set({ overview: overview({ auth_dir: '/srv/secret/auths' }) });
+  // Ids stay in the markup, where nobody reads them; text, tooltips and labels don't have them.
+  const html = d.run('detailBodyHTML()');
+  assert.doesNotMatch(text(html), /secret|quietloop/);
+  assert.doesNotMatch([...html.matchAll(/(?:title|aria-label|placeholder)="([^"]*)"/g)].map((m) => m[1]).join(' '), /secret|quietloop/);
+});
+
+test('losing the connection shows on Home at once', () => {
+  const d = home([sub('a', [week(5)])]);
+  const head = d.element('home-head');
+  d.raw(`setLive('offline')`);
+  assert.match(text(head.innerHTML), /isn’t answering.*Not connected/);
+  d.raw(`setLive('live')`);
+  assert.match(text(head.innerHTML), /Everything is running.*Connected/);
+});
+
+test('an old forecast goes away: at midnight, and when use moved on', () => {
+  const d = home([sub('a', [week(40, FRI)])], { forecast: { ready: true, clients: {}, limits: { a: [limit('week', FRI, 20)] }, day: { date: '2026-12-27', so_far: 1e9, likely: 2e9 } } });
+  assert.equal(d.run('forecastOf(S.accounts[0], S.accounts[0].quota.windows[0]).left_at_reset'), 20);
+  assert.equal(d.run('forecastOf(S.accounts[0], { ...S.accounts[0].quota.windows[0], used: 60 })'), null, 'much more was used since');
+  d.at('2026-12-28T00:05:00+01:00');
+  assert.equal(d.run('dayForecast()'), null, 'yesterday’s');
+});
+
+test('the chart says when there was no reading, never more than was left', () => {
+  const ahead = [[Date.parse(NOW), 82], [Date.parse('2026-12-28T13:00:00Z'), 100]];
+  const d = home([sub('ops', [week(82, FRI)])], { drawer: 'ops', forecast: { ready: true, clients: {}, limits: { ops: [limit('week', FRI, 0, { out_at: '2026-12-28T13:00:00Z', ahead, readings: [[Date.parse('2026-12-27T10:00:00Z'), 80]] })] } } });
+  d.run('windowChartHTML(S.accounts[0], S.accounts[0].quota.windows[0])');
+  assert.equal(d.run(`CHARTS['limit-ops'].tip(${Date.parse('2026-12-26T10:00:00Z')})`), 'Sat 11:00 · no reading');
+  assert.equal(d.run(`CHARTS['limit-ops'].tip(${Date.parse('2026-12-27T10:00:00Z')})`), 'Sun 11:00 · 20% left');
+  // Used up since the forecast was made: nothing is drawn as if it came back.
+  assert.equal(d.run(`windowChartHTML(S.accounts[0], { ...S.accounts[0].quota.windows[0], used: 100 })`), '');
+});
+
+test('the plain weekly limit stands for the account; other limits are named', () => {
+  const a = sub('u', [week(35), { name: 'week oauth apps', used: 90, resets_at: WED }]);
+  const d = home([a]);
+  const row = text(d.run('subRowHTML(S.accounts[0])'));
+  assert.match(row, /Weekly 65% left/);
+  assert.match(row, /Weekly, oauth apps 10% left/, 'low, so it shows by its own name');
+  // One model running out leaves the account working: the headline doesn't say it runs out.
+  const fable = home([sub('u', [week(35), week(80, WED, 'fable')])], { forecast: { ready: true, clients: {}, limits: { u: [{ ...limit('week fable', WED, 0, { out_at: '2026-12-28T10:00:00Z' }), model: 'fable' }] } } });
+  assert.doesNotMatch(fable.run('homeHeadHTML()'), /first to run out/);
+});
+
+test('half-hour clock changes still add up to the whole day', () => {
+  const start = Date.parse('2026-12-26T23:00:00Z');
+  const hours = Array.from({ length: 24 }, (_, i) => ({ hour: i, at_ms: start + i * 3600e3 - (i > 2 ? 1800e3 : 0), used: 1e9, usual: 1e9, ahead: 0 }));
+  const d = home([sub('a', [week(5)])]);
+  d.at('2026-12-27T22:59:00Z');
+  d.call('dayChartHTML', { date: '2026-12-27', so_far: 24e9, likely: 24e9, low: 24e9, high: 24e9, usual: 24e9, hours });
+  assert.equal(d.run('CHARTS.day.usual.at(-1)[1]'), 24);
+  assert.equal(d.run('CHARTS.day.to'), Date.parse('2026-12-27T23:00:00Z'));
+});
+
+test('failed reads keep a forecast for ten minutes, not for good', async () => {
+  const d = home([sub('a', [week(5)])], { forecast: { ready: true, limits: {}, clients: {} } }, { api: { '/api/usage/forecast': () => { throw new Error('away'); } } });
+  d.at(Date.parse(NOW) + 5 * 60e3); await d.raw('loadForecast(true)');
+  assert.equal(d.run('S.forecast.ready'), true);
+  d.at(Date.parse(NOW) + 11 * 60e3); await d.raw('loadForecast(true)');
+  assert.equal(d.run('S.forecast.ready'), false);
 });
