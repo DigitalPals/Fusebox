@@ -103,7 +103,9 @@ test('a body that is not JSON is explained without calling the server', async ()
   context.S.play.request = '{ not json';
   await context.runInspect(true);
   assert.equal(called, false);
-  assert.match(context.S.play.inspectError, /isn't JSON/);
+  assert.match(context.playResultHTML(), /The request isn’t JSON: .*Expected property/);
+  context.S.private = true;
+  assert.doesNotMatch(context.playResultHTML(), /Expected/, 'the reason quotes the request, so it goes with privacy');
 });
 
 test('checking without sending asks about exactly what Send would send', async () => {

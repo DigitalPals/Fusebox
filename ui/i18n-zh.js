@@ -1220,6 +1220,9 @@
       // Models: the page and one model's panel (models.js, playground.js)
       "Every model your accounts can use. Open one to try it, hide it, or see which account answers next.": "你的账号可以使用的所有模型。打开一个模型即可试用、隐藏，或查看接下来由哪个账号回答。",
       "Fallbacks": "备用组",
+      "Hidden while names are hidden": "隐藏名称时不显示",
+      "The request isn’t JSON": "请求不是 JSON",
+      "Nothing was saved.": "未保存任何内容。",
       "This fallback was changed somewhere else in the meantime.": "此备用组刚刚在别处被修改。",
       "This fallback was removed somewhere else in the meantime.": "此备用组刚刚在别处被移除。",
       "Another fallback got this name in the meantime.": "刚刚有另一个备用组使用了这个名称。",
@@ -2225,7 +2228,7 @@
       [/^First word after (.+)$/, '$1 后出现第一个词'],
       [/^([\d.]+ ?m?s) in all$/, '共 $1'],
       [/^Refused with (\d+)$/, '被拒绝（$1）'],
-      [/^The request isn't JSON: (.+)$/, '请求不是 JSON：$1'],
+      [/^The request isn’t JSON: (.+)$/, '请求不是 JSON：$1'],
       [/^Move (.+) (up|down)$/, (m, x, way) => `${way === 'up' ? '上移' : '下移'} ${x}`],
       [/^(.+) is in the list already\.$/, '$1 已在列表中。'],
       [/^(.+) is hidden$/, '已隐藏 $1'],
