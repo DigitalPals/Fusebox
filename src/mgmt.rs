@@ -1650,7 +1650,7 @@ async fn reset_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> R
     ok()
 }
 
-const RESETS_OFF: &str = "Banked resets are turned off. Turn them on under Config, Connections.";
+const RESETS_OFF: &str = "Banked resets are turned off. Turn them on in Settings.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2421,7 +2421,13 @@ async fn client_usage(State(app): State<Arc<App>>) -> Json<Value> {
             v
         })
         .collect();
+    // Budgets go by the server's own days and months; the page says so where they differ from the viewer's.
+    let today = chrono::Local::now().date_naive();
+    let period = crate::policy::local_month_bounds(today).map(
+        |(start, end)| json!({ "day": today.to_string(), "month_start_ms": start * 1000, "month_end_ms": end * 1000 }),
+    );
     Json(json!({
+        "period": period,
         "clients": clients,
         "estimates": app.usage.is_some(),
         "last_used": last_used,
@@ -3594,6 +3600,9 @@ mod tests {
             dir.join("disabled.yaml"),
         );
         let Json(body) = client_usage(State(disabled_app)).await;
+        let (start, end) =
+            (body["period"]["month_start_ms"].as_i64().unwrap(), body["period"]["month_end_ms"].as_i64().unwrap());
+        assert!((28..=31).contains(&((end - start + 43_200_000) / 86_400_000)), "one calendar month");
         assert_eq!(body["clients"]["alice"]["accounting"], "disabled");
         assert_eq!(body["clients"]["alice"]["unpriced_month"], 0);
         assert_eq!(body["clients"]["alice"]["unknown_tokens_today"], 0);

@@ -12,7 +12,7 @@ gateways and other subscription providers are not supported.
 
 ## Settings
 
-Under **Config → Routing → Start idle usage windows**, select **Always** or
+Under **Settings, Start 5-hour limits early**, select **Always** or
 **During working hours**, then select individual accounts. An empty selection
 starts no accounts. You can choose a native Claude model available on those
 accounts; the default is `claude-haiku-4-5-20251001`.

@@ -87,7 +87,7 @@ test('page refresh gestures and the discard confirmation read in Chinese', () =>
   assert.equal(tr('Release to refresh'), '松开刷新');
   assert.equal(tr('Refreshing…'), '正在刷新…');
   assert.equal(tr('Reload and discard changes?'), '重新加载并放弃更改？');
-  assert.equal(tr('Refreshing the page will discard your unsaved Config changes.'), '刷新页面将放弃尚未保存的配置更改。');
+  assert.equal(tr('Refreshing the page will discard your unsaved settings.'), '刷新页面将放弃尚未保存的配置更改。');
 });
 
 test('quota attribution and the usage database read in Chinese', () => {
@@ -175,3 +175,40 @@ test('blocked client budget explanations translate cleanly into Chinese', () => 
   );
 });
 
+test('Home, limits and forecasts read as Chinese', () => {
+  const { tr } = load().FUSEBOX_I18N;
+  assert.equal(tr('Running, but 7 things need you'), '正在运行，但有 7 件事需要你处理');
+  assert.equal(tr('ops@example.com will likely be the first to run out, about Mon 14:00.'), 'ops@example.com 可能最先用完，大约在 周一 14:00。');
+  assert.equal(tr('$15.63 today, likely $23 by midnight'), '今天 $15.63，到午夜可能达到 $23');
+  assert.equal(tr('Likely 17% left by then'), '届时可能剩余 17%');
+  assert.equal(tr('Runs out about Mon 14:00'), '大约 周一 14:00 用完');
+  assert.equal(tr('resets Wed 00:50'), '周三 00:50 重置');
+  assert.equal(tr('A usual weekend day is $17, so today is busier.'), '平常的周末是 $17，所以今天更忙。');
+  assert.equal(tr('ci@example.com was signed out of ChatGPT'), 'ci@example.com 已从 ChatGPT 退出登录');
+});
+
+test('Activity reads in Chinese: the figure, its forecast, the bars and why a request went where it did', () => {
+  const { tr } = load().FUSEBOX_I18N;
+  assert.equal(tr('Likely about $24 by midnight, between $20 and $28.'), '到午夜大约 $24，介于 $20 和 $28 之间。');
+  assert.equal(tr('December is likely to end at about $874.'), '12月底大约会达到 $874。');
+  assert.equal(tr('50% of $800.00.'), '占 $800.00 的 50%。');
+  assert.equal(tr('8 of 100 calls have no known price and aren’t counted.'), '100 次调用中有 8 次没有已知价格，未计入。');
+  assert.equal(tr('Cost by day. Highest: Sat 26 Dec, $16.50. The arrow keys read out each bar.'), '按天显示的费用。最高：12月26日 周六，$16.50。用方向键可逐条读出。');
+  assert.equal(tr('December 2026'), '2026年12月');
+  assert.equal(tr('Dec 2026: $3.00 · 2 priced calls'), '2026年12月：$3.00 · 2 次已定价调用');
+  assert.equal(tr('Dec 26'), '12月26日');
+  assert.equal(tr('99.6% of calls priced · 3 missing usage · 5 without a model rate'), '99.6% 的调用已定价 · 3 次缺少用量 · 5 次没有模型价格');
+  assert.equal(tr('A new conversation. It went to the account with the most left. It stays there from now on. It took two tries.'), '一个新对话。交给了剩余最多的账号。此后一直留在那里。尝试了两次。');
+  assert.equal(tr('Another conversation started this one, so it went to the same account.'), '它由另一个对话发起，所以交给了同一个账号。');
+});
+
+test('a day a week away is that day in Chinese too, never the hour beside it', () => {
+  const { tr } = load().FUSEBOX_I18N;
+  assert.equal(tr('resets Sun 3 Jan 16:14'), '1月3日 周日 16:14 重置');
+  assert.equal(tr('Runs out about Sun 3 Jan 16:14'), '大约 1月3日 周日 16:14 用完');
+  assert.equal(tr('runs out Sun 3 Jan'), '大约 1月3日 周日 用完');
+  assert.equal(tr('Paused until Sun 3 Jan 16:14'), '暂停至 1月3日 周日 16:14');
+  assert.equal(tr('about Sun 3 Jan'), '约 1月3日 周日');
+  assert.equal(tr('back Mon 02:00'), '周一 02:00 恢复');
+  assert.equal(tr('resets Thu'), '周四 重置');
+});

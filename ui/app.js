@@ -31,13 +31,22 @@ const mob = () => PHONE.matches;
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 const STANDALONE = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const MOD = MAC ? '⌘' : 'Ctrl ';
-const ROUTES = ['overview', 'accounts', 'requests', 'usage', 'models', 'config'];
+// The pages, by their names in the code: Home is `overview`, Activity is `usage` (cost) and
+// `requests`, Settings is `config`. Addresses use the names people see (see parseHash).
+const ROUTES = ['overview', 'clients', 'models', 'usage', 'requests', 'config'];
 
 const S = {
   key: store.get('key') || '',
   locked: null, // null | 'key' | 'remote'
   route: 'overview',
-  sub: null, // account id (accounts) or section (config)
+  sub: null, // the section (config)
+  side: null, // the open side panel: { kind, id } (home.js)
+  sideBack: [], // the panels under it
+  forecast: null, // where usage is heading (home.js)
+  forecastAt: 0, // the last one that came, and the last try
+  forecastTried: 0,
+  homeSort: ['reset', 'order'].includes(store.get('home-sort')) ? store.get('home-sort') : 'out',
+  homeModels: store.get('home-models') === '1',
   overview: null,
   accounts: null,
   requests: [],
@@ -59,13 +68,13 @@ const S = {
   reqChip: 'all',
   reqAcc: null,
   reqSess: null,
-  openReq: null,
-  acctFilter: 'all',
   modelFilter: '',
-  addModel: null, // { provider, picked, model, msg, err } while the Add model form is open
-  drawer: null,
+  addModel: null, // { provider, picked, model, msg, err } while the Add a model panel is open
+  modelUse: null, // model id -> its requests and speed in the last 30 days (models.js)
+  modelUseAt: 0,
+  fallback: null, // the fallback being edited in its panel (models.js)
+  drawer: null, // the account in the side panel
   palette: null, // { q, i, opener }
-  faults: false,
   panel: null, // 'connect' | 'key' | 'vertex' | provider being signed in to
   login: null, // { state, provider, url, callback, status, message }
   keyProvider: 'claude',
@@ -74,17 +83,16 @@ const S = {
   setupModels: Object.create(null), setupContexts: Object.create(null),
   served: store.get('served') === '1', // this browser has seen Fusebox serve a request
   private: store.get('private') === '1', // hide emails and keys
-  quotaDisplay: store.get('quota-display') === 'used' ? 'used' : 'remaining',
   confirm: null,
   resets: {}, // account-specific confirmations and errors
   errorClears: {}, // pending error dismissals and action failures, separate from provider errors
   resetModal: null,
   push: { loaded: false, loading: false, status: null, endpoint: null, busy: false, msg: null, later: false }, // Config, Notifications and the overview's prompt
   config: { values: null, saved: null, defaults: {}, revision: '', path: '', ignored: [], restart_fields: [],
-    msg: null, busy: false, loading: false, section: 'clients', provider: 'claude', oauthProvider: 'claude',
+    msg: null, busy: false, loading: false, q: '', hit: null, go: null, provider: 'claude', oauthProvider: 'claude',
     errors: {}, opens: {}, secrets: {}, reloadConfirm: false, reveal: false, raw: { text: null, saved: null, revision: '', loading: false }, named: namedIdle(),
     webhooks: { draft: '', error: '', testing: null, results: {} }, review: null, clientUsage: null, clientUsageAt: 0 },
-  play: null, // the open "Try a model" card (playground.js): its mode, drafts and last result
+  play: null, // what is being tried in a model's panel (playground.js): drafts and last result
   theme: store.get('theme') || 'system', // 'system' | 'light' | 'dark'
 };
 
@@ -105,11 +113,17 @@ function cycleTheme() {
   S.theme = { system: 'light', light: 'dark' }[S.theme] || 'system';
   if (S.theme === 'system') store.del('theme'); else store.set('theme', S.theme);
   applyTheme();
-  if (S.route === 'usage') usageRenderChart();
+  if (S.route === 'usage') usageThemeChanged();
   toast(`Theme: ${THEMES[S.theme]}`);
 }
-LIGHT.addEventListener('change', () => { applyTheme(); if (S.route === 'usage') usageRenderChart(); });
+LIGHT.addEventListener('change', () => { applyTheme(); if (S.route === 'usage') usageThemeChanged(); });
 applyTheme();
+// Pasted secrets show as dots while names are hidden (`.veil` in style.css).
+function veil() {
+  const root = document.documentElement;
+  if (S.private) root.dataset.private = ''; else delete root.dataset.private;
+}
+veil();
 
 const PROVIDER = {
   claude: 'Claude', codex: 'Codex', gemini: 'Gemini', vertex: 'Vertex AI', antigravity: 'Antigravity',
@@ -174,10 +188,10 @@ const ICON = {
   eye: svg('<path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8s-2.4 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>', 16, 1.3),
   eyeOff: svg('<path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8s-2.4 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/><path d="M2.5 13.5l11-11"/>', 16, 1.3),
   x: svg('<path d="M4 4l8 8M12 4l-8 8"/>', 14, 1.4),
+  chev: svg('<path d="M6 3l5 5-5 5"/>', 16, 1.5),
   external: svg('<path d="M9.5 2.5h4v4M13.5 2.5 7 9M11.5 9.5v3a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h3"/>', 16, 1.5),
 };
 const WORDMARK = $('.brand .wordmark').outerHTML;
-const MARK = $('.brand .mark').outerHTML;
 
 // ---------------------------------------------------------------- helpers
 
@@ -191,10 +205,13 @@ const HIDDEN = '••••••••';
 const hideEmails = (text) => (S.private ? String(text ?? '').replace(EMAIL, '••••••@••••••') : text);
 // An account label: an email, a masked key ("sk-ant…f3e2") or a group and key.
 const who = (text) => (S.private ? String(hideEmails(text) ?? '').replace(KEY_ENDS, '••••…••••') : text);
+// Fusebox's own address says where it runs. It is still copied in full.
+const ownAddress = () => (S.private ? HIDDEN : location.host);
 // Client keys keep their fbx_ prefix when hidden.
 const secret = (key) => (S.private ? (String(key).startsWith('fbx_') ? `fbx_${HIDDEN}` : HIDDEN) : key);
 // Signed-in accounts without an email (a Devin username, a file name) are hidden whole.
-const acctLabel = (a) => (S.private && a.kind !== 'api-key' && !a.label.includes('@') ? HIDDEN : who(a.label));
+// An API key's own name, and that of a provider someone added, are theirs too.
+const acctLabel = (a) => (S.private && (a.provider === 'openai-compat' || !(a.kind === 'api-key' ? a.label.includes('…') : a.label.includes('@'))) ? HIDDEN : who(a.label));
 // Home directories name the person: /Users/maya/... reads ~/...
 const home = (path) => String(path ?? '').replace(/^(\/Users|\/home)\/[^/]+/, '~').replace(/^\/root(?=\/|$)/, '~').replace(/^[A-Za-z]:\\Users\\[^\\]+/, '~');
 
@@ -303,10 +320,11 @@ async function api(path, opts = {}) {
 let toastTimer = 0;
 function toast(text) {
   const el = $('#toast');
-  el.textContent = text;
+  el.textContent = privateText(text);
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 1600);
+  // A longer one can be the only explanation there is: it stays long enough to read.
+  toastTimer = setTimeout(() => { el.hidden = true; }, Math.max(1600, Math.min(6000, String(text).length * 60)));
 }
 
 // ---------------------------------------------------------------- data
@@ -316,7 +334,7 @@ let overviewAt = 0; // when S.overview was last fetched whole
 // The first paint needs only the newest requests (the overview shows six). Pages that
 // read the whole log (up to 300) fetch it when they open; see loadRequests.
 const FIRST_REQUESTS = 6;
-const needsLog = () => ['requests', 'models'].includes(S.route) || (S.route === 'accounts' && !!S.sub) || !!S.drawer;
+const needsLog = () => ['requests', 'models'].includes(S.route) || !!S.side;
 const requestsPath = (full) => (full ? '/requests' : `/requests?limit=${FIRST_REQUESTS}`);
 // A short answer is the whole log; a long one comes from a server that sends it all.
 const wholeLog = (list, full) => full || list.length !== FIRST_REQUESTS;
@@ -364,22 +382,22 @@ function reloadRequests() {
 // Repaints what reads the request log once more of it is here.
 function requestsArrived() {
   if (S.locked || !S.overview) return;
-  if (S.route === 'overview') patch('recent', recentHTML);
-  else if (S.route === 'requests') refreshRequests();
-  else if (S.route === 'accounts' && S.sub) patch('det-reqs', detRequestsHTML);
-  else if (S.route === 'models') patch('models-root', modelsBodyHTML);
-  if (S.drawer) patch('drawer-reqs', drawerRequestsHTML);
+  if (S.route === 'requests') refreshRequests();
+  else if (S.route === 'models') patchModelList();
+  if (S.side?.kind === 'model') renderSide();
   if (!S.faultList) renderFaults();
 }
 
 // Route order follows account state and the model list, so it is fetched while the
-// Models page shows and marked stale otherwise.
+// Models page or a model's panel shows and marked stale otherwise.
+const showsRoutes = () => S.route === 'models' || S.side?.kind === 'model';
 let routesLoading = null;
 function loadRoutes() {
   if (routesLoading || S.locked) return;
   routesLoading = api('/routes').then((routes) => {
     Object.assign(S, { routes, routesStale: false });
     if (S.route === 'models') patchModels();
+    if (S.side?.kind === 'model') renderSide();
   }).catch(() => {}).finally(() => { routesLoading = null; });
 }
 
@@ -407,7 +425,7 @@ async function runRefresh() {
       clearTimeout(refreshTimer); refreshTimer = 0;
       const { accounts: acc, models: mod } = refreshing;
       refreshing.accounts = refreshing.models = false;
-      const routes = S.route === 'models';
+      const routes = showsRoutes();
       if (!routes) S.routesStale = true;
       const controller = new AbortController();
       const deadline = setTimeout(() => controller.abort(), 30000);
@@ -444,8 +462,7 @@ function loadActivity(id, force = false) {
   if (activityLoads[id]) return;
   activityLoads[id] = api(`/accounts/${encodeURIComponent(id)}/activity`).then((r) => {
     S.activity[id] = { ...r, at: Date.now(), fetched: Date.now() };
-    if (S.route === 'accounts' && S.sub === id) { patch('det-load', detLoadHTML); patch('det-sess', detSessionsHTML); }
-    if (S.drawer === id) patch('drawer-since', drawerSinceHTML);
+    if (S.drawer === id) { patch('det-load', detLoadHTML); patch('det-sess', detSessionsHTML); }
   }).catch(() => {}).finally(() => { delete activityLoads[id]; });
 }
 
@@ -501,6 +518,7 @@ function resume() {
 function setLive(state) {
   S.live = state;
   renderLive();
+  if (S.overview && !S.locked) renderFaults(); // Home's heading and its line about now
 }
 
 function onLive(msg) {
@@ -516,7 +534,7 @@ function onLive(msg) {
     const same = o.active === active && JSON.stringify(o.totals) === JSON.stringify(totals);
     o.totals = totals;
     o.active = active;
-    if (!same && S.route === 'overview') patchFigures();
+    if (!same && S.route === 'overview') patchHomeLive();
   }
 }
 
@@ -526,10 +544,6 @@ function onFaults(list, dismissed) {
   S.faultList = faultItems(list);
   S.dismissedFaults = faultItems(dismissed).length;
   renderFaults();
-  if (S.route === 'accounts' && !S.sub && !S.locked && S.overview) {
-    patch('acct-filters', acctFiltersHTML);
-    if (S.acctFilter === 'attention') patch('acct-list', accountListHTML);
-  }
 }
 
 // The menu's items from the server's list: errors first, then warnings, and last the
@@ -548,12 +562,8 @@ function faultItems(list) {
   return items.map((f, i) => [f, i]).sort(([x, i], [y, j]) => rank(x) - rank(y) || i - j).map(([f]) => f);
 }
 
-// The app badge counts faults that ask for something to be done; a pace warning
-// (badge: false) only asks for attention.
-const badgeCount = (list) => list.filter((f) => f.badge !== false).length;
-
-// Puts the lamps and activity cells of accounts whose load changed right, without
-// re-rendering whole sections (that would restart every pulse).
+// Puts the state of accounts whose load changed right, without re-rendering whole
+// sections (that would restart every pulse).
 function onLoad(load) {
   const prev = S.load || {};
   S.load = load;
@@ -564,14 +574,8 @@ function onLoad(load) {
     const was = prev[id] || {};
     const now = next[id] || {};
     const sel = CSS.escape(id);
-    if (was.in_flight !== now.in_flight) {
-      for (const el of $$(`[data-status="${sel}"]`)) el.outerHTML = statusHTML(a, el.dataset.size || '');
-    }
-    if (was.in_flight !== now.in_flight || was.sessions !== now.sessions) {
-      for (const el of $$(`[data-now="${sel}"]`)) el.innerHTML = nowHTML(a, 'inline' in el.dataset);
-    }
+    if (was.in_flight !== now.in_flight) for (const el of $$(`[data-state="${sel}"]`)) replaceHTML(el, accountStateHTML(a));
   }
-  for (const el of $$('[data-subs-meta]')) el.textContent = subsMeta(el.dataset.subsMeta === 'short');
 }
 
 function onRequest(log) {
@@ -586,12 +590,11 @@ function onRequest(log) {
     o.series = o.series.filter((bucket) => bucket.minute >= cutoff);
     let b = o.series.find((bucket) => bucket.minute === minute);
     if (!b && minute >= cutoff) {
-      o.series.push((b = { minute, requests: 0, failed: 0, cancelled: 0, usage_missing: 0, usage_partial: 0, tokens: 0, input_tokens: 0, output_tokens: 0, cache_tokens: 0, timed_output: 0, stream_ms: 0, speeds: [] }));
+      o.series.push((b = { minute, requests: 0, failed: 0, cancelled: 0, usage_missing: 0, usage_partial: 0, tokens: 0, input_tokens: 0, output_tokens: 0, cache_tokens: 0 }));
       o.series.sort((a, b) => a.minute - b.minute);
     }
     if (b) {
       addRequestCounters(b, log);
-      addSpeed(b, log);
       b.tokens += log.input_tokens + log.output_tokens + log.cache_tokens;
     }
   }
@@ -629,21 +632,15 @@ function flushRequests() {
   if (!S.faultList) renderFaults();
   const on = (id) => id && logs.some((log) => log.account_id === id);
   if (S.route === 'overview') {
-    patchMainline();
-    patchFigures();
-    patchBars();
-    patch('recent', recentHTML);
+    patchHomeLive();
   } else if (S.route === 'requests') {
     if (S.paused) patchChanged('req-pause', pauseHTML);
     else if (many) refreshRequests();
     else insertRequests(logs);
-  } else if (S.route === 'accounts' && S.sub && on(S.sub)) {
-    patch('det-reqs', detRequestsHTML);
-    loadActivity(S.sub);
-  } else if (S.route === 'models') {
-    patchModelFailures();
   }
-  if (on(S.drawer)) { patch('drawer-reqs', drawerRequestsHTML); loadActivity(S.drawer); }
+  if (showsRoutes()) patchModelFailures();
+  if (on(S.drawer)) loadActivity(S.drawer);
+  if (typeof clientsRequests === 'function') clientsRequests(logs);
 }
 
 function usageState(r) {
@@ -680,37 +677,13 @@ function aggregateTokensHTML(c, field) {
   return `<span title="${esc(title)}">${aggregateTokenText(c, field)}</span>`;
 }
 
+const tokRate = (output, ms) => (ms > 0 ? Math.round(output * 1000 / ms) : null);
+
 function seriesCounters(series) {
   return series.reduce((sum, b) => {
-    for (const field of ['requests', 'failed', 'cancelled', 'usage_missing', 'usage_partial', 'input_tokens', 'output_tokens', 'cache_tokens', 'timed_output', 'stream_ms']) sum[field] = (sum[field] || 0) + (b[field] || 0);
-    for (const m of b.speeds || []) {
-      const key = `${m.model}\u0000${m.speed}`, t = (sum.speeds ||= new Map()).get(key) || { model: m.model, speed: m.speed, output: 0, stream_ms: 0 };
-      t.output += m.output; t.stream_ms += m.stream_ms;
-      sum.speeds.set(key, t);
-    }
+    for (const field of ['requests', 'failed', 'cancelled', 'usage_missing', 'usage_partial', 'input_tokens', 'output_tokens', 'cache_tokens']) sum[field] = (sum[field] || 0) + (b[field] || 0);
     return sum;
   }, {});
-}
-
-// A request whose output speed is measurable adds its output and streaming time to its minute.
-function addSpeed(b, log) {
-  if (!log.stream_ms) return;
-  b.timed_output = (b.timed_output || 0) + (log.output_tokens || 0);
-  b.stream_ms = (b.stream_ms || 0) + log.stream_ms;
-  const speed = log.speed || 'standard', m = (b.speeds ||= []).find((x) => x.model === log.model && x.speed === speed);
-  if (m) { m.output += log.output_tokens || 0; m.stream_ms += log.stream_ms; }
-  else b.speeds.push({ model: log.model, speed, output: log.output_tokens || 0, stream_ms: log.stream_ms });
-}
-
-const tokRate = (output, ms) => (ms > 0 ? Math.round(output * 1000 / ms) : null);
-// Output tokens a second over the hour, with the busiest models in its hover.
-function speedFigureHTML(c) {
-  const rate = tokRate(c.timed_output || 0, c.stream_ms || 0);
-  if (rate == null) return '<span class="fig-speed" title="No call in the last hour streamed long enough to time">—</span>';
-  const models = [...(c.speeds?.values() || [])].sort((a, b) => b.output - a.output);
-  const rows = models.slice(0, 5).map((m) => `<span><span class="mono">${esc(m.model)}</span>${m.speed !== 'standard' ? `<span class="fig-tag">${m.speed === 'fast' ? 'Fast' : 'Ultrafast'}</span>` : ''}<b>${fmt(tokRate(m.output, m.stream_ms))} tok/s</b></span>`).join('');
-  const more = models.length > 5 ? `<span class="dim">${plural(models.length - 5, 'more model')} on the Usage page</span>` : '<span class="dim">Busiest models first · by model on the Usage page</span>';
-  return `<a class="fig-speed" href="#/usage" aria-label="${esc(`${fmt(rate)} output tokens a second in the last hour; by model on the Usage page`)}">${fmt(rate)}<small>tok/s</small><span class="fig-tip" aria-hidden="true"><b>Output speed · last 60 min</b>${rows}${more}</span></a>`;
 }
 
 function usageStats(c) {
@@ -724,7 +697,10 @@ function usageStats(c) {
 function focusSelector(el) {
   if (!el || el === document.body) return null;
   if (el.id) return `#${CSS.escape(el.id)}`;
-  const attrs = ['data-act', 'data-id', 'data-config-act', 'data-path', 'data-provider', 'data-section', 'data-resolution', 'data-reset-grant'];
+  const attrs = ['data-act', 'data-id', 'data-config-act', 'data-path', 'data-provider', 'data-section', 'data-resolution', 'data-reset-grant', 'data-value', 'data-panel', 'data-kind'];
+  const fold = el.tagName === 'SUMMARY' && el.parentElement?.dataset?.last;
+  if (fold) return `[data-last="${CSS.escape(fold)}"] > summary`;
+  if (el.classList?.contains('tplot')) return `[data-chart="${CSS.escape(el.parentElement.dataset.chart)}"] .tplot`;
   const parts = attrs.filter((a) => el.hasAttribute(a)).map((a) => `[${a}="${CSS.escape(el.getAttribute(a))}"]`);
   return parts.length ? parts.join('') : null;
 }
@@ -772,29 +748,15 @@ function refreshViews() {
   renderChrome();
   if (S.locked || !S.overview) return;
   if (S.route === 'overview') {
-    patchMainline();
-    patchFigures();
-    patchBars();
-    patch('ov-subs', ovSubsHTML);
-    patch('ov-other', ovOtherHTML);
-    patch('recent', recentHTML);
-  } else if (S.route === 'accounts') {
-    // An open billing form keeps its date picker: it repaints itself.
-    if (S.sub) { if (S.billing?.id !== S.sub) patch('det-root', detailBodyHTML); }
-    else { patch('acct-head', accountHeadHTML); patch('acct-filters', acctFiltersHTML); patch('acct-timeline', resetTimelineHTML); patch('acct-list', accountListHTML); }
+    patchHome();
   } else if (S.route === 'usage') {
     usageAccountsChanged();
   } else if (S.route === 'models') {
     patchModels();
+  } else if (S.route === 'clients' && typeof clientsChanged === 'function') {
+    clientsChanged();
   }
-  renderDrawer();
-}
-
-function patchModels() {
-  patch('models-head', modelsHeadHTML);
-  if (!S.addModel) patch('models-panel', modelsPanelHTML);
-  patch('models-root', modelsBodyHTML);
-  patch('models-groups', groupsCardHTML);
+  renderSide();
 }
 
 function renderLive() {
@@ -803,8 +765,9 @@ function renderLive() {
     el.className = `live${down ? ' down' : ''}`;
     el.innerHTML = down ? '<span class="dot s6 err"></span>Reconnecting' : S.live === 'live' ? '<span class="dot s6 ok"></span>Live' : '';
   }
-  const dot = $('#mbar [data-live-dot]');
-  if (dot) dot.className = `dot s6 ${down ? 'err' : 'ok'}`;
+  const dot = $('#mbar [data-live-dot]'), word = $('#mbar [data-live-word]');
+  if (dot) dot.className = `dot s6 ${down ? 'err' : S.live === 'live' ? 'ok' : 'idle'}`;
+  if (word) word.hidden = !down;
 }
 
 function renderPrivacy() {
@@ -817,49 +780,42 @@ function renderPrivacy() {
   }
 }
 
-function faultsButtonHTML(phone, list = faultsList()) {
-  const n = list.length;
-  const lvl = list.some((a) => a.lvl === 'err') ? 'err' : n ? 'warn' : 'ok';
-  const label = n ? `${n} fault${n === 1 ? '' : 's'}` : 'No faults';
-  return `<button class="faults" type="button" data-act="faults" aria-haspopup="true" aria-expanded="${!!S.faults}" aria-controls="faults-menu"${phone ? ` aria-label="${label}" title="Faults"` : ''}><span class="dot s7 ${lvl}"></span><span>${phone ? n : label}</span></button>`;
-}
-
+// How many things need you: on Home's tab, and on an installed app's icon.
 let badge = -1;
 function renderFaults() {
   const ready = S.overview && !S.locked;
-  const list = ready ? faultsList() : [];
-  for (const slot of $$('[data-faults-slot]')) {
-    const html = ready ? faultsButtonHTML(slot.closest('.mbar'), list) : '';
-    if (painted.get(slot) !== html) writeHTML(slot, html);
+  const n = ready ? needsList().length : 0;
+  for (const slot of $$('[data-needs]')) {
+    slot.textContent = n || '';
+    slot.hidden = !n;
+    slot.setAttribute('aria-label', n ? `${n} ${n === 1 ? 'needs' : 'need'} you` : '');
   }
-  if (S.faults) renderFaultsMenu(list);
-  // An installed app shows the fault count on its icon.
-  const n = badgeCount(list);
+  if (S.route === 'overview' && ready && !firstRun()) { patchChanged('home-head', homeHeadHTML); patchChanged('home-needs', needsHTML); }
   if (n !== badge && 'setAppBadge' in navigator) {
     badge = n;
     (n ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => {});
   }
 }
 
-const TITLES = { overview: 'Overview', accounts: 'Accounts', requests: 'Requests', usage: 'Usage', models: 'Models', config: 'Config' };
+// Which tab a page is under.
+const TAB = { requests: 'usage' };
 
 function renderChrome() {
   for (const a of $$('.tabs a, .mtabs a')) {
-    if (a.dataset.tab === S.route && !S.locked) a.setAttribute('aria-current', 'page');
+    if (a.dataset.tab === (TAB[S.route] || S.route) && !S.locked) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
   for (const k of $$('[data-mod-key]')) k.textContent = `${MOD}${k.dataset.modKey}`;
   const ready = S.overview && !S.locked;
-  const searchBtn = `<button class="icon-btn" type="button" data-act="palette" aria-label="Search or run a command" aria-haspopup="dialog">${ICON.search}</button>`;
+  const searchBtn = `<button class="icon-btn" type="button" data-act="palette" aria-label="Find anything" aria-haspopup="dialog">${ICON.search}</button>`;
   const privacyBtn = '<button class="icon-btn" type="button" data-act="privacy" data-privacy></button>';
   const refreshBtn = `<button class="icon-btn" type="button" data-act="refresh-page" aria-label="Refresh page" title="Refresh page" ${pageRefreshBusy ? 'disabled' : ''}>${ICON.refresh}</button>`;
-  const down = S.live === 'offline' ? '<span class="live down">Reconnecting</span>' : '';
-  let lead;
-  if (S.route === 'overview' || S.locked) lead = `${WORDMARK}<span class="dot s6 ${S.live === 'offline' ? 'err' : 'ok'}" data-live-dot aria-hidden="true"></span>`;
-  else if (S.route === 'accounts' && S.sub) lead = `<button class="back" type="button" data-act="to-list">${ICON.back}Accounts</button>`;
-  else lead = `${MARK}<span class="title">${TITLES[S.route]}</span>`;
-  $('#mbar').innerHTML = `${lead}${S.route !== 'overview' ? down : ''}<span class="grow"></span>${ready ? '<span class="faults-slot" data-faults-slot></span>' : ''}${ready ? searchBtn : ''}${refreshBtn}${privacyBtn}`;
+  // The page names itself in its heading, so the header carries the name of the app.
+  const lead = `${WORDMARK}<span class="dot s6" data-live-dot aria-hidden="true"></span><span class="live down" data-live-word hidden>Reconnecting</span>`;
+  $('#mbar').innerHTML = `${lead}<span class="grow"></span>${ready ? searchBtn : ''}${refreshBtn}${privacyBtn}`;
   $('.bar .search').hidden = !ready;
+  for (const el of $$('[data-endpoint]')) el.textContent = ownAddress();
+  for (const el of $$('[data-copy-endpoint]')) el.dataset.text = location.origin;
   renderPrivacy();
   renderLive();
   renderFaults();
@@ -867,10 +823,7 @@ function renderChrome() {
 
 function viewClass() {
   if (S.locked || !S.overview) return 'view';
-  if (S.route === 'accounts') return S.sub ? 'view detail' : 'view tight list';
-  if (S.route === 'requests') return 'view tight list';
-  if (S.route === 'models') return 'view tight list';
-  if (S.route === 'config') return 'view tight config';
+  if (S.route === 'config') return 'view config';
   return 'view';
 }
 
@@ -880,12 +833,11 @@ function render() {
   view.className = viewClass();
   if (S.locked) { closeResetModal(); closeLayers(); view.innerHTML = lockHTML(); bindLock(); return; }
   if (!S.overview) { view.innerHTML = skeletonHTML(); return; }
-  const pages = { overview: overviewHTML, accounts: accountsHTML, requests: requestsHTML, usage: usageHTML, models: modelsHTML, config: configHTML };
-  view.innerHTML = (pages[S.route] || overviewHTML)();
-  if (S.route === 'config') bindConfig();
+  const pages = { overview: homeHTML, clients: typeof clientsHTML === 'function' ? clientsHTML : configHTML, requests: requestsHTML, usage: usageHTML, models: modelsHTML, config: configHTML };
+  view.innerHTML = (pages[S.route] || homeHTML)();
+  if (CONFIG_PAGES.includes(S.route)) bindConfig();
   if (S.route === 'usage') bindUsage();
-  if (S.route === 'accounts' && S.sub) loadActivity(S.sub);
-  renderDrawer();
+  renderSide();
   syncResetModal();
 }
 
@@ -896,7 +848,7 @@ function skeletonHTML() {
 // ---------------------------------------------------------------- accounts: shared
 
 function provName(a) {
-  if (a.provider === 'openai-compat') return a.group || 'Compatible';
+  if (a.provider === 'openai-compat') return (!S.private && a.group) || 'Compatible';
   if (a.kind === 'api-key' && a.provider === 'xai') return 'xAI';
   if (a.kind === 'api-key' && a.provider === 'codex') return 'OpenAI';
   return PROVIDER[a.provider] || a.provider;
@@ -919,17 +871,6 @@ const planName = (a) => (a.provider === 'codex' && CODEX_PLAN_NAMES.get(a.quota?
   || a.quota?.plan_name
   || (a.provider === 'claude' && CLAUDE_PLAN_NAMES.get(a.quota?.plan))
   || (a.quota && a.quota.plan ? cap(String(a.quota.plan).replace(/[_-]+/g, ' ')) : '');
-
-// "Claude · OAuth · token valid 5h 11m"
-function acctSub(a) {
-  const parts = [provName(a), authName(a)];
-  if (a.watch) return [...parts, watchReadText(a)].join(' · ');
-  if (a.kind === 'oauth' && a.expires_at) {
-    const secs = (Date.parse(a.expires_at) - Date.now()) / 1000;
-    parts.push(secs > 0 ? `token valid ${span(secs)}` : 'token expired');
-  }
-  return parts.join(' · ');
-}
 
 let accountIndexCache = { list: null, length: -1, first: undefined, last: undefined, byId: new Map(), byLabel: new Map() };
 function accountIndex() {
@@ -959,7 +900,7 @@ function accountIndex() {
 }
 const accountById = (id) => accountIndex().byId.get(id);
 // Request logs name their account by id; older entries only by provider and label.
-const accountOf = (r) => (r.account_id && accountById(r.account_id)) || accountIndex().byLabel.get(r.provider)?.get(r.account);
+const accountOf = (r) => (r.account_id ? accountById(r.account_id) : accountIndex().byLabel.get(r.provider)?.get(r.account));
 
 const SIGNIN_ERR = /invalid_grant|refresh token|sign in again|re-?authenticat|unauthori[sz]ed|\b401\b|token (?:has )?expired|expired token|revoked/i;
 
@@ -1000,7 +941,8 @@ function acctState(a) {
   if (a.google_hold) return { cls: 'error', dot: 'err', word: a.google_hold.kind === 'suspended' ? 'Suspended' : 'Verify', hold: a.google_hold };
   // Anthropic holds a Claude account out until the restriction is cleared on claude.ai.
   if (a.account_on_hold) return { cls: 'error', dot: 'err', word: 'On hold', accountOnHold: true };
-  const cds = Object.entries(a.cooldowns || {}).sort((x, y) => Date.parse(y[1]) - Date.parse(x[1]));
+  // A pause of the whole account counts before a longer one of a single model.
+  const cds = Object.entries(a.cooldowns || {}).sort((x, y) => (y[0] === '*') - (x[0] === '*') || Date.parse(y[1]) - Date.parse(x[1]));
   if (cds.length) {
     const [model, until] = cds[0];
     const kind = (a.cooldown_kinds || {})[model] || 'rate_limit';
@@ -1013,35 +955,6 @@ function acctState(a) {
 
 // Requests in flight on an account right now (0 while the live connection is down).
 const inFlight = (a) => (S.load && S.load[a.id] ? S.load[a.id].in_flight : 0);
-const liveSessions = (a) => (S.load && S.load[a.id] ? S.load[a.id].sessions : 0);
-
-// A ready account carrying requests lights its lamp and reads Serving; a watch-only
-// account with active collector runs does the same.
-function statusHTML(a, size = '') {
-  const st = acctState(a);
-  const n = st.cls === 'ready' || st.cls === 'watch' ? inFlight(a) : 0;
-  const attrs = `data-status="${esc(a.id)}"${size ? ` data-size="${size}"` : ''}`;
-  const dot = (cls) => `<span class="dot ${cls}${size ? ` s${size}` : ''}"></span>`;
-  if (n) {
-    const tip = st.cls === 'watch' ? `${plural(n, 'run')} active in T3 Code` : `${plural(n, 'request')} in flight`;
-    return `<span class="status serving" ${attrs} title="${tip}">${dot('ok lamp')}<span>Serving ${fmt(n)}</span></span>`;
-  }
-  return `<span class="status ${st.cls}" ${attrs}>${dot(st.dot)}<span>${st.html || st.word}</span></span>`;
-}
-const statusWord = (a) => {
-  const st = acctState(a);
-  if (st.cls === 'cooling') return st.resetUnknown ? st.word : `Cooling ${left(st.until)}`;
-  return (st.cls === 'ready' || st.cls === 'watch') && inFlight(a) ? `Serving ${fmt(inFlight(a))}` : st.word;
-};
-
-// When an account was last busy, and how many coding sessions are on it.
-function nowHTML(a, inline = false) {
-  const n = liveSessions(a);
-  const last = inFlight(a) ? `<span class="now">${inline ? 'in use now' : 'Now'}</span>` : liveAgo(a.last_used);
-  const sessions = n ? `<span class="subs-line" title="Coding sessions active in the last 5 minutes">${plural(n, 'session')}</span>` : '';
-  return inline ? `${last}${n ? ` · ${plural(n, 'session')}` : ''}` : `${last}${sessions}`;
-}
-const modelScope = (m) => (m === '*' ? 'All models' : m);
 
 // Quota colours always describe how much is used, whichever percentage is displayed.
 function quotaOf(w, now = Date.now()) {
@@ -1059,36 +972,22 @@ function quotaPercent(value) {
   return `${rounded}%`;
 }
 
-const quotaWord = () => (S.quotaDisplay === 'used' ? 'used' : 'left');
-
-function quotaView(q) {
-  const mode = S.quotaDisplay;
-  const value = q[mode];
-  const text = `${quotaPercent(value)} ${quotaWord()}`;
-  const status = q.exhausted ? 'Used up' : q.cls === 'err' ? 'Almost used up' : q.cls === 'warn' ? 'Running low' : 'Healthy';
-  return { mode, value, text, status };
-}
-
 // Subscriptions that can report limits get meters (empty until they do); API keys have none.
 const metered = (a) => (a.kind === 'oauth' && ['claude', 'codex', 'meta'].includes(a.provider))
   || (a.quota?.windows || []).length > 0 || (a.quota?.limits || []).length > 0;
 
 // The tightest live usage window of a kind: short (5-hour) or long (weekly).
+const plainWindow = (w) => (['5h', 'week', 'day'].includes(w.name) ? 1 : 0);
 function windowOf(a, short) {
   const now = Date.now();
   return ((a.quota && a.quota.windows) || [])
     .filter((w) => !w.model && quotaOf(w, now))
     .filter((w) => /^\d+h$/.test(w.name) === short)
-    .sort((x, y) => y.used - x.used)[0];
+    // The plain limit first; another one ("week oauth apps") only stands in without it.
+    .sort((x, y) => plainWindow(y) - plainWindow(x) || y.used - x.used)[0];
 }
 
-// Verified Claude Ultra and ChatGPT Pro accounts have no 5-hour limit; their usage says so.
-const NO_SHORT_LIMIT = 'This account has no five-hour limit; only the weekly limits apply.';
 const noShortLimit = (a) => !!a.quota?.no_five_hour_limit && !windowOf(a, true);
-// The lists leave such an account's 5-hour meter out; the line under its name says why.
-const noShortNote = (a) => (noShortLimit(a) ? ' · no 5h limit' : '')
-  // Meta's key mint says when the subscription has lapsed; its meters then stop moving.
-  + (a.quota?.subscription_inactive ? ' · subscription inactive' : '');
 
 // ---------------------------------------------------------------- model group windows
 
@@ -1134,7 +1033,6 @@ function covers(w, model) {
   return scope.value.some((p) => !p.startsWith('!') && match(p)) && !scope.value.some((p) => p.startsWith('!') && match(p.slice(1)));
 }
 
-const windowLabel = (w, short) => (w && !['week', 'day'].includes(w.name) ? w.name.toUpperCase() : short ? '5H' : w && w.name === 'day' ? 'DAY' : 'WK');
 const windowTitle = (w) => (w.group && !w.model ? `${w.group} ${plainTitle(w).toLowerCase()}` : plainTitle(w));
 const plainTitle = (w) => (/^\d+h$/.test(w.name) ? `${w.name.replace('h', '')}-hour` : w.name === 'day' ? 'Daily' : w.name.startsWith('week') ? (w.name === 'week' ? 'Weekly' : `Weekly · ${w.name.slice(5)}`) : w.name);
 
@@ -1149,14 +1047,6 @@ function windowSeconds(w) {
   return { day: 86400, week: 7 * 86400 }[name] || null;
 }
 
-// How far through its window we are, 0 to 1, when the window says when it resets.
-function windowElapsed(w, now = Date.now()) {
-  const len = windowSeconds(w);
-  if (!len || !w?.resets_at) return null;
-  const left = (Date.parse(w.resets_at) - now) / 1000;
-  return left >= 0 && left <= len ? 1 - left / len : null;
-}
-
 // A usage-limit cooldown lasting until the window renews means the window is used up,
 // even while its meter still shows a sliver left.
 function windowSpent(a, w) {
@@ -1164,92 +1054,6 @@ function windowSpent(a, w) {
   const renews = Date.parse(w.resets_at) - 60000;
   const kinds = a.cooldown_kinds || {};
   return Object.entries(a.cooldowns || {}).some(([model, until]) => kinds[model] === 'quota' && covers(w, model) && Date.parse(until) >= renews);
-}
-
-// 20 segments of 5%, lit for the displayed share, coloured by how much is used. A thin
-// mark shows even pace: where usage would be now if spread evenly over the window.
-const segsHTML = (w, label, cls = '') => meterHTML(quotaOf(w), windowElapsed(w), label, cls, w && w.resets_at);
-
-// The meter for any quota: `t` places the even-pace mark (0 to 1, or null for none), and
-// a reset time makes the page refresh once the window renews.
-function meterHTML(q, t, label, cls = '', resetsAt = '') {
-  if (!q) return `<span class="segs ${cls}" role="img" aria-label="${esc(label)}: not reported">${'<i></i>'.repeat(20)}</span>`;
-  const v = quotaView(q);
-  const lit = Math.round(v.value / 5);
-  const pace = t == null ? '' : `<b class="pace" style="left:${(v.mode === 'used' ? t : 1 - t) * 100}%" aria-hidden="true"></b>`;
-  const paceText = t == null ? '' : ` · even pace ${Math.round(t * 100)}% used by now`;
-  return `<span class="segs ${q.cls} ${cls}" role="meter" aria-label="${esc(label)} quota ${v.mode}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(v.value)}" aria-valuetext="${esc(v.text)} · ${v.status}${paceText}"${resetsAt ? ` data-quota-reset="${esc(resetsAt)}"` : ''}>${Array.from({ length: 20 }, (_, i) => (i < lit ? '<i class="on"></i>' : '<i></i>')).join('')}${pace}</span>`;
-}
-
-function pctHTML(w) {
-  const q = quotaOf(w);
-  if (!q) return '<span class="pct dim" title="Quota not reported">–</span>';
-  return `<span class="pct ${q.cls}">${quotaPercent(q[S.quotaDisplay])}</span>`;
-}
-
-// One meter row: "5H [segments] 47% ↺ 2h 14m"; full reset time on hover.
-function meterRowHTML(a, short) {
-  const w = windowOf(a, short);
-  const label = windowLabel(w, short);
-  const reset = w && w.resets_at ? `↺ ${liveLeft(w.resets_at, true)}` : '';
-  const title = w && w.resets_at ? ` title="${esc(windowTitle(w))} window resets ${esc(fullResetTime(w.resets_at))}"` : '';
-  return `<div class="mrow"><span class="capsm">${esc(label)}</span>${segsHTML(w, `${windowTitle(w || { name: short ? '5h' : 'week' })}`)}${pctHTML(w)}<span class="rst"${title}>${reset}</span></div>`;
-}
-const meterRowsHTML = (a) => `${noShortLimit(a) ? '' : meterRowHTML(a, true)}${meterRowHTML(a, false)}`;
-const metersHTML = (a) => `<div class="meters">${!a.quota?.windows?.length && a.quota?.limits?.length ? quotaLimitsHTML(a, true) : meterRowsHTML(a)}</div>`;
-
-// On the overview, a window limited to one model (Claude's Fable weekly) is a child of its
-// account's or pool's rows, "↳ Fable", and takes its state colour as a whole when it runs
-// low. A wide list gives it a line of its own, its label under the name and its meter
-// under WK; on a phone it follows WK in the meters.
-// A model with several windows (Antigravity's Claude & GPT group: 5-hour and weekly) labels
-// each row by its window, "5H" and "WK", and names the model once, on the first; a phone
-// gives that name a line of its own.
-function childRowHTML(model, cells, cls, wide, windowCap = '', named = true) {
-  const label = `<span class="sub-label"><span aria-hidden="true">↳ </span>${esc(cap(model))}</span>`;
-  const level = cls ? ` data-level="${cls}"` : '';
-  if (wide) return `<div class="subline"${level}><span class="c-idx"></span>${named ? label : '<span class="sub-label"></span>'}<div class="meters"><div class="mrow"><span class="capsm">${esc(windowCap)}</span>${cells}</div></div></div>`;
-  if (!windowCap) return `<div class="mrow sub-row"${level}>${label}${cells}</div>`;
-  return `${named ? `<div class="mrow sub-row sub-head">${label}</div>` : ''}<div class="mrow sub-row"${level}><span class="capsm">${esc(windowCap)}</span>${cells}</div>`;
-}
-
-// An account's model windows as child rows, each drawn as its own rows are.
-function scopedRowsHTML(a, wide) {
-  const list = scopedWindows(a);
-  return list.map((w, i) => {
-    const title = scopedTitle(w);
-    const tip = w.resets_at ? ` title="${esc(title)} window resets ${esc(fullResetTime(w.resets_at))}"` : '';
-    const cells = `${segsHTML(w, `${title} window`)}${pctHTML(w)}<span class="rst"${tip}>${w.resets_at ? `↺ ${liveLeft(w.resets_at, true)}` : ''}</span>`;
-    const several = list.filter((x) => x.model === w.model).length > 1;
-    return childRowHTML(w.model, cells, quotaOf(w)?.cls, wide, several ? windowLabel(w, /^\d+h$/.test(w.name)) : '', i === 0 || list[i - 1].model !== w.model);
-  }).join('');
-}
-
-function miniMetersHTML(a) {
-  if (!a.quota?.windows?.length && a.quota?.limits?.length) return quotaLimitsHTML(a, true);
-  const row = (short) => {
-    if (short && noShortLimit(a)) return '';
-    const w = windowOf(a, short);
-    return `<div class="mrow"><span class="capsm">${esc(windowLabel(w, short))}</span>${segsHTML(w, windowTitle(w || { name: short ? '5h' : 'week' }))}${pctHTML(w)}</div>`;
-  };
-  return `<div class="mini-meters">${row(true)}${row(false)}</div>`;
-}
-
-// A window as a big bar with its reset line (drawer and account page).
-function windowHTML(a, short, size) {
-  if (short && noShortLimit(a)) return noShortBlockHTML(size);
-  const w = windowOf(a, short);
-  return windowBlockHTML(a, w, w ? windowTitle(w) : short ? '5-hour' : 'Weekly', size);
-}
-
-function noShortBlockHTML(size) {
-  return `<div class="window"><div class="window-top"><span>5-hour${size === 'xl' ? ' window' : ''}</span><span class="dim">No limit</span></div><span class="note">${esc(NO_SHORT_LIMIT)}</span></div>`;
-}
-
-function quotaWindowsHTML(a, size = 'xl') {
-  const windows = (a.quota?.windows || []).filter((w) => quotaOf(w));
-  if (!windows.length) return a.quota?.limits?.length ? '' : `${windowHTML(a, true, size)}${windowHTML(a, false, size)}`;
-  return (noShortLimit(a) ? noShortBlockHTML(size) : '') + windows.map((w) => windowBlockHTML(a, w, esc(w.model ? scopedTitle(w) : windowTitle(w)), size)).join('');
 }
 
 function quotaLimitsHTML(a, compact = false) {
@@ -1265,9 +1069,9 @@ function quotaLimitsHTML(a, compact = false) {
     const detail = l.unlimited === true ? 'Unlimited' : values ? `${values}${unit ? ` ${unit}` : ''}` : q ? '' : 'Not reported';
     const scope = l.scope?.kind === 'account' ? 'Applies to all models' : l.scope?.kind === 'model' ? `Model: ${l.scope.value}` : l.scope?.kind === 'models' ? `Models: ${l.scope.value.join(', ')}` : l.scope?.kind === 'model_families' ? `Model families: ${l.scope.value.join(', ')}` : l.scope?.kind === 'credits' ? 'Extra credits; separate from subscription allowance' : l.scope?.kind === 'overage' ? 'Optional paid usage; separate from subscription allowance' : 'Separate feature allowance';
     const reset = l.resets_at ? Date.parse(l.resets_at) > Date.now() ? `Resets ${when(l.resets_at)}` : 'Renewal passed; awaiting update' : 'No reset time reported';
-    return `<div class="quota-limit${compact ? ' compact' : ''}"><div class="window-top"><span>${esc(l.name)}</span>${q ? `<span class="pct ${q.cls}">${quotaPercent(q[S.quotaDisplay])}</span>` : ''}</div>
+    return `<div class="quota-limit${compact ? ' compact' : ''}"><div class="window-top"><span>${esc(l.name)}</span>${q ? `<span class="pct ${q.cls}">${quotaPercent(q.remaining)} left</span>` : ''}</div>
       ${detail ? `<span class="note">${esc(detail)}</span>` : ''}${l.enabled === false ? '<span class="note">Disabled</span>' : ''}
-      ${compact ? '' : `${q ? meterHTML(q, null, l.name, 'lg', l.resets_at) : ''}<span class="note">${esc(scope)}</span><span class="note">${esc(reset)}</span>`}</div>`;
+      ${compact ? '' : `${q ? limitBarHTML({ q, left: q.remaining, spent: q.exhausted, f: null, out: null, likely: null }, l.name, l.resets_at) : ''}<span class="note">${esc(scope)}</span><span class="note">${esc(reset)}</span>`}</div>`;
   }).join('') || (compact ? '<span class="dim">Quota not reported</span>' : '');
 }
 
@@ -1276,24 +1080,13 @@ const scopedWindows = (a) => ((a.quota && a.quota.windows) || []).filter((w) => 
   .sort((x, y) => String(x.model).localeCompare(String(y.model)) || (windowSeconds(x) || 0) - (windowSeconds(y) || 0));
 const scopedTitle = (w) => `${cap(w.model)} ${windowTitle({ name: w.name.split(' ')[0] }).toLowerCase()}`;
 
-function windowBlockHTML(a, w, title, size) {
-  const q = quotaOf(w);
-  const spent = windowSpent(a, w);
-  let note = 'Not reported yet';
-  if (w && w.resets_at) note = `${q && (q.exhausted || spent) ? 'Back' : 'Resets'} ${esc(when(w.resets_at))} · in ${liveLeft(w.resets_at)}`;
-  else if (q) note = 'No reset time reported';
-  const big = size === 'xl';
-  return `<div class="window"><div class="window-top"><span>${title}${big ? ' window' : ''}</span>${q ? `<span class="pct ${q.cls}${big ? ' big' : ''}" style="width:auto">${quotaPercent(q[S.quotaDisplay])}</span>` : '<span class="dim">–</span>'}</div>
-    ${segsHTML(w, `${title} window`, size === 'xl' ? 'xl' : 'lg')}<span class="note">${note}</span>${usedByHTML(a, w)}</div>`;
-}
-
 // ---------------------------------------------------------------- quota attribution
 
 // Which clients used each subscription window, from `quota_attribution` on /api/accounts:
 // estimates in percentage points of the window, so 18 points read "18%".
 const sharePercent = (points) => quotaPercent(Math.min(100, Math.max(0, Number(points) || 0)));
 // A window's key as the server writes it: "5h", "week", or "<name> · <model>".
-const shareKey = (w) => (w.model ? `${w.name} · ${w.model}` : w.name);
+const shareKey = (w) => (w.model && !String(w.name).includes(w.model) ? `${w.name} · ${w.model}` : w.name);
 // A window as people read it: "5h", "week", "week opus".
 const windowName = (name, model) => (model && !String(name).includes(model) ? `${name} ${model}` : String(name || ''));
 const currentShare = (a, key) => (a.quota_attribution?.current || []).find((s) => s.key === key) || null;
@@ -1351,19 +1144,6 @@ function lastShareHTML(a, s) {
   return `<details class="ub-last" data-last="${esc(id)}"${lastOpen.has(id) ? ' open' : ''}><summary><span class="capsm">${label}</span><span class="ub-basis">${esc(`${sharePercent(s.used)} used${renewed}`)}</span></summary><div class="ub-rows">${rows || '<span class="ub-basis">Nothing was used.</span>'}</div></details>`;
 }
 
-function quotaControlsHTML(short = false, label = true) {
-  return `<div class="quota-ctl">${label ? '<span class="meta" style="font-size:12px">Quota</span>' : ''}
-    <div class="seg" role="group" aria-label="Quota display" title="Display preference saved in this browser">
-      ${['used', 'remaining'].map((mode) => `<button type="button" data-act="quota-display" data-id="${mode}" aria-pressed="${S.quotaDisplay === mode}">${mode === 'used' ? 'Used' : short ? 'Left' : 'Remaining'}</button>`).join('')}
-    </div></div>`;
-}
-
-function setQuotaDisplay(mode, persist = true) {
-  S.quotaDisplay = mode === 'used' ? 'used' : 'remaining';
-  if (persist) store.set('quota-display', S.quotaDisplay);
-  refreshViews();
-}
-
 // ---------------------------------------------------------------- alerts
 
 // The faults menu, the badge and the Needs attention filter follow the server's list
@@ -1392,28 +1172,28 @@ function alertsList() {
       const spent = [windowOf(a, true), windowOf(a, false)].find((w) => w && w.used >= 100);
       const back = spent?.resets_at || st.until;
       const others = S.overview?.session_affinity && accounts.some((x) => x.id !== a.id && x.provider === a.provider && acctState(x).cls === 'ready');
-      out.push({ lvl: 'warn', id: a.id, title: `${spent ? windowTitle(spent) : 'Usage'} limit used up`,
+      out.push({ lvl: 'warn', kind: 'quota', id: a.id, title: `${spent ? windowTitle(spent) : 'Usage'} limit used up`,
         detail: `${st.resetUnknown ? 'Provider did not report a reset time. Refresh quota to check availability.' : `Back at ${when(back)}, in ${left(back)}.`}${others ? ` Its sessions moved to another ${provName(a)} account.` : ''}`, act: 'View' });
     } else if (st.cls === 'cooling' && st.kind === 'credit') {
-      out.push({ lvl: 'err', id: a.id, title: 'API credit used up',
+      out.push({ lvl: 'err', kind: 'credit', id: a.id, title: 'API credit used up',
         detail: `Add credit to this API key. Requests skip it until ${when(st.until)}, in ${left(st.until)}.`, act: 'View' });
     } else if (st.cls === 'cooling' && st.kind === 'rate_limit') {
-      out.push({ lvl: 'warn', id: a.id, title: 'Rate limited',
+      out.push({ lvl: 'warn', kind: 'rate_limit', id: a.id, title: 'Rate limited',
         detail: `${st.model === '*' ? 'Every model' : st.model} is paused until ${when(st.until)}, in ${left(st.until)}.`, act: 'View' });
     }
     if (st.hold) {
       out.push({ lvl: 'err', id: a.id, title: holdTitle(st.hold), detail: holdDetail(st.hold), act: 'View' });
     } else if (st.accountOnHold) {
       const holdDetailText = /account_on_hold/i.test(a.last_error || '') ? a.last_error : 'Anthropic put this account on hold. Check claude.ai and reconnect once cleared.';
-      out.push({ lvl: 'err', id: a.id, title: 'Account on hold', detail: String(hideEmails(holdDetailText)).slice(0, 160), act: 'View' });
+      out.push({ lvl: 'err', id: a.id, title: 'Account on hold', detail: privateText(holdDetailText).slice(0, 160), act: 'View' });
     } else if (st.cls === 'error') {
       out.push(st.signin
         ? { lvl: 'err', id: a.id, title: 'Sign-in expired', detail: 'Token refresh failed. Sign in again to put it back in rotation.', act: 'Sign in', signin: true }
-        : { lvl: 'err', id: a.id, title: 'Account error', detail: String(hideEmails(a.last_error)).slice(0, 160), act: 'View' });
+        : { lvl: 'err', id: a.id, title: 'Account error', detail: privateText(a.last_error).slice(0, 160), act: 'View' });
     }
     const f = fails[a.id];
     if (f && f.length >= 3 && st.cls !== 'error') {
-      const e = f[0].error ? `: ${String(hideEmails(f[0].error)).slice(0, 120)}` : '';
+      const e = f[0].error ? `: ${privateText(f[0].error).slice(0, 120)}` : '';
       out.push({ lvl: 'err', id: a.id, title: `${f.length} failed requests`, detail: `${f[0].status} from ${provName(a)}${e}`, act: 'View', requests: true });
     }
   }
@@ -1428,66 +1208,7 @@ const holdDetail = (h) => (h.kind === 'suspended'
 // Google's appeal or verify page, shown only as an https link to a Google domain.
 const holdLink = (h) => (h?.link && /^https:\/\/([a-z0-9-]+\.)*google\.com(\/|$)/i.test(h.link) ? h.link : null);
 
-function runAlert(i) {
-  const al = faultsList()[Number(i)];
-  if (!al) return;
-  closeFaults();
-  if (al.kind === 'storage') { location.hash = al.path || '#/usage'; return; }
-  if (!al.id) return showSubscriptions();
-  const a = accountById(al.id);
-  if (al.signin && a) return signInAgain(a);
-  openAccount(al.id);
-}
-
-// A provider's warning opens on the overview's subscriptions, after the route change has
-// scrolled to the top.
-function showSubscriptions() {
-  const show = () => $('#ov-subs')?.scrollIntoView({ block: 'start' });
-  if (S.route === 'overview') return show();
-  addEventListener('hashchange', show, { once: true });
-  location.hash = '#/overview';
-}
-
-// ---------------------------------------------------------------- overview
-
-function overviewHTML() {
-  const main = firstRun() ? `<section class="mainline-wrap" id="ov-main" aria-label="Main line">${mainlineHTML()}</section>` : '';
-  const load = `<section class="card pad load" aria-labelledby="load-title">
-      <div class="load-head"><h2 class="label" id="load-title">Load · last 60 min</h2><dl class="stats" id="figures">${figuresHTML()}</dl></div>
-      <div class="bars" id="bars">${barsHTML()}</div>
-      <div class="axis" aria-hidden="true"><span>60 min ago</span><span>now</span></div></section>`;
-  const ask = `<div id="ov-push">${pushAskHTML()}</div>`;
-  const subs = `<section class="sec" id="ov-subs" aria-label="Subscriptions">${ovSubsHTML()}</section>`;
-  const other = `<section class="sec" id="ov-other" aria-label="Other circuits">${ovOtherHTML()}</section>`;
-  const latest = `<section class="sec" aria-labelledby="latest-title"><div class="sec-head"><h2 class="h-sec" id="latest-title">Latest requests</h2><span class="grow"></span><a class="link" href="#/requests">All requests →</a></div>
-      <div id="recent">${recentHTML()}</div></section>`;
-  if (mob()) {
-    const loadSec = `<section class="sec" aria-labelledby="load-title-m"><h2 class="h-sec" id="load-title-m">Load · last 60 min</h2>${load.replace(' aria-labelledby="load-title"', '').replace('<h2 class="label" id="load-title">Load · last 60 min</h2>', '')}</section>`;
-    return ask + main + subs + loadSec + other + latest;
-  }
-  return `${ask}${main}${load}${subs}${other}${latest}`;
-}
-
-function figuresHTML() {
-  const o = S.overview;
-  const c = seriesCounters(o.series);
-  const req = c.requests || 0;
-  const completed = req - (c.cancelled || 0);
-  const ok = completed - (c.failed || 0);
-  const rate = completed ? `${((ok / completed) * 100).toFixed(ok === completed ? 0 : 1)}%` : '—';
-  const items = [
-    ['Requests', fmt(req)],
-    ['Success', `<span title="Successful requests divided by non-cancelled requests">${rate}</span>`],
-    ['Cancelled', fmt(c.cancelled || 0)],
-    ['Tokens in', aggregateTokensHTML(c, 'input_tokens')],
-    ['Tokens out', aggregateTokensHTML(c, 'output_tokens')],
-    ['Output speed', speedFigureHTML(c)],
-    ['Cached', aggregateTokensHTML(c, 'cache_tokens')],
-    ['In flight', fmt(o.active)],
-    ...usageStats(c).map(([v, k]) => [k, v]),
-  ];
-  return items.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('');
-}
+// ---------------------------------------------------------------- the last hour, by minute
 
 // "14:05" for a minute, formatted once: the hour's bars are redrawn as requests arrive.
 const minuteLabels = new Map();
@@ -1514,122 +1235,6 @@ function barsHTML(series = S.overview.series) {
   const max = barsMax(series);
   const now = Math.floor(Date.now() / 60000);
   return `${barsTotalHTML(series)}${series.map((b) => barHTML(b, max, now)).join('')}`;
-}
-
-// The overview's figures, repainted only when they read differently.
-const patchFigures = () => patchChanged('figures', figuresHTML);
-
-// A request usually changes one minute's bar. While the hour's minutes and the scale stay
-// the same only the bars that changed are redrawn; a new minute or a new peak redraws all.
-const barsPainted = new WeakMap();
-function patchBars() {
-  const el = document.getElementById('bars');
-  if (!el) return;
-  const series = S.overview.series;
-  const max = barsMax(series);
-  const now = Math.floor(Date.now() / 60000);
-  const shape = `${max}:${now}:${series.map((b) => b.minute).join(',')}`;
-  const bars = series.map((b) => barHTML(b, max, now));
-  const prev = barsPainted.get(el);
-  if (prev && prev.shape === shape && el.children.length === bars.length + 1) {
-    bars.forEach((html, i) => { if (html !== prev.bars[i]) replaceHTML(el.children[i + 1], html); });
-    const total = barsTotalHTML(series);
-    if (total !== prev.total) replaceHTML(el.firstElementChild, total);
-    barsPainted.set(el, { shape, bars, total });
-    return;
-  }
-  const total = barsTotalHTML(series);
-  el.innerHTML = total + bars.join('');
-  barsPainted.set(el, { shape, bars, total });
-}
-
-const ROUTING_TEXT = {
-  'least-used': ['go to the account with the most quota left', 'go to the most quota left'],
-  'smart-quota': ['use expiring banked resets first, then the earliest weekly renewal, reserving quota for active sessions', 'prefer expiring resets, then weekly renewals'],
-  'round-robin': ['take turns across accounts', 'take turns across accounts'],
-  'fill-first': ['go to the first available account', 'go to the first available account'],
-};
-
-function routingSentence(short = false) {
-  const o = S.overview;
-  const text = (ROUTING_TEXT[o.routing] || ['', ''])[short ? 1 : 0];
-  return text ? `${o.session_affinity === false ? 'requests' : 'new sessions'} ${text}` : '';
-}
-
-// The overview leaves disabled accounts out; the Accounts page still lists them.
-const ovAccounts = () => (S.accounts || []).filter((a) => !a.disabled);
-
-// "2 serving · 5 of 6 ready · smart routing…"; serving is left out while disconnected.
-function subsMeta(short = false) {
-  const subs = ovAccounts().filter(metered);
-  const ready = subs.filter((a) => {
-    const st = acctState(a);
-    return st.cls === 'ready' || (st.cls === 'watch' && st.dot === 'ok');
-  });
-  const serving = S.load ? `${fmt(ready.filter((a) => inFlight(a)).length)} serving · ` : '';
-  return `${serving}${fmt(ready.length)} of ${fmt(subs.length)} ready · ${routingSentence(short)}`;
-}
-
-function ovSubsHTML() {
-  const list = S.accounts || [];
-  if (!list.length) {
-    return `<div class="sec-head"><h2 class="h-sec">Subscriptions</h2></div><div class="card table"><div class="empty" style="border-top:0">
-      <h3>No accounts connected</h3>
-      <p>Sign in with a subscription or add an API key. From a terminal you can also run <code>fusebox login claude</code>.</p>
-      <div class="actions">
-        <button class="btn" type="button" data-act="start-login" data-provider="claude">${logo('claude', null, null, 14)}Sign in with Claude</button>
-        <button class="btn" type="button" data-act="start-login" data-provider="codex">${logo('codex', null, null, 14)}Sign in with ChatGPT</button>
-        <button class="btn" type="button" data-act="open-panel" data-panel="connect">Other accounts</button>
-        <button class="btn" type="button" data-act="open-panel" data-panel="key">Add API key</button>
-      </div></div></div>`;
-  }
-  const subs = ovAccounts().filter(metered);
-  if (!subs.length) return '';
-  // On a phone a model's child row ("↳ Fable") widens every label, so the meters stay in one column.
-  const scoped = subs.some((a) => scopedWindows(a).length) ? ' scoped' : '';
-  if (mob()) {
-    const items = subs.map((a) => {
-      const st = acctState(a);
-      return `<div class="item click" data-open="${esc(a.id)}">
-        <div class="item-top">${acctLogo(a, 18)}<div class="cell2"><button class="name-btn" type="button" data-act="open-acc" data-id="${esc(a.id)}">${esc(acctLabel(a))}</button><span>${esc(provName(a))} · ${esc(planName(a) || authName(a))}${esc(noShortNote(a))}</span></div>${statusHTML(a, 7)}</div>
-        <div class="meters indent">${meterRowsHTML(a)}${scopedRowsHTML(a, false)}</div>
-        <div class="metaline indent">${st.cls === 'cooling' ? `<span class="fg2">${esc(modelScope(st.model))} · ${st.resetUnknown ? 'Reset time unknown' : `back ${esc(when(st.until))}`}</span>` : ''}${bankedLineHTML(a)}${renewalLineHTML(a)}<span>${fmt(a.counters.requests)} requests · <span data-now="${esc(a.id)}" data-inline>${nowHTML(a, true)}</span></span></div>
-      </div>`;
-    }).join('');
-    return `<div class="sec-head"><div class="stack"><h2 class="h-sec">Subscriptions</h2><span class="meta" data-subs-meta="short">${esc(subsMeta(true))}</span></div>${quotaControlsHTML(true, false)}</div>
-      <div class="card stack-list${scoped}">${items}</div>`;
-  }
-  const rows = subs.map((a, i) => {
-    const st = acctState(a);
-    return `<div class="tr click" data-open="${esc(a.id)}">
-      <span class="c-idx idx">${String(i + 1).padStart(2, '0')}</span>
-      <div class="who">${acctLogo(a)}<div class="cell2"><button class="name-btn" type="button" data-act="open-acc" data-id="${esc(a.id)}">${esc(acctLabel(a))}</button><span class="sub">${esc(provName(a))} · ${esc(planName(a) || authName(a))}${esc(noShortNote(a))}</span></div></div>
-      ${metersHTML(a)}
-      <div class="c-status">${statusHTML(a)}${st.cls === 'cooling' ? `<span class="subs-line">${esc(modelScope(st.model))} · ${st.resetUnknown ? 'Reset time unknown' : `back ${esc(when(st.until))}`}</span>` : ''}${bankedLineHTML(a)}${renewalLineHTML(a)}</div>
-      <span class="c-req r">${fmt(a.counters.requests)}</span>
-      <div class="c-last c-now" data-now="${esc(a.id)}">${nowHTML(a)}</div>
-      ${scopedRowsHTML(a, true)}
-    </div>`;
-  }).join('');
-  return `<div class="sec-head"><h2 class="h-sec">Subscriptions</h2><span class="meta" data-subs-meta>${esc(subsMeta())}</span><span class="grow"></span>${quotaControlsHTML()}</div>
-    <div class="card rivets table subs" role="table" aria-label="Subscriptions">
-      <div class="th" role="row"><span class="c-idx">#</span><span>Account</span><span>Limits · ${quotaWord()}</span><span>Status</span><span class="c-req r">Requests</span><span class="r">Activity</span></div>
-      ${rows}</div>`;
-}
-
-function ovOtherHTML() {
-  const others = ovAccounts().filter((a) => !metered(a));
-  if (!others.length) return '';
-  const cards = others.map((a) => {
-    const st = acctState(a);
-    return `<button class="circuit" type="button" data-act="open-acc" data-id="${esc(a.id)}">
-      <span class="dot s7 ${st.dot}"></span>${acctLogo(a, 16)}
-      <span class="cell2"><span class="prov">${esc(provName(a))}</span><span class="acc">${esc(acctLabel(a))}</span></span>
-      <span class="right"><span class="${st.cls === 'ready' ? 'fg2' : `status ${st.cls}`}">${esc(statusWord(a))}</span><span class="dim">${fmt(a.counters.requests)} req</span></span>
-    </button>`;
-  }).join('');
-  return `<div class="sec-head"><h2 class="h-sec">Other circuits</h2>${mob() ? '' : '<span class="meta">API keys and sign-ins without usage limits</span>'}<span class="grow"></span><button class="link textbtn" type="button" data-act="open-panel" data-panel="connect">Connect account</button></div>
-    <div class="circuits">${cards}</div>`;
 }
 
 // Named clients see only models their key permits, including prefixed aliases.
@@ -1677,7 +1282,7 @@ function codexUsageOriginSafe(origin) {
 // A copyable/downloadable configuration for the selected public model ID. Known
 // provider metadata is kept; unknown limits are omitted rather than guessed.
 function snippet(kind, key = null, modelId = null) {
-  const origin = location.origin;
+  const origin = S.setupOrigin || location.origin; // another computer's way in (setupFor in clients.js)
   const keyed = !!key || S.overview.client_keys.length > 0 || S.overview.named_clients > 0;
   const token = key || (keyed ? 'your-client-key' : 'fbx_local');
   const model = setupModel(kind, key, modelId);
@@ -1687,7 +1292,8 @@ function snippet(kind, key = null, modelId = null) {
   if (!caps.context_window && Number.isSafeInteger(entered) && entered > 0) caps.context_window = entered;
   const q = JSON.stringify;
   const sh = (s) => /^[A-Za-z0-9_:/.,@+=-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`;
-  const result = (text, filename, note) => ({ text, filename, note, html: esc(text).split(esc(token)).join(esc(key ? secret(key) : token)) });
+  const hideOrigin = (html) => (S.private ? html.split(esc(origin)).join(`${esc(origin.split('//')[0])}//${HIDDEN}`) : html);
+  const result = (text, filename, note) => ({ text, filename, note, html: hideOrigin(esc(text).split(esc(token)).join(esc(key ? secret(key) : token))) });
   const json = (value, filename, note) => result(`${JSON.stringify(value, null, 2)}\n`, filename, note);
   switch (kind) {
     case 'opencode': {
@@ -1755,46 +1361,18 @@ function snippet(kind, key = null, modelId = null) {
   }
 }
 
-// Until this browser has seen Fusebox serve a request, the overview opens with the main
-// line and how to connect a client. After that they live in Config, Clients.
-function firstRun() {
-  if (!S.served && S.overview.totals.requests) {
+// Nothing is connected yet: Home shows how to begin. With accounts it is Home, and until
+// anything has gone through Fusebox it also says how to point a tool at it.
+const firstRun = () => !(S.accounts || []).length;
+function neverServed() {
+  if (!S.served && (S.overview.totals.requests || S.forecast?.history_days > 0 || (S.accounts || []).some((a) => a.last_used))) {
     S.served = true;
     store.set('served', '1');
   }
   return !S.served;
 }
 
-// The main line leaves the overview when the first request arrives.
-function patchMainline() {
-  if (firstRun()) patch('ov-main', mainlineHTML);
-  else $('#ov-main')?.remove();
-  patchChanged('ov-push', pushAskHTML); // it waits for the first run to end
-}
-
 const copyBtn = (text, label, note) => `<button class="icon-btn copy" type="button" data-act="copy" data-text="${esc(text)}" data-toast="${note}" aria-label="${label}" title="${label}">${ICON.copy}</button>`;
-
-// The endpoint: the overview's main line and Config, Clients.
-const endpointItemHTML = () => `<div class="ml-item"><span class="k">Endpoint</span><span class="v" title="${esc(location.origin)}">${esc(location.origin)}</span>${copyBtn(location.origin, 'Copy endpoint', 'Endpoint copied')}</div>`;
-
-// The main line's endpoint and key: each client has its own, made in Config, Clients.
-function connectItemsHTML() {
-  const keyed = S.overview.client_keys.length > 0 || S.overview.named_clients > 0;
-  return `${endpointItemHTML()}
-      <div class="ml-item"><span class="k">Key</span><span class="v" style="font-family:var(--sans);font-size:13px;color:var(--fg-2)">${keyed
-        ? 'Each client\u2019s own, from <a class="linkbtn" href="#/config/clients">Config, Clients</a>' : 'None required'}</span></div>`;
-}
-
-function mainlineHTML() {
-  const setup = (cls) => `<div class="${cls}" data-setup="">${setupHTML()}</div>`;
-  return `<div class="card mainline-card"><div class="mainline">
-      <span class="label">Main line</span>
-      ${connectItemsHTML()}
-      <div class="ml-item"><span class="k">Models</span><span class="v">${S.overview.models}</span></div>
-    </div>${mob() ? setup('setup') : ''}</div>
-    ${mob() ? '' : setup('card setup')}
-    <p class="ml-later">After the first request this moves to <a class="linkbtn" href="#/config/clients">Config, Clients</a>.</p>`;
-}
 
 const SNIPPET_TABS = [['claude', 'Claude Code'], ['codex', 'Codex'], ['opencode', 'OpenCode'], ['sdk', 'OpenAI SDK'], ['curl', 'curl']];
 const SNIPPET_MORE = [['gemini', 'Gemini CLI'], ['aider', 'Aider'], ['continue', 'Continue'], ['zed', 'Zed'], ['cline', 'Cline & Roo Code'], ['cursor', 'Cursor']];
@@ -1844,202 +1422,9 @@ function refreshSetups() {
   }
 }
 
-// ---------------------------------------------------------------- request rows
+// ---------------------------------------------------------------- an account's errors
 
-const ROUTING_LABEL = { 'least-used': 'Most quota remaining', 'smart-quota': 'Smart quota balancing', 'round-robin': 'Round robin', 'fill-first': 'Fill first' };
-const ROUTING_REASON = {
-  expiring_reset: 'Expiring reset',
-  new_session: 'New session',
-  session_reused: 'Same session',
-  observed_via_collector: 'Direct',
-  quota_exhausted: 'Moved: quota used up',
-  account_disabled: 'Moved: account disabled',
-  account_removed: 'Moved: account removed',
-  model_unavailable: 'Moved: model not served',
-  temporary_detour: 'Detour: account busy',
-  missing_session: 'No session id',
-  affinity_disabled: 'Affinity off',
-  retry_same: 'Retried same account',
-};
-const MOVED = /^(quota_exhausted|account_|model_unavailable|temporary_detour)/;
-const ROUTING_WARNING = {
-  missing_session_id: ['No session ID', 'The client supplied no stable session identifier. Later requests may use another account and lose cache reuse.'],
-  connection_only: ['Connection only', 'This assignment lasts for the WebSocket connection. A reconnect without a stable session identifier may use another account.'],
-  response_id_only: ['Response ID only', 'This assignment relies on a previous response ID held in memory. A stable session identifier is needed to preserve it across server restarts.'],
-  affinity_disabled: ['Affinity off', 'Session affinity is disabled. Requests from this session may use different accounts.'],
-  inferred_session: ['Inferred session', 'The client sent no session ID, so this conversation was recognised by its first message. Conversations that start the same way share an account; send x-fusebox-session-id to keep them apart.'],
-};
-const SESSION_SOURCE = {
-  previous_response_id: 'a previous response ID',
-  websocket_connection: 'this WebSocket connection',
-  generated_response: 'a generated response ID',
-  prompt_cache_key: 'the prompt cache key',
-  conversation_start: 'the conversation’s first message, as the client sent no session ID',
-  t3_code: 'T3 Code thread',
-};
-const STRATEGY_PICK = {
-  'least-used': 'the account with the most quota left',
-  'smart-quota': 'the account with an expiring banked reset, or the earliest weekly renewal',
-  'round-robin': 'the next account in turn',
-  'fill-first': 'the first available account',
-};
-const COUNT = ['zero', 'one', 'two', 'three', 'four', 'five'];
-
-const routingReason = (reason) => ROUTING_REASON[reason] || (reason || '').replaceAll('_', ' ');
-const isErr = (r) => r.status >= 400 && r.status !== 499;
-const isRerouted = (r) => MOVED.test(r.routing_reason || '');
-
-// One sentence on why a request went where it did, from its routing record.
-function whySentence(r) {
-  const pick = STRATEGY_PICK[r.routing_strategy] || 'the routing strategy’s pick';
-  const base = {
-    expiring_reset: 'This new session went to an account with a banked reset nearing expiry, to use its allowance before restoring it. The session stays on this account.',
-    new_session: `First request of this session. It went to ${pick}, and the session stays there from now on.`,
-    session_reused: 'Stayed on the account this session is pinned to, so its prompt cache keeps working.',
-    temporary_detour: 'The session’s account was busy, so this one request used another. The session stays pinned to its account.',
-    quota_exhausted: 'The session’s account ran out of quota, so the session moved here and stays here. Its prompt cache starts cold.',
-    account_disabled: 'The session’s account was disabled, so the session moved here and stays here. Its prompt cache starts cold.',
-    account_removed: 'The session’s account was removed, so the session moved here and stays here. Its prompt cache starts cold.',
-    model_unavailable: 'The session’s account doesn’t serve this model, so the session moved here and stays here.',
-    missing_session: `The client sent no session id, so this request went to ${pick} on its own.`,
-    affinity_disabled: `Session affinity is off, so each request goes to ${pick}.`,
-    retry_same: 'Retried on the same account.',
-    observed_via_collector: 'Ran directly in T3 Code and was reported by a collector. Fusebox did not route this request.',
-  }[r.routing_reason] || (r.account ? `It went to ${pick}.` : 'No account could take this request.');
-  const tries = r.attempts > 1 ? ` It took ${COUNT[r.attempts] || r.attempts} tries.` : '';
-  let end = '';
-  if (r.status === 499) end = ` ${cancellationText(r)}`;
-  else if (isErr(r)) end = r.attempts > 1 ? ' It still failed upstream.' : ' The request failed upstream; nothing was retried.';
-  const chunks = r.chunks ? ` It used ${r.chunks} embedding chunks.` : '';
-  return base + tries + chunks + end;
-}
-
-function routeHTML(r, tags = true, logoSize = 14) {
-  const acct = accountOf(r);
-  const provider = acct ? provName(acct) : PROVIDER[r.provider] || r.provider || '—';
-  const kind = { ws: 'ws', images: 'image', video: 'video' }[r.transport];
-  const extra = tags ? [kind, r.attempts > 1 ? `${r.attempts} tries` : null, r.chunks ? `${r.chunks} chunks` : null].filter(Boolean) : [];
-  return `<span class="route">${esc(CLIENT[r.client] || r.client)} <span class="arrow">→</span> ${r.provider ? logo(r.provider, acct ? acct.group : r.account, acct && acct.kind, logoSize) : ''} ${esc(provider)}${extra.map((t) => `<span class="tag">${t}</span>`).join('')}</span>`;
-}
-
-const reqAcctName = (r) => (accountOf(r) ? acctLabel(accountOf(r)) : who(r.account)) || '—';
-const noteHTML = (r) => (r.routing_reason ? `<span class="${isRerouted(r) ? 'note-warn' : ''}">${esc(routingReason(r.routing_reason))}</span>` : '');
-
-function sessHTML(r, button = true) {
-  if (!r.session_id) {
-    const w = ROUTING_WARNING[r.routing_warning];
-    return w ? `<span class="note-warn" title="${esc(w[1])}">${esc(w[0])}</span>` : '';
-  }
-  const source = SESSION_SOURCE[r.session_source] || (r.session_source ? `the client’s ${r.session_source}` : 'the client');
-  const title = `Session fingerprint: ${r.session_id}\nIdentified by ${source}. Click to show only this session.`;
-  const short = esc(r.session_id.slice(0, 8));
-  return button
-    ? `<button class="sess-btn" type="button" data-act="filter-session" data-id="${esc(r.session_id)}" title="${esc(title)}" aria-label="Show requests for session ${short}">${short}</button>`
-    : `<span class="mono">${short}</span>`;
-}
-
-function acctCellHTML(r, button = true) {
-  const parts = [noteHTML(r), sessHTML(r, button)].filter(Boolean).join('<span class="dim"> · </span>');
-  return `<span class="cell2"><span title="${esc(reqAcctName(r))}">${esc(reqAcctName(r))}</span>${parts ? `<span class="acct-note">${parts}</span>` : ''}</span>`;
-}
-
-const statusCls = (r) => (isErr(r) ? 'code-err' : r.status === 499 ? 'code-closed' : 'code-ok');
-const statusCell = (r) => `<span class="mono ${statusCls(r)}"${r.status === 499 ? ` title="${esc(cancellationText(r))}"` : ''}>${r.status || '—'}</span>`;
-
-function cancellationText(r) {
-  return {
-    downstream_disconnect: 'Connection closed before completion.',
-    downstream_write_timeout: 'Timed out sending the response to the client.',
-    downstream_write_error: 'Connection error while sending the response to the client.',
-    downstream_read_error: 'Connection error while reading from the client.',
-    downstream_queue_limit: 'Connection ended because the pending request limit was reached.',
-    server_shutdown: 'Fusebox stopped or restarted before the answer was complete.',
-  }[r.failure_kind] || 'Connection ended before completion.';
-}
-
-function tokensText(r, field) {
-  const completeness = usageState(r);
-  if (completeness === 'missing') return '<span class="dim" title="No provider token usage was reported; consumption is unknown.">Unknown</span>';
-  const partial = completeness === 'partial';
-  return `<span title="${Number(r[field] || 0).toLocaleString('en-US')} reported tokens${partial ? '; partial usage, total consumption is unknown' : ''}">${partial ? '≥' : ''}${fmt(r[field] || 0)}</span>`;
-}
-
-function requestTokensHTML(r) {
-  if (usageState(r) === 'missing') return '<span class="dim">Unknown · provider usage not reported</span>';
-  return `${tokensText(r, 'input_tokens')} in · ${tokensText(r, 'output_tokens')} out · ${tokensText(r, 'cache_tokens')} cached${usageState(r) === 'partial' ? ' · partial usage' : ''}`;
-}
-
-function recentRowHTML(r) {
-  const acct = accountOf(r);
-  return `<div class="tr click"${acct ? ` data-open="${esc(acct.id)}"` : ''}>
-    <span class="t" title="${esc(r.ts)}">${clock(r.ts)}</span>${routeHTML(r)}<span class="m">${esc(r.model)}</span>${acctCellHTML(r, false)}${statusCell(r)}
-    <span class="n c-ft">${ms(r.ttft_ms)}</span><span class="n">${ms(r.latency_ms)}</span></div>`;
-}
-
-function reqLineHTML(r) {
-  const acct = accountOf(r);
-  return `<div class="item click"${acct ? ` data-open="${esc(acct.id)}"` : ''}>
-    <div class="l1"><span class="t">${clock(r.ts)}</span>${r.provider ? logo(r.provider, acct?.group || r.account, acct?.kind, 13) : ''}<span class="rt">${esc(CLIENT[r.client] || r.client)} → ${esc(acct ? provName(acct) : PROVIDER[r.provider] || r.provider || '—')}</span>${statusCell(r)}<span class="n">${ms(r.latency_ms)}</span></div>
-    <span class="l2">${esc(r.model)}</span>
-    <span class="l3">${esc(reqAcctName(r))}${r.routing_reason ? ` · ${noteHTML(r)}` : ''}</span></div>`;
-}
-
-function recentHTML() {
-  const rows = S.requests.slice(0, 6);
-  if (!rows.length) {
-    const how = firstRun() ? 'Point a client at the endpoint above' : 'Point a client at Fusebox (<a class="linkbtn" href="#/config/clients">set up a client</a>)';
-    return `<div class="card table"><div class="empty" style="border-top:0"><h3>No requests yet</h3><p>${how} and requests will show up here as they happen.</p></div></div>`;
-  }
-  if (mob()) return `<div class="card lines">${rows.map(reqLineHTML).join('')}</div>`;
-  return `<div class="card table flat recent" role="table" aria-label="Latest requests">
-    <div class="th" role="row"><span>Time</span><span>Route</span><span>Model</span><span>Account</span><span>Status</span><span class="c-ft r">First token</span><span class="r">Total</span></div>
-    ${rows.map(recentRowHTML).join('')}</div>`;
-}
-
-// ---------------------------------------------------------------- drawer (overview)
-
-function openAccount(id) {
-  if (!accountById(id)) return;
-  closeFaults();
-  if (S.route === 'overview') return openDrawer(id);
-  location.hash = `#/accounts/${encodeURIComponent(id)}`;
-}
-
-let drawerOpener = null;
-function openDrawer(id) {
-  drawerOpener = document.activeElement;
-  S.drawer = id;
-  S.confirm = null;
-  loadActivity(id, true);
-  loadRequests();
-  renderDrawer();
-  document.body.style.overflow = 'hidden';
-  $('#drawer [data-act="close-drawer"]')?.focus();
-}
-
-function closeDrawer() {
-  if (!S.drawer) return;
-  S.drawer = null;
-  S.confirm = null;
-  renderDrawer();
-  document.body.style.overflow = '';
-  if (drawerOpener && document.contains(drawerOpener)) drawerOpener.focus({ preventScroll: true });
-  drawerOpener = null;
-}
-
-function renderDrawer() {
-  const slot = $('#lay-drawer');
-  const a = S.drawer && accountById(S.drawer);
-  if (!a) {
-    if (S.drawer) { S.drawer = null; document.body.style.overflow = ''; }
-    slot.innerHTML = '';
-    return;
-  }
-  const active = document.activeElement;
-  const sel = slot.contains(active) ? focusSelector(active) : null;
-  slot.innerHTML = drawerHTML(a);
-  if (sel) slot.querySelector(sel)?.focus({ preventScroll: true });
-}
+const openAccount = (id) => openSide('account', id);
 
 function accountErrorHTML(a) {
   const local = S.errorClears[a.id];
@@ -2047,12 +1432,12 @@ function accountErrorHTML(a) {
   const billing = a.provider === 'claude' && /third-party apps now draw from your extra usage/i.test(a.last_error || '');
   return `<section class="account-error block" aria-label="Last error" aria-busy="${!!local?.busy}">
     ${a.last_error ? `<div class="account-error-head"><span class="label">Last error</span><button class="btn sm" type="button" data-act="clear-error" data-id="${esc(a.id)}" aria-label="Clear error for ${esc(acctLabel(a))}" ${local?.busy || !a.last_error_id ? 'disabled' : ''}>${local?.busy ? 'Clearing…' : 'Clear error'}</button></div>
-    <div class="errbox">${esc(hideEmails(a.last_error))}</div>
+    <div class="errbox">${esc(privateText(a.last_error))}</div>
     ${a.google_hold ? holdHTML(a.google_hold) : '<p class="meta">Clears the saved message. A new failure will appear again.</p>'}
     ${billing ? '<a class="link" href="https://claude.ai/settings/usage" target="_blank" rel="noopener noreferrer">Manage extra usage</a>' : ''}` : ''}
     ${!a.last_error && a.google_hold ? holdHTML(a.google_hold) : ''}
     ${!a.last_error && a.account_on_hold ? '<p class="meta">Anthropic put this account on hold. Check claude.ai and reconnect once cleared.</p>' : ''}
-    ${local?.error ? `<p class="msg err" role="alert">${esc(local.error)}</p>` : ''}
+    ${local?.error ? `<p class="msg err" role="alert">${esc(privateText(local.error))}</p>` : ''}
   </section>`;
 }
 
@@ -2063,111 +1448,63 @@ function holdHTML(h) {
     ${link ? `<a class="link" href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(h.link_text || what)}</a>` : ''}`;
 }
 
-function drawerHTML(a) {
-  const st = acctState(a);
-  const hasQuota = metered(a) && ((a.quota?.windows || []).some((w) => quotaOf(w)) || a.quota?.limits?.length > 0);
-  const banked = hasBankedResets(a) ? a.banked_resets : null;
-  const count = banked && !banked.error ? banked.inventory?.available : null;
-  return `<div class="scrim" data-act="close-drawer"></div>
-  <aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
-    <div class="drawer-head">${acctLogo(a, 24)}<div class="cell2" style="flex:1;gap:2px"><h2 id="drawer-title">${esc(acctLabel(a))}</h2><span class="sub">${esc(acctSub(a))}</span></div>
-      <button class="close-btn" type="button" data-act="close-drawer"><kbd class="kbd">Esc</kbd>Close</button></div>
-    <div class="drawer-body">
-      <div class="statline">${statusHTML(a)}<span class="dim">· last used ${liveAgo(a.last_used)}</span></div>
-      ${st.cls === 'cooling' ? `<div class="notice warn"><div class="cell2"><span class="mono">${esc(modelScope(st.model))}</span><span class="small warn">${st.kind === 'quota' ? 'Usage limit used up' : 'Cooling down'} · ${st.resetUnknown ? 'Reset time unknown' : `back at ${esc(when(st.until))}, in ${liveLeft(st.until)}`}</span></div><button class="btn sm" type="button" data-act="reset" data-id="${esc(a.id)}">Clear cooldowns</button></div>` : ''}
-      ${hasQuota ? `<div class="block" style="gap:14px"><span class="label">Limits · ${quotaWord()}</span>${quotaWindowsHTML(a, 'lg')}${quotaLimitsHTML(a)}</div>` : ''}
-      ${windowStarterHTML(a)}
-      ${banked && (count || ['pending', 'unknown'].includes(banked.operation?.status)) ? `<div class="notice"><div class="cell2"><span style="font-size:13px">${esc(bankedLabel(a))}</span><span class="small dim">${esc(bankedPolicyText(a))}</span></div><button class="btn sm" type="button" data-act="banked-details" data-id="${esc(a.id)}" aria-haspopup="dialog">Reset details</button></div>` : ''}
-      ${accountErrorHTML(a)}
-      <div class="block"><span class="label">Since start</span><div class="figs" id="drawer-since">${drawerSinceHTML()}</div></div>
-      <div class="block" style="gap:6px"><span class="label">Sign-in</span><span class="fg2" style="font-size:13px">${esc(signinLine(a))}</span>${renewalOf(a) ? `<span class="fg2" style="font-size:13px">${esc(renewalRow(a).join(' '))}</span>` : ''}${manageLinkHTML(a)}</div>
-      <div class="block" style="gap:0" id="drawer-reqs">${drawerRequestsHTML()}</div>
-    </div>
-    <div class="drawer-foot">${drawerActionsHTML(a)}</div>
-  </aside>`;
-}
-
-function signinLine(a) {
-  if (a.kind === 'oauth') {
-    const secs = a.expires_at ? (Date.parse(a.expires_at) - Date.now()) / 1000 : null;
-    return [authName(a), secs == null ? null : secs > 0 ? `token valid ${span(secs)}` : 'token expired', 'refreshes on its own'].filter(Boolean).join(' · ');
-  }
-  return `${authName(a)} · ${acctLabel(a)}`;
-}
-
-function drawerSinceHTML() {
-  const a = S.drawer && accountById(S.drawer);
-  if (!a) return '';
-  const c = a.counters;
-  const sessions = S.activity[a.id] ? fmt(S.activity[a.id].sessions.length) : '—';
-  return [[fmt(c.requests), 'Requests'], [fmt(c.failures), 'Failed'], [fmt(c.cancelled || 0), 'Cancelled'], [sessions, 'Sessions'], [aggregateTokensHTML(c, 'input_tokens'), 'Tokens in'], [aggregateTokensHTML(c, 'output_tokens'), 'Tokens out'], [aggregateTokensHTML(c, 'cache_tokens'), 'Cached'], ...usageStats(c)]
-    .map(([v, k]) => `<div><b>${v}</b><span>${k}</span></div>`).join('');
-}
-
-function drawerRequestsHTML() {
-  const a = S.drawer && accountById(S.drawer);
-  if (!a) return '';
-  const rows = S.requests.filter((r) => accountOf(r) === a).slice(0, 4);
-  if (!rows.length) return '';
-  return `<span class="label" style="margin-bottom:6px">Recent requests</span><div class="mini-reqs">${rows.map((r) => `<div class="tr"><span class="dim">${clock(r.ts)}</span><span class="ellipsis">${esc(r.model)}</span><span class="${statusCls(r)}">${r.status}</span><span class="fg2" style="text-align:right">${ms(r.latency_ms)}</span></div>`).join('')}</div>`;
-}
-
-function drawerActionsHTML(a) {
-  if (S.confirm === a.id) {
-    return `<span class="meta grow">Remove ${esc(acctLabel(a))}?</span><button class="btn ghost" type="button" data-act="cancel-delete">Keep</button><button class="btn danger" type="button" data-act="delete" data-id="${esc(a.id)}" style="border-color:var(--err-btn-line)">Remove</button>`;
-  }
-  const tested = S.acctTest && S.acctTest.id === a.id ? S.acctTest : null;
-  const result = tested && tested.result ? (tested.result.ok
-    ? `<span class="meta" role="status">Replied “${esc(tested.result.reply || 'ok')}” in ${ms(tested.result.ms)} · ${esc(tested.result.model)}</span>`
-    : `<span class="meta warn" role="status">HTTP ${tested.result.status} · ${esc(tested.result.error || 'failed')}</span>`) : '';
-  if (a.watch) return `<span class="grow"></span><button class="btn danger" type="button" data-act="confirm-delete" data-id="${esc(a.id)}">Remove</button>`;
-  return `${a.kind === 'oauth' ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Refresh</button>` : ''}
-    <button class="btn" type="button" data-act="test" data-id="${esc(a.id)}" ${a.disabled || tested?.running ? 'disabled' : ''} title="Sends one small request to this account only — no other account is tried. It counts against quota and may start a 5-hour window.">${tested?.running ? 'Testing…' : 'Test'}</button>
-    ${result}
-    <button class="btn" type="button" data-act="toggle" data-id="${esc(a.id)}">${a.disabled ? 'Enable' : 'Disable'}</button>
-    <span class="grow"></span><button class="btn danger" type="button" data-act="confirm-delete" data-id="${esc(a.id)}">Remove</button>`;
-}
-
 // ---------------------------------------------------------------- palette
+
+// Everything that can be found: pages, things to do, accounts, clients, models and every
+// setting. Words people may know it by (old names, configuration keys, Chinese) count too.
+const PAGE_WORDS = {
+  overview: 'overview accounts faults quota limits forecast subscriptions 首页 概览 账号 额度',
+  clients: 'keys endpoint address computers budget api-keys named-clients config 客户端 密钥',
+  models: 'groups fallback playground routes aliases 模型',
+  usage: 'usage cost spending price tokens history speed statistics 用量 费用 活动',
+  requests: 'requests log errors failed sessions 请求 日志',
+  config: 'config configuration preferences server routing notifications yaml 设置 配置',
+};
+const PAGE_NAMES = [['overview', 'Home'], ['clients', 'Clients'], ['models', 'Models'], ['usage', 'Activity: cost and speed'], ['requests', 'Activity: requests'], ['config', 'Settings']];
+// Case, hyphens and underscores don't matter: "round robin" finds round-robin.
+const plain = (s) => String(s ?? '').toLowerCase().replace(/[-_\s]+/g, ' ').trim();
 
 function paletteItems(q) {
   const items = [];
   const accounts = S.accounts || [];
-  const act = (ref, label, hint, kbd = '') => items.push({ group: 'Actions', kind: 'act', ref, label, hint, kbd });
-  act('connect', 'Connect account', 'Sign in with a subscription', 'C');
-  act('refresh-page', 'Refresh page', 'Reload the dashboard and check for updates');
-  act('apikey', 'Add API key', 'Anthropic, OpenAI, Gemini, OpenRouter…');
-  act('quota', S.quotaDisplay === 'remaining' ? 'Show quota used' : 'Show quota remaining', 'Flip every meter', 'U');
-  act('privacy', S.private ? 'Show emails and keys' : 'Hide emails and keys', 'For screenshots and screen sharing', '.');
-  act('client', 'Set up a client', 'Claude Code, Codex, OpenCode, SDKs, curl and more');
-  act('play', 'Try a model', 'Send a prompt and see which account answers');
-  act('theme', `Theme: ${THEMES[S.theme]}`, 'Switch between light, dark and the system’s');
+  const add = (group, kind, ref, label, hint, more = {}) => items.push({ group, kind, ref, label, hint, ...more });
+  for (const [id, name] of PAGE_NAMES) add('Pages', 'page', id, name, '', { words: PAGE_WORDS[id] });
+  const act = (ref, label, hint, kbd = '', words = '') => add('Actions', 'act', ref, label, hint, { kbd, words });
+  act('connect', 'Connect an account', 'A subscription or an API key', 'C', 'sign in login add');
+  act('apikey', 'Add an API key', 'Anthropic, OpenAI, Gemini, OpenRouter and others', '', 'provider key');
+  act('add-client', 'Add a client', 'A computer or tool that will use Fusebox', '', 'key set up claude code codex opencode');
+  act('play', 'Try a model', 'Send a prompt and see which account answers', '', 'playground inspect');
+  act('privacy', S.private ? 'Show emails and keys' : 'Hide emails and keys', 'For screenshots and screen sharing', '.', 'privacy');
+  act('copyurl', 'Copy the Fusebox address', ownAddress(), '', 'endpoint url');
+  act('theme', `Theme: ${THEMES[S.theme]}`, 'Switch between light, dark and the system’s', '', 'colours dark light');
   const lang = window.fuseboxLanguage;
   if (lang) act('language', lang.current === 'zh' ? 'Language: 中文' : 'Language: English', lang.current === 'zh' ? 'Switch to English' : '切换到中文');
-  act('copyurl', 'Copy endpoint URL', location.origin);
+  act('refresh-page', 'Refresh page', 'Reload the dashboard and check for updates');
   for (const a of accounts.filter((x) => !x.disabled && Object.keys(x.cooldowns || {}).length).slice(0, 3)) {
-    items.push({ group: 'Actions', kind: 'act', ref: 'clear', id: a.id, label: 'Clear cooldowns', hint: `${acctLabel(a)} · ${provName(a)}` });
+    add('Actions', 'act', 'clear', 'End the pause', `${acctLabel(a)} · ${provName(a)}`, { id: a.id, words: 'clear cooldowns' });
   }
   // Accounts that need a look come first.
-  const rank = (a) => ({ error: 0, cooling: 1, ready: 2, disabled: 3 })[acctState(a).cls];
-  const accs = [...accounts].sort((x, y) => rank(x) - rank(y) || (metered(y) - metered(x)));
-  for (const a of accs) items.push({ group: 'Accounts', kind: 'acc', ref: a.id, label: acctLabel(a), hint: `${provName(a)} · ${statusWord(a)}`, logo: acctLogo(a, 16) });
-  for (const m of S.models) items.push({ group: 'Models', kind: 'model', ref: m.id, label: m.id, hint: 'Copy model id' });
-  let out;
-  if (q) {
-    const needle = q.toLowerCase();
-    out = items.filter((x) => `${x.label} ${x.hint} ${x.group}`.toLowerCase().includes(needle));
-  } else {
-    let accN = 0;
-    let modN = 0;
-    out = items.filter((x) => (x.group === 'Accounts' ? accN++ < 4 : x.group === 'Models' ? modN++ < 3 : true));
+  const rank = (a) => ({ error: 0, cooling: 1, ready: 2, disabled: 3 })[acctState(a).cls] ?? 2;
+  for (const a of [...accounts].sort((x, y) => rank(x) - rank(y) || (metered(y) - metered(x)))) {
+    add('Accounts', 'account', a.id, acctLabel(a), [serviceName(a), accountStateText(a)[0]].filter(Boolean).join(' · '), { logo: acctLogo(a, 16) });
   }
-  return out.slice(0, 11);
+  for (const c of S.config.values?.['named-clients'] || []) add('Clients', 'client', c.id, namedName(c), 'Client');
+  for (const name of Object.keys(fallbacks())) add('Models', 'model', name, name, 'Fallback', { words: 'group' });
+  for (const m of S.models) if (!isFallback(m.id)) add('Models', 'model', m.id, m.id, m.provider === 'fusebox' ? 'Fallback' : 'Model');
+  if (typeof settingsIndex === 'function') for (const s of settingsIndex()) add('Settings', 'hash', s.hash, s.label, s.hint || 'Setting', { words: s.words });
+  if (!q) return items.filter((x) => x.group === 'Pages' || ['connect', 'add-client', 'play', 'privacy', 'clear'].includes(x.ref)).slice(0, 11);
+  const needle = plain(q);
+  // What is called that comes before what merely mentions it.
+  const score = (x) => { const l = plain(x.label); return l.startsWith(needle) ? 0 : l.includes(needle) ? 1 : plain(`${x.hint} ${x.group} ${x.words || ''}`).includes(needle) ? 2 : 9; };
+  const groups = [];
+  return items.map((x, i) => ({ x, i, s: score(x) })).filter((e) => e.s < 9).sort((a, b) => a.s - b.s || a.i - b.i).slice(0, 12)
+    .map((e) => { if (!groups.includes(e.x.group)) groups.push(e.x.group); return e.x; })
+    .sort((a, b) => groups.indexOf(a.group) - groups.indexOf(b.group));
 }
 
 function openPalette() {
   if (!S.overview || S.locked) return;
-  closeFaults();
+  if (!S.config.values && typeof loadConfig === 'function') loadConfig().then(() => { if (S.palette) renderPalette(); }).catch(() => {});
   if (!S.palette) S.palette = { q: '', i: 0, opener: document.activeElement };
   renderPalette(true);
   $('#pal-q')?.focus();
@@ -2196,10 +1533,10 @@ function renderPalette(full = false) {
   if (!P) return;
   if (full || !$('#pal-list')) {
     $('#lay-pal').innerHTML = `<div class="scrim light" data-act="close-palette"></div>
-      <div class="palette" role="dialog" aria-modal="true" aria-label="Search or run a command">
-        <div class="pal-input">${ICON.search}<input id="pal-q" type="text" role="combobox" aria-expanded="true" aria-controls="pal-list" aria-autocomplete="list" placeholder="Search accounts, models, actions" autocomplete="off" spellcheck="false" value="${esc(P.q)}"><kbd class="kbd">Esc</kbd></div>
+      <div class="palette" role="dialog" aria-modal="true" aria-label="Find anything">
+        <div class="pal-input">${ICON.search}<input id="pal-q" type="text" role="combobox" aria-expanded="true" aria-controls="pal-list" aria-autocomplete="list" placeholder="${PHONE.matches ? 'Find anything' : 'Find an account, client, model or setting'}" autocomplete="off" spellcheck="false" value="${esc(P.q)}"><kbd class="kbd">Esc</kbd></div>
         <div class="pal-list" id="pal-list" role="listbox" aria-label="Results"></div>
-        <div class="pal-foot"><span>↑↓ move</span><span>↵ open</span><span>U quota</span><span>. privacy</span></div>
+        <div class="pal-foot"><span>↑↓ move</span><span>↵ open</span><span>Esc close</span></div>
       </div>`;
   }
   $('#pal-list').innerHTML = paletteListHTML();
@@ -2217,83 +1554,42 @@ function runPalette(i) {
   const it = S.palette?.items?.[i];
   if (!it) return;
   closePalette();
-  if (it.kind === 'acc') return openAccount(it.ref);
-  if (it.kind === 'model') return copyText(it.ref).then(() => toast(`Copied ${it.ref}`));
+  if (it.kind === 'page') { location.hash = PAGE_HASH[it.ref]; return; }
+  if (it.kind === 'hash') { location.hash = it.ref; return; }
+  if (it.kind === 'account' || it.kind === 'client' || it.kind === 'model') {
+    if (SIDES[it.kind]) return openSide(it.kind, it.ref);
+    return copyText(it.ref).then(() => toast(`Copied ${it.ref}`));
+  }
   switch (it.ref) {
     case 'refresh-page': return refreshPage();
     case 'connect': return openPanel('connect');
     case 'apikey': return openPanel('key');
-    case 'quota': return setQuotaDisplay(S.quotaDisplay === 'used' ? 'remaining' : 'used');
-    case 'privacy': return togglePrivacy();
-    case 'client':
-      location.hash = '#/config/clients';
+    case 'add-client':
+      if (SIDES['new-client']) return openSide('new-client');
+      location.hash = '#/clients';
       return;
+    case 'privacy': return togglePrivacy();
     case 'copyurl': return copyText(location.origin).then(() => toast('Endpoint copied'));
     case 'theme': return cycleTheme();
-    case 'language': return window.fuseboxLanguage?.set(window.fuseboxLanguage.current === 'zh' ? 'en' : 'zh');
-    case 'play':
-      if (S.route !== 'models') location.hash = '#/models';
-      return setTimeout(() => { if (!S.play) $('[data-act="open-play"]')?.click(); else $('#play-prompt')?.focus(); }, 50);
-    case 'clear': return accountAction('reset', it.id).then(() => toast('Cooldowns cleared'));
+    case 'language':
+      if (editsWaiting()) return toast('Save or undo your changes first; another language loads the page again.');
+      return window.fuseboxLanguage?.set(window.fuseboxLanguage.current === 'zh' ? 'en' : 'zh');
+    case 'play': return openPlay();
+    case 'clear': return accountAction('reset', it.id).then(() => toast('Pause ended'));
   }
 }
 
-// ---------------------------------------------------------------- faults menu
+// ---------------------------------------------------------------- hiding what needs you
 
-function toggleFaults(btn) {
-  if (S.faults) return closeFaults();
-  closePalette();
-  S.faults = { opener: btn };
-  renderFaultsMenu();
-  for (const b of $$('[data-act="faults"][aria-expanded]')) b.setAttribute('aria-expanded', 'true');
-  $('#faults-menu .fault-item')?.focus();
-}
-
-function closeFaults() {
-  if (!S.faults) return;
-  const opener = S.faults.opener;
-  S.faults = false;
-  $('#lay-faults').innerHTML = '';
-  for (const b of $$('[data-act="faults"][aria-expanded]')) b.setAttribute('aria-expanded', 'false');
-  if (opener && document.contains(opener) && !S.drawer) opener.focus({ preventScroll: true });
-}
-
-function renderFaultsMenu(list = faultsList()) {
-  const btn = $$('[data-faults-slot] .faults').find((b) => b.offsetParent);
-  let style = '';
-  if (btn && !mob()) {
-    const r = btn.getBoundingClientRect();
-    style = ` style="top:${Math.round(r.bottom + 4)}px;right:${Math.round(innerWidth - r.right)}px"`;
-  }
-  const items = list.map((al, i) => {
-    const a = accountById(al.id);
-    // A pace warning's detail names the client that used most of the window.
-    const tip = (al.kind === 'pace' || al.kind === 'storage') && al.detail ? ` title="${esc(S.private && al.kind === 'pace' ? al.detail.split(/(?<=\.) /)[0] : al.detail)}"` : '';
-    // The usage database's faults belong to no account, nor does a provider's pace warning.
-    const where = al.kind === 'storage' ? esc(al.provider || 'Usage')
-      : !al.id ? `${esc(al.provider)} · all subscriptions`
-        : `${esc(a ? provName(a) : al.provider || '')} · ${esc(a ? acctLabel(a) : al.label ? who(al.label) : '')}`;
-    // Only the server's faults have a key to dismiss them by.
-    const dismiss = al.key ? `<button class="icon-btn fault-x" type="button" data-act="fault-dismiss" data-id="${esc(al.key)}" aria-label="Dismiss ${esc(al.title)}" title="Dismiss until it clears">${ICON.x}</button>` : '';
-    return `<div class="fault-row"><button class="fault-item" type="button" data-act="alert-open" data-id="${i}"${tip}><span class="dot ${al.lvl}"></span><span class="cell2"><b>${esc(al.title)}</b><span class="mono">${where}</span></span><span class="chev" aria-hidden="true">›</span></button>${dismiss}</div>`;
-  }).join('');
-  const n = S.faultList ? S.dismissedFaults : 0;
-  const restore = n ? `<div class="faults-foot"><span>${n} dismissed until ${n === 1 ? 'it clears' : 'they clear'}</span><button class="linkbtn" type="button" data-act="faults-restore">Show again</button></div>` : '';
-  const none = n ? '<p class="pal-none">Nothing else tripped.</p>' : '<p class="pal-none">Nothing tripped. Every account is in rotation.</p>';
-  $('#lay-faults').innerHTML = `<div class="scrim menu" data-act="close-faults"></div><div class="faults-menu" id="faults-menu" role="dialog" aria-label="Faults"${style}>${items || none}${restore}</div>`;
-}
-
-// Dismisses a fault everywhere (the dashboards and the app) until it clears or a warning
-// turns into an error. The menu updates at once; the live list confirms it.
+// Hides a message everywhere (the dashboards and the app) until it clears or a warning
+// turns into an error. Home updates at once; the live list confirms it.
 async function dismissFault(key) {
-  const at = $$('#faults-menu .fault-x').findIndex((b) => b.dataset.id === key);
   if (S.faultList) {
     S.faultList = S.faultList.filter((f) => f.key !== key);
     S.dismissedFaults += 1;
     renderFaults();
   }
-  const next = $$('#faults-menu .fault-x')[at] || $$('#faults-menu .fault-x').at(-1) || $('#faults-menu [data-act="faults-restore"]');
-  next?.focus();
+  ($('#home-needs [data-act="fault-dismiss"]') || $('#home-needs [data-act="faults-restore"]'))?.focus();
   try {
     await api('/faults/dismiss', { method: 'POST', body: JSON.stringify({ key }) });
   } catch (e) {
@@ -2306,7 +1602,6 @@ async function restoreFaults() {
     await api('/faults/restore', { method: 'POST', body: '{}' });
     S.dismissedFaults = 0;
     renderFaults();
-    $('#faults-menu .fault-item')?.focus();
   } catch (e) {
     toast(e.message);
   }
@@ -2314,147 +1609,10 @@ async function restoreFaults() {
 
 function closeLayers() {
   closePalette();
-  closeFaults();
-  closeDrawer();
+  closeSide({ route: true });
 }
 
 // ---------------------------------------------------------------- accounts
-
-const ACCT_FILTERS = [['all', 'All', 'All'], ['subs', 'Subscriptions', 'Subs'], ['signins', 'Other sign-ins', 'Sign-ins'], ['keys', 'API keys', 'Keys'], ['attention', 'Needs attention', 'Attention']];
-function acctGroups() {
-  const attention = new Set(faultsList().map((al) => al.id));
-  return {
-    all: () => true,
-    subs: (a) => metered(a),
-    signins: (a) => !metered(a) && a.kind === 'oauth',
-    keys: (a) => a.kind === 'api-key' || a.kind === 'service-account',
-    attention: (a) => attention.has(a.id),
-  };
-}
-
-function accountsHTML() {
-  if (S.sub) return detailHTML();
-  return `<div id="acct-head">${accountHeadHTML()}</div>
-    <div id="acct-panel">${panelHTML()}</div>
-    <div id="acct-filters">${acctFiltersHTML()}</div>
-    <div id="acct-timeline">${resetTimelineHTML()}</div>
-    <div id="acct-list">${accountListHTML()}</div>`;
-}
-
-// Every subscription's next weekly reset on one seven-day line, so it is clear whose
-// allowance renews next. Shown with two or more subscriptions that report one.
-function resetTimelineHTML() {
-  if (!['all', 'subs'].includes(S.acctFilter)) return '';
-  const now = Date.now();
-  const span = 7 * 864e5;
-  const items = (S.accounts || []).filter((a) => !a.disabled && metered(a)).map((a) => {
-    const w = windowOf(a, false);
-    const at = w?.resets_at ? Date.parse(w.resets_at) : NaN;
-    return at > now && at <= now + span ? { a, w, at, q: quotaOf(w) } : null;
-  }).filter(Boolean).sort((x, y) => x.at - y.at);
-  if (items.length < 2) return '';
-  const pos = (t) => ((t - now) / span) * 100;
-  // Resets close together take the next lane, so their marks don't overlap.
-  const lanes = [];
-  for (const it of items) {
-    let lane = lanes.findIndex((last) => pos(it.at) - last > (mob() ? 9 : 4));
-    if (lane < 0) { lane = lanes.length; lanes.push(-Infinity); }
-    if (lane > 2) lane = 2;
-    lanes[lane] = pos(it.at);
-    it.lane = lane;
-  }
-  const days = [];
-  const day = new Date(now);
-  day.setHours(24, 0, 0, 0);
-  for (let t = day.getTime(); t < now + span; t += 864e5) days.push(t);
-  const used = (it) => (it.q ? `${quotaPercent(it.q.used)} used` : 'usage not reported');
-  return `<section class="card timeline" aria-label="Weekly resets in the next seven days">
-    <div class="card-head"><span class="label">Weekly resets · next 7 days</span><span class="meta" style="font-size:12px">Next: ${esc(acctLabel(items[0].a))} ${esc(when(items[0].w.resets_at))}</span></div>
-    <div class="tl-track" style="height:${22 + Math.min(lanes.length, 3) * 22}px">
-      ${days.map((t) => `<span class="tl-day" style="left:${pos(t)}%">${esc(weekday(new Date(t).toISOString()))}</span>`).join('')}
-      ${items.map((it) => `<button type="button" class="tl-mark ${it.q?.cls || ''}" style="left:${pos(it.at)}%;top:${it.lane * 22}px" data-act="open-acc" data-id="${esc(it.a.id)}"
-        aria-label="${esc(`${acctLabel(it.a)}, ${provName(it.a)}: ${used(it)}, resets ${fullResetTime(it.w.resets_at)}`)}" title="${esc(`${acctLabel(it.a)} · ${used(it)} · resets ${fullResetTime(it.w.resets_at)}`)}">${acctLogo(it.a, 14)}</button>`).join('')}
-    </div></section>`;
-}
-
-function accountHeadHTML() {
-  const n = (S.accounts || []).length;
-  const connecting = S.panel === 'connect' || !!LOGIN[S.panel] || S.panel === 'vertex';
-  const connect = `<button class="btn primary" type="button" data-act="open-panel" data-panel="connect" aria-expanded="${connecting}">Connect account</button>`;
-  const key = `<button class="btn" type="button" data-act="open-panel" data-panel="key" aria-expanded="${S.panel === 'key'}">Add API key</button>`;
-  if (mob()) return `<div class="acct-actions">${connect}${key}</div>`;
-  return `<div class="page-head">
-    <div><h1 class="h-page">Accounts</h1><p class="meta">${n ? `${n} connected · sign-ins in <span class="mono">${esc(home(S.overview.auth_dir))}</span>, keys in <span class="mono">config.yaml</span>` : 'Nothing connected yet'}</p></div>
-    <span class="grow"></span>${key}${connect}</div>`;
-}
-
-function acctFiltersHTML() {
-  const list = S.accounts || [];
-  if (!list.length) return '';
-  const groups = acctGroups();
-  const chips = ACCT_FILTERS.map(([id, label, short]) => `<button class="chip" type="button" data-act="acct-filter" data-id="${id}" aria-pressed="${S.acctFilter === id}">${mob() ? short : label} <span class="n">${list.filter(groups[id]).length}</span></button>`).join('');
-  if (mob()) return `<div class="m-filters" role="group" aria-label="Show">${chips}</div><div class="m-row" style="margin-top:14px">${quotaControlsHTML(true, true)}</div>`;
-  return `<div class="acct-filters"><div class="chips" role="group" aria-label="Show">${chips}</div><span class="grow"></span>${quotaControlsHTML()}</div>`;
-}
-
-function breakerHTML(a) {
-  if (S.confirm === a.id) {
-    return `<div class="breaker"><span class="confirm"><button class="btn sm ghost" type="button" data-act="cancel-delete">Keep</button><button class="btn sm danger" type="button" data-act="delete" data-id="${esc(a.id)}" aria-label="Confirm removing ${esc(acctLabel(a))}">Remove</button></span></div>`;
-  }
-  return `<div class="breaker">
-    ${a.kind === 'oauth' && !a.watch ? `<button class="icon-btn row" type="button" data-act="refresh" data-id="${esc(a.id)}" aria-label="Refresh ${esc(acctLabel(a))}" title="Refresh">${ICON.refresh}</button>` : '<span style="width:28px"></span>'}
-    ${a.watch ? '<span class="switch-gap" title="Watch only: never in rotation"></span>' : `<button class="switch" type="button" role="switch" aria-checked="${!a.disabled}" data-act="toggle" data-id="${esc(a.id)}" aria-label="${esc(acctLabel(a))} in rotation" title="${a.disabled ? 'Turn on' : 'Turn off'}"></button>`}
-    <button class="icon-btn row del" type="button" data-act="confirm-delete" data-id="${esc(a.id)}" aria-label="Remove ${esc(acctLabel(a))}" title="Remove">${ICON.trash}</button></div>`;
-}
-
-function statusExtrasHTML(a) {
-  const st = acctState(a);
-  let out = '';
-  if (st.cls === 'cooling') out += `<span class="subs-line">${esc(modelScope(st.model))} · <button class="linkbtn" type="button" data-act="reset" data-id="${esc(a.id)}" title="Clear local cooldowns; refresh to check provider limits">Clear</button></span>`;
-  if (st.cls === 'error' && canSignIn(a)) out += `<span class="subs-line"><button class="linkbtn" type="button" data-act="signin-again" data-id="${esc(a.id)}">Sign in again</button></span>`;
-  return out + bankedLineHTML(a);
-}
-
-function accountListHTML() {
-  const list = S.accounts || [];
-  if (!list.length) {
-    return `<div class="card table"><div class="empty" style="border-top:0"><h3>No accounts yet</h3>
-      <p>Connect a subscription or add an API key above, or run <code>fusebox login &lt;provider&gt;</code> on the server. Existing CLIProxyAPI credentials in the auth directory are picked up automatically.</p></div></div>`;
-  }
-  const rows = list.filter(acctGroups()[S.acctFilter] || (() => true));
-  const none = S.acctFilter === 'attention' ? 'Nothing needs attention.' : 'No accounts in this group.';
-  if (mob()) {
-    const items = rows.map((a) => {
-      const st = acctState(a);
-      const fails = a.counters.failures;
-      return `<div class="item click${a.disabled ? ' off' : ''}" data-open="${esc(a.id)}" style="${a.disabled ? 'opacity:.55' : ''}">
-        <div class="item-top">${acctLogo(a, 18)}<div class="cell2"><button class="name-btn" type="button" data-act="open-acc" data-id="${esc(a.id)}">${esc(acctLabel(a))}</button><span>${esc(provName(a))} · ${esc(authName(a))}${esc(noShortNote(a))}</span></div>${statusHTML(a, 7)}</div>
-        ${metered(a) ? `<div class="indent">${miniMetersHTML(a)}</div>` : ''}
-        <div class="metaline indent">${st.cls === 'cooling' ? `<span>${esc(modelScope(st.model))}</span>` : ''}${bankedLineHTML(a)}<span>${fmt(a.counters.requests)} req · ${liveAgo(a.last_used)}</span>${fails ? `<span class="err">${fmt(fails)} failed</span>` : ''}${a.counters.cancelled ? `<span>${fmt(a.counters.cancelled)} cancelled</span>` : ''}${usageCoverageText(a.counters) ? `<span>Usage: ${usageCoverageText(a.counters)}</span>` : ''}</div>
-        ${a.last_error && !a.disabled ? `<span class="errline indent">${esc(hideEmails(a.last_error))}</span>` : ''}
-      </div>`;
-    }).join('');
-    return `<div class="card stack-list">${items || `<p class="empty-line" style="padding:20px 12px">${none}</p>`}</div>`;
-  }
-  const items = rows.map((a, i) => {
-    const c = a.counters;
-    return `<div class="acct-item${a.disabled ? ' off' : ''}">
-      <div class="tr click" data-open="${esc(a.id)}">
-        <span class="c-idx idx">${String(list.indexOf(a) + 1).padStart(2, '0')}</span>
-        <div class="who">${acctLogo(a)}<div class="cell2"><button class="name-btn" type="button" data-act="open-acc" data-id="${esc(a.id)}">${esc(acctLabel(a))}</button><span class="sub">${esc(acctSub(a) + noShortNote(a))}</span></div></div>
-        ${metered(a) ? metersHTML(a) : '<span class="no-limits">No usage limits</span>'}
-        <div class="c-status">${statusHTML(a)}${statusExtrasHTML(a)}</div>
-        <div class="c-traffic"><span>${fmt(c.requests)} <span class="dim">requests</span></span><span class="subs-line">${aggregateTokensHTML(c, 'input_tokens')} in · ${aggregateTokensHTML(c, 'output_tokens')} out${c.failures ? ` · <span class="err">${fmt(c.failures)} failed</span>` : ''}${c.cancelled ? ` · ${fmt(c.cancelled)} cancelled` : ''}</span>${usageCoverageText(c) ? `<span class="subs-line">Usage: ${usageCoverageText(c)}</span>` : ''}</div>
-        <span class="c-last fg2" style="text-align:left">${liveAgo(a.last_used)}</span>
-        ${breakerHTML(a)}
-      </div>
-      ${a.last_error && !a.disabled ? `<div class="errline">${esc(hideEmails(a.last_error))}</div>` : ''}
-    </div>`;
-  }).join('');
-  return `<div class="card rivets table acct-table" role="table" aria-label="Accounts">
-    <div class="th" role="row"><span class="c-idx">#</span><span>Account</span><span>Limits · ${quotaWord()}</span><span>Status</span><span class="c-traffic">Traffic</span><span class="c-last">Last used</span><span class="r">Breaker</span></div>
-    ${items || `<div class="empty">${none}</div>`}</div>`;
-}
 
 const canSignIn = (a) => !a.watch && a.kind !== 'api-key' && (!!LOGIN[a.provider] || a.provider === 'vertex');
 function signInAgain(a) {
@@ -2463,58 +1621,6 @@ function signInAgain(a) {
 }
 
 // account detail -------------------------------------------------------
-
-function detailHTML() {
-  const a = accountById(S.sub);
-  if (!a) {
-    return `<nav class="crumbs" aria-label="Breadcrumb"><a href="#/accounts">Accounts</a></nav>
-      <div class="card table"><div class="empty" style="border-top:0"><h3>This account is gone</h3><p>It was removed or its credentials changed.</p><a class="btn" href="#/accounts">All accounts</a></div></div>`;
-  }
-  return `<div id="det-root" style="display:contents">${detailBodyHTML()}</div>`;
-}
-
-function detailBodyHTML() {
-  const a = accountById(S.sub);
-  if (!a) return '';
-  const idx = String((S.accounts || []).indexOf(a) + 1).padStart(2, '0');
-  const st = acctState(a);
-  const toggle = `<button class="btn toggle-btn" type="button" data-act="toggle" data-id="${esc(a.id)}" role="switch" aria-checked="${!a.disabled}"><span class="switch sm" aria-hidden="true" ${a.disabled ? '' : 'data-on="true"'}></span>${a.disabled ? 'Disabled' : 'Enabled'}</button>`;
-  const remove = S.confirm === a.id
-    ? `<button class="btn ghost" type="button" data-act="cancel-delete">Keep</button><button class="btn danger" type="button" data-act="delete" data-id="${esc(a.id)}" style="border-color:var(--err-btn-line)">Remove ${esc(acctLabel(a))}</button>`
-    : `<button class="btn danger" type="button" data-act="confirm-delete" data-id="${esc(a.id)}">Remove</button>`;
-  const head = mob()
-    ? `<div class="det-head">${acctLogo(a, 28)}<div class="cell2"><h1>${esc(acctLabel(a))}</h1><span class="sub">${esc([provName(a), planName(a)].filter(Boolean).join(' '))} · ${esc(authName(a))}</span></div></div>
-       <div class="statline" style="font-size:13px">${statusHTML(a)}<span class="dim">· last used ${liveAgo(a.last_used)}</span></div>
-       ${accountErrorHTML(a)}`
-    : `<nav class="crumbs" aria-label="Breadcrumb"><a href="#/accounts">Accounts</a><span aria-hidden="true">/</span><span>${esc(provName(a))}</span><span aria-hidden="true">/</span><span aria-current="page">${esc(acctLabel(a))}</span></nav>
-       <div class="det-head">${acctLogo(a, 34)}<div class="cell2"><h1>${esc(acctLabel(a))}</h1><span class="sub"><span class="mono">${idx}</span><span>${esc(acctSub(a))}</span></span></div>
-         <div class="det-actions"><span class="status-pill">${statusHTML(a)}</span>${a.kind === 'oauth' && !a.watch ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Refresh</button>` : ''}${a.watch ? '' : toggle}${remove}</div></div>
-       ${accountErrorHTML(a)}`;
-  const limits = metered(a) ? `<section class="card pad block" style="gap:20px" aria-label="Limits">
-      <div class="card-head"><span class="label">Limits · ${quotaWord()}</span>${quotaControlsHTML(mob(), false)}</div>
-      <div class="windows">${quotaWindowsHTML(a)}</div>
-      ${a.quota?.limits?.length ? `<div class="quota-limits">${quotaLimitsHTML(a)}</div>` : ''}
-      ${detBankedHTML(a)}${windowStarterHTML(a)}</section>` : '';
-  const cds = Object.entries(a.cooldowns || {}).sort((x, y) => Date.parse(x[1]) - Date.parse(y[1]));
-  const reasonOf = (m) => ({ quota: 'Usage limit used up', rate_limit: 'Rate limited', checking: 'Checking quota' })[(a.cooldown_kinds || {})[m]] || 'Rate limited';
-  const cools = (!mob() || cds.length) ? `<section class="card cools" style="padding:${mob() ? '12px 14px 4px' : '18px 20px 6px'}" aria-label="Cooldowns">
-      <div class="card-head" style="margin-bottom:8px"><span class="label">Cooldowns</span>${cds.length ? `<button class="btn sm" type="button" data-act="reset" data-id="${esc(a.id)}">Clear all</button>` : ''}</div>
-      ${cds.length ? cds.map(([m, t]) => mob()
-        ? `<div class="tr"><span class="mono">${esc(modelScope(m))}</span><span class="warn" style="font-size:12px">${reasonOf(m)} · ${m === '*' && a.quota_reset_unknown ? 'Reset time unknown' : `back ${esc(when(t))}`}</span></div>`
-        : `<div class="tr"><span class="mono">${esc(modelScope(m))}</span><span class="fg2">${reasonOf(m)}</span><span class="warn r">${m === '*' && a.quota_reset_unknown ? 'Reset time unknown' : `back ${esc(when(t))} · ${liveLeft(t)}`}</span></div>`).join('')
-        : '<div class="tr" style="display:block;padding:12px 0 14px;color:var(--fg-3)">No models cooling down. A rate limit pauses only that model on this account.</div>'}</section>` : '';
-  const load = `<section class="card pad load" style="flex:none" aria-label="Load in the last 60 minutes" id="det-load">${detLoadHTML()}</section>`;
-  const reqs = `<div id="det-reqs" style="display:contents">${detRequestsHTML()}</div>`;
-  const signin = `${detWatchHTML(a)}${a.watch ? '' : detPriorityHTML(a)}${detSigninHTML(a)}`;
-  const sessions = `<section class="card" style="padding:${mob() ? '12px 14px 4px' : '18px 20px 8px'}" aria-label="Pinned sessions" id="det-sess">${detSessionsHTML()}</section>`;
-  if (mob()) {
-    return `${head}${limits}${cools}${load}${reqs}${sessions}${signin}
-      <div class="acct-actions">${a.kind === 'oauth' && !a.watch ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Refresh</button>` : ''}${a.watch ? '' : `<button class="btn" type="button" data-act="toggle" data-id="${esc(a.id)}">${a.disabled ? 'Enable' : 'Disable'}</button>`}${S.confirm === a.id
-        ? `<button class="btn danger" type="button" data-act="delete" data-id="${esc(a.id)}" style="border-color:var(--err-btn-line)">Confirm</button>`
-        : `<button class="btn danger" type="button" data-act="confirm-delete" data-id="${esc(a.id)}" style="border-color:var(--err-btn-line)">Remove</button>`}</div>`;
-  }
-  return `${head}<div class="cols"><div class="col-main">${limits}${cools}${load}${reqs}</div><div class="col-side">${signin}${sessions}</div></div>`;
-}
 
 function detBankedHTML(a) {
   if (!hasBankedResets(a)) return '';
@@ -2569,7 +1675,7 @@ async function windowStarterAction(id, checkOnly) {
 }
 
 function detLoadHTML() {
-  const a = accountById(S.sub);
+  const a = accountById(S.drawer);
   if (!a) return '';
   const act = S.activity[a.id];
   const series = act?.series || Array.from({ length: 60 }, (_, i) => ({ minute: Math.floor(Date.now() / 60000) - 59 + i, requests: 0, failed: 0, tokens: 0 }));
@@ -2577,29 +1683,14 @@ function detLoadHTML() {
   const v = (k) => (act ? fmt(c[k] || 0) : '—');
   const tokens = (k) => act ? aggregateTokensHTML(c, k) : '—';
   const stats = [[v('requests'), 'Requests'], [v('failed'), 'Failed'], [v('cancelled'), 'Cancelled']];
-  if (mob()) stats.push([act ? fmt(act.sessions.length) : '—', 'Sessions']);
   stats.push([tokens('input_tokens'), 'Tokens in'], [tokens('output_tokens'), 'Tokens out'], [tokens('cache_tokens'), 'Cached'], ...usageStats(c));
-  return `<div class="load-head"><span class="label">Load · last 60 min</span><dl class="stats">${stats.map(([n, k]) => `<div><dt>${k}</dt><dd>${n}</dd></div>`).join('')}</dl></div>
+  return `<dl class="stats">${stats.map(([n, k]) => `<div><dt>${k}</dt><dd>${n}</dd></div>`).join('')}</dl>
     <div class="bars h72">${barsHTML(series)}</div><div class="axis" aria-hidden="true"><span>60 min ago</span><span>now</span></div>`;
 }
 
-function detRequestsHTML() {
-  const a = accountById(S.sub);
-  if (!a) return '';
-  const rows = S.requests.filter((r) => accountOf(r) === a).slice(0, 6);
-  if (!rows.length) return '';
-  const all = `<a class="link" href="#/requests?acc=${encodeURIComponent(a.id)}">${mob() ? 'All →' : 'All for this account →'}</a>`;
-  if (mob()) {
-    return `<section class="card" style="padding:6px 14px 4px" aria-label="Recent requests"><div class="card-head" style="min-height:40px"><span class="label">Recent requests</span>${all}</div>
-      ${rows.map((r) => `<div class="sess"><div class="sess-top" style="font-size:12px"><span class="mono fg2">${clock(r.ts)}</span><span class="mono ellipsis grow" style="font-size:13px">${esc(r.model)}</span>${statusCell(r)}<span class="mono dim" style="width:44px;text-align:right">${ms(r.latency_ms)}</span></div><span style="font-size:12px">${noteHTML(r) || '<span class="dim">—</span>'}</span></div>`).join('')}</section>`;
-  }
-  return `<section class="card table flat det-reqs" style="padding:14px 20px 6px" aria-label="Recent requests"><div class="card-head" style="margin-bottom:8px"><span class="label">Recent requests</span>${all}</div>
-    ${rows.map((r) => `<div class="tr"><span class="t">${clock(r.ts)}</span><span class="c-route">${routeHTML(r, true)}</span><span class="m">${esc(r.model)}</span><span class="acct-note">${noteHTML(r) || '—'}</span>${statusCell(r)}<span class="n c-ft">${ms(r.ttft_ms)}</span><span class="n">${ms(r.latency_ms)}</span></div>`).join('')}</section>`;
-}
-
 function storedIn(a) {
-  if (a.file) return `${home(S.overview.auth_dir)}/${S.private ? who(a.file) : a.file}`;
-  if (a.provider === 'openai-compat') return `config.yaml › openai-compatibility › ${a.group || ''}`;
+  if (a.file) return S.private ? HIDDEN : `${home(S.overview.auth_dir)}/${a.file}`;
+  if (a.provider === 'openai-compat') return `config.yaml › openai-compatibility${S.private ? '' : ` › ${a.group || ''}`}`;
   return `config.yaml › ${a.provider === 'codex' ? 'codex' : a.provider}-api-key`;
 }
 
@@ -2608,12 +1699,11 @@ function storedIn(a) {
 function detPriorityHTML(a) {
   const p = a.priority || 0;
   const pick = p > 0 ? 'first' : p < 0 ? 'last' : 'normal';
-  const options = [['first', 'First', 10], ['normal', 'Normal', 0], ['last', 'Last', -10]];
-  const help = { first: 'Takes new sessions before accounts set to Normal or Last.', normal: 'Takes new sessions by the routing strategy, with the other Normal accounts.', last: 'Takes new sessions only when no other account can.' }[pick];
-  return `<section class="card" style="padding:${mob() ? '12px 14px' : '18px 20px'}" aria-label="Priority">
-    <div class="card-head"><span class="label">New sessions</span>
-      <div class="seg" role="group" aria-label="Priority for new sessions">${options.map(([k, label, value]) => `<button type="button" data-act="priority" data-id="${esc(a.id)}" data-value="${value}" aria-pressed="${pick === k}">${label}</button>`).join('')}</div></div>
-    <span class="meta" style="display:block;font-size:12.5px;margin-top:8px">${esc(help)}</span></section>`;
+  const options = [['first', 'Use it first', 10], ['normal', 'Normal', 0], ['last', 'Keep for last', -10]];
+  const help = { first: 'It gets new conversations before the other accounts.', normal: 'It shares new conversations with the other accounts, by the rule in Settings.', last: 'It gets new conversations only when no other account can take them.' }[pick];
+  return `<section class="block" aria-label="When a new conversation starts"><h3>When a new conversation starts</h3>
+    <div class="seg" role="group" aria-label="When a new conversation starts">${options.map(([k, label, value]) => `<button type="button" data-act="priority" data-id="${esc(a.id)}" data-value="${value}" aria-pressed="${pick === k}">${label}</button>`).join('')}</div>
+    <p class="note">${esc(help)}</p></section>`;
 }
 
 async function setPriority(id, priority) {
@@ -2623,7 +1713,7 @@ async function setPriority(id, priority) {
     await api(`/accounts/${encodeURIComponent(id)}/priority`, { method: 'POST', body: JSON.stringify({ priority }) });
     a.priority = priority;
     refreshViews();
-    toast(priority > 0 ? 'Takes new sessions first' : priority < 0 ? 'Takes new sessions last' : 'Back to normal priority');
+    toast(priority > 0 ? 'It gets new conversations first' : priority < 0 ? 'It is kept for last' : 'Back to normal');
     refreshAccounts();
   } catch (e) { toast(e.message); }
 }
@@ -2730,7 +1820,7 @@ function billingFormHTML(a) {
     <label class="field"><span>Billing day</span><input id="billing-date" type="date" name="date" value="${esc(B.date || '')}" max="${localDay(yearly ? 12 : 1)}" required ${B.busy ? 'disabled' : ''}></label>
     <div class="billing-segs">${yearlyBilling(a) ? `<div class="seg" role="group" aria-label="Billed">${seg('billing-period', 'monthly', 'Monthly', !yearly)}${seg('billing-period', 'yearly', 'Yearly', yearly)}</div>` : ''}<div class="seg" role="group" aria-label="Subscription">${seg('billing-ends', '0', 'Renews', !B.ends)}${seg('billing-ends', '1', 'Cancelled', !!B.ends)}</div></div>
     <small class="meta">${esc(note)}</small>${changed}
-    ${B.error ? `<small class="err" role="alert">${esc(B.error)}</small>` : ''}
+    ${B.error ? `<small class="err" role="alert">${esc(privateText(B.error))}</small>` : ''}
     <div class="billing-actions"><button class="btn sm primary" type="submit" ${B.busy ? 'disabled' : ''}>${B.busy ? 'Saving…' : 'Save'}</button><button class="btn sm" type="button" data-act="billing-cancel" data-id="${id}">Cancel</button>${a.billing ? `<button class="btn sm danger" type="button" data-act="billing-clear" data-id="${id}" ${B.busy ? 'disabled' : ''}>Remove date</button>` : ''}</div>
   </form>`;
 }
@@ -2786,28 +1876,27 @@ async function loadWatchCollectors() {
     const r = await api('/usage/status');
     S.watchCollectors = (r.collectors || []).filter((c) => !c.revoked);
   } catch { S.watchCollectors = []; }
-  if (S.route === 'accounts' && S.sub) patch('det-root', detailBodyHTML);
+  if (S.drawer) patch('det-root', detailBodyHTML);
 }
 
 // Where an Antigravity account's quota comes from: a collector running Google's agy, or an
 // offer to switch to that (which removes the account's Google sign-in from Fusebox).
 function detWatchHTML(a) {
   if (a.provider !== 'antigravity' || a.kind !== 'oauth') return '';
-  const pad = mob() ? '12px 14px' : '18px 20px';
   const w = a.watch;
   if (w) {
     const where = esc(watchWhere(a));
     const read = w.read_at ? `${esc(when(w.read_at))} · ${esc(ago(w.read_at))}` : 'Not yet';
     const old = w.numbers_read_at && w.numbers_read_at !== w.read_at ? `<div class="kv"><span>Numbers from</span><span>${esc(ago(w.numbers_read_at))}</span></div>` : '';
-    const note = w.revoked ? `<p class="errline" style="margin:8px 0 0">The collector ${where} was revoked, so its readings are no longer taken.</p>`
-      : w.state === 'signed_out' ? `<p class="errline" style="margin:8px 0 0">agy on ${where} has no Google sign-in. Run agy there once and sign in.</p>`
+    const note = w.revoked ? `<p class="note err" style="margin:8px 0 0">The collector ${where} was revoked, so its readings are no longer taken.</p>`
+      : w.state === 'signed_out' ? `<p class="note err" style="margin:8px 0 0">agy on ${where} has no Google sign-in. Run agy there once and sign in.</p>`
       : w.state === 'unavailable' ? `<p class="meta warn" style="margin:8px 0 0">agy on ${where} gave no quota on its last try. The collector tries again every few minutes.</p>`
       : !w.state ? `<p class="meta" style="margin:8px 0 0">Waiting for the first reading. Run the collector on ${where} with <code>--antigravity-quota</code>.</p>` : '';
     const stop = S.watchConfirm === a.id
-      ? `<div class="u-confirm" role="alert" style="margin-top:10px"><span class="meta">Stop watching? The account stays switched off until someone signs in to it again.</span><div class="acct-actions" style="margin-top:8px"><button class="btn ghost" type="button" data-act="watch-cancel">Keep</button><button class="btn danger" type="button" data-act="watch-unlink" data-id="${esc(a.id)}">Stop watching</button></div></div>`
+      ? `<div class="u-confirm" role="alert" style="margin-top:10px"><span class="meta">Stop watching? The account stays switched off until someone signs in to it again.</span><div class="actions" style="margin-top:8px"><button class="btn ghost" type="button" data-act="watch-cancel">Keep</button><button class="btn danger" type="button" data-act="watch-unlink" data-id="${esc(a.id)}">Stop watching</button></div></div>`
       : `<button class="btn" type="button" data-act="watch-unlink-ask" data-id="${esc(a.id)}" style="margin-top:10px">Stop watching</button>`;
-    const inst = w.account_key && w.account_key !== 'antigravity' ? `<div class="kv"><span>Instance</span><span class="mono fg2">${esc(w.account_key)}</span></div>` : '';
-    return `<section class="card" style="padding:${pad}" aria-label="Quota source"><span class="label">Quota source</span>
+    const inst = w.account_key && w.account_key !== 'antigravity' ? `<div class="kv"><span>Instance</span><span class="mono fg2">${esc(S.private ? HIDDEN : w.account_key)}</span></div>` : '';
+    return `<section class="block" aria-label="Where its limits come from"><h3>Where its limits come from</h3>
       <p class="meta" style="font-size:12.5px;margin:8px 0">Google's own agy CLI reads this account's quota on ${where}, and the collector sends it here. Fusebox has no sign-in for this account and never sends requests to it.</p>
       <div class="kv"><span>Collector</span><span>${where}</span></div>${inst}<div class="kv"><span>Last read</span><span>${read}</span></div>${old}
       ${note}${stop}</section>`;
@@ -2829,7 +1918,7 @@ function detWatchHTML(a) {
     }
     return [`<option value="${esc(`${c.id}|antigravity`)}">${esc(cName)}</option>`];
   }).join('');
-  return `<section class="card" style="padding:${pad}" aria-label="Quota source"><span class="label">Quota source</span>
+  return `<section class="block" aria-label="Where its limits come from"><h3>Where its limits come from</h3>
     <p class="meta" style="font-size:12.5px;margin:8px 0">Google forbids using an Antigravity sign-in outside its own apps. A collector can read this account's quota with Google's agy CLI instead. Switching removes the Google sign-in from Fusebox, and the account stops serving requests.</p>
     <div class="u-inline"><select aria-label="Collector that reads this account's quota" id="watch-collector">${options}</select><button class="btn" type="button" data-act="watch-link" data-id="${esc(a.id)}">Watch only</button></div></section>`;
 }
@@ -2846,7 +1935,6 @@ async function watchLink(id, picked) {
 }
 
 function detSigninHTML(a) {
-  const pad = mob() ? '12px 14px 4px' : '18px 20px 8px';
   const rows = [['Method', a.watch ? 'Watch only (agy)' : authName(a)]];
   if (planName(a)) rows.push(['Plan', `${provName(a)} ${planName(a)}`]);
   const after = [];
@@ -2857,25 +1945,22 @@ function detSigninHTML(a) {
   const models = (a.models || []).slice(0, 24);
   const more = (a.models || []).length - models.length;
   const kv = (list) => list.map(([k, v]) => `<div class="kv"><span>${k}</span><span>${esc(v)}</span></div>`).join('');
-  return `<section class="card" style="padding:${pad}" aria-label="Sign-in"><span class="label">Sign-in</span>
-    <div style="margin-top:10px">${kv(rows)}${manageRowHTML(a)}${billingRowHTML(a)}${kv(after)}
-      <div class="kv col"><span>Stored in</span><span class="mono fg2" style="font-size:12px;word-break:break-all">${esc(storedIn(a))}</span></div>
-      <div class="kv col" style="gap:6px"><span>Serves</span><span class="chipset">${models.map((m) => `<span class="idchip static">${esc(m)}</span>`).join('')}${more > 0 ? `<span class="idchip static">+${more} more</span>` : ''}${models.length ? '' : '<span class="dim">No models</span>'}</span></div></div>
-    ${canSignIn(a) ? `<button class="btn" type="button" data-act="signin-again" data-id="${esc(a.id)}" style="margin:8px 0;${mob() ? 'width:100%;height:44px' : ''}">Sign in again</button>` : ''}</section>`;
+  return `<div>${kv(rows)}${manageRowHTML(a)}${billingRowHTML(a)}${kv(after)}
+      ${a.kind === 'api-key' ? `<div class="kv"><span>Address, models, headers</span><a class="link" href="${esc(providerKeyHash(a))}">Change in Settings</a></div>` : ''}<div class="kv col"><span>Stored in</span><span class="mono fg2" style="font-size:12px;word-break:break-all">${esc(storedIn(a))}</span></div>
+      <div class="kv col" style="gap:6px"><span>Serves</span><span class="chipset">${models.map((m) => `<span class="idchip static">${esc(m)}</span>`).join('')}${more > 0 ? `<span class="idchip static">+${more} more</span>` : ''}${models.length ? '' : '<span class="dim">No models</span>'}</span></div></div>`;
 }
 
 function detSessionsHTML() {
-  const a = accountById(S.sub);
+  const a = accountById(S.drawer);
   if (!a) return '';
   const act = S.activity[a.id];
   const list = act ? act.sessions : null;
-  const head = `<div class="card-head"><span class="label">Pinned sessions</span><span class="mono dim" style="font-size:12px">${list ? list.length : '—'}</span></div>
-    <span class="meta" style="display:block;font-size:12.5px;margin:4px 0 10px">Coding sessions stay on this account so their prompt cache keeps working.</span>`;
+  const head = '<p class="note">A conversation stays on the account it started on, so the provider’s cache keeps working and it uses less of your limits.</p>';
   if (!list) return `${head}<div class="sess"><span class="dim" style="font-size:13px">Loading…</span></div>`;
   if (!list.length) {
     const note = S.overview.session_affinity === false
-      ? 'Session affinity is off, so requests aren’t pinned to accounts. Turn it on under Config, Routing.'
-      : a.disabled ? 'None. A disabled account takes no new sessions.' : 'No coding sessions on this account right now.';
+      ? 'Conversations don’t stay on one account now. You can change that in Settings.'
+      : a.disabled ? 'None. A switched-off account gets no new conversations.' : 'No conversations on this account right now.';
     return `${head}<div class="sess"><span class="fg2" style="font-size:13px;text-wrap:pretty">${note}</span></div>`;
   }
   return head + list.map((s) => {
@@ -2916,21 +2001,23 @@ function panelHTML() {
 
 function connectPanelHTML() {
   return `<div class="panel" role="region" aria-label="Connect an account">
-    <h3>Connect an account</h3>
-    <p>Sign in with a subscription. Credentials are stored in the auth directory on this machine.</p>
+    <h3>Sign in with a subscription</h3>
+    <p>The sign-in stays on the computer Fusebox runs on.</p>
     <div class="choices">${SIGNIN.map(([id, name, sub]) => `
       <button class="choice" type="button" data-act="start-login" data-provider="${id}">
         ${logo(id)}<span class="cell2"><span>${name}</span><span>${sub}</span></span>
       </button>`).join('')}
     </div>
-    <div class="actions" style="margin-top:16px"><button class="btn ghost" type="button" data-act="close-panel">Cancel</button></div>
+    <h3 class="or">Or use an API key</h3>
+    <p>For Anthropic, OpenAI, Gemini, OpenRouter, a local server and others.</p>
+    <div class="actions"><button class="btn" type="button" data-act="open-panel" data-panel="key">Add an API key</button></div>
   </div>`;
 }
 
 function loginStatus(L, port) {
   if (!L || L.status === 'starting') return '<span class="wait"><span class="pulse"></span>Opening the sign-in page…</span>';
   if (L.status === 'done') return `<span class="ok">Connected ${esc(who(L.message) || '')}</span>`;
-  if (L.status === 'error') return `<span class="err">${esc(hideEmails(L.message) || 'Sign-in failed')}</span>`;
+  if (L.status === 'error') return `<span class="err">${esc(privateText(L.message) || 'Sign-in failed')}</span>`;
   if (L.kind === 'device') return '<span class="wait"><span class="pulse"></span>Waiting for you to approve…</span>';
   if (L.callback) return '<span class="wait"><span class="pulse"></span>Waiting for you to approve in the browser…</span>';
   return `<span class="warn">This server can't receive the redirect${port ? ` (port ${port} is busy)` : ''}. Paste the URL below.</span>`;
@@ -2959,13 +2046,13 @@ function loginPanelHTML() {
     <form class="field" data-form="paste">
       <label for="paste-url">Signed in from another device? Paste the address the browser was sent to</label>
       <div class="inline">
-        <input id="paste-url" type="text" name="input" placeholder="${esc(info.example)}" autocomplete="off" spellcheck="false" ${L && L.state ? '' : 'disabled'}>
+        <input id="paste-url" class="veil" type="text" name="input" placeholder="${esc(info.example)}" autocomplete="off" spellcheck="false" ${L && L.state ? '' : 'disabled'}>
         <button class="btn" type="submit" ${L && L.state ? '' : 'disabled'}>Connect</button>
       </div>
       <small>After you approve, that localhost page won't load when the browser runs elsewhere. Copy its full address from the address bar.</small>
-      ${L && L.error ? `<p class="msg err" role="alert">${esc(L.error)}</p>` : ''}
+      ${L && L.error ? `<p class="msg err" role="alert">${esc(privateText(L.error))}</p>` : ''}
     </form>
-    <div class="actions" style="margin-top:18px"><button class="btn ghost" type="button" data-act="close-panel">Cancel</button></div>
+    <div class="actions" style="margin-top:18px"><button class="btn ghost" type="button" data-act="open-panel" data-panel="connect">Choose another</button></div>
   </div>`;
 }
 
@@ -2983,7 +2070,7 @@ function devicePanelHTML() {
       <li><span class="n">2</span><div class="t"><b>Check the code matches</b> <span class="code-chip">${esc(L.user_code || '')}</span> <button class="linkbtn" type="button" data-act="copy" data-text="${esc(L.user_code || '')}" data-toast="Code copied">Copy</button></div></li>
       <li><span class="n">3</span><div class="t" aria-live="polite">${loginStatus(L)}</div></li>
     </ol>
-    <div class="actions" style="margin-top:18px"><button class="btn ghost" type="button" data-act="close-panel">Cancel</button></div>
+    <div class="actions" style="margin-top:18px"><button class="btn ghost" type="button" data-act="open-panel" data-panel="connect">Choose another</button></div>
   </div>`;
 }
 
@@ -2992,10 +2079,10 @@ function vertexPanelHTML() {
     <h3>Add a Vertex AI service account</h3>
     <p>Paste a Google Cloud service account key (JSON) with the Vertex AI User role. It is saved to the auth directory.</p>
     <div class="grid">
-      <label class="field wide"><span>Service account key</span><textarea name="json" rows="6" spellcheck="false" placeholder='{ "type": "service_account", "project_id": "…", "private_key": "…", "client_email": "…" }' required></textarea></label>
+      <label class="field wide"><span>Service account key</span><textarea class="veil" name="json" rows="6" spellcheck="false" placeholder='{ "type": "service_account", "project_id": "…", "private_key": "…", "client_email": "…" }' required></textarea></label>
       <label class="field"><span>Region</span><input type="text" name="location" placeholder="us-central1" autocomplete="off" spellcheck="false"><small>Use global for the newest models.</small></label>
     </div>
-    <div class="actions"><button class="btn primary" type="submit">Add service account</button><button class="btn ghost" type="button" data-act="close-panel">Cancel</button></div>
+    <div class="actions"><button class="btn primary" type="submit">Add service account</button><button class="btn ghost" type="button" data-act="open-panel" data-panel="connect">Choose another</button></div>
     <p class="msg" id="vertex-msg" aria-live="polite"></p>
   </form>`;
 }
@@ -3015,23 +2102,13 @@ function keyPanelHTML() {
     <div class="seg" role="group" aria-label="Provider">${opts.map(([id, label]) => `<button type="button" data-act="key-provider" data-id="${id}" aria-pressed="${p === id}">${logo(id, null, 'api-key', 14)}${label}</button>`).join('')}</div>
     <div class="grid">
       <label class="field wide"><span>API key${compat ? ' (optional for local servers)' : ''}</span><input type="password" name="api_key" autocomplete="off" spellcheck="false" ${compat ? '' : 'required'}></label>
-      <label class="field ${compat ? '' : 'wide'}"><span>Base URL${compat ? '' : ' (optional)'}</span><input type="url" name="base_url" placeholder="${esc(base)}" ${compat ? 'required' : ''}></label>
-      ${compat ? `<label class="field"><span>Name</span><input type="text" name="name" placeholder="openrouter"></label>
+      <label class="field ${compat ? '' : 'wide'}"><span>Base URL${compat ? '' : ' (optional)'}</span><input class="veil" type="url" name="base_url" placeholder="${esc(base)}" ${compat ? 'required' : ''}></label>
+      ${compat ? `<label class="field"><span>Name</span><input class="veil" type="text" name="name" placeholder="openrouter"></label>
       <label class="field wide"><span>Models</span><input type="text" name="models" placeholder="moonshotai/kimi-k3, kimi=moonshotai/kimi-k3" required><small>Comma separated. Write alias=upstream-name to expose a model under a shorter name.</small></label>` : ''}
     </div>
-    <div class="actions"><button class="btn primary" type="submit">Add key</button><button class="btn ghost" type="button" data-act="close-panel">Cancel</button></div>
+    <div class="actions"><button class="btn primary" type="submit">Add key</button><button class="btn ghost" type="button" data-act="open-panel" data-panel="connect">Choose another</button></div>
     <p class="msg" id="key-msg" aria-live="polite"></p>
   </form>`;
-}
-
-function openPanel(panel) {
-  S.panel = panel;
-  if (panel !== 'vertex-done' && !LOGIN[panel]) S.login = null;
-  if (S.route !== 'accounts' || S.sub) { location.hash = '#/accounts'; return; }
-  patch('acct-panel', panelHTML);
-  patch('acct-head', accountHeadHTML);
-  $('#acct-panel input, #acct-panel textarea, #acct-panel button')?.focus();
-  $('#acct-panel')?.scrollIntoView({ block: 'nearest' });
 }
 
 // banked resets ----------------------------------------------------------
@@ -3116,7 +2193,7 @@ function bankedResetsHTML(a) {
     }
   }
   return `<header class="reset-modal-head"><div><h2 id="reset-modal-title">${title}</h2><p id="reset-modal-account">${esc(acctLabel(a))} · ${esc(provName(a))}</p></div><button type="button" class="icon-btn reset-close" data-act="banked-close" data-id="${esc(a.id)}" aria-label="Close reset details">×</button></header>
-    <div class="reset-modal-body" aria-busy="${!!local.busy}">${content}${local.error || r?.error ? `<p class="err" role="alert">${esc(local.error || r.error)}</p>` : ''}</div>
+    <div class="reset-modal-body" aria-busy="${!!local.busy}">${content}${local.error || r?.error ? `<p class="err" role="alert">${esc(privateText(local.error || r.error))}</p>` : ''}</div>
     <footer class="reset-modal-footer">${!d && r ? `<span class="sub">Checked ${liveAgo(r.checked_at)}</span>` : ''}<div class="actions">${controls}</div></footer>`;
 }
 function syncResetModal() {
@@ -3208,587 +2285,6 @@ resetModal.addEventListener('click', (e) => {
   if (e.target === resetModal && (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)) closeResetModal();
 });
 
-// ---------------------------------------------------------------- requests
-
-function textMatches(r) {
-  const q = S.filter.trim().toLowerCase();
-  if (!q) return true;
-  const acct = accountOf(r);
-  const attempts = (r.routing_attempts || []).flatMap((a) => [a.account, a.previous_account, a.reason, routingReason(a.reason)]);
-  return [r.model, r.account, acct && acctLabel(acct), acct && provName(acct), r.provider, r.client, CLIENT[r.client], r.client_app, String(r.status), r.error,
-    r.source?.ip, r.source?.login, r.key_label,
-    r.session_id, r.session_source, r.routing_strategy, r.routing_reason, routingReason(r.routing_reason),
-    r.routing_warning, ...(ROUTING_WARNING[r.routing_warning] || []), ...attempts,
-  ].some((s) => s != null && String(s).toLowerCase().includes(q));
-}
-
-// The account, session and text filters (the chips come on top).
-const requestFilter = (r) => (!S.reqAcc || r.account_id === S.reqAcc || accountOf(r)?.id === S.reqAcc)
-  && (!S.reqSess || r.session_id === S.reqSess)
-  && textMatches(r);
-// Requests on screen: newest first, minus any that arrived while paused.
-const visibleRequests = () => S.requests.slice(S.paused ? S.pending : 0).filter(requestFilter);
-const CHIPS = { all: () => true, errors: isErr, cancelled: (r) => r.status === 499, rerouted: isRerouted };
-const chipFilter = () => CHIPS[S.reqChip] || CHIPS.all;
-const shownRequests = (base = visibleRequests()) => base.filter(chipFilter());
-
-// How many requests each chip would show, in one pass.
-function chipCounts(base) {
-  const n = { all: 0, errors: 0, cancelled: 0, rerouted: 0 };
-  for (const r of base) {
-    n.all++;
-    if (isErr(r)) n.errors++;
-    if (r.status === 499) n.cancelled++;
-    if (isRerouted(r)) n.rerouted++;
-  }
-  return n;
-}
-
-function pauseHTML() {
-  const label = S.paused ? (S.pending ? (mob() ? `${S.pending} new` : `Resume · ${S.pending} new`) : 'Resume') : 'Pause';
-  return `<button class="btn pause" type="button" data-act="pause" aria-pressed="${S.paused}"${mob() ? ' style="height:44px;font-size:14px;padding:0 14px"' : ''}><span class="dot s7 ${S.paused ? 'warn' : 'ok'}"></span>${label}</button>`;
-}
-
-function reqToolsHTML(base = visibleRequests()) {
-  const counts = chipCounts(base);
-  const chips = [['all', 'All'], ['errors', 'Errors'], ['cancelled', 'Cancelled'], ['rerouted', 'Rerouted']].map(([id, label]) => `<button class="chip" type="button" data-act="req-chip" data-id="${id}" aria-pressed="${S.reqChip === id}">${label} <span class="n">${counts[id]}</span></button>`).join('');
-  const acct = S.reqAcc && accountById(S.reqAcc);
-  const pills = [];
-  if (S.reqAcc) pills.push(['acc', 'Account', acct ? acctLabel(acct) : S.reqAcc.slice(0, 12)]);
-  if (S.reqSess) pills.push(['sess', 'Session', S.reqSess.slice(0, 8)]);
-  const shown = counts[S.reqChip] ?? counts.all;
-  if (mob()) {
-    return `<div class="m-filters">${chips}${pills.map(([k, , v]) => `<button class="pill" type="button" data-act="clear-pill" data-id="${k}" aria-label="Remove filter ${esc(v)}"><span class="v">${esc(v)}</span><span class="dim">×</span></button>`).join('')}</div>
-      <span class="meta" style="font-size:12px;text-wrap:pretty;display:block;margin-top:12px">${fmt(shown)} shown, newest first. Tap a row to see why it went where it did.</span>`;
-  }
-  return `<div class="req-tools"><div class="chips" role="group" aria-label="Show">${chips}</div>
-    ${pills.map(([k, label, v]) => `<span class="pill"><span class="k">${label}</span><span class="v">${esc(v)}</span><button type="button" data-act="clear-pill" data-id="${k}" aria-label="Remove ${label.toLowerCase()} filter">×</button></span>`).join('')}
-    <span class="grow"></span><span class="meta" style="font-size:12.5px">${fmt(shown)} shown</span></div>`;
-}
-
-function requestsHTML() {
-  const search = `<div class="searchbox"${mob() ? ' style="flex:1;height:44px;padding:0 12px"' : ''}>${ICON.search}<label class="sr-only" for="req-filter">Filter requests</label><input id="req-filter" type="text" placeholder="${mob() ? 'Session, account, address…' : 'Filter by session, account, model, address…'}" value="${esc(S.filter)}" autocomplete="off" spellcheck="false"${mob() ? ' style="font-size:14px"' : ''}>${S.filter && !mob() ? '<button class="clear" type="button" data-act="clear-filter" aria-label="Clear filter">×</button>' : ''}</div>`;
-  const head = mob()
-    ? `<div style="display:flex;gap:8px">${search}<span id="req-pause" style="display:contents">${pauseHTML()}</span></div>`
-    : `<div class="page-head"><div><h1 class="h-page">Requests</h1><p class="meta">The last 300 since the server started, newest first. Click a row to see why it went where it did.</p></div>
-        <span class="grow"></span>${search}<span id="req-pause" style="display:contents">${pauseHTML()}</span></div>`;
-  const base = visibleRequests();
-  return `${head}<div id="req-tools">${reqToolsHTML(base)}</div><div id="req-list">${reqListHTML(base)}</div>`;
-}
-
-function reqListHTML(base = visibleRequests()) {
-  // The whole log is on its way (the first paint fetched only the newest few).
-  if (!S.requestsFull) return skeletonHTML();
-  const rows = shownRequests(base);
-  const none = S.requests.length ? 'No requests match.' : 'No requests yet. They appear here the moment a client sends one.';
-  if (mob()) return `<div class="card lines" id="req-body">${rows.map(reqMobileHTML).join('') || `<p class="empty-line" style="padding:20px 12px">${none}</p>`}</div>`;
-  return `<div class="card table req-table" role="table" aria-label="Requests">
-    <div class="th" role="row"><span>Time</span><span>Route</span><span>Model</span><span>Account</span><span>Status</span><span class="c-ft r">First token</span><span class="r">Total</span><span class="c-tok r">In</span><span class="c-tok r">Out</span><span class="c-tok r">Cached</span></div>
-    <div id="req-body">${rows.map(reqItemHTML).join('') || `<div class="empty" id="req-empty">${none}</div>`}</div></div>`;
-}
-
-const isFresh = (r) => (S.fresh.get(r.id) || 0) > Date.now();
-
-function errLineText(r) {
-  if (r.status === 499) return cancellationText(r);
-  if (!r.error) return '';
-  return r.status >= 400 ? String(hideEmails(r.error)) : '';
-}
-
-function cachePolicyHTML(r) {
-  const p = r.cache_policy;
-  const d = r.cache_diagnostics;
-  if (!p && !d) return '';
-  const labels = { provider_default: 'Provider default', prewarm: 'Prewarm', automatic: 'Automatic', explicit: 'Explicit boundaries',
-    explicit_no_breakpoints: 'Explicit without boundaries', none: 'No cache controls', rejected: 'Rejected',
-    caller: 'Caller key', session: 'Session', client: 'Client', workspace: 'Workspace',
-    session_fallback: 'Session fallback', not_sent: 'No cache key sent' };
-  const results = { cache_hit: 'Cache hit', cache_miss: 'Cache miss', comparison_response_not_found: 'Comparison response not found', unavailable: 'Unavailable' };
-  const reasons = { model_changed: 'Model changed', prompt_cache_key_changed: 'Prompt cache key changed',
-    service_tier_changed: 'Service tier changed', tools_changed: 'Tools changed', text_format_changed: 'Text format changed',
-    reasoning_effort_changed: 'Reasoning effort changed', verbosity_changed: 'Verbosity changed',
-    context_compacted: 'Context compacted', input_changed: 'Input changed' };
-  const counts = [];
-  if (d?.type === 'cache_miss') {
-    for (const [key, label] of [['comparison_reusable_tokens', 'Comparison reusable tokens'], ['cache_missed_tokens', 'Cache missed tokens']]) {
-      if (Number.isSafeInteger(d[key]) && d[key] >= 0) counts.push(`<span>${label}</span>: ${esc(fmt(d[key]))}`);
-    }
-  }
-  const reported = d
-    ? `<p><span>Provider-reported result</span>: <span>${Object.hasOwn(results, d.type) ? results[d.type] : 'Unavailable'}</span>${d.type === 'cache_miss' ? ` · <span>${Object.hasOwn(reasons, d.reason) ? reasons[d.reason] : 'Unknown cache miss reason'}</span>` : ''}</p>${counts.length ? `<p>${counts.join(' · ')}</p>` : ''}`
-    : '<p>No provider cache diagnostics reported; cache reuse is unconfirmed.</p>';
-  const policy = p ? `<p><span>Fusebox policy</span> · <span>Requested</span>: ${esc(labels[p.requested] || p.requested)} · <span>Applied</span>: ${esc(labels[p.applied] || p.applied)} · ${esc(labels[p.key_scope] || p.key_scope)}</p>${p.downgrade_reason ? `<p>${esc(p.downgrade_reason)}</p>` : ''}` : '';
-  return `<div class="why-text"><span class="label">Prompt cache</span>${reported}${policy}</div>`;
-}
-
-// Controls Fusebox took off a request before sending it (`control_downgrades`).
-const DROPPED_CONTROL = {
-  speed_fast_subscription: 'Fast mode: sent at standard speed (subscription without fast mode)',
-  speed_fast_unsupported_model: 'Fast mode: sent at standard speed (model has no fast mode)',
-  service_tier_not_enabled: 'Service tier', verbosity_unsupported: 'Verbosity', prefill_unsupported: 'Assistant prefill',
-};
-const droppedText = (r) => (r.control_downgrades || []).map((d) => DROPPED_CONTROL[d] || d).join(' · ');
-
-function reqItemHTML(r) {
-  const open = S.openReq === r.id;
-  const err = errLineText(r);
-  const endpoint = (r.transport === 'images' ? '/v1/images' : r.transport === 'video' ? '/v1/videos' : ENDPOINT[r.client] || '') + (r.transport === 'ws' ? ' (websocket)' : '');
-  const client = r.client_app || `${CLIENT[r.client] || r.client} format`;
-  return `<div class="req-item${isFresh(r) ? ' fresh' : ''}${open ? ' open' : ''}" data-req="${r.id}">
-    <div class="tr" data-act="toggle-req" data-id="${r.id}">
-      <button class="textbtn t req-toggle" type="button" aria-expanded="${open}" aria-label="Details for the request at ${clock(r.ts)}" title="${esc(r.ts)}">${clock(r.ts)}</button>${routeHTML(r)}<span class="m">${esc(r.model)}</span>${acctCellHTML(r)}${statusCell(r)}
-      <span class="n c-ft">${ms(r.ttft_ms)}</span><span class="n">${ms(r.latency_ms)}</span>
-      <span class="n c-tok">${tokensText(r, 'input_tokens')}</span><span class="n c-tok">${tokensText(r, 'output_tokens')}</span><span class="n c-tok">${tokensText(r, 'cache_tokens')}</span>
-    </div>
-    ${err ? `<div class="errline${r.status === 499 ? ' closed' : ''}" title="${esc(err)}">${esc(err)}</div>` : ''}
-    ${open ? `<div class="why">
-      <div class="why-kv">
-        <div><span>Client</span><span>${esc(client)}</span></div>
-        <div><span>Endpoint</span><span class="mono">${esc(endpoint)}</span></div>
-        <div><span>Session</span><span class="mono" title="${esc(r.session_id || '')}">${esc(r.session_id ? r.session_id.slice(0, 8) : 'none')}</span></div>
-        ${r.source ? `<div><span>Source</span><span class="mono">${esc(sourceText(r.source))}</span></div>` : ''}
-        ${r.key_label ? `<div><span>Key</span><span>${esc(keyText(r.key_label))}</span></div>` : ''}
-        ${droppedText(r) ? `<div><span>Dropped</span><span>${esc(droppedText(r))}</span></div>` : ''}
-        <div class="why-ft"><span>Latency</span><span class="mono">${ms(r.ttft_ms)} to first token</span></div>
-        <div class="why-tok"><span>Tokens</span><span class="mono">${requestTokensHTML(r)}</span></div>
-      </div>
-      <div class="why-text"><span class="label">Why this account</span><p>${esc(whySentence(r))}</p></div>
-      ${cachePolicyHTML(r)}
-      <div class="why-acts">${accountOf(r) ? `<button class="btn sm" type="button" data-act="open-acc" data-id="${esc(accountOf(r).id)}">Open account</button>` : ''}${r.session_id ? `<button class="btn sm" type="button" data-act="filter-session" data-id="${esc(r.session_id)}">Only this session</button>` : ''}</div>
-    </div>` : ''}
-  </div>`;
-}
-
-function reqMobileHTML(r) {
-  const open = S.openReq === r.id;
-  const acct = accountOf(r);
-  const kind = { ws: 'ws', images: 'image', video: 'video', collector: 'live' }[r.transport] || (r.attempts > 1 ? `${r.attempts} tries` : '');
-  const err = errLineText(r);
-  const client = r.client_app || `${CLIENT[r.client] || r.client} format`;
-  const endpoint = (r.transport === 'images' ? '/v1/images' : r.transport === 'video' ? '/v1/videos' : ENDPOINT[r.client] || '') + (r.transport === 'ws' ? ' (websocket)' : '');
-  return `<div class="item m-req${isFresh(r) ? ' fresh' : ''}${open ? ' open' : ''}" data-req="${r.id}" data-act="toggle-req" data-id="${r.id}">
-    <div class="l1"><button class="textbtn t req-toggle" type="button" aria-expanded="${open}" aria-label="Details for the request at ${clock(r.ts)}">${clock(r.ts)}</button>${r.provider ? logo(r.provider, acct?.group || r.account, acct?.kind, 13) : ''}<span class="rt" style="flex:0 1 auto">${esc(CLIENT[r.client] || r.client)} → ${esc(acct ? provName(acct) : PROVIDER[r.provider] || r.provider || '—')}</span>${kind ? `<span class="tag">${kind}</span>` : ''}<span class="grow"></span>${statusCell(r)}<span class="n">${ms(r.latency_ms)}</span></div>
-    <span class="l2">${esc(r.model)}</span>
-    <span class="l3">${esc(reqAcctName(r))}${r.routing_reason ? ` · ${noteHTML(r)}` : ''}${r.session_id ? ` · <span class="mono">${esc(r.session_id.slice(0, 8))}</span>` : ''}</span>
-    ${err ? `<span class="errline${r.status === 499 ? ' dim' : ''}" style="font-size:11.5px${r.status === 499 ? ';color:var(--fg-3)' : ''}">${esc(err)}</span>` : ''}
-    ${open ? `<div class="m-why"><p>${esc(whySentence(r))}</p><span class="meta" style="font-size:12px">${esc(client)} · <span class="mono">${esc(endpoint)}</span></span>
-      ${r.source || r.key_label ? `<span class="meta" style="font-size:12px">${r.source ? `From <span class="mono">${esc(sourceText(r.source))}</span>` : ''}${r.source && r.key_label ? ' · ' : ''}${r.key_label ? `key ${esc(keyText(r.key_label))}` : ''}</span>` : ''}
-      <span class="meta" style="font-size:12px">First token ${ms(r.ttft_ms)} · ${requestTokensHTML(r)}</span>
-      ${droppedText(r) ? `<span class="meta" style="font-size:12px">Dropped: ${esc(droppedText(r))}</span>` : ''}
-      ${cachePolicyHTML(r)}
-      <div class="acts">${acct ? `<button class="btn" type="button" data-act="open-acc" data-id="${esc(acct.id)}">Open account</button>` : ''}${r.session_id ? `<button class="btn" type="button" data-act="filter-session" data-id="${esc(r.session_id)}">Session ${esc(r.session_id.slice(0, 8))}</button>` : ''}</div></div>` : ''}
-  </div>`;
-}
-
-// A live arrival goes on top without re-rendering the list (a frame's worth at a
-// time, oldest first).
-function insertRequests(logs) {
-  patchChanged('req-tools', reqToolsHTML);
-  const body = $('#req-body');
-  if (!body) return;
-  const chip = chipFilter();
-  const kept = new Set(S.requests);
-  const rows = logs.filter((log) => kept.has(log) && requestFilter(log) && chip(log) && !body.querySelector(`[data-req="${log.id}"]`));
-  if (!rows.length) return;
-  $('#req-empty')?.remove();
-  body.querySelector('.empty-line')?.remove();
-  body.insertAdjacentHTML('afterbegin', rows.reverse().map(mob() ? reqMobileHTML : reqItemHTML).join(''));
-  while (body.children.length > 300) body.lastElementChild.remove();
-}
-
-function refreshRequests() {
-  const base = visibleRequests();
-  patch('req-tools', reqToolsHTML, base);
-  patch('req-list', reqListHTML, base);
-  patch('req-pause', pauseHTML);
-}
-
-// Keeps the address bar in step with the account and session filters.
-function syncRequestsHash() {
-  const q = new URLSearchParams();
-  if (S.reqAcc) q.set('acc', S.reqAcc);
-  if (S.reqSess) q.set('sess', S.reqSess);
-  const hash = `#/requests${q.toString() ? `?${q}` : ''}`;
-  if (location.hash !== hash) history.replaceState(null, '', hash);
-}
-
-// ---------------------------------------------------------------- models
-
-const FAMILIES = [
-  ['claude', 'Claude', 'claude', /^claude-/],
-  ['gpt', 'GPT & Codex', 'codex', /^(gpt-|codex-|o\d|chatgpt-)/],
-  ['gemini', 'Gemini', 'gemini', /^(gemini-|gemma-|imagen-|veo-|text-embedding)/],
-  ['grok', 'Grok', 'xai', /^grok-/],
-  ['kimi', 'Kimi', 'kimi', /^(kimi-|moonshot-)/],
-  ['muse', 'Meta', 'meta', /^muse-/],
-  ['swe', 'Devin', 'devin', /^swe-/],
-];
-
-const routeSteps = (id) => (S.routes?.models || {})[id] || [];
-const modelInfo = (id) => S.models.find((m) => m.id === id) || {};
-// `team/model` reaches only the accounts with the team/ prefix; the model is `model`.
-const modelPrefix = (id) => modelInfo(id).prefix;
-const unprefixed = (id) => { const p = modelPrefix(id); return p ? id.slice(p.length + 1) : id; };
-
-function modelFamilies() {
-  const fams = new Map();
-  for (const m of S.models) {
-    const steps = routeSteps(m.id);
-    let key, name, logoKey, group;
-    if (m.provider === 'openai-compat') {
-      const acct = steps.map((s) => accountById(s.account)).find(Boolean);
-      group = acct?.group || 'Compatible';
-      key = `compat:${group}`; name = group; logoKey = ['openai-compat', group];
-    } else {
-      const base = m.id.includes('/') ? m.id.slice(m.id.indexOf('/') + 1) : m.id;
-      const f = FAMILIES.find(([, , , re]) => re.test(base.toLowerCase()));
-      if (f) { key = f[0]; name = f[1]; logoKey = [f[2], null]; } else { key = 'other'; name = 'Other'; logoKey = ['compat', null]; }
-    }
-    if (!fams.has(key)) fams.set(key, { key, name, logoKey, ids: [], compat: m.provider === 'openai-compat' });
-    fams.get(key).ids.push(m.id);
-  }
-  const order = (f) => { const i = FAMILIES.findIndex(([k]) => k === f.key); return i >= 0 ? i : f.key === 'other' ? 999 : 100; };
-  return [...fams.values()].sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name));
-}
-
-function famPattern(f) {
-  if (f.compat) return 'openai-compatibility';
-  const pats = [...new Set(f.ids.map((id) => {
-    const base = id.includes('/') ? id.slice(id.indexOf('/') + 1) : id;
-    const m = base.match(/^[a-z]+\d*-/i);
-    return m ? `${m[0].toLowerCase()}*` : base;
-  }))];
-  return pats.slice(0, 3).join(', ') + (pats.length > 3 ? ', …' : '');
-}
-
-// The family's route: its most widely served id's order, then accounts that only serve other ids.
-function famRoute(f) {
-  const rep = f.ids.reduce((best, id) => (routeSteps(id).length > routeSteps(best).length ? id : best), f.ids[0]);
-  const rows = routeSteps(rep).map((s) => ({ ...s }));
-  const seen = new Set(rows.map((r) => r.account));
-  const models = new Set(), coverage = new Map();
-  for (const id of f.ids) {
-    const model = unprefixed(id);
-    models.add(model);
-    for (const s of routeSteps(id)) {
-      if (!seen.has(s.account)) { seen.add(s.account); rows.push({ ...s, next: false }); }
-      if (!coverage.has(s.account)) coverage.set(s.account, new Set());
-      coverage.get(s.account).add(model);
-    }
-  }
-  // Coverage counts models, so an account's prefixed copies don't make the others look partial.
-  // Accumulate it while visiting routes, instead of rescanning all routes for every account.
-  for (const r of rows) r.serves = coverage.get(r.account).size;
-  return { rep, models: models.size, rows: rows.filter((r) => accountById(r.account)) };
-}
-
-function failuresByModel() {
-  const hourAgo = Date.now() - 3600e3;
-  const out = {};
-  for (const r of S.requests) {
-    if (Date.parse(r.ts) < hourAgo) break;
-    if (isErr(r)) (out[r.model] ||= []).push(r);
-  }
-  return out;
-}
-
-function routeStepText(step, a) {
-  const st = acctState(a);
-  if (a.watch) return { txt: 'Watch only · skipped', short: 'Watch only', cls: 'off' };
-  if (step.state === 'disabled' || a.disabled) return { txt: 'Disabled · skipped', short: 'Disabled', cls: 'off' };
-  if (step.state === 'account_on_hold' || st.accountOnHold) return { txt: 'Account on hold · skipped', short: 'On hold', cls: 'err' };
-  // Held out until a sign-in, even after its error was cleared or the account reset.
-  if (step.state === 'signin') return { txt: 'Sign-in expired · skipped', short: 'Sign-in expired', cls: 'err' };
-  if (step.state === 'held' || st.hold) {
-    const short = st.hold?.kind === 'verify' ? 'Verify with Google' : 'Suspended by Google';
-    return { txt: `${short} · skipped`, short, cls: 'err' };
-  }
-  if (step.state === 'cooling' || st.cls === 'cooling') {
-    if (st.resetUnknown) return { txt: 'Quota used up · Reset time unknown', short: 'Quota used up', cls: 'warn' };
-    const until = step.until || st.until;
-    return { txt: `Cooling · back ${when(until)}`, short: `Back ${hm(until)}`, cls: 'warn' };
-  }
-  if (st.cls === 'error') return st.signin ? { txt: 'Sign-in expired', short: 'Sign-in expired', cls: 'err' } : { txt: 'Error', short: 'Error', cls: 'err' };
-  if (step.banked_reset_expires_at) return { txt: `Reset expires ${when(step.banked_reset_expires_at)}`, short: 'Expiring reset', cls: 'warn' };
-  const w = windowOf(a, true) || windowOf(a, false);
-  const q = quotaOf(w);
-  if (q) {
-    const pct = `${quotaPercent(q[S.quotaDisplay])} ${quotaWord()}`;
-    return { txt: `${pct} · ${windowTitle(w).toLowerCase()}`, short: pct, cls: 'q' };
-  }
-  if (step.fallback) return { txt: 'Fallback', short: 'Fallback', cls: '' };
-  return { txt: 'Ready', short: 'Ready', cls: '' };
-}
-
-function modelsHTML() {
-  const search = `<div class="searchbox"${mob() ? ' style="flex:none;height:44px;padding:0 12px"' : ' style="flex:0 1 280px"'}>${ICON.search}<label class="sr-only" for="model-filter">Find a model</label><input id="model-filter" type="text" placeholder="Find a model" value="${esc(S.modelFilter)}" autocomplete="off" spellcheck="false"${mob() ? ' style="font-size:14px"' : ''}>${S.modelFilter && !mob() ? '<button class="clear" type="button" data-act="clear-model-filter" aria-label="Clear">×</button>' : ''}</div>`;
-  const play = `<button class="btn" type="button" data-act="open-play" aria-expanded="${!!S.play}">Try a model</button>`;
-  const panels = `<div id="models-panel" style="display:contents">${modelsPanelHTML()}</div><div id="models-play" style="display:contents">${playHTML()}</div>`;
-  if (mob()) return `${search}<div id="models-head">${modelsHeadHTML()}</div>${panels}<div id="models-root" style="display:contents">${modelsBodyHTML()}</div><div id="models-groups" style="display:contents">${groupsCardHTML()}</div><div class="acct-actions">${play}</div>`;
-  const add = `<button class="btn" type="button" id="add-model-btn" data-act="add-model" aria-expanded="${!!S.addModel}">Add model</button>`;
-  return `<div class="page-head"><div><h1 class="h-page">Models</h1><p class="meta" id="models-count">${modelsCountText()}</p></div><span class="grow"></span>${play}${add}${search}</div>
-    <div id="models-head">${modelsHeadHTML()}</div>${panels}<div id="models-root">${modelsBodyHTML()}</div><div id="models-groups">${groupsCardHTML()}</div>`;
-}
-
-// Model groups from config: each name, how it uses its models, and where Claude Code's
-// background calls go.
-function groupsCardHTML() {
-  const groups = Object.entries(S.routes?.groups || {});
-  const background = S.routes?.background_model;
-  if (!groups.length && !background) return '';
-  const line = (name, how, models, sep) => `<div class="group-line">${name}<span class="meta">${how}</span><span class="chipset">${models.map((m) => `<span class="idchip static">${esc(m)}</span>`).join(`<span class="sep-mark" aria-hidden="true">${sep}</span>`)}</span></div>`;
-  return `<section class="card groups" aria-label="Model groups">
-    <div class="card-head"><span class="label">Model groups</span><a class="link" href="#/config/routing">Change in Config →</a></div>
-    ${groups.map(([name, g]) => line(`<button class="idchip" type="button" data-act="copy-model" data-id="${esc(name)}" title="Copy ${esc(name)}">${esc(name)}</button>`, g.balance ? 'spreads sessions across' : 'tries in order', g.models, g.balance ? '·' : '→')).join('')}
-    ${background ? line('<span class="idchip static">Claude Code background calls</span>', 'go to', [background], '') : ''}</section>`;
-}
-
-// The playground ("Try a model") is in playground.js.
-
-const MODEL_EXAMPLE = {
-  claude: 'claude-opus-6', codex: 'gpt-7', gemini: 'gemini-4-pro', vertex: 'gemini-4-pro', antigravity: 'gemini-4-pro',
-  kimi: 'kimi-k4', xai: 'grok-5', meta: 'muse-spark-2', devin: 'swe-2',
-};
-
-// Providers a model can be added for: the connected ones (compatible providers list their own).
-function addModelProviders() {
-  const have = new Set((S.accounts || []).map((a) => a.provider));
-  return Object.keys(MODEL_EXAMPLE).filter((p) => have.has(p));
-}
-
-function guessProvider(id) {
-  const f = FAMILIES.find(([, , , re]) => re.test(id.trim().toLowerCase()));
-  return f && addModelProviders().includes(f[2]) ? f[2] : null;
-}
-
-function modelsPanelHTML() {
-  return `${removedNoteHTML()}${addModelHTML()}`;
-}
-
-// Models someone added that Fusebox has since learned, and so took off the list.
-function removedNoteHTML() {
-  const seen = Date.parse(store.get('removedSeen') || '') || 0;
-  const list = (S.routes?.removed_models || []).filter((r) => Date.parse(r.at) > seen && Date.now() - Date.parse(r.at) < 7 * 864e5);
-  if (!list.length) return '';
-  const names = list.map((r) => r.model).join(', ');
-  return `<div class="card fam-note models-note"><span>Fusebox now knows ${esc(names)}, so ${list.length === 1 ? 'it was' : 'they were'} removed from the models you added.</span><span class="grow"></span><button class="btn sm" type="button" data-act="dismiss-removed">Dismiss</button></div>`;
-}
-
-function addModelHTML() {
-  const m = S.addModel;
-  if (!m) return mob() ? '<button class="btn" type="button" data-act="add-model">Add model</button>' : '';
-  const provs = addModelProviders();
-  const p = provs.includes(m.provider) ? m.provider : provs[0];
-  const lists = (S.accounts || []).some((a) => ['claude', 'codex'].includes(a.provider) && a.kind !== 'api-key');
-  return `<form class="panel models-add" data-form="add-model" aria-label="Add a model">
-    <h3>Add a model</h3>
-    <p>For a model released after this version of Fusebox. It is listed and served right away, and taken off this list once Fusebox or the provider's own model list knows it.</p>
-    ${provs.length ? `<div class="seg" role="group" aria-label="Provider">${provs.map((id) => `<button type="button" data-act="add-model-provider" data-id="${id}" aria-pressed="${p === id}">${logo(id, null, null, 14)}${esc(PROVIDER[id])}</button>`).join('')}</div>` : '<p class="msg err">Connect an account first.</p>'}
-    <div class="grid"><label class="field wide"><span>Model id</span><input type="text" name="model" value="${esc(m.model || '')}" placeholder="${esc(MODEL_EXAMPLE[p] || '')}" autocomplete="off" spellcheck="false" required><small>Exactly as the provider writes it; clients ask for this name.</small></label></div>
-    <div class="actions"><button class="btn primary" type="submit"${provs.length ? '' : ' disabled'}>Add model</button><button class="btn ghost" type="button" data-act="close-add-model">Cancel</button>
-      ${lists ? '<span class="grow"></span><button class="btn" type="button" data-act="check-models">Check Claude and Codex for new models</button>' : ''}</div>
-    <p class="msg${m.err ? ' err' : ''}" id="add-model-msg" aria-live="polite">${esc(m.msg || '')}</p>
-  </form>`;
-}
-
-function patchModelsPanel() {
-  patch('models-panel', modelsPanelHTML);
-  $('#add-model-btn')?.setAttribute('aria-expanded', String(!!S.addModel));
-}
-
-function openAddModel(provider) {
-  S.addModel = { provider: provider || null, picked: !!provider, model: S.addModel?.model || '' };
-  patchModelsPanel();
-  const input = $('#models-panel input[name="model"]');
-  input?.focus();
-  input?.scrollIntoView({ block: 'nearest' });
-}
-
-async function submitAddModel(form) {
-  const m = S.addModel;
-  const provider = addModelProviders().includes(m.provider) ? m.provider : addModelProviders()[0];
-  const model = form.elements.model.value.trim();
-  const btn = form.querySelector('button[type="submit"]');
-  btn.disabled = true;
-  try {
-    await api('/models/added', { method: 'POST', body: JSON.stringify({ provider, model }) });
-    S.addModel = null;
-    S.modelFilter = '';
-    toast(`Added ${model}`);
-    patchModelsPanel();
-    refreshAccounts();
-  } catch (e) {
-    Object.assign(m, { model, msg: e.message, err: true });
-    patchModelsPanel();
-  }
-}
-
-async function checkModels(btn) {
-  btn.disabled = true;
-  btn.textContent = 'Checking…';
-  const m = S.addModel;
-  try {
-    const r = await api('/models/check', { method: 'POST' });
-    let msg = r.new.length ? `New: ${r.new.join(', ')}.`
-      : r.asked ? `Asked ${plural(r.asked, 'account')}; nothing new.` : 'Every account was checked in the last 10 minutes.';
-    if (r.in_progress) {
-      const pending = 'Some accounts are still being checked; results will appear automatically.';
-      msg = r.asked || r.new.length ? `${msg} ${pending}` : pending;
-    }
-    if (m) Object.assign(m, { msg, err: false, model: $('#models-panel input[name="model"]')?.value || m.model });
-    refreshAccounts();
-  } catch (e) {
-    if (m) Object.assign(m, { msg: e.message, err: true });
-  }
-  patchModelsPanel();
-}
-
-async function removeModel(id, provider) {
-  try {
-    await api('/models/added', { method: 'DELETE', body: JSON.stringify({ provider, model: id }) });
-    toast(`Removed ${id}`);
-    refreshAccounts();
-  } catch (e) {
-    toast(e.message);
-  }
-}
-
-function modelsCountText() {
-  if (!S.routes) return '';
-  const accounts = new Set(Object.values(S.routes?.models || {}).flatMap((steps) => steps.map((s) => s.account)));
-  return `${plural(S.models.length, 'model id')} from ${plural(accounts.size, 'account')}. Clients ask for a model by name; Fusebox picks the account. Click an id to copy it.`;
-}
-
-function modelsHeadHTML() {
-  const r = S.routes || S.overview;
-  const n = r.request_retry || 1;
-  if (mob()) {
-    const short = { 'least-used': 'Most quota left', 'smart-quota': 'Smart balancing', 'round-robin': 'Round robin', 'fill-first': 'Fill first' }[r.routing] || '';
-    return `<a class="card routing-link" href="#/config/routing"><span class="label">Routing</span><span class="grow">${esc(short)}${r.session_affinity ? ' · sessions stay put' : ''}</span><span class="dim" aria-hidden="true">›</span></a>`;
-  }
-  return `<div class="card routing-strip"><span class="label">Routing</span><span>${esc(ROUTING_LABEL[r.routing] || r.routing)}</span>
-    ${r.session_affinity ? '<span class="sep" aria-hidden="true"></span><span class="fg2">Sessions stay on one account</span>' : ''}
-    <span class="sep" aria-hidden="true"></span><span class="fg2">${n === 1 ? '1 account per request' : `Up to ${n} accounts per request`}</span>
-    <span class="grow"></span><a class="link" href="#/config/routing">Change in Config →</a></div>`;
-}
-
-function modelsBodyHTML() {
-  const count = $('#models-count');
-  if (count) count.textContent = modelsCountText();
-  // Route order arrives on its own the first time the page opens (loadRoutes).
-  if (!S.routes) return skeletonHTML();
-  const q = S.modelFilter.trim().toLowerCase();
-  const fails = failuresByModel();
-  modelFails = failureMarks(fails);
-  const fams = modelFamilies().map((f) => famView(f, fails, q)).filter((f) => f.chips.length);
-  if (!fams.length) {
-    const empty = q ? `No model matches “${esc(S.modelFilter)}”.` : 'No models yet. Connect an account to see what it serves.';
-    return mob() ? `<p class="empty-line">${empty}</p>` : `<div class="card rivets table"><div class="empty" style="border-top:0">${empty}</div></div>`;
-  }
-  if (mob()) return fams.map((f) => famHTML(f, q)).join('');
-  return `<div class="card rivets table fams" role="table" aria-label="Model families">
-    <div class="th" role="row"><span>Family</span><span>Model ids</span><span class="c-route-h">Route order · ${quotaWord()}</span></div>
-    ${fams.map((f) => famHTML(f, q)).join('')}</div>`;
-}
-
-// One family with its route, the ids that match the filter and what is wrong with it.
-function famView(f, fails, q) {
-  const route = famRoute(f);
-  // A failed request doesn't take an account out of rotation; an expired sign-in or hold does.
-  const usable = route.rows.some((r) => r.state === 'ready' && !acctState(accountById(r.account)).signin && !acctState(accountById(r.account)).accountOnHold);
-  const chips = f.ids.map((id) => {
-    const { prefix, added, provider } = modelInfo(id);
-    const base = unprefixed(id);
-    const target = routeSteps(id).map((s) => s.upstream).find((u) => u && u.toLowerCase() !== base.toLowerCase() && !(f.key === 'kimi' && !f.compat));
-    const only = prefix ? routeSteps(id).map((s) => accountById(s.account)).filter(Boolean) : [];
-    const bad = (fails[id] || []).length >= 3;
-    return { id, prefix, added, provider, base, only, target, bad, match: !q || `${id} ${target || ''}`.toLowerCase().includes(q) };
-  }).filter((c) => c.match);
-  let note = null;
-  const worst = Object.entries(fails).filter(([m, l]) => f.ids.includes(m) && l.length >= 3).sort((x, y) => y[1].length - x[1].length)[0];
-  if (worst) {
-    const [m, l] = worst;
-    const e = l[0].error ? `, ${String(hideEmails(l[0].error)).replace(/^\d{3}[^:]*:\s*/, '').slice(0, 90).replace(/[.\s]+$/, '')}` : '';
-    note = { cls: 'err', text: `${m} failed ${l.length} times in the last hour: ${l[0].status}${e}.`, act: 'View requests', data: `data-act="view-model" data-id="${esc(m)}"` };
-  } else if (!usable && route.rows.length) {
-    const signin = route.rows.map((r) => accountById(r.account)).find((a) => acctState(a).signin);
-    const onHold = route.rows.some((r) => r.state === 'account_on_hold' || acctState(accountById(r.account)).accountOnHold);
-    const cooling = route.rows.filter((r) => r.state === 'cooling' && r.until).sort((x, y) => Date.parse(x.until) - Date.parse(y.until))[0];
-    if (signin) note = { cls: 'err', text: 'Unavailable until the account signs in again.', act: 'Sign in', data: `data-act="signin-again" data-id="${esc(signin.id)}"` };
-    else if (onHold) note = { cls: 'err', text: 'Unavailable while the account is on hold. Check claude.ai and reconnect once cleared.' };
-    else if (cooling) note = { cls: 'warn', text: `Every account for these models is cooling down. Back at ${when(cooling.until)}.` };
-    else note = { cls: '', text: 'Every account that serves these models is turned off.' };
-  }
-  return { ...f, route, chips, note, off: !usable };
-}
-
-function famHTML(f, q) {
-  const onlyText = (c) => (c.only.length === 1 ? acctLabel(c.only[0]) : plural(c.only.length, 'account'));
-  const chipTitle = (c) => [
-    c.prefix ? `${c.id} only goes to ${c.only.length ? c.only.map(acctLabel).join(', ') : `accounts with the ${c.prefix}/ prefix`}` : '',
-    c.target ? `${c.prefix ? c.base : c.id} is an alias for ${c.target}` : '',
-    modelCapabilitiesText(modelInfo(c.id)),
-    c.bad ? `${c.id} is failing` : '',
-    c.added ? 'You added this model; it goes once Fusebox knows it' : '',
-  ].filter(Boolean).join('. ') || `Copy ${c.id}`;
-  const idChipHTML = (c) => `<button class="idchip${c.target ? ' alias' : ''}${c.added ? ' added' : ''}${c.bad ? ' bad' : ''}${f.off ? ' off' : ''}${q ? ' hit' : ''}" type="button" data-act="copy-model" data-id="${esc(c.id)}" title="${esc(chipTitle(c))}">${c.prefix ? `<span><span class="pfx">${esc(c.prefix)}/</span>${esc(c.base)}</span>` : esc(c.id)}${c.target ? `<span class="to">→ ${esc(c.target)}</span>` : ''}${c.prefix && c.only.length ? `<span class="to">only ${esc(onlyText(c))}</span>` : ''}${c.added ? '<span class="tag">added</span>' : ''}${c.bad ? '<span class="dot s6 err"></span>' : ''}</button>`;
-  const chipHTML = (c) => (c.added ? `<span class="idchip-pair">${idChipHTML(c)}<button class="idchip-x" type="button" data-act="remove-model" data-id="${esc(c.id)}" data-provider="${esc(c.provider)}" aria-label="Remove ${esc(c.id)}" title="Remove ${esc(c.id)}">×</button></span>` : idChipHTML(c));
-  // Families of a provider that takes added models end with a "+ Add" chip.
-  const addChip = !q && !f.compat && addModelProviders().includes(f.logoKey[0]) ? `<button class="idchip add" type="button" data-act="add-model" data-provider="${f.logoKey[0]}" title="Add a ${esc(f.name)} model Fusebox doesn't list yet">+ Add</button>` : '';
-  const stepHTML = (r, i, short) => {
-    const a = accountById(r.account);
-    const t = routeStepText(r, a);
-    const sub = `${provName(a)}${planName(a) ? ` ${planName(a)}` : ''}${r.serves < f.route.models ? ` · ${r.serves} of ${f.route.models} models` : ''}`;
-    return `<button class="rstep" type="button" data-act="open-acc" data-id="${esc(a.id)}"><span class="idx">${i + 1}</span><span class="dot s7 ${acctState(a).dot}"></span>${acctLogo(a, 15)}
-      <span class="nm"><span${a.disabled ? ' class="off"' : ''}>${esc(acctLabel(a))}</span>${short ? '' : `<span>${esc(sub)}</span>`}</span>
-      <span class="txt ${t.cls}">${r.next ? '<span class="next-tag">Next</span>' : ''}${esc(short ? t.short : t.txt)}</span></button>`;
-  };
-  const countLabel = q ? `${f.chips.length} of ${f.ids.length} ids` : plural(f.ids.length, 'id');
-  const note = f.note ? `<div class="fam-note ${f.note.cls}"><span>${esc(f.note.text)}</span>${f.note.act ? `<button class="btn sm" type="button" ${f.note.data}>${esc(f.note.act)}</button>` : ''}</div>` : '';
-  const chips = `<div class="chipset" style="gap:6px">${f.chips.map(chipHTML).join('')}${addChip}</div>${note}`;
-  if (mob()) {
-    return `<section class="card m-fam" data-fam="${esc(f.key)}" aria-label="${esc(f.name)}">
-      <div class="m-fam-head">${logo(f.logoKey[0], f.logoKey[1], null, 18)}<span class="nm">${esc(f.name)}</span><span class="pat">${esc(famPattern(f))}</span><span class="grow"></span><span class="meta" style="font-size:12px">${countLabel}</span></div>
-      ${f.route.rows.length ? `<div class="m-route">${f.route.rows.map((r, i) => stepHTML(r, i, true)).join('')}</div>` : ''}
-      ${chips}</section>`;
-  }
-  return `<div class="fam" role="row" data-fam="${esc(f.key)}">
-      <div class="fam-name">${logo(f.logoKey[0], f.logoKey[1])}<div class="cell2"><span>${esc(f.name)}</span><span class="pat">${esc(famPattern(f))}</span><span class="meta" style="font-size:12px">${countLabel}</span></div></div>
-      <div class="fam-ids">${chips}</div>
-      <div class="route-col"><span class="capsm">Route order · ${quotaWord()}</span>${f.route.rows.map((r, i) => stepHTML(r, i, false)).join('') || '<span class="dim" style="font-size:12px">No account serves these right now.</span>'}</div>
-    </div>`;
-}
-
-// What the model list shows of the last hour's failures: each model failing three or
-// more times, with how often and its latest error.
-let modelFails = new Map();
-function failureMarks(fails) {
-  const marks = new Map();
-  for (const [m, l] of Object.entries(fails)) if (l.length >= 3) marks.set(m, `${l.length}\u0000${l[0].status}\u0000${l[0].error || ''}`);
-  return marks;
-}
-
-// A live request reaches the model list only through those failures: when they change,
-// only the families of the models concerned are redrawn.
-function patchModelFailures() {
-  const root = $('#models-root');
-  if (!root || !S.routes) return;
-  const fails = failuresByModel();
-  const marks = failureMarks(fails);
-  const changed = new Set([...marks.keys(), ...modelFails.keys()].filter((m) => marks.get(m) !== modelFails.get(m)));
-  if (!changed.size) return;
-  const q = S.modelFilter.trim().toLowerCase();
-  for (const f of modelFamilies()) {
-    if (!f.ids.some((id) => changed.has(id))) continue;
-    const v = famView(f, fails, q);
-    if (!v.chips.length) continue;
-    const el = root.querySelector(`[data-fam="${CSS.escape(f.key)}"]`);
-    if (!el) return patch('models-root', modelsBodyHTML);
-    replaceHTML(el, famHTML(v, q));
-  }
-  modelFails = marks;
-}
-
 // ---------------------------------------------------------------- notifications
 
 // Push notifications for this device (Config, Notifications). The server decides what
@@ -3853,7 +2349,7 @@ function pushAskHTML() {
   const off = p.busy ? 'disabled' : '';
   return `<section class="notice push-ask" aria-labelledby="push-ask-title"><div class="cell2"><h2 id="push-ask-title">Turn on notifications?</h2>
       <p>Fusebox can tell this device when something needs you, such as an expired sign-in, even when it isn\u2019t open.</p>
-      ${p.msg ? `<p class="err" role="alert">${esc(p.msg)}</p>` : ''}</div>
+      ${p.msg ? `<p class="err" role="alert">${esc(privateText(p.msg))}</p>` : ''}</div>
     <div class="push-actions"><button type="button" class="btn ghost" data-act="push-later" ${off}>Not now</button><button type="button" class="btn primary" data-act="push-on" ${off}>Turn on</button></div></section>`;
 }
 
@@ -3861,7 +2357,7 @@ function pushLater() {
   S.push.later = true;
   store.set('push-ask', String(Date.now()));
   patchPush();
-  toast('You can turn them on under Config, Notifications');
+  toast('You can turn them on in Settings, under Notifications');
 }
 
 function pushDeviceHTML() {
@@ -3895,9 +2391,9 @@ function pushDeviceInner() {
   const day = (iso) => new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
   const others = (p.status?.subscriptions || []).filter((d) => d !== mine);
   return `<div class="cfg-list-head"><div class="cell2"><h3>This device</h3><p class="cfg-description">${esc(text)}</p></div>${actions ? `<div class="push-actions">${actions}</div>` : ''}</div>
-    ${p.msg ? `<p class="msg err" role="alert">${esc(p.msg)}</p>` : ''}
+    ${p.msg ? `<p class="msg err" role="alert">${esc(privateText(p.msg))}</p>` : ''}
     ${others.length ? `<div class="push-devices"><span class="label">Other devices</span>${others.map((d) => `<div class="push-device">
-      <span class="dot s6 ok" aria-hidden="true"></span><span class="grow"><span>${esc(d.label)}</span><span class="meta">${esc(d.origin.replace(/^https?:\/\//, ''))} \u00b7 added ${esc(day(d.created_at))}</span></span>
+      <span class="dot s6 ok" aria-hidden="true"></span><span class="grow"><span>${esc(d.label)}</span><span class="meta">${esc(S.private ? HIDDEN : d.origin.replace(/^https?:\/\//, ''))} \u00b7 added ${esc(day(d.created_at))}</span></span>
       <button type="button" class="btn sm" data-act="push-remove" data-id="${esc(d.id)}" ${p.busy ? 'disabled' : ''} aria-label="Remove ${esc(d.label)}">Remove</button></div>`).join('')}</div>` : ''}`;
 }
 
@@ -3975,14 +2471,11 @@ async function startLogin(provider) {
   S.panel = provider;
   if (provider === 'vertex') {
     S.login = null;
-    if (S.route !== 'accounts' || S.sub) location.hash = '#/accounts';
-    else { patch('acct-panel', panelHTML); patch('acct-head', accountHeadHTML); }
-    $('textarea[name="json"]')?.focus();
+    openPanel('vertex');
     return;
   }
   S.login = { provider, status: 'starting' };
-  if (S.route !== 'accounts' || S.sub) location.hash = '#/accounts';
-  else { patch('acct-panel', panelHTML); patch('acct-head', accountHeadHTML); }
+  openPanel(provider);
   // Open the tab synchronously so popup blockers allow it.
   const tab = window.open('about:blank', '_blank');
   try {
@@ -4049,11 +2542,10 @@ async function submitVertex(form) {
     S.panel = 'vertex-done';
     S.login = { provider: 'vertex', status: 'done', message: r.label };
     patch('acct-panel', panelHTML);
-    patch('acct-head', accountHeadHTML);
     refreshAccounts();
   } catch (e) {
     msg.className = 'msg err';
-    msg.textContent = e.message;
+    msg.textContent = privateText(e.message);
     btn.disabled = false;
     btn.textContent = 'Add service account';
   }
@@ -4067,13 +2559,12 @@ async function submitKey(form) {
   btn.disabled = true;
   try {
     await api('/keys', { method: 'POST', body: JSON.stringify(data) });
-    S.panel = null;
-    patch('acct-panel', panelHTML);
-    patch('acct-head', accountHeadHTML);
+    closeSide();
+    toast('Key added');
     refreshAccounts();
   } catch (e) {
     msg.className = 'msg err';
-    msg.textContent = e.message;
+    msg.textContent = privateText(e.message);
     btn.disabled = false;
   }
 }
@@ -4117,8 +2608,8 @@ async function accountAction(act, id) {
     } else if (act === 'delete') {
       S.confirm = null;
       await api(`/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      if (S.drawer === id) closeDrawer();
-      if (S.route === 'accounts' && S.sub === id) location.hash = '#/accounts';
+      if (S.drawer === id) closeSide();
+      toast('Account removed');
     }
   } catch (e) {
     if (a) a.last_error = e.message;
@@ -4169,20 +2660,43 @@ async function copy(btn) {
   setTimeout(() => { btn.innerHTML = prev; btn.classList.remove('copied'); }, 1400);
 }
 
+// An address never carries an account's or client's id while names are hidden: ids hold
+// emails. The panel or filter stays; only the address goes back to the page's own.
+const privateId = () => S.private;
+function hidePrivateAddress() {
+  if (!S.private) return;
+  const { side, query } = parseHash();
+  if (!side && !query.size) return;
+  history.replaceState(null, '', PAGE_HASH[S.route] || '#/home');
+  routedQuery = '';
+}
+
+function applyPrivacy() {
+  veil();
+  // What was shown on purpose is hidden again with the rest.
+  S.config.named.shown = {};
+  hidePrivateAddress();
+  // What was typed to find something can be a name or an email.
+  if (S.private && S.palette) Object.assign(S.palette, { q: '', i: 0 });
+  if (typeof settingsPrivacy === 'function') settingsPrivacy();
+  if (typeof modelsPrivacy === 'function') modelsPrivacy();
+  const paste = $('#paste-url')?.value;
+  render();
+  renderSide({ force: true });
+  if (S.palette) { renderPalette(true); $('#pal-q')?.focus(); }
+  if (paste && $('#paste-url')) $('#paste-url').value = paste;
+}
 function togglePrivacy() {
   S.private = !S.private;
   store.set('private', S.private ? '1' : '0');
-  const paste = $('#paste-url')?.value;
   const focused = document.activeElement?.hasAttribute('data-privacy');
-  render();
-  if (S.palette) renderPalette();
-  if (paste && $('#paste-url')) $('#paste-url').value = paste;
+  applyPrivacy();
   if (focused) $$('[data-privacy]').find((b) => b.offsetParent)?.focus();
 }
 
 // Clicking anywhere on a row opens its account, unless the click was on a control.
 document.addEventListener('click', (e) => {
-  if (e.target.closest('[data-act], a, button, input, select, textarea, label, summary')) return;
+  if (e.target.closest('[data-act], a, button, input, select, textarea, label, summary') || String(getSelection() || '')) return;
   const row = e.target.closest('[data-open]');
   if (row) openAccount(row.dataset.open);
 });
@@ -4196,47 +2710,38 @@ document.addEventListener('click', (e) => {
     case 'confirm-page-refresh': $('#page-refresh-modal').close(); return refreshPage(true);
     case 'cancel-page-refresh': return $('#page-refresh-modal').close();
     case 'copy': return copy(el);
-    case 'copy-model': return copyText(id).then(() => toast(`Copied ${id}`));
-    case 'add-model': return openAddModel(el.dataset.provider);
-    case 'close-add-model': S.addModel = null; return patchModelsPanel();
-    case 'add-model-provider':
-      Object.assign(S.addModel, { provider: id, picked: true, model: $('#models-panel input[name="model"]')?.value || '' });
-      patchModelsPanel();
-      return $('#models-panel input[name="model"]')?.focus();
-    case 'check-models': return checkModels(el);
-    case 'open-play': return openPlay();
-    case 'close-play': return closePlay();
-    case 'stop-play': return stopPlay();
-    case 'play-mode': return setPlayMode(id);
-    case 'remove-model': return removeModel(id, el.dataset.provider);
-    case 'dismiss-removed':
-      store.set('removedSeen', (S.routes?.removed_models || []).map((r) => r.at).sort().pop() || new Date().toISOString());
-      return patchModelsPanel();
     case 'privacy': return togglePrivacy();
     case 'push-later': return pushLater();
     case 'push-on': case 'push-off': case 'push-test': case 'push-remove': return pushAction(act, id);
     case 'palette': return openPalette();
     case 'close-palette': return closePalette();
-    case 'faults': return toggleFaults(el);
-    case 'close-faults': return closeFaults();
-    case 'alert-open': return runAlert(id);
     case 'fault-dismiss': return dismissFault(id);
-    case 'faults-restore': return restoreFaults();
+    case 'faults-restore': return showNeeds();
     case 'open-acc': return openAccount(id);
-    case 'close-drawer': return closeDrawer();
-    case 'to-list': location.hash = '#/accounts'; return;
+    case 'open-side': return openSide(el.dataset.kind, id);
+    case 'close-side': return closeSide();
+    case 'back-side': return backSide();
+    case 'open-client': return SIDES.client ? openSide('client', id) : (location.hash = '#/clients');
+    case 'client-spending': return openNamedClientUsage(id, el.dataset.scope || 'month');
+    case 'spend-today': return typeof usageOpenToday === 'function' ? usageOpenToday() : (location.hash = '#/activity');
+    case 'account-requests': closeSide({ route: true }); return openRequests({ acc: id });
+    case 'usage-history': return openUsageCollection();
+    case 'need-hide': return hideNeed(id);
+    case 'needs-toggle': S.needsOpen = !S.needsOpen; return patchChanged('home-needs', needsHTML);
+    case 'go': location.hash = id; return;
+    case 'show-failed': closeSide({ route: true }); return openRequests({ show: 'errors', acc: id || null });
+    case 'home-sort':
+      S.homeSort = id;
+      if (id === 'out') store.del('home-sort'); else store.set('home-sort', id);
+      return patchHome();
+    case 'home-models':
+      S.homeModels = !S.homeModels;
+      store.set('home-models', S.homeModels ? '1' : '0');
+      return patchHome();
     case 'reveal-config':
       S.config.reveal = true;
       render();
       return $('#cfg-yaml')?.focus();
-    case 'quota-display':
-      setQuotaDisplay(id);
-      return;
-    case 'acct-filter':
-      S.acctFilter = id;
-      patch('acct-filters', acctFiltersHTML);
-      patch('acct-timeline', resetTimelineHTML);
-      return patch('acct-list', accountListHTML);
     case 'priority': return setPriority(id, Number(el.dataset.value));
     case 'watch-link': return watchLink(id, $('#watch-collector')?.value || null);
     case 'watch-unlink-ask': S.watchConfirm = id; return patch('det-root', detailBodyHTML);
@@ -4253,51 +2758,12 @@ document.addEventListener('click', (e) => {
       return $(`[data-act="${act}"][data-value="${el.dataset.value}"]`)?.focus();
     case 'filter-session':
       e.stopPropagation();
-      S.reqSess = id;
-      S.reqChip = 'all';
-      S.openReq = null;
-      closeDrawer();
-      if (S.route !== 'requests') { location.hash = `#/requests?sess=${encodeURIComponent(id)}`; return; }
-      syncRequestsHash();
-      return refreshRequests();
-    case 'clear-pill':
-      if (id === 'acc') S.reqAcc = null; else S.reqSess = null;
-      syncRequestsHash();
-      refreshRequests();
-      return $('#req-filter')?.focus();
+      closeSide({ route: true });
+      return openRequests({ sess: id });
     case 'req-chip':
       S.reqChip = id;
-      S.openReq = null;
+      syncRequestsHash();
       return refreshRequests();
-    case 'toggle-req': {
-      if (e.target.closest('.why, .m-why') && !e.target.closest('.tr, .l1')) return;
-      const rid = Number(id);
-      S.openReq = S.openReq === rid ? null : rid;
-      const r = S.requests.find((x) => x.id === rid);
-      const item = $(`#req-body [data-req="${rid}"]`);
-      for (const other of $$('#req-body .open')) {
-        const oid = Number(other.dataset.req);
-        const or = S.requests.find((x) => x.id === oid);
-        if (or && oid !== rid) other.outerHTML = mob() ? reqMobileHTML(or) : reqItemHTML(or);
-      }
-      if (item && r) item.outerHTML = mob() ? reqMobileHTML(r) : reqItemHTML(r);
-      return $(`#req-body [data-req="${rid}"] .req-toggle`)?.focus({ preventScroll: true });
-    }
-    case 'clear-filter':
-      S.filter = '';
-      return refreshRequests() || $('#req-filter')?.focus();
-    case 'clear-model-filter':
-      S.modelFilter = '';
-      $('#model-filter').value = '';
-      patch('models-root', modelsBodyHTML);
-      return $('#model-filter')?.focus();
-    case 'view-model':
-      S.filter = id;
-      S.reqAcc = null;
-      S.reqSess = null;
-      S.reqChip = 'errors';
-      location.hash = '#/requests';
-      return;
     case 'download-setup':
       return downloadSetup(el.dataset.text, el.dataset.filename);
     case 'snippet':
@@ -4317,17 +2783,11 @@ document.addEventListener('click', (e) => {
       return startLogin(el.dataset.provider);
     case 'signin-again': {
       const a = accountById(id);
-      closeDrawer();
       return a && signInAgain(a);
     }
     case 'open-panel':
       return openPanel(el.dataset.panel);
-    case 'close-panel':
-      S.panel = null;
-      S.login = null;
-      clearTimeout(pollTimer);
-      patch('acct-panel', panelHTML);
-      return patch('acct-head', accountHeadHTML);
+    case 'close-panel': return closeSide();
     case 'key-provider':
       S.keyProvider = id;
       return patch('acct-panel', panelHTML);
@@ -4347,7 +2807,7 @@ document.addEventListener('click', (e) => {
       return bankedAction(act, id, el.dataset.resolution);
     case 'toggle': case 'refresh': case 'reset': case 'delete':
       e.stopPropagation();
-      if (act === 'reset') toast('Cooldowns cleared');
+      if (act === 'reset') toast('Pause ended');
       return accountAction(act, id);
     case 'test':
       e.stopPropagation();
@@ -4369,19 +2829,9 @@ document.addEventListener('input', (e) => {
     S.billing.date = e.target.value;
   } else if (e.target.id === 'req-filter') {
     S.filter = e.target.value;
-    S.openReq = null;
     const base = visibleRequests();
     patch('req-tools', reqToolsHTML, base);
     patch('req-list', reqListHTML, base);
-  } else if (e.target.closest('form[data-form="add-model"]') && S.addModel) {
-    // Pick the provider from the name until one is chosen by hand.
-    S.addModel.model = e.target.value;
-    const guess = !S.addModel.picked && guessProvider(e.target.value);
-    if (guess && guess !== S.addModel.provider) {
-      S.addModel.provider = guess;
-      for (const b of $$('[data-act="add-model-provider"]')) b.setAttribute('aria-pressed', String(b.dataset.id === guess));
-      e.target.placeholder = MODEL_EXAMPLE[guess] || '';
-    }
   } else if (e.target.classList.contains('setup-model-select')) {
     S.setupModels[e.target.dataset.setupScope] = e.target.value;
     const id = e.target.id;
@@ -4402,9 +2852,6 @@ document.addEventListener('input', (e) => {
     store.set('snippet', S.snippet);
     refreshSetups();
     document.getElementById(select)?.focus();
-  } else if (e.target.id === 'model-filter') {
-    S.modelFilter = e.target.value;
-    patch('models-root', modelsBodyHTML);
   } else if (e.target.id === 'pal-q' && S.palette) {
     S.palette.q = e.target.value;
     S.palette.i = 0;
@@ -4424,7 +2871,7 @@ document.addEventListener('click', (e) => {
 
 // Keeps Tab inside an open drawer or palette.
 function trapFocus(e, root) {
-  const targets = $$('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])', root).filter((el) => el.offsetParent);
+  const targets = $$('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])', root).filter((el) => el.offsetParent);
   if (!targets.length) return;
   const first = targets[0], last = targets.at(-1);
   if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
@@ -4438,12 +2885,12 @@ document.addEventListener('keydown', (e) => {
   if (modKey && key.toLowerCase() === 'k') { e.preventDefault(); if (S.palette) closePalette(); else openPalette(); return; }
   if (resetModal.open) return;
   if (key === 'Escape') {
-    if (S.palette) { e.preventDefault(); closePalette(); } else if (S.faults) closeFaults(); else if (S.drawer) closeDrawer();
+    if (S.palette) { e.preventDefault(); closePalette(); } else if (S.side) { if (S.sideBack.length) backSide(); else closeSide(); }
     return;
   }
   if (key === 'Tab') {
     if (S.palette) return trapFocus(e, $('.palette'));
-    if (S.drawer) return trapFocus(e, $('#drawer'));
+    if (S.side) return trapFocus(e, $('#drawer'));
   }
   if (S.palette) {
     const P = S.palette;
@@ -4456,8 +2903,7 @@ document.addEventListener('keydown', (e) => {
   if (modKey || e.altKey) return;
   if (e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
   if (S.locked || !S.overview) return;
-  if (key === 'u' || key === 'U') { setQuotaDisplay(S.quotaDisplay === 'used' ? 'remaining' : 'used'); toast(S.quotaDisplay === 'used' ? 'Showing quota used' : 'Showing quota remaining'); }
-  else if (key === '.') togglePrivacy();
+  if (key === '.') togglePrivacy();
   else if (key === '/') { e.preventDefault(); openPalette(); }
   else if (key === 'c' || key === 'C') openPanel('connect');
 });
@@ -4469,7 +2915,6 @@ document.addEventListener('submit', async (e) => {
   const kind = form.dataset.form;
   if (kind === 'paste') return submitPaste(form);
   if (kind === 'key') return submitKey(form);
-  if (kind === 'add-model') return submitAddModel(form);
   if (kind === 'billing') return saveBilling(form.dataset.id, form.elements.date.value);
   if (kind === 'vertex') return submitVertex(form);
   if (kind === 'unlock') {
@@ -4511,8 +2956,8 @@ function showRefreshFeedback(text = '', pull = 0) {
 }
 
 function positionRefreshFeedback() {
-  const header = mob() ? $('#mbar') : $('#bar');
-  refreshIndicator.style.setProperty('--refresh-top', `${header.getBoundingClientRect().bottom}px`);
+  // Beside the rail there is no header above the page.
+  refreshIndicator.style.setProperty('--refresh-top', `${mob() ? $('#mbar').getBoundingClientRect().bottom : 0}px`);
 }
 
 function confirmPageRefresh() {
@@ -4521,6 +2966,8 @@ function confirmPageRefresh() {
   $('[data-act="cancel-page-refresh"]', $('#page-refresh-modal')).focus();
 }
 
+// Anything typed on any page that loading the page again would lose.
+const editsWaiting = () => configDirty() || rawDirty() || draftsWaiting() || modelEditsWaiting() || !!S.config.webhooks?.draft?.trim();
 async function refreshPage(discard = false) {
   if (pageRefreshBusy || $('#page-refresh-modal').open) return;
   if (S.config.busy || S.play?.busy) {
@@ -4528,7 +2975,7 @@ async function refreshPage(discard = false) {
     toast('Wait for the current operation to finish before refreshing.');
     return;
   }
-  if (!discard && (configDirty() || rawDirty())) return confirmPageRefresh();
+  if (!discard && editsWaiting()) return confirmPageRefresh();
   pageRefreshBusy = true;
   for (const button of $$('[data-act="refresh-page"]')) button.disabled = true;
   positionRefreshFeedback();
@@ -4543,7 +2990,7 @@ async function refreshPage(discard = false) {
     // Edits or a save may have started while the health check was in flight.
     if (S.config.busy || S.play?.busy) {
       toast('Wait for the current operation to finish before refreshing.');
-    } else if (!discard && (configDirty() || rawDirty())) {
+    } else if (!discard && editsWaiting()) {
       confirmPageRefresh();
     } else {
       pageRefreshDiscard = discard;
@@ -4568,7 +3015,7 @@ function installPullToRefresh() {
   document.documentElement.classList.add('ios-pull-refresh');
   const threshold = 80;
   let gesture = null;
-  const blocked = () => pageRefreshBusy || S.drawer || S.palette || S.faults || S.panel || S.addModel || S.config.review || document.querySelector('dialog[open]');
+  const blocked = () => pageRefreshBusy || S.side || S.palette || S.addModel || S.config.review || document.querySelector('dialog[open]');
   const reset = () => { gesture = null; if (!pageRefreshBusy) showRefreshFeedback(); };
   const ignored = 'a, button, input, select, textarea, label, summary, [contenteditable]:not([contenteditable="false"]), [role="slider"], [data-no-pull-refresh], .mtabs, #layer, dialog, pre, code';
   document.addEventListener('touchstart', (event) => {
@@ -4616,39 +3063,59 @@ function installPullToRefresh() {
 
 // ---------------------------------------------------------------- routing + timers
 
-// #/overview, #/accounts, #/accounts/{id}, #/requests?acc=…&sess=…, #/models, #/config/{section}
+// #/home, #/accounts/{id} (its panel over Home), #/clients, #/clients/{id}, #/models,
+// #/models/{id}, #/activity, #/requests?acc=…&sess=…&show=…, #/settings, #/settings/{section}.
+// The addresses from before (#/overview, #/accounts, #/usage, #/config/…) keep working:
+// notifications sent earlier and people's bookmarks use them.
+const ALIAS = { home: 'overview', activity: 'usage', settings: 'config' };
 function parseHash() {
   const raw = location.hash.replace(/^#\/?/, '');
   const [path, query = ''] = raw.split('?');
-  const [route, ...rest] = path.split('/');
-  return { route: ROUTES.includes(route) ? route : 'overview', sub: rest.length ? decodeURIComponent(rest.join('/')) : null, query: new URLSearchParams(query) };
+  const [first, ...rest] = path.split('/');
+  let route = ALIAS[first] || first;
+  let sub = null;
+  try { sub = rest.length ? decodeURIComponent(rest.join('/')) || null : null; } catch {}
+  let side = null;
+  if (route === 'accounts') { route = 'overview'; if (sub) side = { kind: 'account', id: sub }; sub = null; }
+  if (route === 'config' && ['clients', 'models'].includes(sub)) { route = sub; sub = null; }
+  if (route === 'clients' && sub) side = { kind: 'client', id: sub };
+  if (route === 'models' && sub) side = { kind: 'model', id: sub };
+  return { route: ROUTES.includes(route) ? route : 'overview', sub: route === 'config' ? sub : null, side, query: new URLSearchParams(query) };
 }
 
+let routedQuery = null;
 function onRoute() {
+  const { route, sub, side, query } = parseHash();
+  // Only the side panel changed: the page under it stays as it is.
+  if (S.overview && !S.locked && routedQuery !== null && route === S.route && sub === S.sub && query.toString() === routedQuery) {
+    if (S.palette) closePalette();
+    if (sideKey(side) === sideKey(S.side)) return hidePrivateAddress();
+    if (!side) return closeSide({ route: true });
+    closeSide({ route: true });
+    openSide(side.kind, side.id, { route: true });
+    return hidePrivateAddress();
+  }
   closeResetModal();
   closeLayers();
-  const { route, sub, query } = parseHash();
   const from = S.route;
-  const prevSub = S.sub;
   S.route = route;
-  S.sub = route === 'accounts' || route === 'config' ? sub : null;
+  S.sub = sub;
   S.confirm = null;
-  if (route === 'requests') {
-    S.reqAcc = query.get('acc');
-    S.reqSess = query.get('sess');
-    if (from !== 'requests') S.openReq = null;
-  }
+  routedQuery = query.toString();
+  if (route === 'requests') readRequestsHash(query);
   if (route === 'config') {
-    if (S.sub && CONFIG_SECTIONS.some(([id]) => id === S.sub) && !(S.config.section === 'yaml' && S.sub !== 'yaml' && rawDirty())) S.config.section = S.sub;
-  } else Object.assign(S.config, { msg: null, reveal: false, named: namedIdle() });
-  // Reopening an account's page shows its activity afresh.
-  if (route === 'accounts' && S.sub && (from !== 'accounts' || prevSub !== S.sub) && S.overview) loadActivity(S.sub, true);
+    settingsGo(sub);
+  } else if (from === 'config') Object.assign(S.config, { msg: null, reveal: false });
+  // A name typed for a new client is still there when they come back.
+  // The object stays the one a save that is still going writes to, and why one failed stays too.
+  if (route !== 'clients') Object.assign(S.config.named, namedIdle(), { create: S.config.named.create, failed: S.config.named.failed });
   if (route === 'models' && S.overview && (S.routesStale || !S.routes)) loadRoutes();
   render();
   if (S.overview && needsLog()) loadRequests();
-  if (route === 'accounts' && !S.sub && S.panel === 'key') $('#acct-panel input')?.focus();
-  if (!(route === 'usage' && Usage.drawerOpen)) view.focus({ preventScroll: true });
+  view.focus({ preventScroll: true });
   window.scrollTo(0, 0);
+  if (side) openSide(side.kind, side.id, { route: true });
+  hidePrivateAddress(); // also for an address from before names were hidden
 }
 
 // Countdowns, "ago" times, reset deadlines and expiring quota windows, once a second in
@@ -4663,7 +3130,7 @@ function setTimerText(el, text) {
 function tickTimers() {
   syncLocalTime();
   const now = Date.now();
-  let expired = S.accounts.some((a) => a.last_error_until && Date.parse(a.last_error_until) <= now);
+  let expired = (S.accounts || []).some((a) => a.last_error_until && Date.parse(a.last_error_until) <= now);
   let quota = false;
   for (const el of document.querySelectorAll(TIMED)) {
     const d = el.dataset;
@@ -4690,26 +3157,32 @@ async function pollOverview() {
   overviewAt = Date.now();
   try {
     S.overview = await api('/overview');
-    if (S.route === 'overview') { patchFigures(); patchBars(); }
-    if (S.route === 'accounts' && S.sub) loadActivity(S.sub, true);
+    if (S.route === 'overview') patchHomeLive();
+    if (S.drawer) loadActivity(S.drawer, true);
   } catch {}
 }
 setInterval(() => { if (!document.hidden && Date.now() - overviewAt >= 30000) pollOverview(); }, 60000);
 
+setInterval(() => { if (!document.hidden && S.overview && !S.locked) { expireForecast(); loadForecast(); loadHomeClients(); } }, 30000);
+
 window.addEventListener('beforeunload', (e) => {
-  if (!pageRefreshDiscard && (configDirty() || rawDirty())) e.preventDefault();
+  if (!pageRefreshDiscard && editsWaiting()) e.preventDefault();
 });
 
 window.addEventListener('storage', (e) => {
-  if (e.key === `${STORE}quota-display` || e.key === null) setQuotaDisplay(e.newValue, false);
-  if (e.key === `${STORE}private`) { S.private = e.newValue === '1'; render(); }
+  if (e.key === `${STORE}private`) { S.private = e.newValue === '1'; applyPrivacy(); }
 });
 
 // Crossing the phone breakpoint switches layouts.
-PHONE.addEventListener('change', () => { closeFaults(); render(); });
-addEventListener('resize', () => { if (S.faults && !mob()) renderFaultsMenu(); });
+PHONE.addEventListener('change', render);
 
+// The panel the page was opened with: its address is gone at once while names are hidden,
+// also when Fusebox doesn't answer or asks for its key first.
+let openedAt = null;
+window.addEventListener('hashchange', () => { openedAt = null; });
 async function boot() {
+  openedAt ||= parseHash();
+  hidePrivateAddress();
   render();
   try {
     await loadAll();
@@ -4720,11 +3193,19 @@ async function boot() {
     return;
   }
   render();
+  // Every page's Home tab counts what needs you: accounts, and clients held up by a budget.
+  loadForecast();
+  loadHomeClients();
+  // The panel an address names opens once its page is there, unless they went on meanwhile.
+  const { side, query } = openedAt || parseHash();
+  openedAt = null;
+  routedQuery = S.private ? '' : query.toString();
+  if (side && !S.side) openSide(side.kind, side.id, { route: true });
   if (!ws || ws.readyState > 1) connectLive();
   if (pushAskable() && !S.push.loaded && !S.push.loading) loadPush();
 }
 
-$('#layer').innerHTML = '<div id="lay-faults"></div><div id="lay-drawer"></div><div id="lay-pal"></div>';
+$('#layer').innerHTML = '<div id="lay-drawer"></div><div id="lay-pal"></div>';
 window.addEventListener('hashchange', onRoute);
 document.addEventListener('visibilitychange', resume);
 addEventListener('pageshow', (e) => { if (e.persisted) resume(); });
@@ -4741,9 +3222,9 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
 {
   const { route, sub, query } = parseHash();
   S.route = route;
-  S.sub = route === 'accounts' || route === 'config' ? sub : null;
-  if (route === 'requests') { S.reqAcc = query.get('acc'); S.reqSess = query.get('sess'); }
-  if (route === 'config' && sub && CONFIG_SECTIONS.some(([id]) => id === sub)) S.config.section = sub;
+  S.sub = sub;
+  if (route === 'requests') readRequestsHash(query);
+  if (route === 'config') settingsGo(sub);
 }
 installPullToRefresh();
 boot();

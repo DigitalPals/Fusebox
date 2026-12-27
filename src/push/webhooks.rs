@@ -116,6 +116,7 @@ fn event_name(e: Event) -> &'static str {
         Event::ClientAddress => "client_new_address",
         Event::BankedReset => "banked_reset",
         Event::Renewal => "subscription_renewal",
+        Event::RunsOutEarly => "runs_out_early",
         Event::Quiet => "quiet",
     }
 }

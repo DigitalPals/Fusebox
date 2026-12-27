@@ -1,7 +1,7 @@
 # Source addresses
 
 Fusebox records where each request came from: the Requests page shows it with the client
-key, Config, Clients lists the addresses each named key was used from and what is
+key, its panel on Clients lists the addresses each named key was used from and what is
 connected now, and a named key can be limited to some addresses. This page explains where
 the address comes from, and when it can be trusted.
 
@@ -61,7 +61,7 @@ key that is used through the forwarder.
 
 - **Requests page:** each request's source and key; the filter matches addresses and
   Tailscale users. Pinned sessions on an account's page show them too.
-- **Config, Clients:** each named key's addresses, with first and last use and a request
+- **Clients**, in a client's panel: each named key's addresses, with first and last use and a request
   count: the 20 most recent are shown, of up to 32 seen in the last half year and kept in
   `<auth-dir>/.client-addresses.state`,
   and **Connected now**: every key and address with requests in flight, open WebSockets, or a

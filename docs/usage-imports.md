@@ -27,7 +27,7 @@ Claude imports use assistant `message.id` and separate `requestId` when present,
 
 ## Enroll and run a collector
 
-Create a collector using the management API or Usage page, protected by existing management authentication. Enrollment/rotation returns a `fbxc_` credential once. The server stores only its SHA-256 hash. Each enrollment has a stable UUID; rotating retains that identity and immediately invalidates the old credential. Revocation also invalidates it. Collector credentials are rejected by management and inference routes, even when anonymous loopback access is otherwise enabled.
+Create a collector using the management API or **Settings, Advanced, Usage history**, protected by existing management authentication. Enrollment/rotation returns a `fbxc_` credential once. The server stores only its SHA-256 hash. Each enrollment has a stable UUID; rotating retains that identity and immediately invalidates the old credential. Revocation also invalidates it. Collector credentials are rejected by management and inference routes, even when anonymous loopback access is otherwise enabled.
 
 Install the returned raw credential on the source machine via a protected file or stdin, never an argument or environment variable:
 

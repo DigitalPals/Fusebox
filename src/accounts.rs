@@ -1307,6 +1307,11 @@ impl Account {
         out
     }
 
+    /// The models it serves, by the names its provider knows.
+    pub fn upstream_models(&self) -> Vec<String> {
+        self.public_models().iter().filter_map(|m| self.resolve(m)).collect()
+    }
+
     fn matches_cooldown_key(&self, key: &str, model: &str) -> bool {
         key == "*"
             || key == model
@@ -2498,6 +2503,43 @@ impl Pool {
                 && self.resolve_account(a, model, only).is_some()
                 && a.cooling_until(model).is_none()
         })
+    }
+
+    /// Whether new work of `from` that a limit counts can go to its provider's other accounts
+    /// now, each way clients reach `from` (its plain model names, its prefix). By the models
+    /// the limit was `used` for, or every one it counts when none is known.
+    pub fn others_can_take(&self, from: &Account, counts: impl Fn(&str) -> bool, used: &[String]) -> bool {
+        let named: Vec<(String, String)> =
+            from.public_models().into_iter().filter_map(|m| from.resolve(&m).map(|upstream| (m, upstream))).collect();
+        let listed = |of: &dyn Fn(&str) -> bool| -> Vec<String> {
+            named.iter().filter(|(_, upstream)| of(upstream)).map(|(m, _)| m.clone()).collect()
+        };
+        let mut wanted = Vec::new();
+        for model in used.iter().filter(|m| counts(m)) {
+            let known = listed(&|upstream| upstream.eq_ignore_ascii_case(model));
+            wanted.extend(if known.is_empty() { vec![model.clone()] } else { known });
+        }
+        if wanted.is_empty() {
+            wanted = listed(&counts);
+        }
+        let forced = self.force_prefix.load(std::sync::atomic::Ordering::Relaxed);
+        let plain = (from.prefix.is_none() || !forced).then_some(None);
+        let ways: Vec<Option<Only>> =
+            plain.into_iter().chain(from.prefix.clone().map(|p| Some(Only::Prefix(p)))).collect();
+        let others: Vec<Arc<Account>> = self
+            .all()
+            .into_iter()
+            .filter(|a| a.id != from.id && a.provider == from.provider && a.group == from.group)
+            .filter(|a| !a.state.lock().disabled && !a.held_out())
+            .collect();
+        !wanted.is_empty()
+            && wanted.iter().all(|model| {
+                ways.iter().all(|only| {
+                    others.iter().any(|a| {
+                        self.resolve_account(a, model, only.as_ref()).is_some() && a.cooling_until(model).is_none()
+                    })
+                })
+            })
     }
 
     pub fn resolve_account(&self, a: &Account, model: &str, only: Option<&Only>) -> Option<String> {

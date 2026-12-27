@@ -24,7 +24,7 @@ function load(S = { private: false }) {
     piece('const esc = (v) =>'), piece('function fmt(n) {'), piece('const plural = (n, word'), piece('function quotaPercent(value) {'),
     piece('const sharePercent ='), piece('const shareKey ='), piece('const windowName ='), piece('const currentShare ='),
     piece('const previousShare ='), piece('function quotaClientName(c) {'), piece('function shareRowsHTML(s'),
-    piece('function sessionQuotaText(a, s) {'), piece('const FAULT_RANK ='), piece('function faultItems(list) {'), piece('const badgeCount ='),
+    piece('function sessionQuotaText(a, s) {'), piece('const FAULT_RANK ='), piece('function faultItems(list) {'),
   ].join('\n'), context);
   return (code) => {
     const value = vm.runInContext(code, context);
@@ -41,7 +41,7 @@ test('points read as a share of the window, never rounding onto 0% or 100%', () 
 test('windows are named and keyed as the server writes them', () => {
   const run = load();
   assert.equal(run('shareKey({ name: "week" })'), 'week');
-  assert.equal(run('shareKey({ name: "week opus", model: "opus" })'), 'week opus · opus');
+  assert.equal(run('shareKey({ name: "week opus", model: "opus" })'), 'week opus');
   assert.equal(run('windowName("week opus", "opus")'), 'week opus');
   assert.equal(run('windowName("week", "opus")'), 'week opus');
   assert.equal(run('windowName("5h", null)'), '5h');
@@ -56,7 +56,7 @@ test('the last window of a kind is the newest previous share with its key', () =
   ] };
   assert.equal(run(`previousShare(${JSON.stringify(attribution)}, 'week').used`), 64);
   assert.equal(run(`previousShare(${JSON.stringify(attribution)}, '5h').resets_at`), '2026-10-17T10:00:00Z');
-  assert.equal(run(`previousShare(${JSON.stringify(attribution)}, 'week opus · opus')`), null);
+  assert.equal(run(`previousShare(${JSON.stringify(attribution)}, 'week opus')`), null);
   assert.equal(run('previousShare(undefined, "week")'), null);
   assert.equal(run('previousShare({ current: [] }, "week")'), null);
 });
@@ -82,15 +82,15 @@ test('a window lists its clients, then use from outside Fusebox and from before 
 
 test('a session says what it used of each current window, in the account\'s order', () => {
   const run = load();
-  const account = { quota_attribution: { current: [{ key: '5h', name: '5h' }, { key: 'week', name: 'week' }, { key: 'week opus · opus', name: 'week opus', model: 'opus' }] } };
+  const account = { quota_attribution: { current: [{ key: '5h', name: '5h' }, { key: 'week', name: 'week' }, { key: 'week opus', name: 'week opus', model: 'opus' }] } };
   const text = (quota) => run(`sessionQuotaText(${JSON.stringify(account)}, { quota: ${JSON.stringify(quota)} })`);
-  assert.equal(text({ week: 4.2, '5h': 11, 'week opus · opus': 0.2 }), '11% of 5h · 4% of week · <1% of week opus');
+  assert.equal(text({ week: 4.2, '5h': 11, 'week opus': 0.2 }), '11% of 5h · 4% of week · <1% of week opus');
   assert.equal(text({ week: 0 }), '');
   assert.equal(text({}), '');
   assert.equal(run(`sessionQuotaText(${JSON.stringify(account)}, {})`), '');
 });
 
-test('pace warnings go last in the menu and never count on the app badge', () => {
+test('pace warnings go last and never count on the app badge', () => {
   const run = load();
   const faults = [
     { kind: 'pace', level: 'warn', account_id: 'a', title: 'Weekly limit runs out early at this pace', detail: 'It would run out before it renews. The laptop used 61% of it.', badge: false },
@@ -108,9 +108,6 @@ test('pace warnings go last in the menu and never count on the app badge', () =>
   assert.equal(items[2].path, '#/usage');
   assert.equal(items[2].provider, 'Usage');
   assert.equal(items[3].detail, faults[0].detail);
-  assert.equal(run(`badgeCount(faultItems(${JSON.stringify(faults)}))`), 3);
-  assert.equal(run('badgeCount([{ lvl: "err" }, { lvl: "warn" }])'), 2, 'faults worked out here have no badge flag and count');
-  assert.equal(run('badgeCount([])'), 0);
 });
 
 function usage(extra = {}) {
@@ -120,7 +117,7 @@ function usage(extra = {}) {
   return (code) => vm.runInContext(code, context);
 }
 
-test('the Collection drawer shows the usage database\'s size, growth and free disk', () => {
+test('the usage history shows the usage database\'s size, growth and free disk', () => {
   assert.deepEqual([0, 512, 3400, 3.4e6, 128.4e6, 1.25e9, 12e9, null].map(UsageTools.bytes), ['0 B', '512 B', '3.4 KB', '3.4 MB', '128 MB', '1.3 GB', '12 GB', '0 B']);
   const run = usage();
   assert.equal(run('usageDatabaseHTML(null)'), '', 'nothing while the database is off');
@@ -136,6 +133,6 @@ test('the Collection drawer shows the usage database\'s size, growth and free di
   assert.doesNotMatch(html, /Levels off/, 'only once the server reports it');
   html = run(`usageDatabaseHTML(${JSON.stringify({ ...db, retention_days: 45, settles_near_bytes: 1.52e9 })})`);
   assert.match(html, /1\.5 GB<\/b><span>Levels off, 45 days/);
-  run(`Usage.drawerOpen = true; Usage.status = { health: {}, database: ${JSON.stringify(db)} }`);
-  assert.match(run('usageDrawerHTML()'), /Growth a day/);
+  run(`Usage.status = { health: {}, database: ${JSON.stringify(db)} }`);
+  assert.match(run('usageCollectionInner()'), /Growth a day/);
 });

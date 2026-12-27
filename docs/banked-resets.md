@@ -2,7 +2,7 @@
 
 ## Turning it on
 
-Banked resets are off by default, because they rely on unofficial subscription endpoints. Turn them on with **Banked resets** under Config, Connections, or in `config.yaml`:
+Banked resets are off by default, because they rely on unofficial subscription endpoints. Turn them on with **Show saved resets** in Settings, or in `config.yaml`:
 
 ```yaml
 banked-resets: true
@@ -26,7 +26,7 @@ The server rechecks identity, eligibility, and the confirmation before dispatch.
 
 With `routing: smart-quota` and banked resets enabled, new sessions prefer accounts with a valid reset expiring within seven days, before comparing ordinary weekly renewals. Expiries within an hour compete on quota and load. Account priorities, model compatibility, existing sessions and quota reserves still apply. Spent, expired, stale or unavailable resets lose their preference.
 
-Config, Routing exposes the expiry window and a separate **Automatically use expiring resets** switch. Automatic use is off by default:
+Settings has a separate **Use saved resets automatically** switch, and the expiry window under Advanced. Automatic use is off by default:
 
 ```yaml
 routing: smart-quota

@@ -395,6 +395,10 @@ pub struct Notifications {
     pub renewals: bool,
     /// The same reminder a day before; with both on, each date is reminded twice.
     pub renewals_day_before: bool,
+    /// A 5-hour or weekly limit that will likely run out before it resets, by the forecast.
+    /// Written only when on: releases from before it refuse a file that has it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub runs_out_early: bool,
     /// Chat and webhook URLs that get the same notifications (Discord, Slack, Teams,
     /// Telegram, ntfy, or any URL that takes JSON).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -412,6 +416,7 @@ impl Default for Notifications {
             banked_resets: true,
             renewals: true,
             renewals_day_before: false,
+            runs_out_early: false,
             webhooks: vec![],
         }
     }
@@ -683,6 +688,7 @@ usage:
 #   banked-resets: true        # a new reset, one used automatically, needing review, or expired unused
 #   renewals: true             # two days before a subscription charges again, or ends
 #   renewals-day-before: false # the same a day before
+#   runs-out-early: false      # a 5-hour or weekly limit will likely run out before it resets
 #   webhooks:                  # the same notifications in chat: Discord, Slack, Teams, Telegram, ntfy or any URL
 #     - https://discord.com/api/webhooks/...
 
@@ -699,7 +705,7 @@ usage:
 # background-model: gemini-3.8-flash  # Claude Code's quick Haiku calls (titles, summaries)
 
 # A key for each machine or tool, so the Usage page shows each by name and limits can
-# apply. The dashboard's Config, Clients adds them.
+# apply. The dashboard's Clients page adds them.
 named-clients: []
 #  - id: desktop
 #    label: Work desktop
@@ -1274,6 +1280,13 @@ mod tests {
         assert!(
             Config::parse("notifications:\n  renewals-day-before: true\n").unwrap().notifications.renewals_day_before
         );
+        assert!(!defaults.notifications.runs_out_early && !saved.notifications.runs_out_early);
+        assert!(
+            !serde_json::to_string(&defaults.notifications).unwrap().contains("runs-out-early"),
+            "an older release can read the file"
+        );
+        assert!(Config::parse("notifications:\n  runs-out-early: true\n").unwrap().notifications.runs_out_early);
+        assert!(Config::parse("notifications:\n  runs-out-early: often\n").is_err());
         for (text, problem) in [
             ("trusted-proxies: [example.com]\n", "trusted-proxies"),
             ("trusted-proxies: [10.0.0.0/40]\n", "trusted-proxies"),

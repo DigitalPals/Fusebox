@@ -88,7 +88,7 @@ show it as **Antigravity · Ultra**.
    usage without it. A server that takes readings but predates plans gets them without the
    plan.
 3. Show the reading on an account, either way:
-   - **Usage → Collection**, under the collector: **Show as a new account** makes a new watch-only account
+   - **Settings, Advanced, Usage history**, under the collector: **Show as a new account** makes a new watch-only account
      (`antigravity-watch-<id>.json` in the auth folder), or
    - on an existing Antigravity account, **Quota source → Watch only** with the collector
      picked. This deletes the account's Google sign-in from its file. **Stop watching** turns
@@ -96,7 +96,7 @@ show it as **Antigravity · Ultra**.
 
 The account reads **Ready** (or **Serving N** while T3 Code runs are active), **Waiting** (before the first reading), **Stale** (no reading
 for 20 minutes), **No reading** (`agy` didn't answer), **agy signed out** or **Collector
-revoked**. The last two also appear in the faults menu.
+revoked**. The last two also appear on Home, under what needs you.
 
 ## What is sent
 

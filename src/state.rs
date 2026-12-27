@@ -88,6 +88,8 @@ pub struct App {
     pub addresses: Arc<crate::addresses::Addresses>,
     /// Live activity reported by collectors (e.g. T3 Code active runs and turns).
     pub collector_live: crate::watch::CollectorLive,
+    /// What usage usually looks like, for the forecast.
+    pub forecast: crate::forecast::Cache,
 }
 
 /// Which Claude account made each advisor tool call. Advisor blocks are encrypted for
@@ -396,6 +398,7 @@ impl App {
             key_guesses: Default::default(),
             addresses,
             collector_live: Default::default(),
+            forecast: Default::default(),
         })
     }
 

@@ -148,7 +148,7 @@ Plugins are Go shared libraries loaded into CLIProxyAPI's process, and the Redis
 
 ## Running it on a server
 
-Set `host: "0.0.0.0"`, a client for each machine or tool (`named-clients`, or Config, Clients), and a `management-key` for the dashboard. In Docker the dashboard also needs a `management-key`, because browser requests reach the container from outside `localhost`. Then keep it running, for example with systemd:
+Set `host: "0.0.0.0"`, a client for each machine or tool (`named-clients`, or the dashboard's Clients page), and a `management-key` for the dashboard. In Docker the dashboard also needs a `management-key`, because browser requests reach the container from outside `localhost`. Then keep it running, for example with systemd:
 
 ```ini
 # /etc/systemd/system/fusebox.service

@@ -30,14 +30,18 @@ const KEEP_FOR_DAYS: i64 = 8;
 /// Attempts written to disk: the ones still waiting for a reading.
 const SAVE_USES: usize = 2_000;
 /// Reset times reported a little differently (Codex reports seconds-until) are one window.
-const SAME_RESET_SECONDS: i64 = 600;
+pub const SAME_RESET_SECONDS: i64 = 600;
 /// The usage endpoint and response headers round one window differently, so its
 /// readings disagree by a point or two. Only a bigger drop, or one to nothing, is a reset.
 const NOISE_POINTS: f64 = 5.0;
 /// Sessions kept per window; the smallest go first.
 const KEEP_SESSIONS: usize = 200;
-/// Finished windows kept per account, newest first.
-const KEEP_PREVIOUS: usize = 8;
+/// Finished instances kept of each window, newest first. Counted per window: several
+/// 5-hour windows finish in a day and would push the last weeks out of one shared list.
+const KEEP_PREVIOUS: usize = 4;
+/// Readings kept per window: one an hour and the latest, so a week needs 170.
+const KEEP_READINGS: usize = 200;
+const HOUR_MS: i64 = 3_600_000;
 
 /// One finished attempt on the account.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -114,6 +118,11 @@ pub struct Share {
     /// (an Antigravity group: `gemini-`, `!gemini-*carbon*`; see `quota::in_families`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covers: Vec<String>,
+    /// What the provider reported over time, as (ms since the epoch, percent used): the
+    /// first reading of each hour and the latest. A finished window keeps one: when it was
+    /// used up, else its last use when it ended. Releases without this field ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readings: Vec<(i64, f64)>,
 }
 
 impl Share {
@@ -127,8 +136,36 @@ impl Share {
             before,
             used: w.used,
             cursor: now,
+            readings: if w.used.is_finite() { vec![(now.timestamp_millis(), w.used)] } else { Vec::new() },
             ..Default::default()
         }
+    }
+
+    /// Adds the window's use at `now` to its readings. A window that is used up stays at
+    /// its first such reading: when that was is what matters later.
+    fn note(&mut self, now: DateTime<Utc>) {
+        let at = now.timestamp_millis();
+        if !self.used.is_finite() || self.readings.last().is_some_and(|(t, used)| *t >= at || *used >= 100.0) {
+            return;
+        }
+        let hour = |i: usize| self.readings[i].0.div_euclid(HOUR_MS);
+        let n = self.readings.len();
+        // The last one was only there as the latest: its hour has an earlier reading.
+        if n >= 2 && hour(n - 1) == hour(n - 2) {
+            self.readings.pop();
+        }
+        self.readings.push((at, self.used));
+        if self.readings.len() > KEEP_READINGS {
+            self.readings.remove(1);
+        }
+    }
+
+    /// Only what a finished window's use says about the next ones: how much, by when.
+    fn finish(mut self, now: DateTime<Utc>) -> Self {
+        let ended = self.resets_at.map_or(now, |r| r.min(now)).timestamp_millis();
+        let end = self.readings.iter().find(|(_, used)| *used >= 100.0).copied().unwrap_or((ended, self.used));
+        self.readings = if end.1.is_finite() { vec![end] } else { Vec::new() };
+        self
     }
 
     /// Points attributed to Fusebox attempts.
@@ -162,6 +199,15 @@ pub fn length(name: &str) -> Option<Duration> {
         "week" => Some(Duration::days(7)),
         "day" => Some(Duration::days(1)),
         n => n.strip_suffix('h').and_then(|h| h.parse::<i64>().ok()).map(Duration::hours),
+    }
+}
+
+/// Whether a window counts a model: by the families it covers, else by its own model, else
+/// every one.
+pub fn counts(scope: Option<&str>, covers: &[String], model: Option<&str>) -> bool {
+    match covers.is_empty() {
+        true => in_scope(scope, model),
+        false => model.is_some_and(|m| crate::quota::in_families(covers, m)),
     }
 }
 
@@ -224,6 +270,7 @@ impl Attribution {
                 if s.resets_at.is_none() {
                     s.resets_at = w.resets_at;
                 }
+                s.note(now);
                 self.dirty = true;
                 continue;
             }
@@ -236,8 +283,7 @@ impl Attribution {
                 None => next.before = w.used,
             }
             let finished = std::mem::replace(&mut self.current[i], next);
-            self.previous.insert(0, finished);
-            self.previous.truncate(KEEP_PREVIOUS);
+            self.keep_finished(finished.finish(now));
             if opened.is_some() && w.used > 0.0 {
                 self.attribute(i, w.used, now);
             }
@@ -249,20 +295,33 @@ impl Attribution {
     pub fn retire(&mut self, name: &str) {
         while let Some(i) = self.current.iter().position(|s| s.name == name && s.model.is_none()) {
             let finished = self.current.remove(i);
-            self.previous.insert(0, finished);
-            self.previous.truncate(KEEP_PREVIOUS);
+            self.keep_finished(finished.finish(Utc::now()));
             self.dirty = true;
         }
+    }
+
+    /// Codex moves the reset of a window nobody uses along with every reading, so unused
+    /// ones finish all day: of those in a row, only the last is kept.
+    fn keep_finished(&mut self, finished: Share) {
+        let same = |s: &Share| s.name == finished.name && s.model == finished.model;
+        if finished.used <= 0.0
+            && let Some(i) = self.previous.iter().position(same).filter(|i| self.previous[*i].used <= 0.0)
+        {
+            self.previous.remove(i);
+        }
+        let old: Vec<usize> =
+            self.previous.iter().enumerate().filter(|(_, s)| same(s)).map(|(i, _)| i).skip(KEEP_PREVIOUS - 1).collect();
+        for i in old.into_iter().rev() {
+            self.previous.remove(i);
+        }
+        self.previous.insert(0, finished);
     }
 
     /// Splits a rise over the attempts that finished since the window's last rise.
     fn attribute(&mut self, i: usize, rise: f64, now: DateTime<Utc>) {
         let (cursor, scope) = (self.current[i].cursor, self.current[i].model.clone());
         let covers = self.current[i].covers.clone();
-        let counts = |model: Option<&str>| match covers.is_empty() {
-            true => in_scope(scope.as_deref(), model),
-            false => model.is_some_and(|m| crate::quota::in_families(&covers, m)),
-        };
+        let counts = |model: Option<&str>| counts(scope.as_deref(), &covers, model);
         let pending: Vec<&Use> =
             self.uses.iter().filter(|u| u.at > cursor && u.at <= now && counts(u.model.as_deref())).collect();
         let share = &mut self.current[i];
@@ -518,5 +577,102 @@ mod tests {
         older["acct"]["history"] = serde_json::json!([{ "name": "week", "model": null, "samples": [] }]);
         let older: Saved = serde_json::from_value(older).unwrap();
         assert_eq!(older.0["acct"].attribution.current, a.current);
+    }
+
+    #[test]
+    fn readings_keep_the_first_of_each_hour_and_the_latest() {
+        let mut a = Attribution::default();
+        // The test clock starts 13 minutes into an hour.
+        assert_eq!(at(0).timestamp() % 3600, 800);
+        for (minute, used) in [(0, 10.0), (20, 11.0), (40, 12.0), (50, 13.0), (110, 14.0), (112, 15.0)] {
+            a.reading(&[window("week", used, 5000)], at(minute));
+        }
+        let ms = |minute: i64| at(minute).timestamp_millis();
+        // 00:13, 01:03 and 02:03 are the first of their hours; 02:05 is the latest.
+        assert_eq!(a.current[0].readings, [(ms(0), 10.0), (ms(50), 13.0), (ms(110), 14.0), (ms(112), 15.0)]);
+        // A reading a point lower from another source doesn't make the line go back.
+        a.reading(&[window("week", 14.0, 5000)], at(114));
+        assert_eq!(a.current[0].readings.last(), Some(&(ms(114), 15.0)));
+        // Used up, it stays at when that was; finished, that is all that is kept.
+        for minute in [200, 230, 260, 400] {
+            a.reading(&[window("week", 100.0, 5000)], at(minute));
+        }
+        assert_eq!(a.current[0].readings.last(), Some(&(ms(200), 100.0)));
+        a.reading(&[window("week", 1.0, 5000 + 10_080)], at(5010));
+        assert_eq!(a.previous[0].readings, [(ms(200), 100.0)]);
+        assert_eq!(a.current[0].readings, [(ms(5010), 1.0)]);
+        // One that wasn't used up counts to its reset.
+        a.reading(&[window("week", 40.0, 5000 + 2 * 10_080)], at(5000 + 10_080 + 30));
+        assert_eq!(a.previous[0].readings, [(ms(5000 + 10_080), 1.0)]);
+    }
+
+    #[test]
+    fn readings_are_bounded() {
+        let mut a = Attribution::default();
+        for hour in 0..400 {
+            a.reading(&[window("week", f64::from(hour) / 10.0, 100_000)], at(i64::from(hour) * 60));
+        }
+        let readings = &a.current[0].readings;
+        assert_eq!(readings.len(), KEEP_READINGS);
+        assert_eq!((readings[0].1, readings[KEEP_READINGS - 1].1), (0.0, 39.9));
+        assert!(readings.is_sorted_by(|a, b| a.0 < b.0));
+    }
+
+    #[test]
+    fn short_windows_dont_push_out_the_finished_weeks() {
+        let mut a = Attribution::default();
+        a.reading(&[window("week", 80.0, 100), window("5h", 10.0, 300)], at(0));
+        for i in 1..=20 {
+            a.reading(&[window("week", 5.0, 100 + 10_080), window("5h", 10.0, 300 + i * 300)], at(i * 300 + 10));
+            a.reading(&[window("5h", 30.0, 300 + i * 300)], at(i * 300 + 20));
+        }
+        let of = |name: &str| a.previous.iter().filter(|s| s.name == name).count();
+        assert_eq!((of("week"), of("5h")), (1, KEEP_PREVIOUS));
+        assert_eq!(a.previous.iter().find(|s| s.name == "week").unwrap().used, 80.0);
+        // An idle Codex window whose reset moves along finishes over and over, unused.
+        for i in 1..=10 {
+            a.reading(&[window("5h", 0.0, 9000 + i * 30)], at(8000 + i * 30));
+        }
+        let five: Vec<f64> = a.previous.iter().filter(|s| s.name == "5h").map(|s| s.used).collect();
+        assert_eq!(five, [0.0, 30.0, 30.0, 30.0]);
+    }
+
+    /// The parts of the current release's file format that decide whether it can read ours.
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct ReleasedShare {
+        name: String,
+        resets_at: Option<DateTime<Utc>>,
+        since: DateTime<Utc>,
+        before: f64,
+        used: f64,
+        clients: BTreeMap<String, f64>,
+        sessions: BTreeMap<String, f64>,
+        models: BTreeMap<String, f64>,
+        outside: f64,
+        by_tokens: f64,
+        cursor: DateTime<Utc>,
+    }
+
+    #[test]
+    fn state_files_load_in_both_directions() {
+        let mut a = Attribution::default();
+        a.reading(&[window("week", 5.0, 5000)], at(0));
+        a.reading(&[window("week", 6.0, 5000)], at(90));
+        let account = SavedAccount { identity: None, attribution: a.for_disk() };
+        let text = serde_json::to_string(&Saved(BTreeMap::from([("acct".to_string(), account)]))).unwrap();
+        // Readings survive a restart.
+        let back: Saved = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.0["acct"].attribution.current[0].readings.len(), 2);
+        // The release before them reads the file, and its own file loads here.
+        let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let share: ReleasedShare = serde_json::from_value(json["acct"]["current"][0].clone()).unwrap();
+        assert_eq!((share.name.as_str(), share.used), ("week", 6.0));
+        json["acct"]["current"][0].as_object_mut().unwrap().remove("readings");
+        let mut old: Saved = serde_json::from_value(json).unwrap();
+        let old = &mut old.0.get_mut("acct").unwrap().attribution;
+        assert!(old.current[0].readings.is_empty());
+        old.reading(&[window("week", 7.0, 5000)], at(100));
+        assert_eq!(old.current[0].readings, [(at(100).timestamp_millis(), 7.0)]);
     }
 }

@@ -26,6 +26,9 @@ pub enum Event {
     /// A subscription charges again, or ends, within two days. Sent by its own check,
     /// once for each date, and never listed as a fault.
     Renewal,
+    /// A 5-hour or weekly limit is forecast to run out before it resets. Sent by its own
+    /// check, once for each window, and never listed as a fault.
+    RunsOutEarly,
     /// Counted for the app badge, never sent (rate limits come and go too often).
     #[default]
     Quiet,
@@ -111,13 +114,18 @@ pub fn storage(stats: Option<&crate::usage::store::DatabaseStats>, warn_mb: u64)
     })
 }
 
-/// The app badge's count. A pace warning is not counted: it can hold for days and
-/// asks for no action, only attention.
+/// The app badge's count: what waits for a person, as Home counts it.
 pub fn badge(faults: &[Fault]) -> usize {
-    faults.iter().filter(|f| f.kind != "pace").count()
+    faults.iter().filter(|f| f.needs_someone()).count()
 }
 
 impl Fault {
+    /// Waits for a person, rather than ending by itself as a used-up limit, a rate limit and
+    /// a pace warning do. The dashboard's Home lists the same (`WAITS_ITSELF` in ui/home.js).
+    pub fn needs_someone(&self) -> bool {
+        !matches!(self.kind, "pace" | "quota" | "rate_limit" | "provider")
+    }
+
     /// The management API's form. It has no countdown text, so it only changes when the
     /// fault does: clients count down to `until` themselves.
     pub fn json(&self) -> Value {
@@ -133,7 +141,7 @@ impl Fault {
             "detail": self.detail,
             "until": self.until.map(|t| t.to_rfc3339()),
             "path": self.path,
-            "badge": self.kind != "pace",
+            "badge": self.needs_someone(),
         })
     }
 }
@@ -202,6 +210,11 @@ impl AccountView {
         !self.api_key && !self.account_on_hold && self.last_error.as_deref().is_some_and(signin_error)
     }
 
+    /// Switched on, signed in and not on hold; it may be out of quota for now.
+    pub fn serving(&self) -> bool {
+        !self.disabled && !self.signin_error() && !self.account_on_hold && self.google_hold.is_none()
+    }
+
     /// Can't take any request now: paused whole for a limit, its sign-in expired,
     /// Anthropic put it on hold, or Google holds it out.
     fn unavailable(&self) -> bool {
@@ -211,7 +224,7 @@ impl AccountView {
             || self.google_hold.is_some()
     }
 
-    fn path(&self) -> String {
+    pub fn path(&self) -> String {
         format!("#/accounts/{}", url::form_urlencoded::byte_serialize(self.id.as_bytes()).collect::<String>())
     }
 }
@@ -623,12 +636,12 @@ fn is_hours(name: &str) -> bool {
     name.strip_suffix('h').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn capitalized(text: &str) -> String {
+pub fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
-fn window_title(name: &str) -> &'static str {
+pub fn window_title(name: &str) -> &'static str {
     match name {
         "5h" => "5-hour",
         "day" => "daily",
