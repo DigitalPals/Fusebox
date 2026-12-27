@@ -128,6 +128,7 @@ fn build_assets() {
         ("usage.js", "usage.js", "text/javascript; charset=utf-8"),
         ("playground.js", "playground.js", "text/javascript; charset=utf-8"),
         ("config.js", "config.js", "text/javascript; charset=utf-8"),
+        ("home.js", "home.js", "text/javascript; charset=utf-8"),
         ("i18n-zh.js", "i18n-zh.js", "text/javascript; charset=utf-8"),
         ("i18n.js", "i18n.js", "text/javascript; charset=utf-8"),
         ("style.css", "style.css", "text/css; charset=utf-8"),
