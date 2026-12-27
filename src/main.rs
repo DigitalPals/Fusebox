@@ -20,6 +20,7 @@ mod embeddings;
 #[cfg(test)]
 mod feature_tests;
 mod files;
+mod forecast;
 mod formats;
 #[cfg(test)]
 mod golden_tests;

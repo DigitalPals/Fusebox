@@ -30,6 +30,7 @@ use std::{
     },
 };
 use tokio::sync::{OnceCell, Semaphore, mpsc, oneshot};
+mod activity;
 mod client_totals;
 mod codec;
 mod compact;
@@ -40,6 +41,7 @@ mod rollback;
 mod rollup;
 mod snapshot;
 mod speed;
+pub(crate) use activity::Spent;
 pub use compact::{DatabaseStats, compact, downgrade};
 pub(crate) use history::floor as record_floor;
 pub(crate) use read::ReadError;
@@ -808,6 +810,15 @@ impl Store {
             )
         })
         .await
+    }
+    /// What was spent in [start, end) (ms, on 15-minute boundaries), counted as the
+    /// dashboard counts it, handed to `f` on the reader's thread.
+    pub(crate) async fn spent<F, R>(&self, start: i64, end: i64, f: F) -> Result<R>
+    where
+        F: FnOnce(Spent) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.read(move |conn| f(activity::spent(conn, start, end)?)).await
     }
     /// Output speed per model and tier for the Usage page, read beside the dashboard.
     pub async fn speed(&self, q: Query) -> Result<Value> {

@@ -22,6 +22,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/usage/dashboard", get(dashboard))
         .route("/usage/entrypoints", get(entrypoints))
         .route("/usage/speed", get(speed))
+        .route("/usage/forecast", get(forecast))
         .route("/usage/observations", get(observations))
         .route("/usage/status", get(status))
         .route("/usage/export", get(export))
@@ -137,6 +138,15 @@ async fn speed(State(app): State<Arc<App>>, Query(q): Query<UsageQuery>) -> Resp
         Ok(s) => result(s.speed(q).await),
         Err(r) => *r,
     }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForecastQuery {
+    timezone: Option<String>,
+}
+/// Where today's and this month's cost, client budgets and subscription limits are heading.
+async fn forecast(State(app): State<Arc<App>>, Query(q): Query<ForecastQuery>) -> Response {
+    result(crate::forecast::read(&app, q.timezone.as_deref().unwrap_or("UTC")).await)
 }
 async fn observations(State(app): State<Arc<App>>, Query(q): Query<UsageQuery>) -> Response {
     let s = match store(&app) {
