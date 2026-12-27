@@ -1063,12 +1063,26 @@ function usageCollectionHTML() {
   if (!Usage.status && !usageReads.has('status') && !S.locked) setTimeout(usageLoadStatus);
   return `<div class="side-parts u-history" data-usage-collection>${usageCollectionInner()}</div>`;
 }
+function usagePastIssuesHTML(health) {
+  const gap = health.historical_gap || {};
+  const counts = [
+    ['dropped', 'record dropped', 'records dropped'],
+    ['rejected', 'record rejected', 'records rejected'],
+    ['writer_errors', 'write error', 'write errors'],
+  ].filter(([key]) => gap[key] > 0).map(([key, one, many]) =>
+    `<span>${usageCount(gap[key])} ${gap[key] === 1 ? one : many}</span>`);
+  if (!counts.length) return '';
+  const started = health.last_gap_session_started_at_ms;
+  return `<div class="notice"><div class="grow">
+    <strong>Past recording issues</strong><br>${counts.join(' · ')}<br>
+    ${started ? `<span>Last affected session started ${ux(usageTime(started))}.</span>` : ''}
+    <span>Totals for affected sessions may be low.</span>
+  </div></div>`;
+}
 function usageCollectionInner() {
   // Its buttons point into the reading they were drawn from, also once a newer one is here.
   const status = Usage.shown = Usage.status, health = status?.health || {};
-  const word = { healthy: 'Everything is recorded', degraded: 'Not everything could be recorded', stopped: 'Stopped', disabled: 'Switched off', error: 'Unavailable' }[health.state] || 'Loading…';
-  const gap = health.historical_gap || {}, gaps = Object.values(gap).some((n) => n > 0);
-  const gapText = gaps ? `Earlier writer sessions recorded ${[['dropped', 'dropped'], ['rejected', 'rejected'], ['writer_errors', 'writer errors']].filter(([k]) => gap[k]).map(([k, l]) => `${usageCount(gap[k])} ${l}`).join(', ')}. Totals for those periods may be low.` : '';
+  const word = { healthy: 'Healthy', degraded: 'Not everything could be recorded', stopped: 'Stopped', disabled: 'Switched off', error: 'Unavailable' }[health.state] || 'Loading…';
   const trouble = Usage.actionError || (!status && Usage.error);
   return `${trouble ? `<p class="notice usage-message err" role="alert">${S.private ? 'The action failed. Retry or check server logs.' : ux(trouble)}</p>` : ''}
     <section class="block u-health"><h3>Recording</h3>
@@ -1076,7 +1090,8 @@ function usageCollectionInner() {
       ${health.message ? `<p class="meta">${S.private ? 'See server status for details' : ux(health.message)}</p>` : ''}
       <div class="figs u-figs">${[['queue_depth', 'Waiting'], ['dropped', 'Dropped'], ['writer_errors', 'Write errors'], ['rejected', 'Rejected']].map(([k, l]) => `<div><b>${status ? usageCount(health[k]) : '—'}</b><span>${l}</span></div>`).join('')}</div>
       ${usageDatabaseHTML(status?.database)}
-      ${gaps || health.recovery_warning ? `<div class="notice warn"><span class="dot s7 warn"></span><span class="grow">${ux(gapText)}${health.recovery_warning ? `${gaps ? ' ' : ''}An earlier or concurrent writer may have left usage uncommitted.` : ''}</span></div>` : ''}
+      ${health.recovery_warning ? '<div class="notice warn"><span class="dot s7 warn"></span><span class="grow">An earlier or concurrent writer may have left usage uncommitted.</span></div>' : ''}
+      ${usagePastIssuesHTML(health)}
       <p class="note">A request counts once it is saved to disk. Gaps and write errors can make totals too low.</p></section>
     <section class="block"><h3>History on this server</h3><p class="note">Reads tokens and models from the history that Claude Code, Codex or Antigravity keep on this server, about every 30 seconds. Each record keeps the time it happened, not the time it was imported. What was said is never stored.</p>${['claude_code', 'codex', 'antigravity'].map(usageImportHTML).join('')}</section>
     <section class="block"><h3>History on other computers</h3><p class="note">A collector sends the same from another computer. Its credential is shown once. Last contact says it is alive; last sync says its records are saved here.</p>
