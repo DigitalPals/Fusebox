@@ -1324,7 +1324,7 @@ async fn native_turn(
                     failure_kind = failure.kind,
                     "codex upstream websocket timed out with unknown outcome; answering without fallback"
                 );
-                acct.state.lock().set_error(format!("{status}: {clean}"));
+                acct.attempt_error(tracker.epoch, format!("{status}: {clean}"), None);
                 let body = crate::formats::error_body(Format::Responses, status, &clean);
                 if handshake.forward(tx, error_event(status, &body).into(), false).await.is_err() {
                     sess.discard_upstream();
@@ -1477,9 +1477,10 @@ async fn native_turn(
             {
                 // A bare 5xx is ambiguous. A specific overload rejection before any output,
                 // even as the very first frame, ran no work and can safely move to HTTP.
-                acct.state.lock().set_temporary_error(
+                acct.attempt_error(
+                    tracker.epoch,
                     format!("{status}: {msg}"),
-                    chrono::Utc::now() + chrono::Duration::seconds(30),
+                    Some(chrono::Utc::now() + chrono::Duration::seconds(30)),
                 );
                 app.broadcast("accounts", Value::Null);
                 if !kept {

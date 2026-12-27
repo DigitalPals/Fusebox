@@ -547,7 +547,7 @@ async fn run(
                         failure_kind = failure.kind,
                         "upstream embeddings timed out with unknown outcome; answering without a retry"
                     );
-                    acct.state.lock().set_error(format!("{status}: {msg}"));
+                    acct.attempt_error(tracker.epoch, format!("{status}: {msg}"), None);
                 }
                 tracker.finish(status, &Usage::default(), Some(msg));
                 return Err((status, err));

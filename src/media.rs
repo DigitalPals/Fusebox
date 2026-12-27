@@ -794,7 +794,7 @@ where
                         kind,
                         "upstream timed out with unknown outcome; answering without a retry"
                     );
-                    acct.state.lock().set_error(format!("{status}: {msg}"));
+                    acct.attempt_error(tracker.epoch, format!("{status}: {msg}"), None);
                     tracker.finish(status, &Usage::default(), Some(msg));
                     return Err((status, body));
                 }
@@ -832,6 +832,7 @@ where
                     404 if acct.provider == Provider::Antigravity => {
                         app.models.forget(&acct, &upstream_model);
                         acct.not_offered(
+                            tracker.epoch,
                             &upstream_model,
                             Utc::now() + Duration::hours(6),
                             &format!("{status}: {msg} (Google does not offer {upstream_model} to this account)"),
@@ -852,7 +853,7 @@ where
                         tracker.finish(status, &Usage::default(), Some(msg));
                         return Err((status, body));
                     }
-                    _ => acct.state.lock().set_error(format!("{status}: {msg}")),
+                    _ => acct.attempt_error(tracker.epoch, format!("{status}: {msg}"), None),
                 }
                 last = Some((status, body));
             }

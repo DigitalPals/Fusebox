@@ -1521,9 +1521,19 @@ impl Account {
         (st.reset_epoch == epoch.reset).then_some(st)
     }
 
+    /// A late failure still belongs in the request log, but cannot
+    /// replace the error of a newer attempt after a reset.
+    pub fn attempt_error(&self, epoch: AttemptEpoch, message: impl Into<String>, until: Option<DateTime<Utc>>) {
+        let Some(mut st) = self.attempt_state(epoch) else { return };
+        match until {
+            Some(until) => st.set_temporary_error(message, until),
+            None => st.set_error(message),
+        }
+    }
+
     /// During a banked claim, an attempt already waiting for a slot can
     /// start. Its quota is uncertain, but unrelated refusals still count.
-    pub fn quota_attempt_state(&self, epoch: AttemptEpoch) -> Option<parking_lot::MutexGuard<'_, AccountState>> {
+    fn quota_attempt_state(&self, epoch: AttemptEpoch) -> Option<parking_lot::MutexGuard<'_, AccountState>> {
         self.attempt_state(epoch).filter(|st| !st.quota_refreshing)
     }
 
@@ -1598,13 +1608,13 @@ impl Account {
     /// model list is read again ([`Self::offers_again`]) or `until`, even when a client
     /// names the provider. Not a pause and not a fault of the account: it routes as before
     /// for every other model, and the error clears itself.
-    pub fn not_offered(&self, upstream: &str, until: DateTime<Utc>, reason: &str) {
+    pub fn not_offered(&self, epoch: AttemptEpoch, upstream: &str, until: DateTime<Utc>, reason: &str) {
         let mut unoffered = self.unoffered.write();
         let now = Utc::now();
         unoffered.retain(|_, t| *t > now);
         unoffered.insert(upstream.to_string(), until);
         drop(unoffered);
-        self.state.lock().set_temporary_error(reason, now + chrono::Duration::minutes(10));
+        self.attempt_error(epoch, reason, Some(now + chrono::Duration::minutes(10)));
     }
 
     /// A fresh model list says what the account offers now; earlier 404s are answered.
@@ -5015,8 +5025,8 @@ claude-api-key:
         assert!(compat.availability() == Availability::Ready, "unpausing one model restores readiness");
 
         // 3. Marking all public models unoffered (404) makes it unready until offers_again().
-        compat.not_offered("m-a", until, "404");
-        compat.not_offered("m-b", until, "404");
+        compat.not_offered(compat.attempt_epoch(), "m-a", until, "404");
+        compat.not_offered(compat.attempt_epoch(), "m-b", until, "404");
         assert!(compat.availability() != Availability::Ready);
         compat.offers_again();
         assert!(compat.availability() == Availability::Ready);

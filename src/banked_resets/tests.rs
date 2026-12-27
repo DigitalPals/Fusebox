@@ -893,6 +893,14 @@ fn a_reset_clears_exhaustion_the_proxy_detected() {
     crate::proxy::mark_quota_exhausted(&acct, before, "claude-sonnet-5-5", &reqwest::header::HeaderMap::new(), body);
     assert!(acct.cooling_until("claude-sonnet-5-5").is_none());
     assert_eq!(acct.state.lock().last_error(Utc::now()), None, "the reset ends the quota error");
+    crate::proxy::mark_quota_exhausted(
+        &acct,
+        acct.attempt_epoch(),
+        "claude-sonnet-5-5",
+        &reqwest::header::HeaderMap::new(),
+        body,
+    );
+    assert!(acct.exhausted_until("claude-sonnet-5-5").is_some());
 }
 
 #[test]

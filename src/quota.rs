@@ -1122,7 +1122,10 @@ pub fn observe_meta_frame_for(acct: &Account, v: &Value, epoch: crate::accounts:
         return;
     }
     let reading = readings::meta(v);
-    let Some(mut st) = acct.quota_attempt_state(epoch) else { return };
+    let mut st = acct.state.lock();
+    if st.quota_epoch != epoch.quota || st.quota_refreshing {
+        return;
+    }
     if reading.tier.is_some() {
         st.quota.meta_tier = reading.tier;
     }
@@ -1576,6 +1579,18 @@ mod tests {
                 "a live stream frame satisfies Meta quota without idle re-minting"
             );
         }
+        // A mint completed after this request started. Do not let an old
+        // subscription frame replace the newer reading, including its tier.
+        let old = acct.attempt_epoch();
+        acct.state.lock().quota_epoch += 1;
+        observe_meta_frame_for(
+            acct,
+            &json!({"type": "response.subscription_usage", "subscription": {
+                "tier": "tier-1", "window": { "resets_at": 4102444800i64, "used_percent": 100, "window_duration_mins": 300 },
+            }}),
+            old,
+        );
+        assert_eq!(acct.state.lock().quota.meta_tier.as_deref(), Some("tier-9"));
         // Other frames and payload-less usage frames change nothing.
         observe_meta_frame(acct, &json!({"type": "response.created", "response": {"id": "r1"}}));
         observe_meta_frame(acct, &json!({"type": "response.subscription_usage", "subscription": {}}));

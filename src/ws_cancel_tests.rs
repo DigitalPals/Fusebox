@@ -1140,32 +1140,42 @@ async fn a_full_account_moves_a_socket_turn_or_answers_429_by_the_deadline() {
 
 #[tokio::test]
 async fn a_native_turn_cannot_restore_a_pause_cleared_after_it_started() {
-    let release = Arc::new(Notify::new());
-    let resume = release.clone();
-    let upstream = serve(axum::Router::new().route("/responses",
-        axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| async move {
-            upgrade.on_upgrade(move |mut socket| async move {
-                socket.next().await.unwrap().unwrap();
-                for frame in [
-                    json!({"type":"response.output_text.delta","delta":"start"}),
-                    json!({"type":"error","status":429,"error":{"code":"usage_limit_reached","message":"usage limit reached"}}),
-                ] {
-                    if frame["type"] == "error" { resume.notified().await; }
+    // A real permission block still applies even across a pause reset.
+    for (status, reset, paused) in [(429, true, false), (429, false, true), (403, true, true)] {
+        let release = Arc::new(Notify::new());
+        let resume = release.clone();
+        let upstream = serve(axum::Router::new().route(
+            "/responses",
+            axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| async move {
+                upgrade.on_upgrade(move |mut socket| async move {
+                    socket.next().await.unwrap().unwrap();
+                    let delta = json!({"type":"response.output_text.delta","delta":"start"});
+                    socket.send(axum::extract::ws::Message::Text(delta.to_string().into())).await.unwrap();
+                    resume.notified().await;
+                    let error = if status == 403 {
+                        json!({"code":"permission_denied","message":"not available in your region"})
+                    } else {
+                        json!({"code":"usage_limit_reached","message":"usage limit reached"})
+                    };
+                    let frame = json!({"type":"error","status":status,"error":error});
                     socket.send(axum::extract::ws::Message::Text(frame.to_string().into())).await.unwrap();
-                }
-            })
-        })
-    )).await;
-    let app = app(&upstream.url, true);
-    let account = app.pool.all()[0].clone();
-    let proxy = serve(crate::server::router(app.clone())).await;
-    let mut socket = client(&proxy).await;
-    create(&mut socket, true, "question").await;
-    until_event(&mut socket, "response.output_text.delta").await;
-    account.state.lock().end_pause();
-    release.notify_one();
-    assert_eq!(until_event(&mut socket, "error").await["status"], 429);
-    assert!(account.cooling_until("gpt-6.1-sol").is_none());
+                })
+            }),
+        ))
+        .await;
+        let app = app(&upstream.url, true);
+        let account = app.pool.all()[0].clone();
+        let proxy = serve(crate::server::router(app.clone())).await;
+        let mut socket = client(&proxy).await;
+        create(&mut socket, true, "question").await;
+        until_event(&mut socket, "response.output_text.delta").await;
+        if reset {
+            account.state.lock().end_pause();
+        }
+        release.notify_one();
+        assert_eq!(until_event(&mut socket, "error").await["status"], status);
+        assert_eq!(account.cooling_until("gpt-6.1-sol").is_some(), paused, "{status} reset={reset}");
+    }
 }
 
 #[tokio::test]

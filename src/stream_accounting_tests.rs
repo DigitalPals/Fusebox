@@ -711,6 +711,8 @@ async fn a_reset_invalidates_pending_stream_observers_but_a_poll_allows_new_refu
     assert_eq!(account.cooling_until(model), Some(later));
     account.rate_limit_for(fresh, model, later, "new limit");
     account.record_ok_for(stale);
+    account.attempt_error(stale, "upstream timeout", None);
+    account.attempt_error(stale, "old capacity error", Some(later));
     account.rate_limit_for(stale, model, later + Duration::hours(1), "old limit");
     assert_eq!(account.cooling_until(model), Some(later));
     assert_eq!(account.state.lock().last_error(Utc::now()), Some("new limit"));

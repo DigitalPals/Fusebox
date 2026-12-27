@@ -4134,7 +4134,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 tracker.diagnostic_failure(failure.clone());
                 tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                     failure_kind = failure.kind, error_causes = ?failure.causes, "upstream connection failed");
-                acct.state.lock().set_temporary_error(msg.clone(), Utc::now() + Duration::seconds(30));
+                acct.attempt_error(epoch, msg.clone(), Some(Utc::now() + Duration::seconds(30)));
                 app.broadcast("accounts", Value::Null);
                 // A connection that never opened is a blip worth one more try on the same
                 // account. Once the request went out, the provider may have run it, so it
@@ -4193,7 +4193,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     failure_kind = failure.kind,
                     "upstream timed out with unknown outcome; answering without a retry"
                 );
-                acct.state.lock().set_error(format!("{status}: {msg}"));
+                acct.attempt_error(epoch, format!("{status}: {msg}"), None);
                 budget.terminal = true;
                 tracker.finish(status, &Usage::default(), Some(msg));
                 return Reply::Error(status, client_body);
@@ -4374,7 +4374,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 tracing::info!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                     status, upstream_retry_after_seconds = upstream_retry_after(&headers),
                     client_retry_after_seconds = client_wait, "upstream at capacity for longer than a retry; trying another account");
-                acct.state.lock().set_temporary_error(format!("{status}: {msg}"), Utc::now() + Duration::seconds(30));
+                acct.attempt_error(epoch, format!("{status}: {msg}"), Some(Utc::now() + Duration::seconds(30)));
                 app.broadcast("accounts", Value::Null);
                 tried.push(acct.id.clone());
                 last_error = Some((status, client_body));
@@ -4409,9 +4409,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 if status == 429 && !at_capacity(status, &text) {
                     acct.rate_limit_for(epoch, &model, Utc::now() + Duration::seconds(15), &format!("429: {msg}"));
                 } else {
-                    acct.state
-                        .lock()
-                        .set_temporary_error(format!("{status}: {msg}"), Utc::now() + Duration::seconds(30));
+                    acct.attempt_error(epoch, format!("{status}: {msg}"), Some(Utc::now() + Duration::seconds(30)));
                 }
                 app.broadcast("accounts", Value::Null);
                 tried.push(acct.id.clone());
@@ -4571,6 +4569,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 404 if provider == Provider::Antigravity => {
                     app.models.forget(&acct, &upstream_model);
                     acct.not_offered(
+                        epoch,
                         &upstream_model,
                         Utc::now() + Duration::hours(6),
                         &format!("{status}: {msg} (Google does not offer {upstream_model} to this account)"),
@@ -4581,12 +4580,12 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 }
                 // Ambiguous upstream timeouts (504/524) were already answered above.
                 400 | 404 | 413 | 422 => {
-                    acct.state.lock().set_error(format!("{status}: {msg}"));
+                    acct.attempt_error(epoch, format!("{status}: {msg}"), None);
                     tracker.finish(status, &Usage::default(), Some(msg));
                     return Reply::Error(status, client_body);
                 }
                 _ => {
-                    acct.state.lock().set_error(format!("{status}: {msg}"));
+                    acct.attempt_error(epoch, format!("{status}: {msg}"), None);
                 }
             }
             tried.push(acct.id.clone());
@@ -4689,7 +4688,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                             failure_kind = failure.kind,
                             "upstream stream timed out with unknown outcome before its first token; answering without a retry"
                         );
-                        acct.state.lock().set_error(format!("{status}: {msg}"));
+                        acct.attempt_error(epoch, format!("{status}: {msg}"), None);
                         budget.terminal = true;
                         tracker.finish(status, &Usage::default(), Some(msg.clone()));
                         return error_reply(call.format, status, &msg);
@@ -4765,11 +4764,13 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                             &format!("429: {message}"),
                         );
                     } else if matches!(status, 429 | 500 | 502 | 503 | 529) {
-                        acct.state
-                            .lock()
-                            .set_temporary_error(format!("{status}: {message}"), Utc::now() + Duration::seconds(30));
+                        acct.attempt_error(
+                            epoch,
+                            format!("{status}: {message}"),
+                            Some(Utc::now() + Duration::seconds(30)),
+                        );
                     } else {
-                        acct.state.lock().set_error(format!("{status}: {message}"));
+                        acct.attempt_error(epoch, format!("{status}: {message}"), None);
                     }
                     app.broadcast("accounts", Value::Null);
                     tried.push(acct.id.clone());
