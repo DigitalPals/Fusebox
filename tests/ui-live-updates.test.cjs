@@ -6,17 +6,18 @@ const vm = require('node:vm');
 
 // Live requests: their data lands at once, the page catches up once a frame.
 const source = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
-const section = (start, end) => {
-  const at = source.indexOf(start);
-  const to = source.indexOf(end, at);
+const models = fs.readFileSync(path.join(__dirname, '../ui/models.js'), 'utf8');
+const section = (start, end, from = source) => {
+  const at = from.indexOf(start);
+  const to = from.indexOf(end, at);
   assert.ok(at >= 0 && to > at, `${start} … ${end}`);
-  return source.slice(at, to);
+  return from.slice(at, to);
 };
 const code = [
   section('function onRequest(log) {', '// ---------------------------------------------------------------- render'),
   section('const requestFilter =', 'function pauseHTML() {'),
-  section('function failuresByModel() {', 'function routeStepText('),
-  section('let modelFails = new Map();', 'function patchModelFailures() {'),
+  section('const showsRoutes =', 'let routesLoading'),
+  section('function failuresByModel() {', '// ---------------------------------------------------------------- the page', models),
 ].join('\n');
 
 function dashboard(route = 'overview') {
