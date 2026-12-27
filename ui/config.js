@@ -412,11 +412,10 @@ function settingPlace(name) {
 // Opens the page at a setting (onRoute): its fold open, the row marked and in sight.
 function settingsGo(name) {
   const c = S.config;
-  c.hit = null; c.go = null;
+  Object.assign(c, { hit: null, go: null, q: '' });
   if (!name) return;
   const place = settingPlace(name);
   if (!place) return;
-  c.q = '';
   c.hit = place.key || null;
   c.go = place.key ? `[data-setting="${place.key}"]` : `#settings-${place.group.id}`;
   if (place.group.note) c.opens[`adv:${place.group.id}`] = true;
@@ -1192,8 +1191,16 @@ async function reviewConfig(notes = configConsequences(configChanges()), returnF
   } catch (e) { c.busy = false; configFailed(e); render(); }
 }
 
+// A save disables what it is about for a moment, and with it whatever had the focus.
+function holdFocus() {
+  const el = document.activeElement;
+  const at = el && typeof focusSelector === 'function' ? focusSelector(el) : null;
+  return () => { if (at && (!document.activeElement || document.activeElement === document.body)) $(at)?.focus({ preventScroll: true }); };
+}
+
 async function commitConfig(changes) {
   const c = S.config;
+  const back = holdFocus();
   const oldKey = c.saved['management-key'];
   c.busy = true; c.msg = null; render();
   try {
@@ -1202,7 +1209,7 @@ async function commitConfig(changes) {
     keepDashboardKey(oldKey);
     refreshAccounts();
   } catch (e) { configFailed(e); }
-  c.busy = false; render();
+  c.busy = false; render(); back();
 }
 
 function discardConfig() {

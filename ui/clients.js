@@ -287,7 +287,7 @@ SIDES.client = {
     const n = S.config.named;
     Object.assign(n, { drafts: {}, confirm: null, failed: null, shown: {}, replaced: null });
     if (n.fresh?.id === id) n.fresh = null;
-    setupFor(null);
+    if (S.setupOrigin) { setupFor(null); refreshSetups(); } // a setup on the page behind it has the usual address
   },
   keep: () => Object.keys(S.config.named.drafts).length > 0 || typing('#side-body'),
   body: clientBodyHTML,
@@ -361,7 +361,7 @@ function clientBudgetHTML(client) {
   const typed = [...BUDGET].some((key) => Object.hasOwn(S.config.named.drafts, key));
   return `<section class="block" aria-label="Budget"><h3>Budget</h3>${why}${used}${tokens}
     <form class="client-form two" id="client-budget" data-id="${id}" data-part="budget" novalidate>${LIMITS.filter(([key]) => BUDGET.has(key)).map((l) => limitFieldHTML(client, l)).join('')}
-      <div class="actions"><button class="btn${typed ? ' primary' : ''}" type="submit"${busyAttr()}>Save budget</button></div></form>${failedHTML('budget')}</section>`;
+      <div class="actions"><button class="btn${typed ? ' primary' : ''}" type="submit" id="client-save-budget"${busyAttr()}>Save budget</button></div></form>${failedHTML('budget')}</section>`;
 }
 
 function clientLimitsHTML(client) {
@@ -371,7 +371,7 @@ function clientLimitsHTML(client) {
   const line = (act, on, label, help, off = false) => `<div class="line client-switch"><div class="cell2"><span id="${act}-label">${label}</span><span class="note" id="${act}-help">${help}</span></div>
     <button class="switch" type="button" role="switch" aria-checked="${!!on}" aria-labelledby="${act}-label" aria-describedby="${act}-help" data-config-act="${act}" data-id="${id}"${off || S.config.busy ? ' disabled' : ''}></button></div>`;
   return `<form class="client-form" id="client-limits" data-id="${id}" data-part="limits" novalidate>${LIMITS.filter(([key]) => !BUDGET.has(key)).map((l) => limitFieldHTML(client, l)).join('')}
-      <div class="actions"><button class="btn${typed ? ' primary' : ''}" type="submit"${busyAttr()}>Save limits</button></div></form>${failedHTML('limits')}
+      <div class="actions"><button class="btn${typed ? ' primary' : ''}" type="submit" id="client-save-limits"${busyAttr()}>Save limits</button></div></form>${failedHTML('limits')}
     ${line('named-codex-usage', codex && client['codex-usage'], 'Show the budget in Codex', codex ? 'Codex 0.178 and later can then read what is left of this client’s monthly budget, with this key.' : 'Set a monthly budget first.', !codex)}
     ${line('named-trust-identity', client['trust-client-identity'], 'Learn from this client', 'Fusebox may copy the version this client reports when it speaks to a provider for others.')}${failedHTML('switch')}`;
 }
@@ -446,7 +446,7 @@ function clientNameHTML(client) {
   return `<form class="client-form" id="client-name" data-id="${esc(client.id)}" data-part="name" novalidate><div class="field"><label for="client-label">Name</label>
       <input id="client-label" name="label" data-client-field type="${S.private ? 'password' : 'text'}" value="${esc(value)}" maxlength="100" autocomplete="off" class="plain" aria-describedby="client-label-help"${busyAttr()}>
       <small id="client-label-help">${S.private ? 'Its history and limits stay with it.' : `Its history and limits stay with it: they go by its id, <span class="mono">${esc(client.id)}</span>.`}</small></div>
-    <div class="actions"><button class="btn${Object.hasOwn(drafts, 'label') ? ' primary' : ''}" type="submit"${busyAttr()}>Save name</button></div></form>${failedHTML('name')}`;
+    <div class="actions"><button class="btn${Object.hasOwn(drafts, 'label') ? ' primary' : ''}" type="submit" id="client-save-name"${busyAttr()}>Save name</button></div></form>${failedHTML('name')}`;
 }
 
 // ---- a key without a name
@@ -461,7 +461,7 @@ function sharedKeyBodyHTML(id, key) {
       <form class="client-form" id="client-claim" data-id="${esc(id)}" data-part="name" novalidate><div class="field"><label class="sr-only" for="client-label">Name</label>
         <input id="client-label" name="label" data-client-field class="plain" type="${S.private ? 'password' : 'text'}" value="${esc(n.drafts.label || '')}" placeholder="Such as: Kitchen laptop" maxlength="100" autocomplete="off" aria-describedby="client-claim-help"${busyAttr()}>
         <small id="client-claim-help">The key itself stays the same, so nothing stops working. With a name you can see what it uses and set a budget.</small></div>
-        <div class="actions"><button class="btn${typed ? ' primary' : ''}" type="submit"${busyAttr()}>Save name</button></div></form>${failedHTML('name')}</section>
+        <div class="actions"><button class="btn${typed ? ' primary' : ''}" type="submit" id="client-save-name"${busyAttr()}>Save name</button></div></form>${failedHTML('name')}</section>
     <section class="block" aria-label="Key"><h3>Key</h3><div class="line"><span class="mono client-key">${esc(shown ? key : configMask(key))}</span><span class="grow"></span>
       ${S.private ? '' : `<button class="btn" type="button" data-config-act="named-reveal" data-id="${esc(id)}" aria-pressed="${!!shown}">${shown ? 'Hide' : 'Show'}</button>`}<button class="btn" type="button" data-act="copy" data-text="${esc(key)}" data-toast="Key copied" aria-label="Copy the key">Copy</button></div></section>
     ${n.confirm === 'remove' ? clientAskHTML(id, `Remove this key? Tools that use it stop working.${sharedKeys().length === 1 && !namedClients().length ? ' It is the last key, so Fusebox will accept requests without a key again.' : ''}`, 'named-remove-yes', 'Remove')
@@ -487,7 +487,7 @@ function newClientHTML() {
         <input id="client-new-name" class="plain" type="${S.private ? 'password' : 'text'}" value="${esc(n.label)}" placeholder="Such as: Work laptop" maxlength="100" autocomplete="off" aria-describedby="client-new-error"${n.error ? ' aria-invalid="true"' : ''}>
         <small class="cfg-error" id="client-new-error" role="alert">${esc(n.error)}</small></div></section>
     <section class="block"><h3>Where does it run?</h3>${whereHTML('named-new-far', n.far)}${farNoteHTML(n.far)}</section>
-    <section class="block"><div><button class="btn primary" type="submit"${busyAttr()}>Make a key</button></div><p class="note">Next you get the lines to paste into the tool.</p>
+    <section class="block"><div><button class="btn primary" type="submit" id="client-save-new"${busyAttr()}>Make a key</button></div><p class="note">Next you get the lines to paste into the tool.</p>
       ${first ? '<p class="note">From then on Fusebox only accepts requests with a key. Tools that use it without one stop working.</p>' : ''}${failedHTML('new')}</section></form>`;
 }
 
@@ -519,6 +519,7 @@ async function saveClients(changes, said, part = '') {
   const n = c.named;
   if (c.busy) return false;
   if (rawDirty()) { n.failed = { part, text: 'You changed the settings file and didn’t save it yet. Save or undo that first, under Settings.' }; clientsPaint(); return false; }
+  const back = holdFocus();
   Object.assign(n, { failed: null, note: '' });
   c.busy = true; clientsPaint();
   let ok = false;
@@ -532,7 +533,7 @@ async function saveClients(changes, said, part = '') {
     // The file changed under us, by another tool or window: show it as it is now.
     if (e.status === 409 && !configDirty()) { c.busy = false; await loadConfig(true); n.failed = { part, text: 'The settings were changed somewhere else in the meantime. They are up to date again here; please try once more.' }; }
   }
-  c.busy = false; clientsPaint();
+  c.busy = false; clientsPaint(); back();
   if (ok) { refreshAccounts(); loadClientUsage(true); }
   return ok;
 }
