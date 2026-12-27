@@ -543,9 +543,10 @@ function usageBarAt(i) {
 function usageCostDetailsHTML() {
   const d = Usage.costDetails;
   const refresh = usageButton('refresh-costs', 'Refresh', '', Usage.costPending, 'btn sm');
-  if (!d) return Usage.costPending
+  // On return to Activity the first render precedes bindUsage's reload.
+  if (!d) return !Usage.loaded || Usage.costPending
     ? '<p class="note" role="status">Comparing saved prices…</p>'
-    : `<p class="note" role="status">Couldn’t load cost details. Try a shorter date range or refresh.</p>${refresh}`;
+    : `<p class="note" role="status">Couldn’t load cost details. Try a shorter date range or refresh.</p><div class="u-actions">${refresh}</div>`;
   const total = d.calls;
   const updated = Usage.costUpdated ? `<div class="u-actions"><span class="meta">Updated ${ux(usageClock(Usage.costUpdated).slice(0, 5))}</span>${refresh}</div>` : '';
   if (!total) return `<p class="note">No records match these filters.</p>${updated}`;

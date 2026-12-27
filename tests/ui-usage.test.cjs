@@ -1296,6 +1296,21 @@ test('clearing the last filter does not announce a comparison failure before loa
   assert.doesNotMatch(rendered, /Couldn’t load cost details/);
 });
 
+test('returning to Activity with the cost section open starts without a false failure', async () => {
+  const d = dashboard({ api: async url => url.startsWith('/usage/cost-details') ? { calls: 0 } : { combined: {} } });
+  d.run('Usage.folds.add("costDetails")');
+  await d.run('usageLoad()');
+  assert.match(d.run('usageHTML()'), /No records match/);
+  d.run('usageSuspendReads()');
+  // The page builds its initial markup before bindUsage starts the next read.
+  const returning = d.run('usageHTML()');
+  assert.doesNotMatch(returning, /Couldn’t load cost details/);
+  assert.match(returning, /Comparing saved prices/);
+  d.run('bindUsage()');
+  await new Promise(setImmediate);
+  assert.match(d.run('usageHTML()'), /No records match/);
+});
+
 test('after a failed comparison the timer announces loading only when a retry is due', async () => {
   let scans = 0;
   const d = dashboard({ api: async url => {
