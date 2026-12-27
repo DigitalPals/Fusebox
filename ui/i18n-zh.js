@@ -1372,6 +1372,7 @@
       "Failed once in the last hour": "最近一小时失败 1 次",
       "See requests": "查看请求",
       "About this model": "关于此模型",
+      "About this name": "关于此名称",
       "The provider’s name": "提供商使用的名称",
       "Other names": "其他名称",
       "Name copied": "已复制名称",

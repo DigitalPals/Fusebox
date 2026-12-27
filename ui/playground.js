@@ -38,7 +38,8 @@ function stopPlay() {
 
 // "Try a model" from the search: the model used last that can answer now, else a first one.
 function openPlay() {
-  const can = (id) => modelListed(id) && !!modelNow(id).next;
+  // Who can answer is only known once the routes are read, on the Models page or in a panel.
+  const can = (id) => modelListed(id) && (!S.routes || !!modelNow(id).next);
   const listed = S.models.filter((m) => m.provider !== 'fusebox');
   const id = S.requests.find((r) => can(r.model))?.model
     || (listed.find((m) => m.id.startsWith('claude-') && can(m.id)) || listed.find((m) => can(m.id)) || listed[0])?.id;

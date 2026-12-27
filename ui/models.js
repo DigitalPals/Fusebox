@@ -105,7 +105,7 @@ function modelUseFrom(rows) {
     const m = use.get(r.model) || { calls: 0, timed: 0, output: 0, stream_ms: 0, ttft_ms: 0 };
     m.calls += r.calls;
     // Fast answers are timed apart; the usual speed is the standard one.
-    if (r.speed === 'standard' || !m.timed) for (const k of ['timed', 'output', 'stream_ms', 'ttft_ms']) m[k] = r[k] || 0;
+    if (r.timed && (r.speed === 'standard' || !m.timed)) for (const k of ['timed', 'output', 'stream_ms', 'ttft_ms']) m[k] = r[k] || 0;
     use.set(r.model, m);
   }
   return use;
@@ -278,7 +278,8 @@ function makerView(f, fails, q) {
   const row = (id) => ({ id, prefix: modelPrefix(id), added: !!modelInfo(id).added, target: targetOf(id), fails: (fails[id] || []).length });
   let first, more = [];
   if (q) {
-    first = f.ids.map(row).filter((r) => f.name.toLowerCase().includes(q) || `${r.id} ${r.target || ''}`.toLowerCase().includes(q));
+    const { first: front, more: rest } = splitModels(f.ids, { used: modelsInUse() });
+    first = [...front, ...rest].map(row).filter((r) => f.name.toLowerCase().includes(q) || `${r.id} ${r.target || ''}`.toLowerCase().includes(q));
   } else {
     // The copies with an account's prefix are on the model itself, unless there is no such model.
     const ids = f.ids.filter((id) => !modelPrefix(id) || !modelListed(unprefixed(id)));
@@ -872,8 +873,8 @@ function modelFactsHTML(id) {
   if (use?.calls) row('Used in 30 days', plural(use.calls, 'request'));
   if (use?.stream_ms) row('Speed', `${fmt(tokRate(use.output, use.stream_ms))} tokens a second`);
   if (use?.timed && use.ttft_ms) row('Starts to answer in', ms(Math.round(use.ttft_ms / use.timed)));
-  const unknown = !c.context_window && !c.max_output_tokens ? '<p class="note">The provider doesn’t say how much it can read or write.</p>' : '';
-  return `<section class="block"><h3>About this model</h3><div>${rows.join('')}</div>${unknown}</section>`;
+  const unknown = modelInfo(id).provider !== 'fusebox' && !c.context_window && !c.max_output_tokens ? '<p class="note">The provider doesn’t say how much it can read or write.</p>' : '';
+  return `<section class="block"><h3>${modelInfo(id).provider === 'fusebox' ? 'About this name' : 'About this model'}</h3><div>${rows.join('')}</div>${unknown}</section>`;
 }
 
 // Correcting what tools are told about a model. Only its own form: it saves at once.
@@ -881,7 +882,7 @@ function modelFixHTML(id) {
   if (!canTry(id)) return '';
   const own = S.config.saved?.['model-capabilities']?.[id];
   const c = modelInfo(id).capabilities || {};
-  const number = (key, label) => `<div class="field"><label for="fix-${key}">${label}</label><input id="fix-${key}" name="${key}" type="number" min="1" step="1" inputmode="numeric" value="${esc(own?.[key] ?? '')}" placeholder="${esc(c[key] ?? 'From the provider')}"></div>`;
+  const number = (key, label) => `<div class="field"><label for="fix-${key}">${label}</label><input id="fix-${key}" name="${key}" type="number" min="1" step="1" inputmode="numeric" value="${esc(own?.[key] ?? '')}" placeholder="${esc(c[key] ?? '')}"></div>`;
   const pick = (key, label, value, more = '') => `<div class="field"><label for="fix-${key}">${label}</label><select id="fix-${key}" name="${key}">${[['', 'From the provider'], ['yes', 'Yes'], ['no', 'No']].map(([v, text]) => `<option value="${v}"${v === value ? ' selected' : ''}>${text}</option>`).join('')}${more}</select></div>`;
   const input = own?.input_modalities;
   const plainInput = !input || configEqual(input, ['text', 'image']) || configEqual(input, ['text']);

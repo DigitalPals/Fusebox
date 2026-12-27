@@ -1304,6 +1304,8 @@ button.u-sp-row:hover { background: var(--row-hover); }
 .m-more { width: 100%; min-height: 40px; padding: 8px 16px 8px 46px; background: none; border: 0; text-align: left; font-size: 13px; color: var(--fg-2); }
 .m-rules { padding: 0 16px; }
 .m-rules > .fold { border-top: 0; }
+/* the model picked for an override, in the look of other fields */
+.m-rules .setup-model select { height: 34px; padding: 0 10px; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 6px; }
 .m-rules-body { display: flex; flex-direction: column; gap: 22px; margin-top: 10px; }
 .m-hidden li { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 40px; }
 
