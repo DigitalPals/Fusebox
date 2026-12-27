@@ -1172,6 +1172,18 @@ test('Codex active and archived folders have independent opt-ins, drafts and pri
   assert.doesNotMatch(html(), /data-root-key="archived_sessions"/);
 });
 
+test('a configured Codex home already covers the archive, including custom homes', () => {
+  const d = dashboard();
+  for (const root of ['/home/me/.codex/', '/custom/codex']) {
+    d.seed({ status: { imports: [{source: 'codex', root, enabled: true}], import_candidates: [{source: 'codex', kind: 'sessions', root: '/custom/codex/sessions'}] } });
+    const html = d.run('usageImportHTML("codex")');
+    assert.match(html, /also includes archived sessions/);
+    assert.doesNotMatch(html, /data-usage-import=/);
+    d.run('Usage.status.imports[0].enabled = false');
+    assert.equal((d.run('usageImportHTML("codex")').match(/data-usage-import=/g) || []).length, 2);
+  }
+});
+
 test('cost comparisons show priced zero, partial coverage and unavailable estimates separately', () => {
   const d = dashboard();
   d.seed({ summary: { combined: {} }, costDetails: { calls: 5, cache_savings_nanos: 8_500_000_000, cache_calls: 3, speed_premium_nanos: 0, speed_calls: 5 } });
@@ -1185,6 +1197,8 @@ test('cost comparisons show priced zero, partial coverage and unavailable estima
   html = d.run('USAGE_PARTS.costDetails()');
   assert.equal((html.match(/Unavailable/g) || []).length, 2);
   assert.doesNotMatch(html, /\$0\.00/);
+  d.seed({ costDetails: { calls: 0 } });
+  assert.match(d.run('USAGE_PARTS.costDetails()'), /No records match these filters/);
 });
 
 test('saved prices load on demand, follow filters and ignore a late answer after closing', async () => {

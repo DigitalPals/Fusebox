@@ -346,6 +346,7 @@
       "Code copied": "代码已复制",
       "Codex chooses the reset and restores its subscription limits.": "由 Codex 选择重置，并恢复订阅限额。",
       "Uses the reset that expires first.": "使用最先到期的重置。",
+      "This folder also includes archived sessions.": "该文件夹也包含归档会话。",
       "Use another folder": "使用其他文件夹",
       "Codex archive": "Codex 归档",
       "Codex archive root on the server": "服务器上的 Codex 归档目录",

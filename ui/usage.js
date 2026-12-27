@@ -545,13 +545,14 @@ function usageCostDetailsHTML() {
     ? '<p class="note" role="status">Comparing saved prices…</p>'
     : '<p class="note" role="status">Couldn’t load cost details. Try a shorter date range or refresh.</p>';
   const total = d.calls;
+  const updated = Usage.costUpdated ? `<div class="u-actions"><span class="meta">Updated ${ux(usageClock(Usage.costUpdated).slice(0, 5))}</span>${usageButton('refresh-costs', 'Refresh', '', Usage.loading || usageReads.has('costDetails'), 'btn sm')}</div>` : '';
+  if (!total) return `<p class="note">No records match these filters.</p>${updated}`;
   const figure = (title, amount, calls, explanation) => {
     const value = amount == null ? 'Unavailable' : amount > 0 && amount < 100000 ? '<$0.0001' : UsageTools.dollars(amount);
-    const coverage = calls > 0 && calls < total ? `<span class="meta">${usageCount(calls)} of ${usageCount(total)} calls</span>` : '';
+    const coverage = amount != null && calls > 0 && calls < total ? `<span class="meta">${usageCount(calls)} of ${usageCount(total)} calls</span>` : '';
     return `<div><dt>${title}</dt><dd><span>${ux(value)}</span>${coverage}</dd><dd class="meta">${explanation}</dd></div>`;
   };
   const partial = d.cache_calls < total || d.speed_calls < total;
-  const updated = Usage.costUpdated ? `<div class="u-actions"><span class="meta">Updated ${ux(usageClock(Usage.costUpdated).slice(0, 5))}</span>${usageButton('refresh-costs', 'Refresh', '', Usage.loading || usageReads.has('costDetails'), 'btn sm')}</div>` : '';
   return `<dl class="u-comparisons">
     ${figure('Cache savings', d.cache_savings_nanos, d.cache_calls, 'Cache reads compared with fresh input. Excludes cache writes.')}
     ${figure('Speed premium', d.speed_premium_nanos, d.speed_calls, 'Extra cost for Fast and Ultrafast compared with standard speed.')}
@@ -1134,9 +1135,17 @@ function usageImportHTML(source) {
   const enabled = roots.some(({ item }) => item.enabled);
   const word = (item) => (!item.enabled ? 'Disabled' : item.state === 'attention' ? 'Needs attention' : item.last_scan_at_ms ? 'Enabled · up to date' : 'Enabled · scanning');
   const archived = (root) => source === 'codex' && /(?:^|[\\/])archived_sessions[\\/]?$/.test(root);
+  // Older setups sometimes enabled the entire Codex home. Its recursive
+  // scan already covers both folders, including a custom CODEX_HOME.
+  const codexCandidate = kind => Usage.status?.import_candidates?.find(c => c.source === 'codex' && c.kind === kind)?.root;
+  const cleanPath = root => (root || '').replace(/[\\/]+$/, '');
+  const codexHome = root => source === 'codex' && !!root && (
+    /(?:^|[\\/])\.codex$/.test(cleanPath(root)) ||
+    cleanPath(root) === codexCandidate('sessions')?.replace(/[\\/]sessions$/, ''));
   const title = (root) => archived(root) ? 'Codex archive' : usageSource(source);
   const list = roots.map(({ item, index }) => `<div class="u-import-root"><div class="statline"><span class="dot s7 ${item.enabled ? item.state === 'attention' ? 'warn' : 'ok' : 'idle'}"></span><span class="u-strong">${ux(title(item.root))}</span><span class="grow"></span><span class="fg2">${ux(word(item))}</span></div>
     <span class="mono fg2 u-path">${usageSensitive(item.root)}</span>
+    ${codexHome(item.root) ? '<span class="meta">This folder also includes archived sessions.</span>' : ''}
     <span class="meta">${item.imported ? `${usageCount(item.imported)} imported · ${usageCount(item.duplicate)} duplicates · ${usageCount(item.skipped)} skipped · ${usageCount(item.unsupported)} unsupported · ${usageCount(item.failed)} failed` : 'Nothing imported yet'} · last scan ${ux(usageTime(item.last_scan_at_ms))}</span>
     ${item.last_error ? `<span class="err meta">${S.private ? 'Import error; details hidden' : ux(item.last_error)}</span>` : ''}
     <div class="u-actions">${usageButton('scan', 'Scan now', `data-source="${source}"`, !item.enabled, 'btn sm')}${usageButton('toggle-import', item.enabled ? 'Disable' : 'Enable', `data-index="${index}"`, false, 'btn sm')}</div></div>`).join('');
@@ -1147,15 +1156,14 @@ function usageImportHTML(source) {
   if (source === 'codex') {
     // Each folder is submitted separately. A configured custom Codex home is
     // a better suggestion for its sibling than the server's default home.
+    const active = roots.filter(({ item }) => item.enabled);
     const options = ['sessions', 'archived_sessions'].map((kind) => {
       const archive = kind === 'archived_sessions';
       const same = roots.filter(({ item }) => archived(item.root) === archive);
-      if (same.some(({ item }) => item.enabled)) return '';
+      if (active.some(({ item }) => codexHome(item.root) || archived(item.root) === archive)) return '';
       const label = archive ? 'Codex archive' : 'Codex history';
-      const active = roots.filter(({ item }) => item.enabled);
-      const other = active.length === 1 && active[0].item.root;
-      const candidate = Usage.status?.import_candidates?.find((c) => c.source === 'codex' && c.kind === kind);
-      const path = other && /[\\/](?:archived_)?sessions$/.test(other) ? other.replace(/(?:archived_)?sessions$/, kind) : candidate?.root || '';
+      const other = active.length === 1 && cleanPath(active[0].item.root);
+      const path = other && /[\\/](?:archived_)?sessions$/.test(other) ? other.replace(/(?:archived_)?sessions$/, kind) : codexCandidate(kind) || '';
       return `<div class="u-import-root"><div class="statline"><span class="dot s7 idle"></span><span class="u-strong">${label}</span><span class="grow"></span><span class="fg2">${same.length ? 'Use another folder' : archive ? 'Optional' : 'Not set up'}</span></div>
         ${archive ? '<p class="meta">Import usage from the entire archive. Past totals may rise. Each response counts once.</p>' : ''}
         ${form(kind, label, '/path/to/.codex/' + kind, path)}</div>`;
