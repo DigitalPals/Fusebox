@@ -235,7 +235,10 @@ async function loadClientUsage(force = false) {
   c.clientUsageAt = Date.now();
   try {
     c.clientUsage = await api('/clients/usage');
-    if (c.named.fresh?.state === 'waiting' && c.clientUsage.last_used?.[c.named.fresh.id]) c.named.fresh.state = 'works';
+    // A removed client of the same name may have left a last use behind: only a newer one counts.
+    const f = c.named.fresh, at = f && (c.clientUsage.last_used?.[f.id] || null);
+    if (f && f.before === undefined) f.before = at;
+    else if (f?.state === 'waiting' && at !== f.before) f.state = 'works';
     clientsChanged();
     patchChanged('client-fresh', freshHTML);
     renderSide();

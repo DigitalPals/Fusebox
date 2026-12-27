@@ -196,6 +196,18 @@ test('a new client shows its key, its setup, and waits for its first request', a
   assert.ok(page.visible(page.run('freshHTML()')).includes('It works.'));
 });
 
+test('the last use of a removed client of the same name is not the new one’s first request', async () => {
+  let used = '2026-12-01T10:00:00Z';
+  const page = clients({ 'named-clients': [] }, { extra: { api: async () => ({ clients: {}, last_used: { laptop: used } }) } });
+  page.named.fresh = { id: 'laptop', state: 'waiting', error: '' };
+  await page.run('loadClientUsage(true)');
+  await page.run('loadClientUsage(true)');
+  assert.equal(page.named.fresh.state, 'waiting');
+  used = '2026-12-27T10:00:00Z';
+  await page.run('loadClientUsage(true)');
+  assert.equal(page.named.fresh.state, 'works', 'also when the live line missed it');
+});
+
 test('a new client needs a name of its own, and a failed save keeps what was typed', async () => {
   let page = clients({ 'named-clients': [laptop] });
   page.named.create.label = 'laptop';
