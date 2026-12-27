@@ -1153,10 +1153,12 @@ test('Codex active and archived folders have independent opt-ins, drafts and pri
   d.run('Usage.status.imports.push({source:"codex",root:"/other/sessions",enabled:true})');
   assert.equal((html().match(/data-usage-import="codex"/g) || []).length, 1);
   assert.match(html(), /value="\/other\/archived_sessions"/);
+  d.seed({ status: { imports: [{ source: 'codex', root: 'C:\\Users\\maya\\.codex\\sessions', enabled: true }] } });
+  assert.ok(html().includes('value="C:\\Users\\maya\\.codex\\archived_sessions"'));
   d.run('Usage.roots.archived_sessions = "/draft/archive"');
   assert.match(html(), /value="\/draft\/archive"/);
   d.run('S.private = true');
-  assert.doesNotMatch(html(), /\/draft|\/other|\/home/);
+  assert.doesNotMatch(html(), /\/draft|\/other|\/home|maya/);
   d.run('Usage.status.imports.push({source:"codex",root:"/other/archived_sessions",enabled:false})');
   assert.doesNotMatch(html(), /data-usage-import=/);
   assert.match(html(), /Codex archive/);

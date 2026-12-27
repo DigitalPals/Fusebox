@@ -294,7 +294,7 @@ pub async fn status(store: &Store) -> Result<Value> {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }).await?;
     // Candidates are names only; no filesystem access/discovery or configuration reads.
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     let codex = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|p| p.join(".codex")));
     let claude =
         std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| home.as_ref().map(|p| p.join(".claude")));
