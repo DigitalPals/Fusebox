@@ -641,6 +641,7 @@ test('removing or replacing a client someone changed since the question does not
     const text = b.visible(b.panel('desk'));
     assert.ok(text.includes('It was changed somewhere else after you were asked.') && text.includes('“Name” was changed to Front desk somewhere else.') && text.includes('“A month, in dollars” was changed to 120 somewhere else.'), text);
     assert.ok(b.panel('desk').includes(`data-config-act="named-${what}-yes"`), 'and it is asked again');
+    assert.ok(b.panel('desk').indexOf('data-failed') < b.panel('desk').indexOf(`named-${what}-yes`), 'the reason comes before the question');
     if (what === 'remove') assert.ok(text.includes('Remove Front desk?'));
     b.S.private = true;
     assert.ok(!b.visible(b.panel('desk')).includes('Front desk'), 'a name in it hides with the rest');

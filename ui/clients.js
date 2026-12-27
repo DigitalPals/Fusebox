@@ -86,7 +86,7 @@ function settleDrafts() {
     if (S.route !== 'clients' && S.side?.kind !== 'client') toast('Something you typed for a client was not saved. See Clients.');
   }
 }
-const lostHTML = (id = null) => lostDrafts.filter((x) => id == null || x.id === id).map((x) => `<p class="notice warn" role="alert"><span class="grow">${x.name ? `<span data-no-i18n>${esc(namedName({ label: x.name }))}</span> ` : '<span>A key without a name</span> '}<span>${x.gone ? 'was removed; what you typed for it was not saved.' : 'has another key now, so it may be another client; what you typed for it was not saved.'}</span></span><button class="btn sm" type="button" data-config-act="named-note-ok">OK</button></p>`).join('');
+const lostHTML = (id = null) => lostDrafts.filter((x) => id == null || x.id === id).map((x) => `<p class="notice warn lost" role="alert"><span class="grow">${x.name ? `<span data-no-i18n>${esc(namedName({ label: x.name }))}</span> ` : '<span>A key without a name</span> '}<span>${x.gone ? 'was removed; what you typed for it was not saved.' : 'has another key now, so it may be another client; what you typed for it was not saved.'}</span></span><button class="btn sm" type="button" data-config-act="named-note-ok">OK</button></p>`).join('');
 
 // A field as it is saved, in the words of its input.
 function savedText(id, field) {
@@ -435,7 +435,7 @@ function clientBodyHTML(id) {
     ${foldHTML('client|name', 'Rename', clientNameHTML(client))}
     <div class="line"><button class="link" type="button" data-config-act="named-requests" data-id="${esc(id)}">See its requests</button><span class="grow"></span>
       ${n.confirm === 'remove' ? '' : `<button class="btn danger" type="button" data-config-act="named-remove" data-id="${esc(id)}">Remove client</button>`}</div>
-    ${n.confirm === 'remove' ? clientAskHTML(id, `Remove ${esc(namedName(client))}? Tools that use its key stop working.${namedClients().length === 1 && !sharedKeys().length ? ' It is the last key, so Fusebox will accept requests without a key again.' : ''}`, 'named-remove-yes', 'Remove') : ''}${failedHTML('remove')}</div>`;
+    ${failedHTML('remove')}${n.confirm === 'remove' ? clientAskHTML(id, `Remove ${esc(namedName(client))}? Tools that use its key stop working.${namedClients().length === 1 && !sharedKeys().length ? ' It is the last key, so Fusebox will accept requests without a key again.' : ''}`, 'named-remove-yes', 'Remove') : ''}</div>`;
 }
 
 function failedHTML(part) {
@@ -554,8 +554,8 @@ function clientKeyHTML(client) {
   return `<section class="block" aria-label="Key"><h3>Key</h3>${replaced ? '<p class="note ok" role="status">This is the new key. The old one no longer works, so give this one to the tools that used it.</p>' : ''}
     <div class="line"><span class="mono client-key">${esc(S.private ? secret(client.key) : shown ? client.key : configMask(client.key))}</span><span class="grow"></span>
       ${S.private ? '' : `<button class="btn" type="button" data-config-act="named-reveal" data-id="${id}" aria-pressed="${!!shown}">${shown ? 'Hide' : 'Show'}</button>`}<button class="btn" type="button" data-act="copy" data-text="${esc(client.key)}" data-toast="Key copied" aria-label="Copy the key">Copy</button></div>
-    ${n.confirm === 'replace' ? clientAskHTML(client.id, 'Replace this key? Tools that use it stop working until you give them the new one.', 'named-replace-yes', 'Replace key')
-      : `<div><button class="linkbtn" type="button" data-config-act="named-replace" data-id="${id}">Replace this key</button></div>`}${failedHTML('key')}</section>`;
+    ${failedHTML('key')}${n.confirm === 'replace' ? clientAskHTML(client.id, 'Replace this key? Tools that use it stop working until you give them the new one.', 'named-replace-yes', 'Replace key')
+      : `<div><button class="linkbtn" type="button" data-config-act="named-replace" data-id="${id}">Replace this key</button></div>`}</section>`;
 }
 
 // Where its key was used from: kept for half a year, most recent first.
@@ -588,8 +588,8 @@ function sharedKeyBodyHTML(id, key) {
         ${formButtons(id, 'name', ['label'], 'Save name')}</form>${failedHTML('name')}</section>
     <section class="block" aria-label="Key"><h3>Key</h3><div class="line"><span class="mono client-key">${esc(shown ? key : configMask(key))}</span><span class="grow"></span>
       ${S.private ? '' : `<button class="btn" type="button" data-config-act="named-reveal" data-id="${esc(id)}" aria-pressed="${!!shown}">${shown ? 'Hide' : 'Show'}</button>`}<button class="btn" type="button" data-act="copy" data-text="${esc(key)}" data-toast="Key copied" aria-label="Copy the key">Copy</button></div></section>
-    ${n.confirm === 'remove' ? clientAskHTML(id, `Remove this key? Tools that use it stop working.${sharedKeys().length === 1 && !namedClients().length ? ' It is the last key, so Fusebox will accept requests without a key again.' : ''}`, 'named-remove-yes', 'Remove')
-      : `<div class="line"><span class="grow"></span><button class="btn danger" type="button" data-config-act="named-remove" data-id="${esc(id)}">Remove key</button></div>`}${failedHTML('remove')}</div>`;
+    ${failedHTML('remove')}${n.confirm === 'remove' ? clientAskHTML(id, `Remove this key? Tools that use it stop working.${sharedKeys().length === 1 && !namedClients().length ? ' It is the last key, so Fusebox will accept requests without a key again.' : ''}`, 'named-remove-yes', 'Remove')
+      : `<div class="line"><span class="grow"></span><button class="btn danger" type="button" data-config-act="named-remove" data-id="${esc(id)}">Remove key</button></div>`}</div>`;
 }
 
 // ---------------------------------------------------------------- a new client
@@ -669,6 +669,7 @@ async function saveClients(make, said, part = '', then = () => {}) {
   }
   settleDrafts();
   c.busy = false; clientsPaint(); back();
+  if (!ok) ($('#side-body .lost') || $('#side-body [data-failed]'))?.scrollIntoView({ block: 'nearest' });
   if (ok) { refreshAccounts(); loadClientUsage(true); }
   return ok;
 }
