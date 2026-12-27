@@ -26,10 +26,17 @@ const UsageTools = (() => {
     const today = date(now);
     return { start: date(new Date(now.getFullYear(), now.getMonth() - back, 1)), end: shift(today, 1), through: today };
   };
-  // Every hour of a local day that begins before `until`: 23, 24 or 25 of them.
-  const hours = (day, until = Infinity) => {
+  // The hours of a local day as the clock shows them, each with when it starts and ends:
+  // 23 or 25 when the clocks change, one of them half when they change by half an hour.
+  // The server cuts a day the same way (src/forecast/shape.rs).
+  const hours = (day) => {
     const [y, m, d] = day.split('-').map(Number), end = new Date(y, m - 1, d + 1).getTime(), out = [];
-    for (let at = new Date(y, m - 1, d).getTime(); at < end && at < until; at += 3600e3) out.push(at);
+    let shown = null;
+    for (let at = new Date(y, m - 1, d).getTime(); at < end; at += 900e3) {
+      const clock = new Date(at), hour = `${clock.getHours()} ${clock.getTimezoneOffset()}`;
+      if (hour === shown) out.at(-1).end = at + 900e3; else out.push({ at, end: at + 900e3 });
+      shown = hour;
+    }
     return out;
   };
   // Every local calendar date from start (inclusive) to end (exclusive).
@@ -207,6 +214,8 @@ const usageDollarsShort = (v) => v >= 10 ? `$${Math.round(v).toLocaleString('en-
 const usageToday = () => UsageTools.date(new Date());
 const usageFilters = () => Object.keys(Usage.filters).filter((k) => Usage.filters[k]);
 const usageOneDay = () => Usage.range.start === Usage.range.through;
+// One day is drawn by the hour, unless it is the first of This month: that shows the month.
+const usageByHour = () => usageOneDay() && Usage.preset !== 'month';
 const USAGE_PRESETS = [['1', 'Today'], ['7', '7 days'], ['month', 'This month'], ['365', '12 months'], ['custom', 'Choose dates']];
 const usagePresetRange = (preset, now = new Date()) => (preset === 'month' ? UsageTools.monthRange(0, now) : preset === '365' ? UsageTools.monthRange(11, now) : UsageTools.range(Number(preset), now));
 // Bars by month once a range spans more than a month: chosen, or by month past three.
@@ -311,7 +320,7 @@ function usageHeadHTML() {
   const presets = `<div class="seg u-range" role="group" aria-label="Period">${USAGE_PRESETS.map(([v, label]) => `<button type="button" data-usage-act="range" data-value="${v}" aria-pressed="${u.preset === v}">${label}</button>`).join('')}</div>`;
   const chips = on.map((k) => onlyChipHTML(`data-usage-act="clear-filter" data-value="${k}"`, usageFilterName(k, u.filters[k]))).join('');
   const today = usageToday(), min = UsageTools.shift(today, -USAGE_HISTORY_DAYS);
-  const custom = u.preset === 'custom' ? `<form id="usage-range" class="u-custom"><label class="u-field"><span>From</span><input type="date" name="start" value="${ux(u.range.start)}" min="${min}" max="${today}" required></label><label class="u-field"><span>Through</span><input type="date" name="through" value="${ux(u.range.through)}" min="${min}" max="${today}" required></label><button class="btn" type="submit">Show</button>${u.customError ? `<span class="u-custom-err" role="alert">${ux(u.customError)}</span>` : ''}</form>` : '';
+  const custom = u.preset === 'custom' ? `<form id="usage-range" class="u-custom"><label class="u-field"><span>From</span><input type="date" name="start" value="${ux(u.range.start)}" min="${min}" max="${today}" required></label><label class="u-field"><span>Through</span><input type="date" name="through" value="${ux(u.range.through)}" min="${min}" max="${today}" required></label><button class="btn" type="submit">Show</button>${usageButton('last-30', 'Last 30 days', '', false, 'linkbtn')}${u.customError ? `<span class="u-custom-err" role="alert">${ux(u.customError)}</span>` : ''}</form>` : '';
   return `<div class="u-head"><div class="u-tools">${presets}${chips ? `<div class="only-chips">${chips}${on.length > 1 ? usageButton('clear-filters', 'Show everything', '', false, 'linkbtn') : ''}</div>` : ''}</div>${custom}</div>`;
 }
 
@@ -417,19 +426,26 @@ function usageByDate(summary, months) {
   }
   return out;
 }
+// The shown day's hours: the forecast's own where it has them, up to the next one or midnight.
+function usageDayHours() {
+  const f = usageForecast(), day = Usage.range.start;
+  if (!f || day !== usageToday()) return UsageTools.hours(day);
+  const starts = f.day.hours.map((h) => h.at_ms), midnight = UsageTools.hours(day).at(-1).end;
+  return starts.map((at, i) => ({ at, end: starts[i + 1] ?? midnight }));
+}
 const usageHoursKey = () => JSON.stringify([Usage.range.start, Usage.filters]);
-const usageHourText = (at) => { const d = new Date(at); return `${String(d.getHours()).padStart(2, '0')}:00`; };
+const usageHourText = (at) => { const d = new Date(at); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 // The bars, each with what is known (`cost`), the selected part of it (`part`, while
 // something is selected) and what is likely still to come (`ahead`). Null while a day's
 // hours aren't known.
 function usageBars() {
   const u = Usage, today = usageToday(), f = usageForecast(), some = usageFilters().length > 0;
-  if (usageOneDay()) {
+  if (usageByHour()) {
     const known = f && u.range.start === today ? new Map(f.day.hours.map((h) => [h.at_ms, h])) : null;
     const read = u.hours?.key === usageHoursKey() ? u.hours : null;
     if (!known && !read?.done || some && read?.failed) return null;
-    return UsageTools.hours(u.range.start).map((at) => {
-      const h = known?.get(at), r = read?.at.get(at), now = Date.now() >= at && Date.now() < at + 3600e3;
+    return usageDayHours().map(({ at, end }) => {
+      const h = known?.get(at), r = read?.at.get(at), now = Date.now() >= at && Date.now() < end;
       const base = { key: usageHourText(at), name: usageHourText(at), now, later: at > Date.now(), calls: r?.calls, unpriced: r?.unpriced };
       if (!some) return { ...base, cost: Number(h ? h.used : r?.cost || 0), ahead: Number(h?.ahead || 0) };
       // Without the forecast's hours only the selected part of the day is known.
@@ -467,13 +483,15 @@ function usageTicks(bars, unit) {
   };
   const step = unit === 'hour' ? (phone ? 6 : 4) : n <= (phone ? 7 : 12) || unit === 'month' && n <= 12 ? 1 : Math.max(7, Math.ceil(n / (phone ? 4 : 8)));
   const room = Math.ceil(n / (phone ? 7 : 14));
-  return bars.map((b, i) => ({ b, i })).filter(({ b, i }) => (step === 1 || unit === 'hour' ? i % step === 0 : b.now || (i % step === 0 && (now < 0 || Math.abs(i - now) > room))))
+  // By the clock: after it changed, 08:00 isn't the ninth bar any more.
+  const onHour = (b, i) => b.key.endsWith(':00') && Number(b.key.slice(0, 2)) % step === 0 && bars[i - 1]?.key !== b.key;
+  return bars.map((b, i) => ({ b, i })).filter(({ b, i }) => (unit === 'hour' ? onHour(b, i) : step === 1 ? i % step === 0 : b.now || (i % step === 0 && (now < 0 || Math.abs(i - now) > room))))
     .map(({ b, i }) => ({ at: (i + 0.5) / n * 100, edge: step === 1 ? '' : i === 0 ? 'lft' : i === n - 1 ? 'rgt' : '', text: text(b, i) }));
 }
 function usageColumnsHTML() {
   const bars = Usage.bars = usageBars() || [];
-  if (!bars.length) return usageOneDay() && !Usage.hours?.failed ? '<div class="u-cols-box" aria-busy="true"><div class="u-cols"></div><div class="u-xs"></div></div>' : '';
-  const unit = usageOneDay() ? 'hour' : bars[0].key.length === 7 ? 'month' : 'day', some = bars.some((b) => b.part != null);
+  if (!bars.length) return usageByHour() && !Usage.hours?.failed ? '<div class="u-cols-box" aria-busy="true"><div class="u-cols"></div><div class="u-xs"></div></div>' : '';
+  const unit = usageByHour() ? 'hour' : bars[0].key.length === 7 ? 'month' : 'day', some = bars.some((b) => b.part != null);
   const max = Math.max(...bars.map((b) => b.cost + b.ahead)) * 1.04 || 1;
   const h = (v) => (v > 0 ? Math.max(0.8, v / max * 100) : 0).toFixed(2);
   const cols = bars.map((b) => `<span class="u-col">${b.ahead > 0 ? `<i class="go" style="height:${h(b.ahead)}%"></i>` : ''}${b.part != null
@@ -520,14 +538,14 @@ function usageTokensHTML() {
     [tokens.cache_write == null ? 'Unknown' : UsageTools.compact(tokens.cache_write), tokens.cache_write != null && missingWrite > 0 ? 'Cache write, partial' : 'Cache write']];
   if (days > 1) stats.push([usageMoney(cost == null ? null : Number(cost) / days), 'A day, on average']);
   const lifetimes = usageCacheLifetimes(tokens);
-  const rows = usageRows(Usage.dim).rows, shown = Usage.showAll ? rows : rows.slice(0, usageRowLimit());
+  const { rows, total } = usageRows(Usage.dim), shown = Usage.showAll ? rows : rows.slice(0, usageRowLimit());
   const table = shown.map((r) => {
     const x = usageBreakdownRow(Usage.dim, r), [cov, cls] = usageCoverage(r);
-    return `<tr><th scope="row"${x.mono ? ' class="mono"' : ''}>${x.sensitive ? usageSensitive(x.name) : ux(x.name)}</th><td>${usageCount(r.observations)}</td><td>${ux(UsageTools.compact(r.tokens?.input))}</td><td>${ux(UsageTools.compact(r.tokens?.output))}</td><td class="${cls}" title="${ux(usageCoverageLine(r))}">${ux(cov)}</td></tr>`;
+    return `<tr><th scope="row"${x.mono ? ' class="mono"' : ''}>${x.sensitive ? usageSensitive(x.name) : ux(x.name)}</th><td>${usageCount(r.observations)}</td><td>${ux(UsageTools.compact(r.tokens?.input))}</td><td>${ux(UsageTools.compact(r.tokens?.output))}</td><td>${usageCostShare(r, total)[1]}</td><td class="${cls}" title="${ux(usageCoverageLine(r))}">${ux(cov)}</td></tr>`;
   }).join('');
   return `<dl class="u-stats">${stats.map(([v, l]) => `<div><dd>${ux(v)}</dd><dt>${ux(l)}</dt></div>`).join('')}</dl>
     ${lifetimes ? `<p class="note">${ux(lifetimes)}</p>` : ''}
-    ${table ? `<div class="u-scroll"><table class="u-table"><thead><tr><th scope="col">${USAGE_DIMS.find(([k]) => k === Usage.dim)[1]}</th><th scope="col">Calls</th><th scope="col">Tokens in</th><th scope="col">Tokens out</th><th scope="col">Priced</th></tr></thead><tbody>${table}</tbody></table></div>` : ''}`;
+    ${table ? `<div class="u-scroll"><table class="u-table"><thead><tr><th scope="col">${USAGE_DIMS.find(([k]) => k === Usage.dim)[1]}</th><th scope="col">Calls</th><th scope="col">Tokens in</th><th scope="col">Tokens out</th><th scope="col">Share of cost</th><th scope="col">Priced</th></tr></thead><tbody>${table}</tbody></table></div>` : ''}`;
 }
 // What is and isn't in the figures, in sentences.
 function usageFactsHTML() {
@@ -1301,7 +1319,7 @@ async function usageLoad() {
 // change (calls that end late reach back an hour or two).
 async function usageReadHours(sequence) {
   const u = Usage, forecast = typeof S !== 'undefined' ? S.forecast : undefined, some = usageFilters().length > 0, today = u.range.start === usageToday();
-  if (!usageOneDay() || forecast === undefined || today && !some && (!forecast || usageForecast())) return;
+  if (!usageByHour() || forecast === undefined || today && !some && (!forecast || usageForecast())) return;
   const key = usageHoursKey(), controller = new AbortController();
   usageCancelRead('hours');
   usageReads.set('hours', controller);
@@ -1309,10 +1327,11 @@ async function usageReadHours(sequence) {
   const h = u.hours, now = Date.now(), known = today && usageForecast() ? new Map(forecast.day.hours.map((x) => [x.at_ms, x])) : null;
   const current = () => !controller.signal.aborted && sequence === u.sequence && u.hours === h;
   try {
-    for (const at of UsageTools.hours(u.range.start, now)) {
+    for (const { at, end } of usageDayHours()) {
+      if (at >= now) break;
       if (h.at.has(at) && at < now - 3 * 3600e3 || known?.get(at)?.used === 0) continue;
       const q = new URLSearchParams(usageQuery());
-      q.set('start', new Date(at).toISOString()); q.set('end', new Date(at + 3600e3).toISOString());
+      q.set('start', new Date(at).toISOString()); q.set('end', new Date(end).toISOString());
       const t = (await api(`/usage/dashboard?${q}`, { signal: controller.signal }))?.combined?.totals || {};
       if (!current()) return;
       h.at.set(at, { cost: Number(t.estimated_cost_nanos || 0), calls: Number(t.observations || 0), unpriced: Number(t.unpriced || 0) });
@@ -1358,13 +1377,11 @@ async function usageMutate(path, body, after) {
   } catch (e) { Usage.actionError = e.message; }
   finally { Usage.busy = false; usageRender(); }
 }
-// Shows one client's spending: this month (or today), whatever page asks. Its name and id
-// stay out of the address.
-function usageOpenClient(clientId, scope = 'month', now = new Date()) {
-  if (!clientId) return;
-  const preset = scope === 'day' ? '1' : 'month';
+// Shows a period with nothing selected but what is given, whatever page asks and whatever
+// was selected before. A client's name and id stay out of the address.
+function usageOpen(preset, filters, now) {
   Object.assign(Usage, {
-    preset, range: usagePresetRange(preset, now), filters: { provider: '', model: '', account: '', client: clientId, entrypoint: '' },
+    preset, range: usagePresetRange(preset, now), filters: { provider: '', model: '', account: '', client: '', entrypoint: '', ...filters },
     dim: 'model', period: '', showAll: false, hoverDay: null, barAt: null, customError: '', focus: null,
     summary: null, entrypoints: null, speed: null, base: null, baseEntrypoints: null, baseSpeed: null, loaded: false, loading: false,
   });
@@ -1373,6 +1390,12 @@ function usageOpenClient(clientId, scope = 'month', now = new Date()) {
   // Unless the caller already went there.
   queueMicrotask(() => { if (!/^#\/?(?:usage|activity)(?:[/?]|$)/.test(location.hash)) location.hash = '#/activity'; });
 }
+// One client's spending this month ('month') or today ('day').
+function usageOpenClient(clientId, scope = 'month', now = new Date()) {
+  if (clientId) usageOpen(scope === 'day' ? '1' : 'month', { client: clientId }, now);
+}
+// Today, all of it: what Home's figure is about.
+const usageOpenToday = (now = new Date()) => usageOpen('1', {}, now);
 function bindUsage() {
   if (usageShell && typeof document !== 'undefined' && document.getElementById) {
     for (const [name, html] of Object.entries(usageShell)) {
@@ -1452,6 +1475,7 @@ if (typeof document !== 'undefined') {
     if (!el || el.disabled) return;
     const act = el.dataset.usageAct, index = Number(el.dataset.index);
     if (act === 'refresh') { if (Usage.preset !== 'custom') Usage.range = usagePresetRange(Usage.preset); return usageLoad(); }
+    if (act === 'last-30') return usageSetRange(UsageTools.range(30));
     if (act === 'range') {
       Usage.preset = el.dataset.value; Usage.customError = '';
       if (Usage.preset === 'custom') return usageRender('#usage-range [name="start"]', ['head']);
