@@ -27,10 +27,26 @@ pub struct Subject {
     pub provider: &'static str,
     /// Enabled, signed in and not on hold.
     pub serving: bool,
-    pub windows: Vec<Window>,
+    /// Each with the model families it counts, when it isn't the account's or one model's.
+    pub windows: Vec<(Window, Vec<String>)>,
+    /// The upstream models the account serves, as far as they are known.
+    pub models: Vec<String>,
     pub current: Vec<Seen>,
     /// Finished windows, newest first.
     pub previous: Vec<Seen>,
+}
+
+impl Subject {
+    /// What an account's state says of its limits.
+    pub fn of(st: &crate::accounts::AccountState, models: &[String]) -> Self {
+        Self {
+            windows: st.quota.scoped_windows(),
+            models: models.to_vec(),
+            current: st.attribution.current.iter().map(Seen::from).collect(),
+            previous: st.attribution.previous.iter().map(Seen::from).collect(),
+            ..Default::default()
+        }
+    }
 }
 
 /// What attribution kept of a window: its readings, or how a finished one ended.
@@ -38,6 +54,7 @@ pub struct Subject {
 pub struct Seen {
     name: String,
     model: Option<String>,
+    since: DateTime<Utc>,
     resets_at: Option<DateTime<Utc>>,
     used: f64,
     readings: Vec<(i64, f64)>,
@@ -48,6 +65,7 @@ impl From<&Share> for Seen {
         Self {
             name: s.name.clone(),
             model: s.model.clone(),
+            since: s.since,
             resets_at: s.resets_at,
             used: s.used,
             readings: s.readings.clone(),
@@ -59,6 +77,25 @@ impl Seen {
     fn same(&self, w: &Window) -> bool {
         self.name == w.name && self.model == w.model
     }
+
+    /// This very window, by its reset: Codex moves it by seconds between readings.
+    fn is(&self, w: &Window, resets_at: DateTime<Utc>) -> bool {
+        self.same(w) && self.resets_at.is_some_and(|r| (r - resets_at).num_seconds().abs() < SAME_RESET_SECONDS)
+    }
+}
+
+/// Whether nothing that counts toward `w` can go on while `o` is used up: `o` counts every
+/// model `w` does. Antigravity's groups each count their own, so one doesn't stop another.
+fn stops(o: &(Window, Vec<String>), w: &(Window, Vec<String>), models: &[String]) -> bool {
+    let counts = |(w, covers): &(Window, Vec<String>), model: &str| {
+        crate::attribution::counts(w.model.as_deref(), covers, Some(model))
+    };
+    let everything = o.0.model.is_none() && o.1.is_empty();
+    if everything || (o.0.model == w.0.model && o.1 == w.1) {
+        return true;
+    }
+    let mut counted = models.iter().filter(|m| counts(w, m)).peekable();
+    counted.peek().is_some() && counted.all(|m| counts(o, m))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,14 +142,18 @@ pub fn limits(subject: &Subject, curve: &Curve, now: DateTime<Utc>) -> Vec<Limit
     subject.windows.iter().filter_map(|w| limit(subject, w, curve, now)).collect()
 }
 
-fn limit(subject: &Subject, w: &Window, curve: &Curve, now: DateTime<Utc>) -> Option<Limit> {
+fn limit(subject: &Subject, scoped: &(Window, Vec<String>), curve: &Curve, now: DateTime<Utc>) -> Option<Limit> {
+    let w = &scoped.0;
     let resets_at = w.resets_at.filter(|r| *r > now)?;
     let length = length(&w.name)?;
     if !w.used.is_finite() || w.used >= 100.0 {
         return None;
     }
     let used = w.used.max(0.0);
-    let start = resets_at - length;
+    let current = subject.current.iter().find(|s| s.is(w, resets_at));
+    // Cleared midway (a banked reset) with its old reset time kept: it counts from then.
+    let cleared = subject.previous.iter().any(|s| s.is(w, resets_at));
+    let start = current.filter(|_| cleared).map_or(resets_at - length, |s| s.since.max(resets_at - length));
     // Codex gives an unused window a reset one whole window ahead, at every reading.
     if used <= 0.0 && start > now - Duration::seconds(SAME_RESET_SECONDS) {
         return None;
@@ -141,12 +182,12 @@ fn limit(subject: &Subject, w: &Window, curve: &Curve, now: DateTime<Utc>) -> Op
     let slow = (rate * (1.0 - band)).min(rates().map(mix).fold(f64::INFINITY, f64::min));
     let fast = (rate * (1.0 + band)).max(rates().map(mix).fold(0.0, f64::max));
 
-    // While another limit of the whole account is used up, nothing uses this one.
+    // While another limit that counts the same models is used up, nothing uses this one.
     let resumes = subject
         .windows
         .iter()
-        .filter(|o| o.model.is_none() && o.used >= 100.0)
-        .filter_map(|o| o.resets_at)
+        .filter(|o| o.0.used >= 100.0 && stops(o, scoped, &subject.models))
+        .filter_map(|o| o.0.resets_at)
         .map(|r| r.timestamp_millis())
         .fold(at, i64::max)
         .min(reset);
@@ -161,8 +202,6 @@ fn limit(subject: &Subject, w: &Window, curve: &Curve, now: DateTime<Utc>) -> Op
     let mut ahead: Vec<(i64, f64)> =
         (at..end).step_by(step).map(|t| (t, (used + rate * curve.between(resumes, t)).min(100.0))).collect();
     ahead.push((end, if out.is_some() { 100.0 } else { 100.0 - left(rate) }));
-    let same_reset =
-        |s: &&Seen| s.same(w) && s.resets_at.is_none_or(|r| (r - resets_at).num_seconds().abs() < SAME_RESET_SECONDS);
     Some(Limit {
         name: w.name.clone(),
         model: w.model.clone(),
@@ -173,7 +212,7 @@ fn limit(subject: &Subject, w: &Window, curve: &Curve, now: DateTime<Utc>) -> Op
         high: left(slow),
         out_at: out.and_then(DateTime::from_timestamp_millis),
         ahead,
-        readings: subject.current.iter().find(same_reset).map(|s| s.readings.clone()).unwrap_or_default(),
+        readings: current.map(|s| s.readings.clone()).unwrap_or_default(),
     })
 }
 

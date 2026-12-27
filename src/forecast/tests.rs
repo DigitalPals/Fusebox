@@ -342,6 +342,32 @@ fn a_budget_caps_its_client_and_what_everyone_spends() {
 }
 
 #[test]
+fn an_hour_the_budget_renews_in_counts_from_then() {
+    // In Kathmandu the server's month (UTC) ends at a quarter to six on 1 January.
+    let kathmandu = place("Asia/Kathmandu");
+    let spent = habit(&kathmandu, "2026-12-01", "2027-01-01", "agent", |_, _| 100_000);
+    let now = "2026-12-31T20:15:00Z";
+    let renews = ms("2027-01-01T00:00:00Z");
+    let agent = Budget { limit: Some(1e12), blocked: true, renews, ..client("agent") };
+    let o = ahead(&kathmandu, "2027-01-01", &spent, now, &[agent]);
+    let hours: Vec<i64> = o.hours.iter().map(|h| h.ahead).collect();
+    assert_eq!((o.hours.len(), hours[4]), (24, 0), "refused until then");
+    assert!(hours[6] > 0 && (hours[5] * 4 - hours[6]).abs() <= 4, "a quarter of the hour is left: {hours:?}");
+    assert_eq!(o.day.likely, o.day.so_far + hours.iter().sum::<i64>());
+    // Its own forecast has the same hours: a quarter, eighteen, and thirty days.
+    let whole = o.clients["agent"].likely - 30 * 24 * 100_000;
+    assert!((whole - hours.iter().sum::<i64>()).abs() <= 24, "{whole} {hours:?}");
+
+    // Used up again within the hour it renewed in: a budget of a fifth of an hour's use.
+    let small = Budget { limit: Some(1_000.0), blocked: true, renews, ..client("agent") };
+    let o = ahead(&kathmandu, "2027-01-01", &spent, now, &[small]);
+    assert_eq!(o.clients["agent"].likely, 1_000);
+    let out = o.clients["agent"].out_at.unwrap();
+    assert!(out > renews && out < renews + 15 * 60_000, "{out}");
+    assert!((o.month.likely - 1_000).abs() <= 2, "{:?}", o.month);
+}
+
+#[test]
 fn a_zero_or_odd_past_never_gives_odd_numbers() {
     let utc = place("UTC");
     let mut spent = habit(&utc, "2026-11-01", "2026-11-25", "laptop", |_, _| 100);
@@ -368,6 +394,7 @@ fn window(name: &str, used: f64, hours: i64) -> Window {
 }
 
 fn subject(windows: Vec<Window>) -> Subject {
+    let windows = windows.into_iter().map(|w| (w, Vec::new())).collect();
     Subject { id: "a".into(), provider: "anthropic", serving: true, windows, ..Default::default() }
 }
 
@@ -484,7 +511,7 @@ fn models_have_their_own_weeks_and_readings_come_along() {
     let p = even();
     let fable = Window { model: Some("fable".into()), ..window("week", 60.0, 84) };
     let mut s = with_history(&[(-20, 20.0, 84), (-2, 28.0, 84), (0, 30.0, 84)], window("week", 30.0, 84));
-    s.windows.push(fable);
+    s.windows.push((fable, Vec::new()));
     let list = see(&s, &p);
     assert_eq!(list.iter().map(|l| l.model.as_deref()).collect::<Vec<_>>(), [None, Some("fable")]);
     assert_eq!(list[0].readings.iter().map(|r| r.1).collect::<Vec<_>>(), [20.0, 28.0, 30.0]);
@@ -505,6 +532,80 @@ fn nothing_uses_a_limit_while_the_accounts_other_one_is_used_up() {
     let list = see(&subject(vec![window("5h", 100.0, 1), window("week", 80.0, 84)]), &p);
     let out = list[0].out_at.unwrap() - time(NOW);
     assert!((out - TimeDelta::hours(22)).num_seconds().abs() <= 1, "{out}");
+}
+
+/// An account's own state after these Antigravity readings: hour, then percent used of
+/// Gemini's 5 hours and week, and of the Claude and GPT group's.
+fn antigravity(used: [f64; 4]) -> Subject {
+    let at = |hours: i64| (time(NOW) + TimeDelta::hours(hours)).to_rfc3339();
+    let bucket = |id: &str, window: &str, used: f64, resets: i64| json!({ "bucketId": id, "window": window, "remainingFraction": 1.0 - used / 100.0, "resetTime": at(resets) });
+    let mut st = crate::accounts::AccountState::default();
+    let reading = json!({ "groups": [
+        { "displayName": "Gemini Models", "buckets": [
+            bucket("gemini-5h", "5h", used[0], 2), bucket("gemini-weekly", "weekly", used[1], 84)] },
+        { "displayName": "Claude and GPT models", "buckets": [
+            bucket("3p-5h", "5h", used[2], 2), bucket("3p-weekly", "weekly", used[3], 84)] }] });
+    crate::quota::usage(&mut st, crate::accounts::Provider::Antigravity, &reading);
+    Subject { id: "a".into(), provider: "antigravity", serving: true, ..Subject::of(&st, &[]) }
+}
+
+/// When a week likely runs out, in hours from now.
+fn out(list: &[Limit], model: Option<&str>) -> i64 {
+    let week = list.iter().find(|l| l.name == "week" && l.model.as_deref() == model).unwrap();
+    ((week.out_at.unwrap() - time(NOW)).num_minutes() as f64 / 60.0).round() as i64
+}
+
+#[test]
+fn a_used_up_limit_pauses_only_the_models_it_covers() {
+    let p = even();
+    let third = Some("Claude & GPT");
+    // 80% in half a week: the last 20 take 21 hours, or 23 after a two-hour pause.
+    let none = see(&antigravity([10.0, 80.0, 10.0, 80.0]), &p);
+    assert_eq!((none.len(), out(&none, None), out(&none, third)), (4, 21, 21));
+    let gemini = see(&antigravity([100.0, 80.0, 10.0, 80.0]), &p);
+    assert_eq!((out(&gemini, None), out(&gemini, third)), (23, 21), "Gemini's 5 hours pause only Gemini");
+    let claude = see(&antigravity([10.0, 80.0, 100.0, 80.0]), &p);
+    assert_eq!((out(&claude, None), out(&claude, third)), (21, 23), "and the other way round");
+}
+
+#[test]
+fn a_models_used_up_limit_leaves_the_accounts_week_going() {
+    let p = even();
+    let fable = Window { model: Some("fable".into()), ..window("week fable", 100.0, 40) };
+    let list = see(&subject(vec![window("week", 80.0, 84), fable.clone()]), &p);
+    assert_eq!((list.len(), out(&list, None)), (1, 21), "other models use the week");
+    // Unless the account has no others.
+    let only = Subject { models: vec!["claude-fable-5-2".into()], ..subject(vec![window("week", 80.0, 84), fable]) };
+    assert_eq!(out(&see(&only, &p), None), 40 + 21);
+}
+
+#[test]
+fn a_window_cleared_midway_counts_from_then() {
+    let p = even();
+    // A banked reset cleared the week two days ago; the provider still names the old reset.
+    let s = with_history(&[(-60, 70.0, 60), (-48, 0.0, 60), (0, 24.0, 60)], window("week", 24.0, 60));
+    let l = &see(&s, &p)[0];
+    // 24 in the 48 hours since, not in the whole 108; before that, 70 in 60 hours.
+    let rate = 0.64 * 24.0 / 48.0 + 0.36 * 70.0 / 60.0;
+    assert!((l.left - (76.0 - 60.0 * rate)).abs() < 0.1, "{l:?}");
+    assert_eq!(l.readings.iter().map(|r| r.1).collect::<Vec<_>>(), [0.0, 24.0]);
+}
+
+#[test]
+fn a_reading_counts_at_once_however_far_it_is_from_the_last() {
+    let p = even();
+    // From 20% to 90% between two readings: everything goes by the 90.
+    let s = with_history(&[(-10, 20.0, 84), (0, 90.0, 84)], window("week", 90.0, 84));
+    let l = &see(&s, &p)[0];
+    assert_eq!((l.used, l.ahead[0].1, l.readings.last().unwrap().1), (90.0, 90.0, 90.0));
+    let hours = (l.out_at.unwrap() - time(NOW)).num_minutes() as f64 / 60.0;
+    assert!((hours - 84.0 / 9.0).abs() < 0.1, "{hours}");
+    // Past its reset and not read again yet: nothing is said.
+    assert!(see(&with_history(&[(-2, 90.0, -1)], window("week", 90.0, -1)), &p).is_empty());
+    // Read again: the new week by what the last one did, with only its own readings.
+    let s = with_history(&[(-90, 40.0, -1), (-2, 90.0, -1), (0, 1.0, 167)], window("week", 1.0, 167));
+    let l = &see(&s, &p)[0];
+    assert!(l.left < 30.0 && l.readings == [(time(NOW).timestamp_millis(), 1.0)], "{l:?}");
 }
 
 #[test]

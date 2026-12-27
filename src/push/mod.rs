@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use crate::accounts::{Credential, Provider};
 use crate::config::Notifications;
-use crate::forecast::limits::{Seen, Subject};
+use crate::forecast::limits::Subject;
 use crate::state::App;
 use faults::{AccountView, Event, Fault};
 
@@ -554,14 +554,18 @@ fn subjects(app: &App, accounts: &[AccountView]) -> Vec<Subject> {
         .zip(accounts)
         .filter(|(account, view)| account.id == view.id)
         .map(|(account, view)| {
-            let st = account.state.lock();
+            // Only a used-up limit of some models asks which models the account has.
+            let some = |(w, covers): &(crate::quota::Window, Vec<String>)| {
+                w.used >= 100.0 && (w.model.is_some() || !covers.is_empty())
+            };
+            let scoped = account.state.lock().quota.scoped_windows().iter().any(some);
+            let models = if scoped { account.upstream_models() } else { Vec::new() };
+            let of = Subject::of(&account.state.lock(), &models);
             Subject {
                 id: view.id.clone(),
                 provider: crate::usage::capture::provider_name(account.provider),
                 serving: view.serving(),
-                windows: view.windows.clone(),
-                current: st.attribution.current.iter().map(Seen::from).collect(),
-                previous: st.attribution.previous.iter().map(Seen::from).collect(),
+                ..of
             }
         })
         .collect()
@@ -621,12 +625,7 @@ fn views(app: &App) -> Vec<AccountView> {
                 last_error: st.last_error(now).map(String::from),
                 // Antigravity reports limits per model group; its pools and pace warnings
                 // take them as the dashboard draws them (see `Quota::group_windows`).
-                windows: match a.provider {
-                    Provider::Antigravity if st.quota.windows.is_empty() => {
-                        st.quota.group_windows().into_iter().map(|(w, _)| w).collect()
-                    }
-                    _ => st.quota.windows.clone(),
-                },
+                windows: st.quota.scoped_windows().into_iter().map(|(w, _)| w).collect(),
                 failures,
                 clients: st
                     .attribution

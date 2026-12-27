@@ -215,11 +215,6 @@ impl AccountView {
         !self.disabled && !self.signin_error() && !self.account_on_hold && self.google_hold.is_none()
     }
 
-    /// Can take a request now.
-    pub fn ready(&self) -> bool {
-        !self.disabled && !self.unavailable()
-    }
-
     /// Can't take any request now: paused whole for a limit, its sign-in expired,
     /// Anthropic put it on hold, or Google holds it out.
     fn unavailable(&self) -> bool {
