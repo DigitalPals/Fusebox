@@ -414,6 +414,18 @@ test('a client that is blocked says why, in the list and in its panel', () => {
   // A key past its last day is refused whatever its budget.
   page = load([{ ...monthly, expires: '2001-01-31' }], { laptop: { usd_month: 5 } });
   assert.ok(page.visible(page.list()).includes('Stopped working after 31 January'));
+  // Incomplete pre-upgrade monthly history blocks monthly budgets without hiding daily-only keys.
+  page = load([monthly, daily], {
+    laptop: { accounting: 'ready', usd_month: 12, monthly_history_incomplete: true },
+    'whombat-cybex': { accounting: 'ready', tokens_today: 1000, monthly_history_incomplete: true },
+  });
+  text = page.visible(page.list());
+  assert.ok(text.includes('Blocked: Earlier usage this month wasn’t tracked for budgets'), text);
+  assert.ok(!text.includes('12% of its budget'), 'must not display partial monthly % as trustworthy');
+  assert.ok(!page.run("namedBudgetState(S.config.values['named-clients'][1])?.blocked"), 'daily-only client stays unblocked');
+  // Summarized unpriced rows tell the user honestly that repricing cannot fix them.
+  page = load([monthly], { laptop: { accounting: 'ready', unpriced_month: 1, unpriced_summarized_month: 1 } });
+  assert.ok(page.visible(page.panel('laptop')).includes('already summarized and can no longer be repriced'));
 });
 
 test('the forecast says where a budget is heading', () => {

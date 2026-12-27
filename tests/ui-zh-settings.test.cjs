@@ -91,7 +91,7 @@ test('every text of Clients and Settings is in the Chinese dictionary', () => {
   S.route = 'clients';
   const values = S.config.values;
   see('clientsHTML()');
-  for (const usage of [{ accounting: 'disabled' }, { accounting: 'refreshing' }, { accounting: 'stale' }, { accounting: 'unavailable' }, { unknown_tokens_today: 1 }, { unknown_tokens_today: 3, unpriced_month: 1 }, { unpriced_month: 2 }, { tokens_today: 6000 }, { usd_month: 100 }, { tokens_today: 6000, usd_month: 100 }]) {
+  for (const usage of [{ accounting: 'disabled' }, { accounting: 'refreshing' }, { accounting: 'stale' }, { accounting: 'unavailable' }, { monthly_history_incomplete: true }, { monthly_history_incomplete: true, unknown_tokens_today: 1 }, { unknown_tokens_today: 1 }, { unknown_tokens_today: 3, unpriced_month: 1 }, { unpriced_month: 2 }, { unpriced_month: 1, unpriced_summarized_month: 1 }, { tokens_today: 6000 }, { usd_month: 100 }, { tokens_today: 6000, usd_month: 100 }]) {
     S.config.clientUsage.clients.aa = { tokens_today: 10, usd_month: 3, unpriced_month: 0, unknown_tokens_today: 0, accounting: 'ready', ...usage };
     see('clientsListHTML()'); see("clientBodyHTML('aa')");
   }

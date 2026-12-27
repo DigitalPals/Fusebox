@@ -105,6 +105,17 @@ test('quota attribution and the usage database read in Chinese', () => {
   assert.equal(tr('Disk almost full'), '磁盘空间即将用完');
   assert.equal(tr('It is 900 MB and grows about 12 MB a day. Lower usage.retention-days, or raise usage.warn-database-mb.'),
     '数据库已有 900 MB，每天约增长 12 MB。请调低 usage.retention-days，或调高 usage.warn-database-mb。');
+  assert.equal(tr("It is 4382 MB; at today's traffic, 90 days of records level off near 7635 MB. Set usage.max-database-mb, lower usage.retention-days (costs and tokens stay, kept as totals), or raise usage.warn-database-mb."),
+    '数据库已有 4382 MB；按当前流量，90 天记录约稳定在 7635 MB。请设置 usage.max-database-mb、调低 usage.retention-days（费用和 token 会作为汇总保留），或调高 usage.warn-database-mb。');
+  assert.equal(tr('It is 4420 MB live (4500 MB on disk); keeping the last 14 days of records exceeds the 4096 MB cap. Lower usage.min-retention-days, or raise usage.max-database-mb.'),
+    '数据库有效数据已有 4420 MB（磁盘占用 4500 MB）；保留最近 14 天记录已超过 4096 MB 上限。请调低 usage.min-retention-days，或调高 usage.max-database-mb。');
+  assert.equal(tr('It is 4420 MB live (4500 MB on disk); keeping the last 1 day of records exceeds the 4096 MB cap. Lower usage.retention-days, or raise usage.max-database-mb.'),
+    '数据库有效数据已有 4420 MB（磁盘占用 4500 MB）；保留最近 1 天记录已超过 4096 MB 上限。请调低 usage.retention-days，或调高 usage.max-database-mb。');
+  assert.equal(tr('It is 4800 MB on disk (3500 MB live); growth has stopped, but free space cannot be returned without a one-time vacuum. Free disk space or run fusebox usage compact.'),
+    '磁盘占用 4800 MB（有效数据 3500 MB）；增长已停止，但需要执行一次完整 vacuum 才能回收空间。请释放磁盘空间或运行 fusebox usage compact。');
+  assert.equal(tr('Cap (keeps 14–90 days)'), '上限（保留 14–90 天）');
+  assert.equal(tr('Cap (keeps 1 day)'), '上限（保留 1 天）');
+  assert.equal(tr('Trimming older records to stay under cap…'), '正在将较早的记录转为汇总以控制在上限内…');
   assert.equal(tr('4.6M in · 870.0k out · 2.13B cached'), '输入 4.6M · 输出 870.0k · 缓存 2.13B');
   assert.equal(tr('Top clients'), '主要客户端');
   assert.equal(tr('$12.00 · 4 calls · 40% of this client'), '$12.00 · 4 次调用 · 占此客户端的 40%');

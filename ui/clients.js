@@ -227,10 +227,13 @@ function namedBudgetState(client, usage = S.config.clientUsage) {
   if (accounting === 'stale') return blocked('stale', 'err', ['The usage totals are out of date'], 'Fusebox is waiting for a fresh reading of its usage history.', collection);
   if (accounting !== 'ready') return blocked('unavailable', 'err', ['The usage history can’t be read'], 'Fusebox needs it to check the budget. Look at the usage history or the server’s logs.', collection);
   const unknownToday = tokenCap ? Math.max(0, Number(u.unknown_tokens_today || 0)) : 0;
-  const unpricedMonth = usdCap ? Math.max(0, Number(u.unpriced_month || 0)) : 0;
+  const monthlyIncomplete = Boolean(usdCap && u.monthly_history_incomplete);
+  const unpricedMonth = usdCap && !monthlyIncomplete ? Math.max(0, Number(u.unpriced_month || 0)) : 0;
+  const unpricedSummarized = usdCap && !monthlyIncomplete ? Math.max(0, Number(u.unpriced_summarized_month || 0)) : 0;
   const tokenReached = tokenCap > 0 && unknownToday === 0 && Number(u.tokens_today || 0) >= tokenCap;
-  const usdReached = usdCap > 0 && unpricedMonth === 0 && Number(u.usd_month || 0) >= usdCap;
+  const usdReached = usdCap > 0 && !monthlyIncomplete && unpricedMonth === 0 && Number(u.usd_month || 0) >= usdCap;
   const reasons = [];
+  if (monthlyIncomplete) reasons.push('Earlier usage this month wasn’t tracked for budgets');
   if (unknownToday > 0) reasons.push(`${plural(unknownToday, 'request')} today didn’t report ${unknownToday === 1 ? 'its' : 'their'} tokens`);
   if (unpricedMonth > 0) reasons.push(`${plural(unpricedMonth, 'request')} this month ${unpricedMonth === 1 ? 'has' : 'have'} no known price`);
   if (tokenReached) reasons.push('Today’s tokens are used up');
@@ -238,14 +241,17 @@ function namedBudgetState(client, usage = S.config.clientUsage) {
   if (!reasons.length) return { blocked: false, kind: 'ok', cls: 'ok', trustUsage: true, unknownToday: 0, unpricedMonth: 0, reasons: [], detail: '', action: null };
   const missing = unknownToday > 0 || unpricedMonth > 0;
   const detail = [
-    unpricedMonth ? 'So Fusebox can’t tell what is left of the budget, and refuses its requests until next month. Set the missing prices in config.yaml, under usage.pricing-overrides, and restart Fusebox; or take the budget off.' : '',
+    monthlyIncomplete ? 'Records from earlier this month were summarized by an older Fusebox version, so Fusebox refuses monthly-budget requests until next month. Take the budget off if you want to allow this key now.' : '',
+    unpricedMonth ? (unpricedSummarized > 0
+      ? 'Older unpriced records this month were already summarized and can no longer be repriced, so Fusebox refuses its requests until next month unless you take the budget off.'
+      : 'So Fusebox can’t tell what is left of the budget, and refuses its requests until next month. Set the missing prices in config.yaml, under usage.pricing-overrides, and restart Fusebox; or take the budget off.') : '',
     unknownToday ? 'So Fusebox can’t tell what is left of today’s tokens, and refuses its requests until midnight, server time.' : '',
     usdReached ? 'Its requests are refused until next month, unless you raise the budget.' : '',
     tokenReached ? 'Its requests are refused until midnight, server time, unless you raise the limit.' : '',
   ].filter(Boolean).join(' ');
-  const scope = unpricedMonth > 0 || (usdReached && !unknownToday) ? 'month' : 'day';
-  const kind = unknownToday && unpricedMonth ? 'incomplete' : unknownToday ? 'unknown_tokens' : unpricedMonth ? 'unpriced' : 'cap_reached';
-  return blocked(kind, 'err', reasons, detail, { kind: 'usage', scope, label: missing ? 'See these requests' : 'See spending' }, { trustUsage: true, unknownToday, unpricedMonth, usdReached, tokenReached });
+  const scope = monthlyIncomplete || unpricedMonth > 0 || (usdReached && !unknownToday) ? 'month' : 'day';
+  const kind = monthlyIncomplete ? 'incomplete_history' : unknownToday && unpricedMonth ? 'incomplete' : unknownToday ? 'unknown_tokens' : unpricedMonth ? 'unpriced' : 'cap_reached';
+  return blocked(kind, 'err', reasons, detail, monthlyIncomplete ? collection : { kind: 'usage', scope, label: missing ? 'See these requests' : 'See spending' }, { trustUsage: !monthlyIncomplete, unknownToday, unpricedMonth, usdReached, tokenReached });
 }
 
 // After its last day a key is refused, whatever its budget.
@@ -261,12 +267,13 @@ function clientMoney(client) {
   const u = S.config.clientUsage?.clients?.[client.id];
   const f = forecastCounts() ? S.forecast.clients?.[client.id] : null;
   const known = u && !['disabled', 'refreshing', 'stale', 'unavailable'].includes(u.accounting);
-  const used = known ? Number(u.usd_month || 0) : f ? f.so_far / 1e9 : null;
+  const monthlyKnown = known && !u.monthly_history_incomplete;
+  const used = monthlyKnown ? Number(u.usd_month || 0) : !u?.monthly_history_incomplete && f ? f.so_far / 1e9 : null;
   // The forecast says what is still to come this month, by the calendar here; what was counted
   // so far is the budget's. In the hours that those are two months it says nothing.
   const likely = f && used != null ? used + Math.max(0, f.likely - f.so_far) / 1e9 : null;
   const out = f?.out_at && Date.parse(f.out_at) > Date.now() ? f.out_at : null;
-  return { used, likely, out, unpriced: known ? Number(u.unpriced_month || 0) : 0, tokens: known ? Number(u.tokens_today || 0) : null, unknown: known ? Number(u.unknown_tokens_today || 0) : 0 };
+  return { used, likely, out, unpriced: monthlyKnown ? Number(u.unpriced_month || 0) : 0, tokens: known ? Number(u.tokens_today || 0) : null, unknown: known ? Number(u.unknown_tokens_today || 0) : 0 };
 }
 const dollars = (v) => usd(v * 1e9);
 const outText = (iso) => (new Date(iso).toDateString() === new Date().toDateString() ? `Likely used up about ${hm(iso)}` : `Likely used up about ${dayMonth(iso)}`);
