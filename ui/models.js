@@ -192,7 +192,24 @@ function failureMarks(fails) {
 
 // ---------------------------------------------------------------- the page
 
+// Drawing the page again takes the cursor out of a field. The same field gets it back, where
+// it was, before the next key arrives.
+function keepCursor() {
+  const el = document.activeElement;
+  if (!el?.id || el === document.body) return () => {};
+  const { id, selectionStart: from, selectionEnd: to } = el;
+  return () => {
+    const now = document.getElementById(id);
+    const active = document.activeElement;
+    if (!now || now === el || (active && active !== document.body && active !== now)) return;
+    now.focus({ preventScroll: true });
+    if (from != null) now.setSelectionRange?.(from, to);
+  };
+}
+
 function modelsHTML() {
+  // render() puts this in place right away; the cursor goes back after it.
+  queueMicrotask(keepCursor());
   loadModelUse();
   loadModelRules();
   return `<form id="config-form" class="models-page" novalidate aria-label="Models">
@@ -201,11 +218,39 @@ function modelsHTML() {
     <section class="sec" id="models-fallbacks" aria-labelledby="fallbacks-title"><div class="sec-head"><h2 class="h-sec" id="fallbacks-title">Fallbacks</h2><span class="grow"></span><button class="linkbtn" type="button" data-act="edit-fallback" data-id="">New fallback</button></div>
       <div class="card m-sets"><div id="models-groups">${groupsCardHTML()}</div><div id="models-background">${backgroundHTML()}</div></div></section>
     <section class="sec" aria-labelledby="all-models-title"><div class="sec-head"><h2 class="h-sec" id="all-models-title">All models</h2><span class="meta" id="models-count">${modelsCountText()}</span><span class="grow"></span>
-        <div class="searchbox">${ICON.search}<label class="sr-only" for="model-filter">Find a model</label><input id="model-filter" type="text" placeholder="Find a model" value="${esc(S.modelFilter)}" autocomplete="off" spellcheck="false" enterkeyhint="search"><button class="clear" type="button" data-act="clear-model-filter" aria-label="Clear"${S.modelFilter ? '' : ' hidden'}>×</button></div></div>
+        <div class="searchbox" id="models-search">${modelSearchHTML()}</div></div>
       <p class="meta" id="models-head">${modelsHeadHTML()}</p>
       <div id="models-root">${modelsBodyHTML()}</div><div id="models-hidden">${hiddenModelsHTML()}</div></section>
     <div class="card m-rules" id="models-rules">${modelRulesHTML()}</div>
   </form>${configEndHTML()}`;
+}
+
+// What was searched for before names were hidden: it may be one. It comes back with them.
+let veiledFilter = '';
+const VEILED = 'Hidden while names are hidden';
+function modelSearchHTML() {
+  return `${ICON.search}<label class="sr-only" for="model-filter">Find a model</label><input id="model-filter" type="text" placeholder="${S.private && veiledFilter ? VEILED : 'Find a model'}" value="${esc(S.modelFilter)}" autocomplete="off" spellcheck="false" enterkeyhint="search"><button class="clear" type="button" data-act="clear-model-filter" aria-label="Clear"${S.modelFilter ? '' : ' hidden'}>×</button>`;
+}
+
+// Names were just hidden, or shown again (S.private), here or in another tab. What people
+// typed or pasted themselves goes out of sight at once, is kept, and comes back.
+function modelsPrivacy() {
+  if (S.private) {
+    if (S.modelFilter) veiledFilter = S.modelFilter;
+    S.modelFilter = '';
+  } else {
+    S.modelFilter ||= veiledFilter;
+    veiledFilter = '';
+  }
+  veilPlay();
+  const back = keepCursor();
+  if ($('#models-search')) {
+    patch('models-search', modelSearchHTML);
+    filterModels(S.modelFilter);
+  }
+  patch('models-play', playHTML);
+  if (S.side?.kind === 'model') patchModelSide(S.side.id);
+  back();
 }
 
 function patchModels() {
@@ -250,6 +295,14 @@ function backgroundHTML() {
   return `<div class="m-set m-bg"><div class="cell2"><label for="${id}">Claude Code’s background work</label><span class="sub">Small jobs, such as naming a conversation, go to this model.</span></div>
     <div class="field"><input id="${id}" type="text" list="background-models" data-cfg="${configPath(path)}" data-nullable="true" value="${esc(value ?? '')}" placeholder="What it asks for" autocomplete="off" spellcheck="false"${loaded ? '' : ' disabled'}>
       <datalist id="background-models">${modelOptions()}</datalist></div></div>`;
+}
+
+// Repaints that row, but never under someone typing in it: what they type is in the settings
+// already, and the field follows once they leave it.
+function paintBackground() {
+  const field = document.getElementById(configId(['background-model']));
+  if (field && field === document.activeElement) return;
+  patchChanged('models-background', backgroundHTML);
 }
 
 function modelsCountText() {
@@ -376,20 +429,16 @@ async function loadModelRules() {
   const c = S.config;
   if (c.values || c.msg || rulesAwaited) return;
   rulesAwaited = true;
-  const before = S.modelFilter;
   await loadConfig();
   // Another page's read may be under way already.
   while (c.loading) await new Promise((done) => { setTimeout(done, 60); });
   rulesAwaited = false;
   modelRulesChanged();
-  // The page was drawn again: go on typing where that was.
-  const filter = S.route === 'models' && S.modelFilter !== before && (!document.activeElement || document.activeElement === document.body) && $('#model-filter');
-  if (filter) { filter.focus({ preventScroll: true }); filter.setSelectionRange?.(filter.value.length, filter.value.length); }
 }
 
 function modelRulesChanged() {
   if (S.route === 'models') {
-    patch('models-background', backgroundHTML);
+    paintBackground();
     patch('models-rules', modelRulesHTML);
     patchChanged('models-hidden', hiddenModelsHTML);
     configUpdateFoot();
@@ -654,8 +703,8 @@ async function submitAddModel(form) {
   const m = S.addModel;
   const provider = addModelProviders().includes(m.provider) ? m.provider : addModelProviders()[0];
   const model = form.elements.model.value.trim();
-  const btn = form.querySelector('button[type="submit"]');
-  btn.disabled = true;
+  form.querySelector('button[type="submit"]').disabled = true;
+  form.elements.model.readOnly = true;
   try {
     await api('/models/added', { method: 'POST', body: JSON.stringify({ provider, model }) });
     if (S.side?.kind === 'add-model') { if (S.sideBack.length) backSide(); else closeSide(); }
@@ -765,11 +814,11 @@ function fallbackFormHTML() {
       ${move(i, -1, 'up', '↑')}${move(i, 1, 'down', '↓')}<button class="icon-btn" type="button" data-act="fallback-drop" data-id="${i}" aria-label="Remove ${esc(m)}">${ICON.x}</button></li>`).join('');
   return `<form class="side-parts" data-form="fallback" aria-label="Fallback">
     <div id="fallback-conflict">${fallbackConflictHTML()}</div>
-    <div class="field"><label for="fallback-name">Name</label><input id="fallback-name" type="text" value="${esc(f.name)}" placeholder="best-coder" autocomplete="off" spellcheck="false" required><small>Your tools ask for this name. Use the name of a real model to give that model a backup.</small></div>
+    <fieldset class="side-parts"${f.busy ? ' disabled' : ''}><div class="field"><label for="fallback-name">Name</label><input id="fallback-name" type="text" value="${esc(f.name)}" placeholder="best-coder" autocomplete="off" spellcheck="false" required><small>Your tools ask for this name. Use the name of a real model to give that model a backup.</small></div>
     <div class="block"><h3 id="fallback-how">How it picks a model</h3><div class="seg" role="group" aria-labelledby="fallback-how"><button type="button" data-act="fallback-how" data-value="" aria-pressed="${!f.balance}">In order</button><button type="button" data-act="fallback-how" data-value="1" aria-pressed="${f.balance}">Spread out</button></div>
       <p class="note">${f.balance ? 'New conversations start on different models. Each one then stays on its model.' : 'The first model answers. When it can’t, the next one takes over.'}</p></div>
     <div class="block"><h3>Models</h3>${rows ? `<ol class="card m-order">${rows}</ol>` : '<p class="note">Add the first model below.</p>'}
-      <div class="m-add"><div class="field"><label class="sr-only" for="fallback-add">Model to add</label><input id="fallback-add" type="text" list="fallback-models" value="${esc(f.add)}" placeholder="Name of a model" autocomplete="off" spellcheck="false"><datalist id="fallback-models">${S.models.filter((m) => !isFallback(m.id) && !f.models.includes(m.id)).map((m) => `<option value="${esc(m.id)}">`).join('')}</datalist></div><button class="btn" type="button" data-act="fallback-add">Add</button></div></div>
+      <div class="m-add"><div class="field"><label class="sr-only" for="fallback-add">Model to add</label><input id="fallback-add" type="text" list="fallback-models" value="${esc(f.add)}" placeholder="Name of a model" autocomplete="off" spellcheck="false"><datalist id="fallback-models">${S.models.filter((m) => !isFallback(m.id) && !f.models.includes(m.id)).map((m) => `<option value="${esc(m.id)}">`).join('')}</datalist></div><button class="btn" type="button" data-act="fallback-add">Add</button></div></div></fieldset>
     <div class="block"><p class="msg err" role="alert">${esc(f.err)}</p><div class="actions"><button class="btn primary" type="submit"${f.busy ? ' disabled' : ''}>${f.busy ? 'Saving…' : 'Save'}</button><button class="btn ghost" type="button" data-act="fallback-cancel">Cancel</button><span class="grow"></span>${!f.id ? '' : f.confirm
       ? '<button class="btn ghost" type="button" data-act="fallback-keep">Keep</button><button class="btn danger" type="button" data-act="fallback-remove">Remove</button>' : '<button class="btn danger" type="button" data-act="fallback-ask">Remove fallback</button>'}</div></div>
   </form>`;
@@ -1010,15 +1059,15 @@ function modelFactsHTML(id) {
 }
 
 const correctionIn = (values, id) => { const all = values?.['model-capabilities'] || {}; return Object.hasOwn(all, id) ? all[id] : null; };
-let fixConflict = null; // { id, fields, now }: a correction that someone else changed first
+let fixConflict = null; // { id, now, clear }: a correction someone else changed first; `clear`: it was to be taken away
 
 function fixConflictHTML(id) {
   if (fixConflict?.id !== id) return '';
-  const { now } = fixConflict;
+  const { now, clear } = fixConflict;
   const said = now && [now.context_window && `<span>${now.context_window.toLocaleString('en-US')} tokens of room</span>`, now.max_output_tokens && `<span>answers up to ${now.max_output_tokens.toLocaleString('en-US')} tokens</span>`,
     now.input_modalities && `<span>${now.input_modalities.includes('image') ? 'reads images' : 'doesn’t read images'}</span>`, now.tool_calling != null && `<span>${now.tool_calling ? 'uses tools' : 'doesn’t use tools'}</span>`].filter(Boolean).join(', ');
-  return `<section class="notice warn m-conflict" role="alert"><div class="cell2"><span>This was changed somewhere else in the meantime.</span><span class="note">Nothing was saved. Your changes are still below.</span><span class="note">${now ? `<span>Now it says:</span> ${said || '<span>something this form doesn’t show</span>'}` : 'Now it is what the provider says.'}</span></div>
-    <div class="actions"><button class="btn sm" type="button" data-act="fix-mine">Save mine over it</button><button class="btn sm" type="button" data-act="fix-theirs">Take the newer one</button></div></section>`;
+  return `<section class="notice warn m-conflict" role="alert"><div class="cell2"><span>This was changed somewhere else in the meantime.</span><span class="note">${clear ? 'Nothing was saved.' : 'Nothing was saved. Your changes are still below.'}</span><span class="note">${now ? `<span>Now it says:</span> ${said || '<span>something this form doesn’t show</span>'}` : 'Now it is what the provider says.'}</span></div>
+    <div class="actions"><button class="btn sm" type="button" data-act="fix-mine">${clear ? 'Use what the provider says' : 'Save mine over it'}</button><button class="btn sm" type="button" data-act="fix-theirs">Take the newer one</button></div></section>`;
 }
 
 // Correcting what tools are told about a model. Only its own form: it saves at once.
@@ -1049,20 +1098,37 @@ function modelFixValue(fields, old) {
   return Object.keys(out).length ? out : null;
 }
 
+const fixFields = (form) => Object.fromEntries(new FormData(form));
+const fixForm = (id) => { const form = $('#md-fix form'); return form?.dataset.id === id ? form : null; };
+
+// Saves over the correction they were just shown: what the form says now, not what it said
+// when the conflict came up. One that changed yet again is a conflict again.
+function settleFix() {
+  const { id, now, clear } = fixConflict;
+  const form = fixForm(id);
+  if (clear) return saveModelFix(id, null, now);
+  if (form?.reportValidity()) return saveModelFix(id, fixFields(form), now);
+}
+
 // `was` is the correction the form was filled in over.
 async function saveModelFix(id, fields, was) {
+  const saved = (values) => correctionIn(values, id);
   try {
     await saveRule((values) => {
       const all = { ...(values['model-capabilities'] || {}) };
       const value = fields && modelFixValue(fields, all[id]);
       if (value) Object.defineProperty(all, id, { value, enumerable: true, configurable: true, writable: true }); else delete all[id];
       values['model-capabilities'] = all;
-    }, `Saved ${id}`, { about: (values) => correctionIn(values, id), was });
-    fixConflict = null;
-    patch('md-fix', modelFixHTML, id);
+    }, `Saved ${id}`, { about: saved, was });
+    if (fixConflict?.id === id) fixConflict = null;
+    const form = fixForm(id);
+    if (!form || !fields || sameValue(fixFields(form), fields)) return patch('md-fix', modelFixHTML, id);
+    // Something else was filled in meanwhile: that stays, and starts from what was just saved.
+    form.dataset.was = JSON.stringify(saved(savedRules()));
+    patch('md-fix-conflict', fixConflictHTML, id);
   } catch (e) {
     if (!(e instanceof RuleConflict)) return toast(e.message);
-    fixConflict = { id, fields, now: e.now };
+    fixConflict = { id, now: e.now, clear: !fields };
     patch('md-fix-conflict', fixConflictHTML, id);
     $('#md-fix-conflict')?.scrollIntoView({ block: 'nearest' });
   }
@@ -1120,7 +1186,7 @@ const MODEL_ACTS = {
   'fallback-remove': () => removeFallback(),
   'fallback-mine': () => settleFallback(true),
   'fallback-theirs': () => settleFallback(false),
-  'fix-mine': () => { const { id, fields, now } = fixConflict; saveModelFix(id, fields, now); },
+  'fix-mine': () => settleFix(),
   'fix-theirs': () => { const { id } = fixConflict; fixConflict = null; patch('md-fix', modelFixHTML, id); $('#fix-context_window')?.focus(); },
 };
 
@@ -1144,6 +1210,10 @@ document.addEventListener('input', (e) => {
   }
 });
 
+document.addEventListener('focusout', (e) => {
+  if (S.route === 'models' && e.target.id === configId(['background-model'])) setTimeout(paintBackground, 0);
+});
+
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' || e.isComposing) return;
   // Enter in these fields isn't meant for the form around them.
@@ -1156,5 +1226,5 @@ document.addEventListener('submit', (e) => {
   const kind = form?.dataset.form;
   if (kind === 'add-model') { e.preventDefault(); submitAddModel(form); }
   else if (kind === 'fallback') { e.preventDefault(); saveFallback(); }
-  else if (kind === 'model-fix') { e.preventDefault(); saveModelFix(form.dataset.id, Object.fromEntries(new FormData(form)), JSON.parse(form.dataset.was)); }
+  else if (kind === 'model-fix') { e.preventDefault(); saveModelFix(form.dataset.id, fixFields(form), JSON.parse(form.dataset.was)); }
 });
