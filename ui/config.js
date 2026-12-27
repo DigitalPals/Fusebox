@@ -1368,6 +1368,12 @@ function configDirtySections() {
   return out;
 }
 
+// The pages that hold settings. Each wraps its controls in `<form id="config-form">` and
+// ends with configEndHTML(): the save bar and the review sheet. render() binds the form.
+const CONFIG_PAGES = ['config', 'clients', 'models'];
+const configEndHTML = () => `<div class="${configFootClass()}" id="config-foot" aria-live="polite">${configFootHTML()}</div>
+    ${configReviewHTML()}`;
+
 function configHTML() {
   const c = S.config;
   if (!c.values) {
@@ -1395,8 +1401,7 @@ function configHTML() {
     <div class="cfg-chips" role="group" aria-label="Config sections">${CONFIG_SECTIONS.map(([id, label]) => `<button type="button" data-config-act="section" data-section="${id}" ${c.section === id ? 'aria-current="page"' : ''}><span class="cfg-label">${label}</span><span class="cfg-dot${dirty.has(id) ? ' on' : ''}" aria-label="${dirty.has(id) ? 'Unsaved changes' : ''}"></span></button>`).join('')}</div>
     <div class="cfg-layout"><nav class="cfg-nav" aria-label="Config sections">${CONFIG_SECTIONS.map(([id, label]) => `<button type="button" data-config-act="section" data-section="${id}" ${c.section === id ? 'aria-current="page"' : ''}><span class="cfg-label">${label}</span><span class="cfg-dot${dirty.has(id) ? ' on' : ''}"${dirty.has(id) ? ' title="Unsaved changes"' : ''}></span></button>`).join('')}</nav>
     ${content}</div>
-    <div class="${configFootClass()}" id="config-foot" aria-live="polite">${configFootHTML()}</div>
-    ${configReviewHTML()}`;
+    ${configEndHTML()}`;
 }
 
 function acceptConfig(result) {
@@ -1417,7 +1422,7 @@ async function loadConfig() {
   try { acceptConfig(await api('/config/settings')); if (c.section === 'connections') await loadClientIdentities(); }
   catch (e) { c.msg = { kind: 'err', text: e.message }; }
   c.loading = false;
-  if (S.route === 'config') render();
+  if (CONFIG_PAGES.includes(S.route)) render();
 }
 
 function configUpdateFoot() {
@@ -1654,7 +1659,7 @@ function bindConfig() {
 }
 
 document.addEventListener('keydown', (e) => {
-  if (S.route === 'config' && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveConfig(); }
+  if (CONFIG_PAGES.includes(S.route) && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveConfig(); }
 });
 
 document.addEventListener('click', (e) => {

@@ -845,7 +845,7 @@ function render() {
   if (!S.overview) { view.innerHTML = skeletonHTML(); return; }
   const pages = { overview: homeHTML, clients: typeof clientsHTML === 'function' ? clientsHTML : configHTML, requests: requestsHTML, usage: usageHTML, models: modelsHTML, config: configHTML };
   view.innerHTML = (pages[S.route] || homeHTML)();
-  if (S.route === 'config' || S.route === 'clients') bindConfig();
+  if (CONFIG_PAGES.includes(S.route)) bindConfig();
   if (S.route === 'usage') bindUsage();
   renderSide();
   syncResetModal();
