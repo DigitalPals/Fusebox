@@ -293,11 +293,6 @@ test('a newer file that came in with another save counts as well, whoever took i
   assert.match(w.page.text('configFootHTML()'), /was changed somewhere else too/);
   await w.save();
   assert.equal(w.now.routing, 'round-robin');
-  // Another page's own way of taking them in puts the edits back as a whole (models.js).
-  const m = world({ notifications: events({ renewals: false }) }, { notifications: events({ 'account-errors': true }) });
-  await m.page.run("(async () => { const drafts = configChanges(); acceptConfig(await api('/config/settings')); Object.assign(S.config.values, drafts); })()");
-  await m.save();
-  assert.deepEqual(m.sent, [], 'it is said before their switch is put back');
 });
 
 test('a sheet that was open while they saved shows theirs first', async () => {

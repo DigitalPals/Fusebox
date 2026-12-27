@@ -951,13 +951,10 @@ function configMarks() {
   }
 }
 
-// The settings as the server has them now, without the edits on this page. Whoever puts
-// those back by itself (takeSettings does it part by part) leaves a mark on each setting
-// that also changed on the server.
+// The settings as the server has them now. Edits on this page are gone after this:
+// takeSettings puts them back on top.
 function acceptConfig(result) {
   const c = S.config;
-  const both = c.values && c.saved ? Object.entries(configChanges()).filter(([key, value]) => !configEqual(c.saved[key], result.values[key]) && !configEqual(value, result.values[key])) : [];
-  c.clash = [...clashes(), ...both.map(([key]) => [key])];
   Object.assign(c, { values: result.values, saved: configClone(result.values), defaults: result.defaults, revision: result.revision,
     path: result.path, ignored: result.ignored || [], restart_fields: result.restart_fields || [], errors: {}, secrets: {}, reloadConfirm: false,
     raw: { text: null, saved: null, revision: '', loading: false } });

@@ -615,3 +615,12 @@ test('the month is the budget’s; when that is another month than here, the pag
   assert.ok(text.includes('Activity goes by the clock of this one'));
   assert.ok(page.visible(page.panel('laptop')).includes('Activity goes by the clock of this one'));
 });
+
+test('See its requests asks for the client itself, not for its name, also while names are hidden', () => {
+  const page = clients({ 'named-clients': [laptop] }, { private: true });
+  assert.ok(page.panel('laptop').includes('data-config-act="named-requests" data-id="laptop"'));
+  const asked = [];
+  page.d.context.openRequests = (filter) => asked.push(clone(filter));
+  page.run("namedAction('named-requests', 'laptop')");
+  assert.deepEqual(asked, [{ client: 'laptop' }]);
+});

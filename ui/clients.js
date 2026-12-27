@@ -379,7 +379,7 @@ function clientBodyHTML(id) {
     ${clientKeyHTML(client)}
     ${foldHTML('client|from', 'Where it was used from', namedAddressesHTML(client))}
     ${foldHTML('client|name', 'Rename', clientNameHTML(client))}
-    <div class="line">${S.private ? '' : `<button class="link" type="button" data-config-act="named-requests" data-id="${esc(id)}">See its requests</button>`}<span class="grow"></span>
+    <div class="line"><button class="link" type="button" data-config-act="named-requests" data-id="${esc(id)}">See its requests</button><span class="grow"></span>
       ${n.confirm === 'remove' ? '' : `<button class="btn danger" type="button" data-config-act="named-remove" data-id="${esc(id)}">Remove client</button>`}</div>
     ${n.confirm === 'remove' ? clientAskHTML(id, `Remove ${esc(namedName(client))}? Tools that use its key stop working.${namedClients().length === 1 && !sharedKeys().length ? ' It is the last key, so Fusebox will accept requests without a key again.' : ''}`, 'named-remove-yes', 'Remove') : ''}${failedHTML('remove')}</div>`;
 }
@@ -765,10 +765,8 @@ function openUsageCollection() {
 }
 
 function openClientRequests(id) {
-  const client = namedClient(id);
-  if (!client) return;
   closeSide({ route: true });
-  openRequests({ text: client.label || client.id });
+  openRequests({ client: id });
 }
 
 function namedAction(act, id, button = null) {
