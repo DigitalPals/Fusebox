@@ -1112,16 +1112,36 @@ function configShowError(path) {
   render(); go();
 }
 
-// Sends changes with the revision they were made against; the server refuses (409) if the file moved on.
+// Sends changes with the revision they were made against; the server refuses them (409) once
+// the file moved on. When someone else only changed other settings (another tool adding a
+// client, say), they are sent again on top of that; nobody's change is ever written over.
+async function patchSettings(changes, more = {}) {
+  const c = S.config;
+  const send = () => api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: c.revision, changes, ...more }) });
+  try { return await send(); } catch (e) {
+    if (e.status !== 409) throw e;
+    const now = await api('/config/settings');
+    const mine = { ...configChanges(), ...changes };
+    if (Object.keys(mine).some((key) => !configEqual(c.saved[key], now.values[key]))) throw e;
+    keepEdits(() => acceptConfig(now), configChanges());
+    return send();
+  }
+}
+
+// Takes in new settings and puts the edits that aren't saved yet back on top.
+function keepEdits(accept, edits) {
+  const c = S.config;
+  const { secrets, errors } = c;
+  accept();
+  const kept = Object.entries(edits);
+  for (const [key, value] of kept) c.values[key] = value;
+  if (kept.length) Object.assign(c, { secrets, errors });
+}
+
 // Edits to other settings that aren't saved yet stay as they are.
 async function configPatch(changes) {
-  const c = S.config;
-  const result = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: c.revision, changes }) });
-  const rest = Object.entries(configChanges()).filter(([key]) => !Object.hasOwn(changes, key));
-  const secrets = rest.length ? c.secrets : {};
-  acceptConfig(result);
-  for (const [key, value] of rest) c.values[key] = value;
-  c.secrets = secrets;
+  const result = await patchSettings(changes);
+  keepEdits(() => acceptConfig(result), Object.fromEntries(Object.entries(configChanges()).filter(([key]) => !Object.hasOwn(changes, key))));
   // The setup texts read the keys from the overview; keep them current until it refreshes.
   Object.assign(S.overview, { client_keys: result.values['api-keys'] || [], named_clients: (result.values['named-clients'] || []).length });
   return result;
@@ -1185,7 +1205,7 @@ async function reviewConfig(notes = configConsequences(configChanges()), returnF
   const changes = configChanges();
   c.busy = true; c.msg = null; render();
   try {
-    const preview = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: c.revision, changes, dry_run: true }) });
+    const preview = await patchSettings(changes, { dry_run: true });
     c.busy = false;
     openReview(preview.before, preview.after, () => commitConfig(changes), { returnFocus, notes });
   } catch (e) { c.busy = false; configFailed(e); render(); }

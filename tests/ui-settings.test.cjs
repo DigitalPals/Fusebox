@@ -224,3 +224,32 @@ test('privacy hides paths, the proxy and webhook hosts', () => {
   for (const key of ['proxy-url', 'auth-dir', 'host']) assert.match(html, new RegExp(`data-setting="${key}"[\\s\\S]*?<input[^>]*type="password"`), key);
   assert.ok(html.includes('stays hidden while emails and keys are'));
 });
+
+test('a change made elsewhere in the meantime is kept: another setting is fine, the same one is not', async () => {
+  const world = (theirs) => {
+    let now = { ...clone(SAVED), ...theirs }, revision = 'r9';
+    const sent = [];
+    const page = settings({ routing: 'round-robin', debug: true }, { extra: { api: async (at, opts = {}) => {
+      if (opts.method !== 'PATCH') return { values: clone(now), defaults: {}, revision };
+      const body = JSON.parse(opts.body);
+      if (body.revision !== revision) throw Object.assign(new Error('The config changed since you opened it.'), { status: 409 });
+      sent.push(body.changes); now = { ...now, ...body.changes }; revision = 'r10';
+      return { values: clone(now), defaults: {}, revision };
+    } } });
+    return { page, sent, now: () => now };
+  };
+  // A new client, added by another tool: both changes end up in the file.
+  const client = { id: 'whombat', label: 'Whombat', key: 'wbgw_1' };
+  let w = world({ 'named-clients': [client] });
+  await w.page.run("commitConfig({ routing: 'round-robin' })");
+  assert.deepEqual(w.sent, [{ routing: 'round-robin' }]);
+  assert.deepEqual(w.now()['named-clients'], [client]);
+  assert.equal(w.page.config.values.debug, true, 'the edit that was not part of this save is still there');
+  assert.equal(w.page.run('changedSettings().length'), 1);
+  // The same setting changed: theirs stays, and it says so.
+  w = world({ routing: 'fill-first' });
+  await w.page.run("commitConfig({ routing: 'round-robin' })");
+  assert.deepEqual(w.sent, []);
+  assert.equal(w.page.config.values.routing, 'round-robin', 'nothing typed is lost');
+  assert.match(w.page.text('configFootHTML()'), /changed since you opened it.*Read the file again/);
+});
