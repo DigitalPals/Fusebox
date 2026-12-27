@@ -371,9 +371,8 @@ impl Catalogue {
         let Some(actual_model) = o.actual_model.as_ref() else {
             return snapshot;
         };
-        let (provider, actual_model, assumption) = rate_key(&o.provider, actual_model);
-        let actual_model = &actual_model;
-        let model = normalize_model(actual_model);
+        let (provider, mapped, assumption) = rate_key(&o.provider, actual_model);
+        let model = normalize_model(&mapped);
         let rebuilt;
         let index = match self.index() {
             Some(cached) => cached,
@@ -383,7 +382,10 @@ impl Catalogue {
             }
         };
         // Custom identifiers retain their exact match before display-only aliases are normalized.
-        let candidates = Index::get(&index.exact, provider, actual_model)
+        let exact = Index::get(&index.exact, &o.provider, actual_model)
+            .or_else(|| Index::get(&index.exact, provider, actual_model));
+        let candidates = exact
+            .or_else(|| Index::get(&index.exact, provider, &mapped))
             .or_else(|| Index::get(&index.normalized, provider, &model))
             .unwrap_or(&[]);
         let Some(rate) = candidates
@@ -401,7 +403,7 @@ impl Catalogue {
         if keep_rate {
             snapshot.rate = Some(rate.clone());
         }
-        if let Some(assumption) = assumption {
+        if let Some(assumption) = assumption.filter(|_| exact.is_none()) {
             snapshot.assumptions.push(assumption.into());
             snapshot.partial = true;
         }
@@ -733,6 +735,17 @@ fn rate_key<'a>(provider: &'a str, model: &str) -> (&'a str, String, Option<&'st
         "gemini" | "vertex" => ("google", model.to_owned(), None),
         "antigravity" => {
             let name = normalize_model(model);
+            // T3's Antigravity reader uses these exact names as price aliases.
+            // Never strip effort suffixes to manufacture a match for another ID.
+            let alias = match name.as_ref() {
+                "gemini-4-neon-b" | "gemini-4-neon-h" | "gemini-pro-orchestrator-neon" => Some("gemini-4-neon"),
+                "gemini-pro-orchestrator-argon" => Some("gemini-4-argon"),
+                "gemini-pro-orchestrator" => Some("gemini-4-carbon"),
+                _ => None,
+            };
+            if let Some(alias) = alias {
+                return ("google", alias.into(), Some("antigravity_gemini_price_alias"));
+            }
             let base = ["-thinking", "-xhigh", "-high", "-medium", "-low", "-max"]
                 .iter()
                 .find_map(|effort| name.strip_suffix(effort))
@@ -1185,6 +1198,44 @@ mod tier_tests {
             Some(1000 * 10_000 + 200 * 250 + 50 * 12_500 + 50 * 20_000 + 100 * 50_000)
         );
     }
+    #[test]
+    fn antigravity_price_aliases_leave_history_and_custom_rates_intact() {
+        let c = Catalogue::load(None).unwrap();
+        let priced = |model: &str| {
+            let mut o = event("antigravity", model);
+            o.event_at_ms = date_ms("2026-12-15").unwrap();
+            o
+        };
+        for (alias, base) in [
+            ("gemini-4-neon-b", "gemini-4-neon"),
+            ("gemini-4-neon-h", "gemini-4-neon"),
+            ("gemini-pro-orchestrator-neon", "gemini-4-neon"),
+            ("gemini-pro-orchestrator-argon", "gemini-4-argon"),
+            ("gemini-pro-orchestrator", "gemini-4-carbon"),
+        ] {
+            let o = priced(alias);
+            let price = c.price(&o);
+            assert!(price.cost_nanos.is_some() && price.partial);
+            assert_eq!(price.cost_nanos, c.price(&priced(base)).cost_nanos);
+            assert!(price.assumptions.iter().any(|a| a == "antigravity_gemini_price_alias"));
+            assert_eq!(o.actual_model.as_deref(), Some(alias));
+        }
+        for provider in ["antigravity", "google"] {
+            let mut custom = c.clone();
+            custom.local_override = true;
+            let mut rate = c.price(&priced("gemini-4-neon")).rate.unwrap();
+            rate.provider = provider.into();
+            rate.models = vec!["gemini-4-neon-b".into()];
+            rate.input_nanos_per_token = 12345;
+            custom.rates.push(rate);
+            let price = custom.price(&priced("gemini-4-neon-b"));
+            assert_eq!(price.rate.unwrap().input_nanos_per_token, 12345);
+            assert!(!price.assumptions.iter().any(|a| a == "antigravity_gemini_price_alias"));
+        }
+        assert_eq!(c.price(&priced("gemini-4-neon-z")).basis, "unknown_model");
+        assert_eq!(c.price(&event("gemini", "gemini-4-neon-b")).basis, "unknown_model");
+    }
+
     /// Google's list price applies whichever Google service ran the model. Antigravity's
     /// effort-named variants cost what the model costs, and its Claude models are
     /// estimates at Anthropic's rates.

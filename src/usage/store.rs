@@ -1272,7 +1272,7 @@ pub fn reprice_all(conn: &mut Connection) -> Result<u64> {
 }
 
 /// Raise when `reprice_mode`'s choice of records or `Catalogue::price` changes.
-const REPRICE_RULES: &str = "1";
+const REPRICE_RULES: &str = "2";
 
 /// `reprice` at startup, without rereading records it already checked. A record
 /// checked once only changes its answer when the catalogue, the repair rules or the
