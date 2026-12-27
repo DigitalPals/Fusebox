@@ -8,8 +8,8 @@ const vm = require('node:vm');
 // automatically with Google's agy CLI. They show their meters, never count as ready,
 // have no Refresh button and say what their reading needs.
 const ui = (name) => fs.readFileSync(path.join(__dirname, '../ui', name), 'utf8');
-const app = ui('app.js');
-function piece(start) {
+const main = ui('app.js');
+function piece(start, app = main) {
   const at = app.indexOf(start);
   assert.ok(at >= 0, `app.js no longer has ${start}`);
   const end = start.startsWith('function') ? app.indexOf('\n}\n', at) + 2 : app.indexOf(';\n', at) + 1;
@@ -28,7 +28,7 @@ function load(accounts) {
     piece("const DEVICE_CODE ="), piece('function ago(iso)'), piece('const SIGNIN_ERR ='), piece('const WATCH_STALE_MS ='),
     piece('const watchWhere ='), piece('function watchReadText(a)'), piece('function watchAlert(a, st)'),
     piece('function watchState(a)'), piece('function acctState(a)'), piece('function authName(a)'), piece('function acctSub(a)'),
-    piece('const metered ='), piece('const ovAccounts ='), piece('function subsMeta(short'), piece('function routeStepText(step, a)'),
+    piece('const metered ='), piece('const ovAccounts ='), piece('function subsMeta(short'), piece('function routeStepText(step, a)', ui('models.js')),
     piece('function drawerActionsHTML(a)'), piece('function breakerHTML(a)'),
   ].join('\n'), context);
   return (code) => vm.runInContext(code, context);
@@ -59,7 +59,7 @@ test('the account line names the collector and when it read', () => {
   const run = load([watcher({}), watcher({ state: null, read_at: null, collector_label: null })]);
   assert.equal(run('acctSub(S.accounts[0])'), 'Antigravity · OAuth · read by The Dragon 3m ago');
   assert.equal(run('acctSub(S.accounts[1])'), 'Antigravity · OAuth · waiting for its collector');
-  assert.equal(run('routeStepText({ state: "disabled" }, S.accounts[0]).txt'), 'Watch only · skipped');
+  assert.equal(run('routeStepText({ state: "disabled" }, S.accounts[0]).text'), 'Only watched');
 });
 
 test('watch-only accounts have no Refresh button while OAuth accounts keep it', () => {
