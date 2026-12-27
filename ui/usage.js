@@ -1145,7 +1145,7 @@ const usagePainted = new WeakMap();
 function usageRender(focusSelector, parts) {
   if (S.locked) return;
   if (typeof document !== 'undefined' && document.querySelectorAll && (!parts || parts.includes('collection'))) {
-    usagePaintCollection(true);
+    usagePaintCollection(!parts);
     if (focusSelector) document.querySelector(`[data-usage-collection] ${focusSelector}`)?.focus({ preventScroll: true });
   }
   if (S.route !== 'usage') return;

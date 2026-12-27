@@ -175,3 +175,17 @@ test('blocked client budget explanations translate cleanly into Chinese', () => 
   );
 });
 
+test('Activity reads in Chinese: the figure, its forecast, the bars and why a request went where it did', () => {
+  const { tr } = load().FUSEBOX_I18N;
+  assert.equal(tr('Likely about $24 by midnight, between $20 and $28.'), '到午夜大约 $24，介于 $20 和 $28 之间。');
+  assert.equal(tr('December is likely to end at about $874.'), '12月底大约会达到 $874。');
+  assert.equal(tr('50% of $800.00.'), '占 $800.00 的 50%。');
+  assert.equal(tr('8 of 100 calls have no known price and aren’t counted.'), '100 次调用中有 8 次没有已知价格，未计入。');
+  assert.equal(tr('Cost by day. Highest: Sat 26 Dec, $16.50. The arrow keys read out each bar.'), '按天显示的费用。最高：12月26日 周六，$16.50。用方向键可逐条读出。');
+  assert.equal(tr('December 2026'), '2026年12月');
+  assert.equal(tr('Dec 2026: $3.00 · 2 priced calls'), '2026年12月：$3.00 · 2 次已定价调用');
+  assert.equal(tr('Dec 26'), '12月26日');
+  assert.equal(tr('99.6% of calls priced · 3 missing usage · 5 without a model rate'), '99.6% 的调用已定价 · 3 次缺少用量 · 5 次没有模型价格');
+  assert.equal(tr('A new conversation. It went to the account with the most left. It stays there from now on. It took two tries.'), '一个新对话。交给了剩余最多的账号。此后一直留在那里。尝试了两次。');
+  assert.equal(tr('Another conversation started this one, so it went to the same account.'), '它由另一个对话发起，所以交给了同一个账号。');
+});

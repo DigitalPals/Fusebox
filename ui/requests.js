@@ -207,6 +207,7 @@ function reqRowHTML(r) {
 
 // A live arrival goes on top without re-rendering the list (a frame's worth at a time,
 // oldest first), and what is being read stays where it is on the screen.
+let scrollRest = 0;
 function insertRequests(logs) {
   patchChanged('req-tools', reqToolsHTML);
   const body = $('#req-body');
@@ -221,7 +222,10 @@ function insertRequests(logs) {
   body.insertAdjacentHTML('afterbegin', rows.reverse().map(reqRowHTML).join(''));
   while (body.children.length > 300) body.lastElementChild.remove();
   // Only once the top of the list has scrolled off: at the top, new rows push down.
-  if (at < 0) window.scrollBy(0, first.getBoundingClientRect().top - at);
+  // Screens scroll by whole pixels; what is left over goes with the next one.
+  if (!(at < 0)) { scrollRest = 0; return; }
+  window.scrollBy(0, first.getBoundingClientRect().top - at + scrollRest);
+  scrollRest = Math.max(-1, Math.min(1, first.getBoundingClientRect().top - at + scrollRest));
 }
 
 function refreshRequests() {
