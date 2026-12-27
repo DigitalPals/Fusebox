@@ -1122,6 +1122,7 @@ async fn native_turn(
     let mut saw_first_token = false;
     let mut terminal = false;
     let drop_private = !proxy::reads_private_events(headers);
+    let mut sequence = proxy::PublicSequence::default();
     // A turn whose account the session can't leave, or with no other account to take it,
     // stays here: the account's own answer reaches the client.
     let elsewhere = || !kept && app.pool.another_can_serve_for(&model, &acct.id, only.as_ref(), codex_client);
@@ -1218,7 +1219,11 @@ async fn native_turn(
         }
         // The shared text-delta validator also returns the text and output
         // index, which the parser needs to rebuild local history.
-        if handshake.committed && saw_first_token && parser.append_passthrough_text_delta(&text, &mut aggregate) {
+        if !sequence.shifted()
+            && handshake.committed
+            && saw_first_token
+            && parser.append_passthrough_text_delta(&text, &mut aggregate)
+        {
             if send(tx, text).await.is_err() {
                 sess.discard_upstream();
                 tracker.finish(499, &usage, Some("client disconnected".into()));
@@ -1254,6 +1259,7 @@ async fn native_turn(
         }
         let hold = !handshake.committed && bufferable(&v, &text);
         if private {
+            sequence.omit(Some(&v));
             proxy::count_private_dropped(proxy::client_app(headers));
             // Unknown private events can also indicate work has started.
             if !hold && !handshake.committed && handshake.flush(tx).await.is_err() {
@@ -1468,6 +1474,7 @@ async fn native_turn(
                 return Native::Fallback(reason);
             }
         }
+        let text = if drop_private && sequence.adjust(None, &mut v) { v.to_string().into() } else { text };
         let cf_1010 = error.as_ref().is_some_and(|(s, m)| proxy::cloudflare_signature_block(*s, m));
         if error.is_none()
             && matches!(kind, "response.completed" | "response.incomplete")

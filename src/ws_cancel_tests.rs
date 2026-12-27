@@ -1114,3 +1114,27 @@ async fn a_native_turn_cannot_restore_a_pause_cleared_after_it_started() {
     assert_eq!(until_event(&mut socket, "error").await["status"], 429);
     assert!(account.cooling_until("gpt-6.1-sol").is_none());
 }
+
+#[tokio::test]
+async fn public_socket_numbers_restart_for_each_turn_and_include_the_terminal_frame() {
+    let frames = vec![
+        json!({"type":"response.created","sequence_number":0,"response":{"id":"resp-num","status":"in_progress"}}),
+        json!({"type":"response.output_text.delta","sequence_number":1,"delta":"a"}),
+        json!({"type":"response.metadata","sequence_number":2}),
+        json!({"type":"responsesapi.websocket_timing"}),
+        json!({"type":"response.output_text.delta","sequence_number":3,"delta":"b"}),
+        json!({"type":"response.completed","sequence_number":4,"response":{"id":"resp-num","status":"completed","output":[]}}),
+    ];
+    let (upstream, _) = codex_upstream(frames.clone()).await;
+    let proxy = serve(crate::server::router(codex_app(&upstream.url))).await;
+    let mut socket = client(&proxy).await;
+    for input in ["one", "two"] {
+        create(&mut socket, true, input).await;
+        let events = turn_events(&mut socket).await;
+        assert_eq!(events.iter().map(|e| e["sequence_number"].as_u64().unwrap()).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(events[2]["delta"], "b");
+    }
+    let mut native = client_with(&proxy, &[("originator", "T3 Code")]).await;
+    create(&mut native, true, "native").await;
+    assert_eq!(turn_events(&mut native).await, frames);
+}

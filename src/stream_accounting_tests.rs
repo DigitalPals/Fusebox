@@ -711,3 +711,40 @@ async fn a_reset_invalidates_pending_stream_observers_but_a_poll_allows_new_refu
     assert_eq!(account.cooling_until(model), Some(later));
     assert_eq!(account.state.lock().last_error(Utc::now()), Some("new limit"));
 }
+
+#[tokio::test]
+async fn public_sequence_skips_only_numbered_private_events_including_before_fast_deltas() {
+    let chunks = [
+        vec![
+            json!({"type":"response.created","sequence_number":0}),
+            json!({"type":"response.output_text.delta","sequence_number":1,"delta":"a"}),
+        ],
+        vec![
+            json!({"type":"response.metadata","sequence_number":2}),
+            json!({"type":"responsesapi.websocket_timing"}),
+            json!({"type":"response.output_text.delta","sequence_number":3,"delta":"b"}),
+            json!({"type":"codex.rate_limits","sequence_number":4}),
+            json!({"type":"response.completed","sequence_number":5,"response":{"status":"completed"}}),
+            json!({"type":"response.created","sequence_number":0}),
+            json!({"type":"response.completed","sequence_number":2,"response":{"status":"completed"}}),
+        ],
+    ];
+    for filter in [true, false] {
+        let (_, tracker) = tracker(Format::Responses);
+        let wire: Vec<_> = chunks
+            .iter()
+            .map(|chunk| Ok(Bytes::from(chunk.iter().map(|v| format!("data: {v}\n\n")).collect::<String>())))
+            .collect();
+        let body = Box::pin(futures::stream::iter(wire));
+        let frames: Vec<_> =
+            passthrough_stream(body, Format::Responses, tracker, false, 16 << 20, filter).collect().await;
+        let values: Vec<Value> = frames.iter().map(|f| serde_json::from_slice(&f.data).unwrap()).collect();
+        if filter {
+            let numbers: Vec<_> = values.iter().map(|v| v["sequence_number"].as_u64().unwrap()).collect();
+            assert_eq!(numbers, [0, 1, 2, 3, 0, 2]);
+            assert_eq!(values[2]["delta"], "b");
+        } else {
+            assert_eq!(values, chunks.concat());
+        }
+    }
+}

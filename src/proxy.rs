@@ -5533,6 +5533,38 @@ pub(crate) fn private_frame(event: Option<&str>, data: Option<&Value>, events: &
         && (event.is_some_and(private_event) || data.and_then(|v| v["type"].as_str()).is_some_and(private_event))
 }
 
+/// Preserve the provider's numbering except for the numbered events we
+/// actually removed. Telemetry without a sequence number consumes no slot.
+#[derive(Default)]
+pub(crate) struct PublicSequence {
+    dropped: u64,
+}
+
+impl PublicSequence {
+    pub fn omit(&mut self, data: Option<&Value>) {
+        if data.is_some_and(|v| v["sequence_number"].is_u64()) {
+            self.dropped += 1;
+        }
+    }
+
+    pub fn shifted(&self) -> bool {
+        self.dropped != 0
+    }
+
+    pub fn adjust(&mut self, event: Option<&str>, data: &mut Value) -> bool {
+        if event == Some("response.created") || data["type"] == "response.created" {
+            self.dropped = 0;
+        }
+        if self.shifted()
+            && let Some(n) = data["sequence_number"].as_u64().and_then(|n| n.checked_sub(self.dropped))
+        {
+            data["sequence_number"] = n.into();
+            return true;
+        }
+        false
+    }
+}
+
 fn tracker_rejects_empty_incomplete(tracker: &Tracker) -> bool {
     tracker.acct.as_ref().is_some_and(|acct| acct.provider == Provider::Codex && acct.is_oauth())
 }
@@ -5578,6 +5610,7 @@ fn passthrough_stream_with_restore(
         tool_restore: Option<upstream::XaiToolRestore>,
         drop_private: bool,
         fast_deltas: bool,
+        sequence: PublicSequence,
         dec: SseDecoder,
         parser: Box<dyn formats::StreamParser>,
         evs: Vec<Event>,
@@ -5613,6 +5646,14 @@ fn passthrough_stream_with_restore(
                     this.batch_cursor += 1;
                     let sse = std::mem::take(&mut this.batch[index]);
                     if !this.received.get(this.recv_cursor).is_some_and(|(parsed_at, _, _)| *parsed_at == index) {
+                        // A numbered private event may have preceded this delta in
+                        // the same pre-parsed batch.
+                        if this.sequence.shifted()
+                            && let Ok(mut v) = serde_json::from_slice::<Value>(&sse.data)
+                            && this.sequence.adjust(sse.event.as_deref(), &mut v)
+                        {
+                            return Poll::Ready(Some(Frame::fast_delta(sse.event, v.to_string().into())));
+                        }
                         return Poll::Ready(Some(Frame::fast_delta(sse.event, sse.data)));
                     }
                     let (_, parsed, events) = std::mem::take(&mut this.received[this.recv_cursor]);
@@ -5630,6 +5671,7 @@ fn passthrough_stream_with_restore(
                     }
                     // Fusebox's own observers below have already read it.
                     if this.drop_private && private_frame(sse.event.as_deref(), parsed.as_ref(), &events) {
+                        this.sequence.omit(parsed.as_ref());
                         count_private_dropped(this.tracker.log.client_app);
                         tracing::debug!(
                             request_id = this.tracker.log.id,
@@ -5665,7 +5707,7 @@ fn passthrough_stream_with_restore(
                     }
                     let data = match parsed {
                         Some(mut v) => {
-                            let mut modified = false;
+                            let mut modified = this.drop_private && this.sequence.adjust(sse.event.as_deref(), &mut v);
                             if this.unwrap {
                                 v = crate::antigravity::unwrap(v);
                                 modified = true;
@@ -5768,6 +5810,7 @@ fn passthrough_stream_with_restore(
         tool_restore,
         drop_private,
         fast_deltas,
+        sequence: PublicSequence::default(),
         dec: SseDecoder::with_limit(event_limit),
         parser,
         evs: Vec::new(),
