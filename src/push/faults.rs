@@ -26,6 +26,9 @@ pub enum Event {
     /// A subscription charges again, or ends, within two days. Sent by its own check,
     /// once for each date, and never listed as a fault.
     Renewal,
+    /// A 5-hour or weekly limit is forecast to run out before it resets. Sent by its own
+    /// check, once for each window, and never listed as a fault.
+    RunsOutEarly,
     /// Counted for the app badge, never sent (rate limits come and go too often).
     #[default]
     Quiet,
@@ -202,9 +205,6 @@ impl AccountView {
         !self.api_key && !self.account_on_hold && self.last_error.as_deref().is_some_and(signin_error)
     }
 
-    /// Can't take any request now: paused whole for a limit, its sign-in expired,
-    /// Anthropic put it on hold, or Google holds it out.
-    fn unavailable(&self) -> bool {
     /// Switched on, signed in and not on hold; it may be out of quota for now.
     pub fn serving(&self) -> bool {
         !self.disabled && !self.signin_error() && !self.account_on_hold && self.google_hold.is_none()
@@ -215,13 +215,16 @@ impl AccountView {
         !self.disabled && !self.unavailable()
     }
 
+    /// Can't take any request now: paused whole for a limit, its sign-in expired,
+    /// Anthropic put it on hold, or Google holds it out.
+    fn unavailable(&self) -> bool {
         matches!(self.pauses.get("*"), Some((_, "quota" | "rate_limit" | "credit")))
             || self.signin_error()
             || self.account_on_hold
             || self.google_hold.is_some()
     }
 
-    fn path(&self) -> String {
+    pub fn path(&self) -> String {
         format!("#/accounts/{}", url::form_urlencoded::byte_serialize(self.id.as_bytes()).collect::<String>())
     }
 }
@@ -633,12 +636,12 @@ fn is_hours(name: &str) -> bool {
     name.strip_suffix('h').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn capitalized(text: &str) -> String {
+pub fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
-fn window_title(name: &str) -> &'static str {
+pub fn window_title(name: &str) -> &'static str {
     match name {
         "5h" => "5-hour",
         "day" => "daily",

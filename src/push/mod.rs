@@ -7,6 +7,7 @@
 //! from the dashboard's lists.
 
 mod crypto;
+mod early;
 mod faults;
 mod renewals;
 mod webhooks;
@@ -34,8 +35,8 @@ use serde_json::{Value, json};
 
 use crate::accounts::{Credential, Provider};
 use crate::config::Notifications;
-use crate::state::App;
 use crate::forecast::limits::{Seen, Subject};
+use crate::state::App;
 use faults::{AccountView, Event, Fault};
 
 const CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -73,6 +74,10 @@ struct Stored {
     /// Renewal reminders sent, by key, with the date each was for; kept until a day after.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     renewals: BTreeMap<String, DateTime<Utc>>,
+    /// Limits sent as likely to run out, by key, with the reset each was for; kept until a
+    /// day after it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    runs_out: BTreeMap<String, DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +108,9 @@ pub struct Push {
     tracker: Mutex<Tracker>,
     /// Since when each dismissed fault has been missing from the faults.
     absent: Mutex<HashMap<String, Instant>>,
+    /// Limits forecast to run out at the last look at the forecast, and when that was.
+    pending: Mutex<early::Pending>,
+    early_checked: Mutex<Option<Instant>>,
 }
 
 impl Push {
@@ -130,6 +138,8 @@ impl Push {
             vapid: Mutex::new(None),
             tracker: Mutex::default(),
             absent: Mutex::default(),
+            pending: Mutex::default(),
+            early_checked: Mutex::default(),
         }
     }
 
@@ -206,6 +216,7 @@ impl Push {
     /// Nothing listens any more: forget the counting, so the next listener starts fresh.
     fn deactivate(&self) {
         *self.tracker.lock() = Tracker::default();
+        self.early_due(false);
         let mut stored = self.stored.lock();
         if stored.active {
             stored.active = false;
@@ -339,6 +350,7 @@ fn enabled(settings: &Notifications, event: Event) -> bool {
         Event::ClientAddress => settings.client_new_address,
         Event::BankedReset => settings.banked_resets,
         Event::Renewal => settings.renewals || settings.renewals_day_before,
+        Event::RunsOutEarly => settings.runs_out_early,
         Event::Quiet => false,
     }
 }
@@ -383,6 +395,7 @@ async fn check(app: &App) {
             [(1, n.renewals_day_before), (2, n.renewals)].into_iter().filter(|l| l.1).map(|l| l.0).collect();
         send.extend(app.push.renewals(&accounts, Utc::now(), &leads));
     }
+    send.extend(early::check(app, &accounts).await);
     for fault in send {
         notify(app, &fault, faults::badge(&shown)).await;
         webhooks::deliver_all(app, hooks, &fault).await;
@@ -529,19 +542,6 @@ pub fn current_pools(app: &App) -> Value {
     Value::Array(faults::pools(&views(app), Utc::now()).iter().map(crate::pools::Pool::json).collect())
 }
 
-/// The rules' view of every account.
-fn views(app: &App) -> Vec<AccountView> {
-    let now = Utc::now();
-    let cfg = app.cfg();
-    // Client names, worked out once for the keys several accounts share.
-    let mut names = HashMap::<String, String>::new();
-    app.pool
-        .all()
-        .iter()
-        .map(|a| {
-            let (api_key, sign_in) = match &*a.cred.read() {
-                Credential::ApiKey { .. } => (true, false),
-                Credential::OAuth(o) => (false, !o.raw.contains_key("service_account")),
 /// Every account's limits, for the forecast.
 pub(crate) fn forecast_subjects(app: &App) -> Vec<Subject> {
     subjects(app, &views(app))
@@ -567,6 +567,19 @@ fn subjects(app: &App, accounts: &[AccountView]) -> Vec<Subject> {
         .collect()
 }
 
+/// The rules' view of every account.
+fn views(app: &App) -> Vec<AccountView> {
+    let now = Utc::now();
+    let cfg = app.cfg();
+    // Client names, worked out once for the keys several accounts share.
+    let mut names = HashMap::<String, String>::new();
+    app.pool
+        .all()
+        .iter()
+        .map(|a| {
+            let (api_key, sign_in) = match &*a.cred.read() {
+                Credential::ApiKey { .. } => (true, false),
+                Credential::OAuth(o) => (false, !o.raw.contains_key("service_account")),
             };
             let compat = a.group.clone().filter(|g| !g.is_empty()).unwrap_or_else(|| "Compatible".into());
             let group_name = match a.provider {

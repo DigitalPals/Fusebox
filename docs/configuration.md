@@ -67,6 +67,7 @@ notifications:                # push notifications, for devices that turn them o
   account-used-up: false
   account-errors: false
   banked-resets: true         # a banked reset used automatically, needing review, or expired unused
+  runs-out-early: false       # a 5-hour or weekly limit will likely run out before it resets
   webhooks:                   # the same messages in Discord, Slack, Teams, Telegram, ntfy or any URL
     - https://discord.com/api/webhooks/...
 log-format: text              # or json, one object per line (needs a restart)
