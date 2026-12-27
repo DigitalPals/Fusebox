@@ -764,7 +764,7 @@ test('See its requests asks for the client itself, not for its name, also while 
 function fieldsOf(page, id, names) {
   const parts = { classes: {}, save: { classList: { toggle: (_, on) => { parts.lit = on; } } }, undo: { hidden: true } };
   const form = { dataset: { id, part: 'budget' }, querySelector: (sel) => (sel.includes('submit') ? parts.save : parts.undo) };
-  const fields = Object.fromEntries(names.map((name) => [name, { name, form, value: page.run(`savedText('${id}', '${name}')`), defaultValue: page.run(`savedText('${id}', '${name}')`) }]));
+  const fields = Object.fromEntries(names.map((name) => [name, { name, form, hasAttribute: () => false, value: page.run(`savedText('${id}', '${name}')`), defaultValue: page.run(`savedText('${id}', '${name}')`) }]));
   page.d.context.document.querySelectorAll = (sel) => (sel.includes('data-client-field') ? Object.values(fields) : sel.includes('form[') ? [form] : []);
   return { ...fields, parts };
 }
@@ -794,6 +794,60 @@ test('an edit counts from what the field said, not from what was saved behind it
   await b.run('saveLimits(__form)');
   assert.equal(srv.values['named-clients'][0]['usd-per-month'], 777);
   assert.ok(b.panel('desk').includes('data-failed="budget"'));
+});
+
+test('a field never changes under someone typing in it, also when what is typed passes the saved amount', async () => {
+  const [a, b, srv] = two({ 'named-clients': [{ ...desk, 'usd-per-month': 400 }] });
+  b.S.side = { kind: 'client', id: 'desk' };
+  b.panel('desk');
+  const page = fieldsOf(b, 'desk', ['usd-per-month']);
+  const field = page['usd-per-month'];
+  b.d.context.document.activeElement = field;
+  b.d.context.__field = field;
+  const type = (value) => { field.value = value; b.run('clientTyped(__field)'); };
+  // On the way from 400 to 4000 the field says 400 again, just as someone else saves 450.
+  for (const v of ['4', '40', '400']) type(v);
+  await a.save('saveLimits', a.form('desk', 'budget', { 'usd-per-month': '450' }));
+  await b.run('loadClientUsage(true)');
+  b.run("followSaved('desk')");
+  assert.equal(field.value, '400');
+  type('4000');
+  b.d.context.__form = b.form('desk', 'budget', { 'usd-per-month': '4000' });
+  await b.run('saveLimits(__form)');
+  assert.equal(srv.values['named-clients'][0]['usd-per-month'], 450, 'asked first');
+  assert.ok(b.panel('desk').includes('data-failed="budget"'));
+
+  // Passing their amount on the way is no answer to it either.
+  const [c, d2, srv2] = two({ 'named-clients': [{ ...desk, 'usd-per-month': 400 }] });
+  d2.S.side = { kind: 'client', id: 'desk' };
+  d2.panel('desk');
+  const other = fieldsOf(d2, 'desk', ['usd-per-month'])['usd-per-month'];
+  Object.assign(d2.d.context, { __field: other });
+  d2.d.context.document.activeElement = other;
+  await c.save('saveLimits', c.form('desk', 'budget', { 'usd-per-month': '450' }));
+  await d2.run('loadClientUsage(true)');
+  for (const v of ['45', '450', '4500']) { other.value = v; d2.run('clientTyped(__field)'); }
+  d2.d.context.__form = d2.form('desk', 'budget', { 'usd-per-month': '4500' });
+  await d2.run('saveLimits(__form)');
+  assert.equal(srv2.values['named-clients'][0]['usd-per-month'], 450);
+
+  // Asked, they take the other amount: nothing is unsaved, and the field says so once it is left.
+  other.value = '450'; d2.run('clientTyped(__field)');
+  assert.equal(d2.run('draftsWaiting()'), false);
+  d2.d.context.document.activeElement = null;
+  d2.run("followSaved('desk')");
+  assert.equal(other.value, '450');
+});
+
+test('a form opened while something else was being saved works again after it', () => {
+  const page = clients({ 'named-clients': [desk] });
+  page.config.busy = true;
+  assert.equal((page.run('newClientHTML()').match(/ data-busy disabled/g) || []).length, 4);
+  const button = { disabled: true, removeAttribute: (k) => { button.gone = k; } };
+  page.d.context.document.querySelectorAll = (sel) => (sel.includes('[data-busy]') ? [button] : []);
+  page.run('busyOver()');
+  assert.equal(button.disabled, false);
+  assert.equal(button.gone, 'data-busy');
 });
 
 test('the same amount saved somewhere else is nothing unsaved here', async () => {

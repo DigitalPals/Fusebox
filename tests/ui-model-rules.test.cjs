@@ -450,6 +450,38 @@ test('a correction that is saved leaves the panel of another model alone', async
   assert.equal(d.call('fixConflictHTML', id), '');
 });
 
+test('a model opened again while its correction is being saved keeps what is typed, over what is saved now', async () => {
+  const id = 'claude-opus-5-6';
+  const file = settingsFile({});
+  const d = open(file);
+  const first = fixFormOf(d, id, { ...EMPTY, context_window: '211111' });
+  const drawn = d.element('md-fix');
+  const saving = d.raw(`saveModelFix(${JSON.stringify(id)}, ${JSON.stringify(first.values)}, null)`);
+  const second = fixFormOf(d, id, { ...EMPTY, max_output_tokens: '345678' });
+  second.elements = Object.fromEntries(Object.keys(EMPTY).map((key) => [key, { value: second.values[key], defaultValue: '' }]));
+  second.elements.context_window.value = '';
+  await saving;
+  assert.match(drawn.innerHTML, /name="context_window"[^>]*value="211111"/, 'the untouched field shows what was saved');
+  assert.match(drawn.innerHTML, /data-was="\{&quot;context_window&quot;:211111\}"/, 'so the next save is no conflict');
+  assert.equal(second.elements.max_output_tokens.value, '345678');
+});
+
+test('a model added under another panel is done, and its form is gone', async () => {
+  const d = open(settingsFile({}));
+  d.raw('api = (at) => (at === "/models/added" ? new Promise((done, fail) => { answers = { done, fail }; }) : new Promise(() => {}))');
+  const add = () => { d.raw("S.addModel = { provider: 'claude', picked: true, model: '' }; S.sideBack = [{ kind: 'add-model', id: '' }]; S.side = { kind: 'account', id: 'max' }; renderSide = () => {}"); d.context.__f = { elements: { model: { value: 'claude-first' } } }; return d.raw('submitAddModel(__f)'); };
+  let answer = add();
+  d.raw('answers.done({})');
+  await answer;
+  assert.equal(d.run('S.addModel'), null);
+  assert.equal(d.run('S.sideBack.length'), 0);
+  answer = add();
+  d.raw("answers.fail(new Error('No such model'))");
+  await answer;
+  assert.equal(d.run('S.addModel.busy'), false, 'it can be tried again');
+  assert.equal(d.said.at(-1), 'No such model');
+});
+
 test('what is typed while a correction is being taken away stays', async () => {
   const id = 'claude-opus-5-6';
   const file = settingsFile({ 'model-capabilities': { [id]: { context_window: 1000 } } });

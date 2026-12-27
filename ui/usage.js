@@ -317,7 +317,7 @@ function usageFilterName(k, v) {
 }
 function usageHeadHTML() {
   const u = Usage, on = usageFilters();
-  const presets = `<div class="seg u-range" role="group" aria-label="Period">${USAGE_PRESETS.map(([v, label]) => `<button type="button" data-usage-act="range" data-value="${v}" aria-pressed="${u.preset === v}">${label}</button>`).join('')}</div>`;
+  const presets = `<div class="seg u-range" role="group" aria-label="Period">${USAGE_PRESETS.map(([v, label]) => `<button type="button" data-usage-act="range" data-value="${v}" aria-pressed="${u.preset === v}">${v === 'custom' && typeof PHONE !== 'undefined' && PHONE.matches ? 'Dates' : label}</button>`).join('')}</div>`;
   const chips = on.map((k) => onlyChipHTML(`data-usage-act="clear-filter" data-value="${k}"`, usageFilterName(k, u.filters[k]))).join('');
   const today = usageToday(), min = UsageTools.shift(today, -USAGE_HISTORY_DAYS);
   const custom = u.preset === 'custom' ? `<form id="usage-range" class="u-custom"><label class="u-field"><span>From</span><input type="date" name="start" value="${ux(u.range.start)}" min="${min}" max="${today}" required></label><label class="u-field"><span>Through</span><input type="date" name="through" value="${ux(u.range.through)}" min="${min}" max="${today}" required></label><button class="btn" type="submit">Show</button>${usageButton('last-30', 'Last 30 days', '', false, 'linkbtn')}${u.customError ? `<span class="u-custom-err" role="alert">${ux(u.customError)}</span>` : ''}</form>` : '';

@@ -915,7 +915,7 @@ async function writeRawConfig() {
     configSaved(res);
     refreshAccounts();
   } catch (e) { configFailed(e); }
-  c.busy = false; configRepaint();
+  c.busy = false; busyOver(); configRepaint();
   const ta2 = $('#cfg-yaml');
   if (ta2 && pos) { ta2.focus({ preventScroll: true }); ta2.selectionStart = ta2.selectionEnd = pos[0]; ta2.scrollTop = pos[1]; }
 }
@@ -1036,8 +1036,9 @@ async function readConfig(quiet) {
   } catch (e) { if (!quiet) c.msg = { kind: 'err', text: e.message, server: true }; }
   Object.assign(c, { loading: false, reading: false });
   settleDrafts();
-  if (quiet && S.route === 'clients') clientsPaint(); else configRepaint();
-  if (['client', 'new-client'].includes(S.side?.kind)) clientSidePaint();
+  if (quiet && S.route === 'clients') clientsChanged(); else configRepaint();
+  // A form that is open already keeps what is being typed in it.
+  if (['client', 'new-client'].includes(S.side?.kind)) { if ($('#side-body form')) renderSide(); else clientSidePaint(); }
 }
 
 // Reads the settings again if someone else saved them since, keeping every edit here. For
@@ -1327,12 +1328,12 @@ async function reviewConfig(notes = configConsequences(configChanges()), returnF
     let shown;
     const make = editsOf(keys, !!told.length);
     const preview = await patchSettings(() => { shown = JSON.stringify(configChanges()); return make(); }, { dry_run: true });
-    c.busy = false;
+    c.busy = false; busyOver();
     if (asked !== reviewAsked) return configRepaint();
     // Something was typed meanwhile, so this isn't what a save would write any more.
     if (shown !== JSON.stringify(configChanges())) return reviewConfig(undefined, returnFocus);
     openReview(preview.before, preview.after, () => commitConfig(keys), { returnFocus, notes: [...told, ...notes] });
-  } catch (e) { c.busy = false; configFailed(e); configRepaint(); }
+  } catch (e) { c.busy = false; busyOver(); configFailed(e); configRepaint(); }
 }
 
 // A save disables what it is about for a moment, and with it whatever had the focus.
@@ -1353,7 +1354,7 @@ async function commitConfig(keys) {
     keepDashboardKey(oldKey);
     refreshAccounts();
   } catch (e) { configFailed(e); }
-  c.busy = false; configRepaint(); back();
+  c.busy = false; busyOver(); configRepaint(); back();
 }
 
 function discardConfig() {

@@ -45,9 +45,54 @@ test('a forecast says what is likely left, or when a limit runs out', () => {
   const row = d.run('subRowHTML(S.accounts[0])');
   assert.match(text(row), /56% left resets 19:09 Likely 31% left by then/);
   assert.match(text(row), /18% left resets Fri 02:40 Runs out about Mon 14:00/);
-  assert.match(row, /<span class="lbar "[^>]*aria-valuetext="56% left, likely 31% when it resets"[^>]*><i style="width:31.0%"><\/i><i class="go" style="width:25.0%">/);
-  assert.match(row, /<span class="lbar warn"[^>]*><i style="width:0.0%"><\/i><i class="go" style="width:18.0%">/);
+  assert.match(row, /<span class="lbar "[^>]*aria-valuetext="56% left, likely 31% when it resets"[^>]*>(<i class="on"><\/i>){6}(<i class="go"><\/i>){5}(<i><\/i>){9}<\/span>/, 'twenty blocks: 31% stays, up to 56% likely goes');
+  assert.match(row, /<span class="lbar warn"[^>]*>(<i class="go"><\/i>){4}(<i><\/i>){16}<\/span>/, 'all of it goes');
   assert.match(row, /Between 23% and 39% left is possible/);
+});
+
+test('a bar of twenty blocks shows at least one for anything above nothing', () => {
+  const d = home([]);
+  const count = (lit, fading) => { const html = d.call('blocksHTML', lit, fading); return ['on', 'go'].map((c) => html.split(`class="${c}"`).length - 1).concat(html.split('<i').length - 1); };
+  assert.deepEqual(count(0), [0, 0, 20]);
+  assert.deepEqual(count(0.4), [1, 0, 20]);
+  assert.deepEqual(count(100), [20, 0, 20]);
+  assert.deepEqual(count(130), [20, 0, 20]);
+  assert.deepEqual(count(50, 49), [1, 9, 20], 'a little that stays is still seen');
+  assert.deepEqual(count(50, 50), [0, 10, 20]);
+});
+
+test('on a phone what needs you is one line until it is opened, and the order is under the list', () => {
+  const fault = (key, title) => ({ key, kind: 'auth', id: 'a', title, detail: 'Sign in again.' });
+  const accounts = [sub('a', [week(5)]), sub('b', [week(5)])];
+  const phone = home(accounts, { faultList: [fault('one', 'Signed out')] }, { phone: true });
+  assert.match(text(phone.run('needsHTML()')), /^Signed out · /);
+  assert.doesNotMatch(phone.run('needsHTML()'), /class="need"/);
+  phone.set({ faultList: [fault('one', 'Signed out'), fault('two', 'No credit')] });
+  assert.equal(text(phone.run('needsHTML()')), '2 things need you');
+  phone.raw('S.needsOpen = true');
+  assert.equal(phone.run('needsHTML()').split('class="need"').length, 3);
+  assert.match(phone.run('needsHTML()'), /aria-expanded="true"/);
+  const at = (d) => { const html = d.run('homeSubsHTML()'); return html.indexOf('aria-label="Order"') > html.indexOf('aria-label="Subscriptions"'); };
+  assert.equal(at(phone), true);
+  const wide = home(accounts, { faultList: [fault('one', 'Signed out')] });
+  assert.equal(at(wide), false);
+  assert.match(wide.run('needsHTML()'), /class="need"/);
+});
+
+test('going to another page while the dashboard loads leaves the panel of the first address closed', async () => {
+  const d = home([sub('maya', [week(5)])]);
+  d.raw("render = () => {}; connectLive = () => {}; loadPush = () => {}; loadForecast = () => {}; loadHomeClients = () => {}; opened = []; openSide = (kind, id) => opened.push(id); loadAll = () => new Promise((done) => { loaded = done; }); openedAt = null");
+  d.context.location.hash = '#/accounts/maya';
+  const first = d.raw('boot()');
+  d.context.location.hash = '#/models';
+  d.raw('openedAt = null; loaded()'); // as the hashchange listener does
+  await first;
+  assert.deepEqual(d.run('opened'), []);
+  d.context.location.hash = '#/accounts/maya';
+  const again = d.raw('boot()');
+  d.raw('loaded()');
+  await again;
+  assert.deepEqual(d.run('opened'), ['maya']);
 });
 
 test('a forecast about another window, a watched or a switched-off account is not used', () => {

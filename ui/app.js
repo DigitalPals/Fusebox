@@ -1529,7 +1529,7 @@ function renderPalette(full = false) {
   if (full || !$('#pal-list')) {
     $('#lay-pal').innerHTML = `<div class="scrim light" data-act="close-palette"></div>
       <div class="palette" role="dialog" aria-modal="true" aria-label="Find anything">
-        <div class="pal-input">${ICON.search}<input id="pal-q" type="text" role="combobox" aria-expanded="true" aria-controls="pal-list" aria-autocomplete="list" placeholder="Find an account, client, model or setting" autocomplete="off" spellcheck="false" value="${esc(P.q)}"><kbd class="kbd">Esc</kbd></div>
+        <div class="pal-input">${ICON.search}<input id="pal-q" type="text" role="combobox" aria-expanded="true" aria-controls="pal-list" aria-autocomplete="list" placeholder="${PHONE.matches ? 'Find anything' : 'Find an account, client, model or setting'}" autocomplete="off" spellcheck="false" value="${esc(P.q)}"><kbd class="kbd">Esc</kbd></div>
         <div class="pal-list" id="pal-list" role="listbox" aria-label="Results"></div>
         <div class="pal-foot"><span>↑↓ move</span><span>↵ open</span><span>Esc close</span></div>
       </div>`;
@@ -2720,6 +2720,7 @@ document.addEventListener('click', (e) => {
     case 'account-requests': closeSide({ route: true }); return openRequests({ acc: id });
     case 'usage-history': return openUsageCollection();
     case 'need-hide': return hideNeed(id);
+    case 'needs-toggle': S.needsOpen = !S.needsOpen; return patchChanged('home-needs', needsHTML);
     case 'go': location.hash = id; return;
     case 'show-failed': closeSide({ route: true }); return openRequests({ show: 'errors', acc: id || null });
     case 'home-sort':
@@ -3171,7 +3172,7 @@ PHONE.addEventListener('change', render);
 let openedAt = null;
 window.addEventListener('hashchange', () => { openedAt = null; });
 async function boot() {
-  const { side, query } = (openedAt ||= parseHash());
+  openedAt ||= parseHash();
   hidePrivateAddress();
   render();
   try {
@@ -3186,7 +3187,8 @@ async function boot() {
   // Every page's Home tab counts what needs you: accounts, and clients held up by a budget.
   loadForecast();
   loadHomeClients();
-  // The panel an address names opens once its page is there.
+  // The panel an address names opens once its page is there, unless they went on meanwhile.
+  const { side, query } = openedAt || parseHash();
   openedAt = null;
   routedQuery = S.private ? '' : query.toString();
   if (side && !S.side) openSide(side.kind, side.id, { route: true });

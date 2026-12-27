@@ -711,13 +711,20 @@ async function submitAddModel(form) {
   patchModelsPanel();
   try {
     await api('/models/added', { method: 'POST', body: JSON.stringify({ provider, model }) });
-    if (S.addModel === m && S.side?.kind === 'add-model') { if (S.sideBack.length) backSide(); else closeSide(); }
+    if (S.addModel === m) {
+      if (S.side?.kind === 'add-model') { if (S.sideBack.length) backSide(); else closeSide(); } else {
+        // Another panel is open over it by now: it is done all the same.
+        S.sideBack = S.sideBack.filter((s) => s.kind !== 'add-model');
+        S.addModel = null;
+        renderSide();
+      }
+    }
     if ($('#model-filter')) { $('#model-filter').value = ''; filterModels(''); }
     toast(`Added ${model}`);
     addedModelsChanged((values) => { const all = (values['extra-models'] ||= {}); if (!(all[provider] || []).some((x) => sameModel(x, model))) all[provider] = [...(all[provider] || []), model]; });
   } catch (e) {
     Object.assign(m, { busy: false, msg: e.message, err: true });
-    if (S.addModel !== m) return toast(e.message);
+    if (S.addModel !== m || S.side?.kind !== 'add-model') return toast(e.message);
     patchModelsPanel();
     $('#add-model-id')?.focus();
   }
@@ -1116,6 +1123,17 @@ function settleFix() {
   if (form?.reportValidity()) return saveModelFix(id, fixFields(form), now);
 }
 
+// What a field said when the form was drawn.
+function fixShown(form, key) {
+  const el = form.elements?.[key];
+  return el?.options ? ([...el.options].find((o) => o.defaultSelected) || el.options[0])?.value : el?.defaultValue;
+}
+// Draws the form as the correction is saved now, with what was typed since put back.
+function redrawFix(id, typed) {
+  patch('md-fix', modelFixHTML, id);
+  for (const [key, value] of typed) { const el = fixForm(id)?.elements[key]; if (el) el.value = value; }
+}
+
 // `was` is the correction the form was filled in over.
 async function saveModelFix(id, fields, was) {
   const saved = (values) => correctionIn(values, id);
@@ -1131,8 +1149,8 @@ async function saveModelFix(id, fields, was) {
     if (fixConflict?.id === id) fixConflict = null;
     if (!here()) return; // another panel is open by now
     const form = fixForm(id);
-    // Opened again meanwhile: what is filled in there is a new edit.
-    if (form !== asked) return form && formTouched(form) ? undefined : patch('md-fix', modelFixHTML, id);
+    // Opened again meanwhile: what is filled in there is a new edit, of what is saved now.
+    if (form !== asked) return redrawFix(id, form ? Object.entries(fixFields(form)).filter(([key, value]) => value !== (fixShown(form, key) ?? value)) : []);
     const later = form ? Object.entries(fixFields(form)).filter(([key, value]) => value !== before[key]) : [];
     if (!later.length) return patch('md-fix', modelFixHTML, id);
     // Something else was filled in meanwhile: that stays, and starts from what was just saved.
@@ -1140,8 +1158,7 @@ async function saveModelFix(id, fields, was) {
       form.dataset.was = JSON.stringify(saved(savedRules()));
       return patch('md-fix-conflict', fixConflictHTML, id);
     }
-    patch('md-fix', modelFixHTML, id);
-    for (const [key, value] of later) { const el = fixForm(id)?.elements[key]; if (el) el.value = value; }
+    redrawFix(id, later);
   } catch (e) {
     if (!(e instanceof RuleConflict)) return toast(e.message);
     if (!here()) return toast(`${id} was changed somewhere else, so your correction was not saved.`);

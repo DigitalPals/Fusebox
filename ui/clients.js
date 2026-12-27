@@ -166,11 +166,12 @@ function sameAsAsked(id) {
 }
 
 // The open panel stays as it is while something is typed in it, but the fields nobody touched
-// follow what is saved, so nobody edits an amount that is no longer there.
+// follow what is saved, so nobody edits an amount that is no longer there. The field someone is
+// in never changes under them: it follows once they leave it (focusout below).
 function followSaved(id) {
   const body = $('#side-body');
   for (const el of $$('#side-body [data-client-field]')) {
-    if (el.form?.dataset.id !== id || hasDraft(id, [el.name]) || el.validity?.badInput) continue;
+    if (el === document.activeElement || el.form?.dataset.id !== id || hasDraft(id, [el.name]) || el.validity?.badInput) continue;
     const now = savedText(id, el.name);
     if (el.value === now && el.defaultValue === now) continue;
     el.defaultValue = now;
@@ -273,7 +274,7 @@ const outText = (iso) => (new Date(iso).toDateString() === new Date().toDateStri
 
 function clientBarHTML(part, label, cls = '') {
   const width = Math.max(0, Math.min(100, part * 100));
-  return `<span class="lbar ${cls}" role="meter" aria-label="${esc(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(width)}"><i style="width:${width.toFixed(1)}%"></i></span>`;
+  return `<span class="lbar ${cls}" role="meter" aria-label="${esc(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(width)}">${blocksHTML(width)}</span>`;
 }
 
 const OTHER_CLOCK = 'Days and months here go by the clock of the computer Fusebox runs on, as budgets do. Activity goes by the clock of this one, so its amounts can differ.';
@@ -483,7 +484,15 @@ function failedHTML(part) {
   if (f?.part !== part) return '';
   return `<p class="note err" role="alert" data-failed="${part}">${f.lines ? f.lines.map((l) => `<span>${esc(clientLine(l))}</span>`).join(' ') : esc(privateError(f.text))}</p>`;
 }
-const busyAttr = () => (S.config.busy ? ' disabled' : '');
+const busyAttr = () => (S.config.busy ? ' data-busy disabled' : '');
+// A form opened while something else was being saved is left as it is, but works again after.
+function busyOver() {
+  for (const el of $$('#side-body [data-busy]')) {
+    el.disabled = false;
+    el.removeAttribute('data-busy');
+    painted.delete($('#side-body'));
+  }
+}
 
 function clientAskHTML(id, text, act, label) {
   return `<div class="notice warn client-ask" role="alert"><p>${text}</p><div class="actions"><button class="btn ghost" type="button" data-config-act="named-keep" data-id="${esc(id)}">Keep</button><button class="btn danger" type="button" data-config-act="${act}" data-id="${esc(id)}"${busyAttr()}>${label}</button></div></div>`;
@@ -934,6 +943,12 @@ document.addEventListener('submit', (e) => {
   save(e.target);
 });
 
+document.addEventListener('focusout', (e) => {
+  if (!e.target.matches?.('[data-client-field]')) return;
+  const id = e.target.form?.dataset.id;
+  setTimeout(() => { if (S.side?.kind === 'client' && S.side.id === id) followSaved(id); }, 0);
+});
+
 // What is typed goes to the state as it is typed, and its form's button lights up.
 document.addEventListener('input', (e) => {
   const n = S.config.named;
@@ -941,12 +956,15 @@ document.addEventListener('input', (e) => {
     n.create.label = e.target.value;
     if (n.create.error) { n.create.error = ''; e.target.removeAttribute('aria-invalid'); $('#client-new-error').textContent = ''; }
   } else if (e.target.matches?.('[data-client-field]')) {
-    const form = e.target.form;
-    const { id } = form.dataset;
-    setDraft(id, e.target.name, e.target.value, e.target.defaultValue);
-    // Back at what was saved: the next edit starts from that.
-    if (!hasDraft(id, [e.target.name]) && !e.target.validity?.badInput) e.target.defaultValue = e.target.value;
-    markForm(form);
+    clientTyped(e.target);
     clientsChanged(); // the mark in the list
   }
 });
+function clientTyped(el) {
+  const { id } = el.form.dataset;
+  // What the field said before all this typing, also when that passes the saved value on its way.
+  const said = draftsOf(id)[el.name]?.base ?? el.defaultValue;
+  setDraft(id, el.name, el.value, said);
+  if (!hasDraft(id, [el.name])) el.defaultValue = said;
+  markForm(el.form);
+}

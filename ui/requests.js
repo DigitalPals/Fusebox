@@ -182,7 +182,7 @@ const clientNameOf = (key) => { const c = reqClient({ key }); return (c && (c.la
 const REQ_SHOW = [['all', 'All'], ['errors', 'Failed'], ['cancelled', 'Cancelled'], ['rerouted', 'Moved to another account']];
 function reqToolsHTML(base = visibleRequests()) {
   const counts = chipCounts(base);
-  const seg = `<div class="seg q-show" role="group" aria-label="Show">${REQ_SHOW.map(([id, label]) => `<button type="button" data-act="req-chip" data-id="${id}" aria-pressed="${S.reqChip === id}"><span>${label}</span> <span class="n">${counts[id]}</span></button>`).join('')}</div>`;
+  const seg = `<div class="seg q-show" role="group" aria-label="Show">${REQ_SHOW.map(([id, label]) => `<button type="button" data-act="req-chip" data-id="${id}" aria-pressed="${S.reqChip === id}"><span>${id === 'rerouted' && PHONE.matches ? 'Moved' : label}</span> <span class="n">${counts[id]}</span></button>`).join('')}</div>`;
   const chips = [];
   const chip = (key, what) => chips.push(onlyChipHTML(`data-req-clear="${key}"`, what));
   if (S.reqAcc) {

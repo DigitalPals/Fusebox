@@ -191,30 +191,39 @@ function limitState(a, w) {
   return { q, left: q.remaining, spent, f, out, likely };
 }
 
-// One limit: "45% left · resets Wed 00:50", a bar whose striped part is likely used before
-// the reset, and in words what that comes to.
+// One limit: "45% left · resets Wed 00:50", a bar whose faded blocks are likely used before
+// the reset, and in words what that comes to. In a row on a phone it is one line, where the
+// time it runs out takes the place of the reset (style.css).
 function limitHTML(a, w, name = '') {
   const s = limitState(a, w);
   const label = name || windowTitle(w || { name: 'week' });
   if (!s) return `<div class="lim"><span class="lim-top"><span class="nm">${esc(label)}</span><span class="dim">Not reported yet</span></span>${limitBarHTML(null, label)}</div>`;
   const reset = w.resets_at ? `<span class="rs">resets ${esc(dayTime(w.resets_at))}</span>` : '<span class="rs">no reset time</span>';
   const then = s.spent ? (w.resets_at ? 'Full again then' : '')
-    : s.out ? `<span class="warn">Runs out about ${esc(dayTime(s.out))}</span>`
+    : s.out ? `<span class="warn"><span class="long">Runs out about ${esc(dayTime(s.out))}</span><span class="brief">Runs out ${esc(dayTime(s.out))}</span></span>`
       : s.f ? `Likely ${quotaPercent(s.likely)} left by then` : '';
   const range = s.f && !s.out && s.f.low != null ? ` Between ${quotaPercent(s.f.low)} and ${quotaPercent(s.f.high)} left is possible.` : '';
   const tip = w.resets_at ? ` title="${esc(`${label} resets ${fullResetTime(w.resets_at)}.${range}`)}"` : '';
-  return `<div class="lim"${tip}><span class="lim-top"><span class="nm">${esc(label)}</span>${s.spent ? '<b class="err">Used up</b>' : `<b>${quotaPercent(s.left)} left</b>`}${reset}</span>
+  return `<div class="lim${s.out ? ' out' : ''}"${tip}><span class="lim-top"><span class="nm">${esc(label)}</span>${s.spent ? '<b class="err">Used up</b>' : `<b>${quotaPercent(s.left)} left</b>`}${reset}</span>
     ${limitBarHTML(s, label, w.resets_at)}${then ? `<span class="then">${then}</span>` : ''}</div>`;
 }
 
+// Twenty blocks of 5%: `lit` percent of them, of which the last `fading` percent are faded.
+// Anything above nothing shows at least one.
+function blocksHTML(lit, fading = 0) {
+  const blocks = (v) => (v > 0 ? Math.max(1, Math.round(Math.min(100, v) / 5)) : 0);
+  const all = blocks(lit), stay = Math.min(all, blocks(lit - fading));
+  return Array.from({ length: 20 }, (_, i) => (i < stay ? '<i class="on"></i>' : i < all ? '<i class="go"></i>' : '<i></i>')).join('');
+}
+
 function limitBarHTML(s, label, resetsAt = '') {
-  if (!s) return `<span class="lbar" role="img" aria-label="${esc(label)}: not reported"></span>`;
+  if (!s) return `<span class="lbar" role="img" aria-label="${esc(label)}: not reported">${blocksHTML(0)}</span>`;
   const left = s.spent ? 0 : s.left;
   const stays = s.likely == null ? left : Math.min(left, s.likely);
   // Without a forecast the colour goes by what is left; with one, by whether it lasts.
   const cls = s.spent ? 'err' : s.out ? 'warn' : s.f ? '' : s.q.cls;
   const text = `${quotaPercent(left)} left${s.out ? ', likely to run out before it resets' : s.f ? `, likely ${quotaPercent(s.likely)} when it resets` : ''}`;
-  return `<span class="lbar ${cls}" role="meter" aria-label="${esc(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(left)}" aria-valuetext="${esc(text)}"${resetsAt ? ` data-quota-reset="${esc(resetsAt)}"` : ''}><i style="width:${stays.toFixed(1)}%"></i><i class="go" style="width:${(left - stays).toFixed(1)}%"></i></span>`;
+  return `<span class="lbar ${cls}" role="meter" aria-label="${esc(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(left)}" aria-valuetext="${esc(text)}"${resetsAt ? ` data-quota-reset="${esc(resetsAt)}"` : ''}>${blocksHTML(left, left - stays)}</span>`;
 }
 
 // Limits for one model (Claude's Fable weekly, Antigravity's Claude & GPT group) show on
@@ -284,7 +293,7 @@ function accountWhoHTML(a, detail) {
 }
 
 function subRowHTML(a) {
-  const name = `${esc(serviceName(a))}${a.quota?.subscription_inactive ? ' · subscription inactive' : ''}${a.watch ? ` · ${esc(watchReadText(a))}` : ''}${noShortLimit(a) ? '<span class="on-phone"> · no 5-hour limit</span>' : ''}`;
+  const name = `${esc(serviceName(a))}${a.quota?.subscription_inactive ? ' · subscription inactive' : ''}${a.watch ? ` · ${esc(watchReadText(a))}` : ''}`;
   const short = windowOf(a, true);
   const long = windowOf(a, false);
   const limitsOnly = !a.quota?.windows?.length && a.quota?.limits?.length;
@@ -294,7 +303,7 @@ function subRowHTML(a) {
   const five = short ? limitHTML(a, short, windowTitle(short)) : noShortLimit(a) ? '<span class="dim none">No 5-hour limit</span>' : limitHTML(a, null, '5-hour');
   const cells = limitsOnly ? `<div class="c-both">${quotaLimitsHTML(a, true)}</div>`
     : `<div class="c-five">${five}${extra('five')}</div><div class="c-week">${long ? limitHTML(a, long, windowTitle(long)) : limitHTML(a, null, 'Weekly')}${extra('week')}</div>`;
-  return `<div class="acc-row click${a.disabled ? ' off' : ''}${!limitsOnly && !short && noShortLimit(a) && !extra('five') ? ' solo' : ''}" role="listitem" data-open="${esc(a.id)}">${accountWhoHTML(a, name)}${cells}<span class="chev" aria-hidden="true">${ICON.chev}</span></div>`;
+  return `<div class="acc-row click${a.disabled ? ' off' : ''}" role="listitem" data-open="${esc(a.id)}">${accountWhoHTML(a, name)}${cells}<span class="chev" aria-hidden="true">${ICON.chev}</span></div>`;
 }
 
 function otherRowHTML(a) {
@@ -378,6 +387,12 @@ function needsHTML() {
   const rows = list.map((x) => `<li class="need"><div class="cell2"><h3>${esc(x.title)}</h3>${x.detail ? `<p>${esc(x.detail)}</p>` : ''}</div>
       <span class="need-acts">${x.act2 ? `<button class="btn" type="button" data-act="${x.act2}" data-id="${esc(x.id)}"${x.scope ? ` data-scope="${x.scope}"` : ''}>${x.button2}</button>` : ''}<button class="btn" type="button" data-act="${x.act}" data-id="${esc(x.id)}">${x.button}</button>${x.key ? `<button class="icon-btn" type="button" data-act="${x.local ? 'need-hide' : 'fault-dismiss'}" data-id="${esc(x.key)}" aria-label="Hide “${esc(x.title)}” until it is solved" title="Hide until it is solved">${ICON.x}</button>` : ''}</span></li>`).join('');
   const hidden = n ? `<p class="meta">${plural(n, 'message')} hidden until solved. <button class="linkbtn" type="button" data-act="faults-restore">Show again</button></p>` : '';
+  // On a phone they are one line until it is opened, so the subscriptions stay in view.
+  if (rows && PHONE.matches) {
+    const open = !!S.needsOpen;
+    return `<div class="card needs-box"><button class="needs-line" type="button" data-act="needs-toggle" aria-expanded="${open}"><span class="dot err s7" aria-hidden="true"></span><span class="grow">${list.length === 1 ? esc(list[0].title) : `${list.length} things need you`}</span>${ICON.chev}</button>
+      ${open ? `<ul class="needs" aria-label="Needs you">${rows}</ul>` : ''}</div>${open ? hidden : ''}`;
+  }
   return `${rows ? `<ul class="card needs" aria-label="Needs you">${rows}</ul>` : ''}${hidden}`;
 }
 
@@ -428,9 +443,9 @@ function homeSubsHTML() {
   const anyModel = list.some((a) => !a.disabled && modelLimits(a).length);
   const seg = `<div class="seg" role="group" aria-label="Order">${HOME_SORTS.map(([id, label]) => `<button type="button" data-act="home-sort" data-id="${id}" aria-pressed="${S.homeSort === id}">${label}</button>`).join('')}</div>`;
   const forecast = list.some((a) => (a.quota?.windows || []).some((w) => forecastOf(a, w)));
-  return `<div class="sec-head"><h2 class="h-sec">Subscriptions</h2><span class="grow"></span>${list.length > 1 ? seg : ''}</div>
+  return `<div class="sec-head"><h2 class="h-sec">Subscriptions</h2><span class="grow"></span>${list.length > 1 && !PHONE.matches ? seg : ''}</div>
     <div class="card acc-list" role="list" aria-label="Subscriptions"><div class="acc-row acc-th" aria-hidden="true"><span></span><span>5 hours</span><span>This week</span></div>${sortedSubs(list).map(subRowHTML).join('')}</div>
-    <div class="under">${forecast ? '<span class="lg"><i class="k1"></i>likely left at the reset<i class="k2"></i>likely used before then</span>' : ''}<span class="grow"></span>
+    <div class="under">${forecast ? '<span class="lg"><i class="k1"></i>likely left at the reset<i class="k2 blocks"></i>likely used before then</span>' : ''}${list.length > 1 && PHONE.matches ? seg : ''}<span class="grow"></span>
       ${anyModel ? `<button class="linkbtn" type="button" data-act="home-models" aria-pressed="${!!S.homeModels}">${S.homeModels ? 'Hide limits for one model' : 'Show limits for one model'}</button>` : ''}
       <button class="linkbtn" type="button" data-act="open-panel" data-panel="connect">Connect an account</button></div>`;
 }
@@ -466,10 +481,10 @@ function homeHTML() {
   loadForecast();
   loadHomeClients();
   return `<div class="page-head" id="home-head">${homeHeadHTML()}</div>
-    <div id="ov-push">${pushAskHTML()}</div>
     <section class="sec" id="home-needs">${needsHTML()}</section>
     <div id="home-start">${homeStartHTML()}</div>
     <section class="sec" id="home-subs" aria-label="Subscriptions">${homeSubsHTML()}</section>
+    <div id="ov-push">${pushAskHTML()}</div>
     <div id="home-today">${homeTodayHTML()}</div>
     <section class="sec" id="home-other" aria-label="API keys and other accounts">${homeOtherHTML()}</section>`;
 }

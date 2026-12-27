@@ -10,9 +10,9 @@ Sharing a screenshot or your screen? The eye button (or <kbd>.</kbd>) hides ever
 
 The first line says whether anything needs you. Under it is what is happening now: today's cost and where it is heading, requests in progress, the last hour, and how many failed.
 
-**What needs you** lists only what waits for a person: an account that was signed out or put on hold, a key out of credit, runs of failed requests, a client that has used its budget. Each has a button that starts solving it, and ✕ hides it until it is solved: everywhere, or in this browser only for a client's budget. An account that is paused until its limit resets isn't listed, because it comes back by itself; its own row says until when.
+**What needs you** lists only what waits for a person: an account that was signed out or put on hold, a key out of credit, runs of failed requests, a client that has used its budget. Each has a button that starts solving it, and ✕ hides it until it is solved: everywhere, or in this browser only for a client's budget. An account that is paused until its limit resets isn't listed, because it comes back by itself; its own row says until when. On a phone they are one line, which opens when you tap it.
 
-**Subscriptions** shows the 5-hour and weekly limit of every account: what is left, when it resets, and what is likely to happen before then. The solid part of a bar is likely left at the reset; the striped part is likely used by then. "Runs out about Mon 14:00" means it likely won't last. Sort by what runs out first, by the next weekly reset, or by your own order. **Connect an account** is under the list.
+**Subscriptions** shows the 5-hour and weekly limit of every account: what is left, when it resets, and what is likely to happen before then. A bar is twenty blocks of 5%: the bright ones are likely left at the reset, the faded ones are likely used by then. "Runs out about Mon 14:00" means it likely won't last. Sort by what runs out first, by the next weekly reset, or by your own order. **Connect an account** is under the list. On a phone each limit is one line, so about five accounts fit on a screen; the order is chosen under the list.
 
 **Today** adds up today's cost beside a usual day and shows where it is heading.
 

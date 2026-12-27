@@ -1356,7 +1356,6 @@ fieldset.side-parts { min-width: 0; margin: 0; padding: 0; border: 0; } fieldset
 .acc-state.warn { color: var(--warn); } .acc-state.err { color: var(--err); } .acc-state.dim { color: var(--fg-3); }
 .c-five, .c-week { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .acc-row .none { font-size: 13px; }
-.acc-row .on-phone { display: none; }
 
 /* one limit: what is left, when it resets, and what is likely to happen before then */
 .lim { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 13px; }
@@ -1367,10 +1366,13 @@ fieldset.side-parts { min-width: 0; margin: 0; padding: 0; border: 0; } fieldset
 .acc-row .c-five > .lim:first-child .nm, .acc-row .c-week > .lim:first-child .nm { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .lim .then { font-size: 12.5px; color: var(--fg-2); }
 .lims { display: flex; flex-direction: column; gap: 16px; }
-.lbar { display: flex; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; --lit: var(--meter); }
+.lim .brief { display: none; }
+/* Twenty blocks. Faded ones are likely used before the reset. */
+.lbar { display: flex; gap: 2px; height: 9px; --lit: var(--meter); }
 .lbar.warn { --lit: var(--warn); } .lbar.err { --lit: var(--err); }
-.lbar i { flex: none; background: var(--lit); }
-.lbar i.go, .lg .k2 { background: repeating-linear-gradient(135deg, var(--lit, var(--meter)) 0 2px, transparent 2px 5px); }
+.lbar i { flex: 1; min-width: 0; border-radius: 1px; background: var(--line); }
+.lbar i.on { background: var(--lit); }
+.lbar i.go, .lg .k2.blocks { background: color-mix(in srgb, var(--lit, var(--meter)) 48%, var(--line)); }
 .under { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; font-size: 13px; }
 .under .linkbtn { color: var(--fg-2); }
 .lg { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; font-size: 12.5px; color: var(--fg-3); }
@@ -1441,17 +1443,32 @@ fieldset.side-parts { min-width: 0; margin: 0; padding: 0; border: 0; } fieldset
 .drawer .panel h3.or { margin-top: 24px; }
 
 @media (max-width: 759px) {
-  .acc-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 16px; gap: 12px 16px; padding: 14px; }
+  /* An account is its name and plan on one line, then one line for each limit, so that five of
+     them fit on a screen: "Weekly ▮▮▮▮▯▯ 56% left  resets Tue 20:35". */
+  .acc-row { grid-template-columns: minmax(0, 1fr) 16px; gap: 6px 8px; padding: 11px 14px; }
   .acc-row.acc-th { display: none; }
-  .acc-row .who { grid-column: 1 / 3; }
-  .acc-row > .chev { grid-area: 1 / 3; }
-  .acc-row .c-five { grid-column: 1; } .acc-row .c-week { grid-column: 2 / 4; } .acc-row .c-both { grid-column: 1 / 4; }
+  .acc-row .who { grid-column: 1; }
+  .acc-row .who .cell2 { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; align-items: baseline; }
+  .acc-row .who .cell2 > :nth-child(n + 3) { grid-column: 1 / -1; }
+  .acc-row > .chev { grid-area: 1 / 2; }
+  .acc-row .c-five, .acc-row .c-week, .acc-row .c-both { grid-column: 1 / -1; gap: 6px; }
   .acc-row .c-five > .lim:first-child .nm, .acc-row .c-week > .lim:first-child .nm { position: static; width: auto; height: auto; clip-path: none; }
-  .acc-row .lim-top { flex-wrap: wrap; gap: 0 6px; } .acc-row .lim-top .nm { flex-basis: 100%; } .acc-row .lim-top .rs { flex-basis: 100%; margin: 0; }
-  /* Without a 5-hour limit the week gets the whole width, and the plan's line says why. */
-  .acc-row .on-phone { display: inline; }
-  .acc-row.solo .c-five { display: none; } .acc-row.solo .c-week { grid-column: 1 / 4; }
-  .acc-row.solo .lim-top { flex-wrap: nowrap; } .acc-row.solo .lim-top .nm, .acc-row.solo .lim-top .rs { flex-basis: auto; } .acc-row.solo .lim-top .rs { margin-left: auto; }
+  .acc-row .lim { display: grid; grid-template-columns: 46px minmax(0, 1fr) 56px 118px; align-items: center; gap: 0 7px; font-size: 12.5px; }
+  .acc-row .lim-top { display: contents; }
+  .acc-row .lim-top > *, .acc-row .lim > * { grid-row: 1; }
+  .acc-row .lim .nm { overflow: hidden; text-overflow: ellipsis; }
+  .acc-row .lim .lbar { grid-column: 2; gap: 1.5px; }
+  .acc-row .lim b { grid-column: 3; white-space: nowrap; }
+  .acc-row .lim .dim { grid-column: 3 / 5; }
+  .acc-row .lim .rs, .acc-row .lim .then { grid-column: 4; margin: 0; text-align: right; white-space: nowrap; }
+  .acc-row .lim:not(.out) .then, .acc-row .lim.out .rs, .acc-row .lim .long { display: none; }
+  .acc-row .lim .brief { display: inline; }
+  .needs-box .needs { border-top: 1px solid var(--line); }
+  .needs-line { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 8px 14px; background: var(--need-bg); border: 0; border-radius: inherit; color: inherit; font: inherit; font-weight: 500; text-align: left; }
+  .needs-line .grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .needs-line svg { flex: none; width: 16px; height: 16px; color: var(--fg-3); transform: rotate(90deg); }
+  .needs-line[aria-expanded="true"] svg { transform: rotate(-90deg); }
+  .u-range button { padding-inline: 9px; } .q-show button { padding-inline: 8px; }
   .today { grid-template-columns: minmax(0, 1fr); padding: 14px; }
   .btn { height: 42px; } .btn.sm { min-height: 38px; }
   .seg button { min-height: 38px; }

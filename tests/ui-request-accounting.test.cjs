@@ -49,7 +49,7 @@ function dashboard() {
   };
   const context = {
     ROUTING_LABEL: { 'least-used': 'Most left first', 'smart-quota': 'Resets soonest first' }, // models.js
-    S, setTimeout() {}, renderFaults() {}, SIDES: {}, URLSearchParams,
+    S, PHONE: { matches: false }, setTimeout() {}, renderFaults() {}, SIDES: {}, URLSearchParams,
     fmt: (n) => String(n ?? 0),
     esc: (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
     plural: (n, label) => `${n} ${label}${n === 1 ? '' : 's'}`,
