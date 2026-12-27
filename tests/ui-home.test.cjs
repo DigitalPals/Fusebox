@@ -152,9 +152,9 @@ test('the head counts what can take work and names the first to run out', () => 
 
 test('today says how it compares with a usual day, or that it needs more history', () => {
   const hours = Array.from({ length: 24 }, (_, hour) => ({ hour, at_ms: Date.parse('2026-12-26T23:00:00Z') + hour * 3600e3, used: hour < 16 ? 1e9 : 0, usual: 7e8, ahead: hour > 15 ? 9e8 : 0 }));
-  const d = home([sub('a', [week(5)])], { forecast: { ready: true, limits: {}, clients: {}, day: { date: '2026-12-27', so_far: 16e9, likely: 23.2e9, low: 20e9, high: 27e9, usual: 16.8e9, hours } } });
+  const d = home([sub('a', [week(5)])], { forecast: { ready: true, limits: {}, clients: {}, day: { date: '2026-12-27', kind: 'weekend', so_far: 16e9, likely: 23.2e9, low: 20e9, high: 27e9, usual: 16.8e9, hours } } });
   const html = d.run('homeTodayHTML()');
-  assert.match(text(html), /\$16\.00 Likely about \$23 by midnight\. A usual Sunday is \$17, so today is busier\. Counted at API prices\./);
+  assert.match(text(html), /\$16\.00 Likely about \$23 by midnight\. A usual weekend day is \$17, so today is busier\. Counted at API prices\./);
   assert.match(html, /class="tahead"/);
   assert.equal(d.run(`CHARTS.day.tip(${Date.parse('2026-12-27T08:00:00Z')})`), '09:00 · $9.00 · usually $6.30');
   assert.match(d.run(`CHARTS.day.tip(${Date.parse('2026-12-27T23:00:00Z')})`), /^00:00 · likely \$23 · usually \$17$/);

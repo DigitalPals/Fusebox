@@ -1622,7 +1622,7 @@
       [/^is paused until (.+)$/, (m, t) => `暂停至 ${day(t)}`],
       [/^([\d,.]+[kM]?) requests? since Fusebox started$/, '自 Fusebox 启动以来 $1 个请求'],
       [/^Likely about (\$[\d,.]+) by midnight\.$/, '到午夜可能约为 $1。'],
-      [/^A usual (\w+day) is (\$[\d,.]+)(, so today is (busier|quieter))?\.$/, (m, d, v, x, how) => `平常的${LONG_DAYS[d]}是 ${v}${how ? `，所以今天${how === 'busier' ? '更忙' : '更清闲'}` : ''}。`],
+      [/^A usual (work|weekend) day is (\$[\d,.]+)(, so today is (busier|quieter))?\.$/, (m, d, v, x, how) => `平常的${d === 'work' ? '工作日' : '周末'}是 ${v}${how ? `，所以今天${how === 'busier' ? '更忙' : '更清闲'}` : ''}。`],
       [/^Cost today: (\$[\d,.]+) so far, likely (\$[\d,.]+) by midnight\. A usual day ends at (\$[\d,.]+)\.$/, '今天的费用：目前 $1，到午夜可能为 $2。平常一天为 $3。'],
       [/^likely (\$[\d,.]+)$/, '可能 $1'],
       [/^usually (\$[\d,.]+)$/, '平常 $1'],

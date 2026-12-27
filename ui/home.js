@@ -344,7 +344,6 @@ function homeLiveHTML() {
     ${c.failed ? `<button class="linkbtn" type="button" data-act="show-failed">${fmt(c.failed)} failed</button>` : ''}`;
 }
 
-const LONG_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const homeSubs = () => (S.accounts || []).filter(metered);
 function homeSubsHTML() {
   const list = homeSubs();
@@ -375,7 +374,9 @@ function homeTodayHTML() {
   }
   const d = f.day;
   const more = d.usual > 0 ? d.likely / d.usual : 1;
-  const usual = `A usual ${LONG_DAYS[new Date(`${d.date}T12:00:00`).getDay()]} is ${usdAbout(d.usual)}`;
+  // Compared with days of the same kind: work days with work days, weekends with weekends.
+  const kind = d.kind === 'weekend' ? 'weekend day' : 'work day';
+  const usual = `A usual ${kind} is ${usdAbout(d.usual)}`;
   return `<section class="card today" aria-labelledby="today-title"><div class="today-text"><h2 class="h-sec" id="today-title">Today</h2>
       <p class="fig">${usd(d.so_far)}</p><p>Likely about ${usdAbout(d.likely)} by midnight.</p>
       <p class="meta">${more > 1.15 ? `${usual}, so today is busier.` : more < 0.85 ? `${usual}, so today is quieter.` : `${usual}.`} Counted at API prices.</p>

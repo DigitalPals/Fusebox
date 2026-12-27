@@ -184,6 +184,6 @@ test('Home, limits and forecasts read as Chinese', () => {
   assert.equal(tr('Likely 17% left by then'), '届时可能剩余 17%');
   assert.equal(tr('Runs out about Mon 14:00'), '大约 周一 14:00 用完');
   assert.equal(tr('resets Wed 00:50'), '周三 00:50 重置');
-  assert.equal(tr('A usual Sunday is $17, so today is busier.'), '平常的星期日是 $17，所以今天更忙。');
+  assert.equal(tr('A usual weekend day is $17, so today is busier.'), '平常的周末是 $17，所以今天更忙。');
   assert.equal(tr('ci@example.com was signed out of ChatGPT'), 'ci@example.com 已从 ChatGPT 退出登录');
 });
