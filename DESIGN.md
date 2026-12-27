@@ -134,7 +134,7 @@ Self-hosted from `ui/fonts/` (latin subset, SIL OFL 1.1), served at `/ui/fonts/*
 
 ## Layout
 
-A rail at the left (220px; 88px with icons above short names between 760 and 1099px) holds the wordmark, **Find anything** (⌘K), the five pages, the Fusebox address with Copy, the connection, refresh and the privacy toggle. On phones it becomes a 52px header (page name, search, refresh, privacy) and a tab bar at the bottom. The page is one column, at most 1080px.
+A rail at the left (220px; 88px with icons above short names between 760 and 1099px) holds the wordmark, **Find anything** (⌘K), the five pages, the Fusebox address with Copy, the connection, refresh and the privacy toggle. On phones it becomes a 52px header (wordmark, search, refresh, privacy) and a tab bar at the bottom. The page is one column, at most 1080px.
 
 - **Home** (`#/home`): the sentence, the live line, what needs you, Subscriptions, Today, API keys and other accounts. No primary button: connecting an account is a link under the list, in search, and `C`. The first day shows two steps instead.
 - **Clients** (`#/clients`): who uses Fusebox, what each costs, its budget.

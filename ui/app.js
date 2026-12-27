@@ -186,7 +186,6 @@ const ICON = {
   external: svg('<path d="M9.5 2.5h4v4M13.5 2.5 7 9M11.5 9.5v3a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h3"/>', 16, 1.5),
 };
 const WORDMARK = $('.brand .wordmark').outerHTML;
-const MARK = $('.brand .mark').outerHTML;
 
 // ---------------------------------------------------------------- helpers
 
@@ -784,7 +783,6 @@ function renderFaults() {
   }
 }
 
-const TITLES = { overview: 'Home', clients: 'Clients', requests: 'Activity', usage: 'Activity', models: 'Models', config: 'Settings' };
 // Which tab a page is under.
 const TAB = { requests: 'usage' };
 
@@ -799,10 +797,9 @@ function renderChrome() {
   const privacyBtn = '<button class="icon-btn" type="button" data-act="privacy" data-privacy></button>';
   const refreshBtn = `<button class="icon-btn" type="button" data-act="refresh-page" aria-label="Refresh page" title="Refresh page" ${pageRefreshBusy ? 'disabled' : ''}>${ICON.refresh}</button>`;
   const down = S.live === 'offline' ? '<span class="live down">Reconnecting</span>' : '';
-  let lead;
-  if (S.route === 'overview' || S.locked) lead = `${WORDMARK}<span class="dot s6 ${S.live === 'offline' ? 'err' : 'ok'}" data-live-dot aria-hidden="true"></span>`;
-  else lead = `${MARK}<span class="title">${TITLES[S.route]}</span>`;
-  $('#mbar').innerHTML = `${lead}${S.route !== 'overview' ? down : ''}<span class="grow"></span>${ready ? searchBtn : ''}${refreshBtn}${privacyBtn}`;
+  // The page names itself in its heading, so the header carries the name of the app.
+  const lead = `${WORDMARK}<span class="dot s6 ${S.live === 'offline' ? 'err' : 'ok'}" data-live-dot aria-hidden="true"></span>`;
+  $('#mbar').innerHTML = `${lead}${down}<span class="grow"></span>${ready ? searchBtn : ''}${refreshBtn}${privacyBtn}`;
   $('.bar .search').hidden = !ready;
   for (const el of $$('[data-endpoint]')) el.textContent = location.host;
   for (const el of $$('[data-copy-endpoint]')) el.dataset.text = location.origin;
