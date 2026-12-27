@@ -120,7 +120,7 @@ function usage(extra = {}) {
   return (code) => vm.runInContext(code, context);
 }
 
-test('the Collection drawer shows the usage database\'s size, growth and free disk', () => {
+test('the usage history shows the usage database\'s size, growth and free disk', () => {
   assert.deepEqual([0, 512, 3400, 3.4e6, 128.4e6, 1.25e9, 12e9, null].map(UsageTools.bytes), ['0 B', '512 B', '3.4 KB', '3.4 MB', '128 MB', '1.3 GB', '12 GB', '0 B']);
   const run = usage();
   assert.equal(run('usageDatabaseHTML(null)'), '', 'nothing while the database is off');
@@ -136,6 +136,6 @@ test('the Collection drawer shows the usage database\'s size, growth and free di
   assert.doesNotMatch(html, /Levels off/, 'only once the server reports it');
   html = run(`usageDatabaseHTML(${JSON.stringify({ ...db, retention_days: 45, settles_near_bytes: 1.52e9 })})`);
   assert.match(html, /1\.5 GB<\/b><span>Levels off, 45 days/);
-  run(`Usage.drawerOpen = true; Usage.status = { health: {}, database: ${JSON.stringify(db)} }`);
-  assert.match(run('usageDrawerHTML()'), /Growth a day/);
+  run(`Usage.status = { health: {}, database: ${JSON.stringify(db)} }`);
+  assert.match(run('usageCollectionInner()'), /Growth a day/);
 });

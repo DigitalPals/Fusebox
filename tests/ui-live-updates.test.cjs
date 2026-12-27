@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 // Live requests: their data lands at once, the page catches up once a frame.
-const source = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
+const source = ['app.js', 'requests.js'].map((name) => fs.readFileSync(path.join(__dirname, '../ui', name), 'utf8')).join('\n');
 const models = fs.readFileSync(path.join(__dirname, '../ui/models.js'), 'utf8');
 const section = (start, end, from = source) => {
   const at = from.indexOf(start);

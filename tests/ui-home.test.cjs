@@ -258,3 +258,15 @@ test('Meta sign-ins are subscriptions with limits; a lapsed one says so; its API
   d.set({ accounts: [meta({ plan_name: 'Max Usage', subscription_inactive: true, windows: [five(3), week(1)] })] });
   assert.match(text(d.run('subRowHTML(S.accounts[0])')), /Meta Max Usage · subscription inactive .*97% left.*99% left/);
 });
+
+test('no two scripts of the dashboard declare the same name', () => {
+  // They share one global scope: a second `const` stops its whole file from running.
+  const fs = require('node:fs'), path = require('node:path');
+  const seen = {};
+  for (const file of fs.readdirSync(path.join(__dirname, '../ui')).filter((f) => f.endsWith('.js') && !/^(sw|i18n)/.test(f))) {
+    for (const [, name] of fs.readFileSync(path.join(__dirname, '../ui', file), 'utf8').matchAll(/^(?:async )?(?:function|const|let|class) ([\w$]+)/gm)) {
+      assert.equal(seen[name], undefined, `${name} is in ${seen[name]} and ${file}`);
+      seen[name] = file;
+    }
+  }
+});

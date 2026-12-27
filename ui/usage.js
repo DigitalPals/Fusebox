@@ -1,5 +1,10 @@
 'use strict';
 
+// Activity, cost and speed: one figure, one chart with where it is heading, and one table
+// of where it went. The numbers behind them are folded under it. Also the usage history's
+// own panel (imports, collectors, database), which Settings links to. The requests half of
+// Activity is in requests.js.
+
 // Small shared helpers are exported for date, privacy and chart tests.
 const UsageTools = (() => {
   const escape = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -15,6 +20,17 @@ const UsageTools = (() => {
   const range = (days, now = new Date()) => {
     const today = date(now);
     return { start: shift(today, 1 - days), end: shift(today, 1), through: today };
+  };
+  // From the first of the month, `back` months ago, up to today.
+  const monthRange = (back = 0, now = new Date()) => {
+    const today = date(now);
+    return { start: date(new Date(now.getFullYear(), now.getMonth() - back, 1)), end: shift(today, 1), through: today };
+  };
+  // Every hour of a local day that begins before `until`: 23, 24 or 25 of them.
+  const hours = (day, until = Infinity) => {
+    const [y, m, d] = day.split('-').map(Number), end = new Date(y, m - 1, d + 1).getTime(), out = [];
+    for (let at = new Date(y, m - 1, d).getTime(); at < end && at < until; at += 3600e3) out.push(at);
+    return out;
   };
   // Every local calendar date from start (inclusive) to end (exclusive).
   const dates = (r) => {
@@ -144,16 +160,20 @@ const UsageTools = (() => {
   const months = (days) => [...new Set(days.map((d) => d.slice(0, 7)))];
   const byMonth = (trend) => (trend || []).map((r) => ({ ...r, date: String(r.date).slice(0, 7) }));
   const monthLabel = (key) => { const p = parts(`${key}-01`); return `${p.m} ${p.y}`; };
-  return { OTHER, escape, date, shift, range, dates, query, privateLabel, count, dollars, compact, chart, localDate, beforeProxy, timeText, localTimeText, refreshLocalTimezone, parts, dayLabel, shortDate, months, byMonth, monthLabel, bytes };
+  return { OTHER, escape, date, shift, range, monthRange, hours, dates, query, privateLabel, count, dollars, compact, chart, localDate, beforeProxy, timeText, localTimeText, refreshLocalTimezone, parts, dayLabel, shortDate, months, byMonth, monthLabel, bytes };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = UsageTools;
 
 const Usage = {
-  preset: '7', range: UsageTools.range(7), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+  preset: '1', range: UsageTools.range(1), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
   filters: { provider: '', model: '', account: '', client: '', entrypoint: '' },
   stack: 'provider', metric: 'cost', period: '', hoverDay: null, dim: 'model', showAll: false, clientsAll: false,
-  drawerOpen: false, customError: '',
-  summary: null, status: null, entrypoints: null, speed: null,
+  customError: '', folds: new Set(), bars: [], barAt: null,
+  summary: null, status: null, shown: null, entrypoints: null, speed: null,
+  // While something is selected: the same period without it (the rest of each bar, and
+  // the other rows to choose from).
+  base: null, baseEntrypoints: null, baseSpeed: null,
+  hours: null, // one day's cost by the hour, where the forecast doesn't say: { key, at, done }
   // Output speed: the provider chip, the sorted column, the charted models (key → colour slot) and the chart's metric.
   speedProvider: '', speedSort: 'rate', speedPicked: null, speedMetric: 'rate', speedAll: false,
   loading: false, loaded: false, error: '', actionError: '', busy: false,
@@ -185,7 +205,10 @@ const usageClientLabel = (id) => (Usage.summary?.facets?.clients || []).find((c)
 const usageStack = (k) => k === UsageTools.OTHER ? 'Other' : Usage.stack === 'model' ? k || 'Unknown model' : usageProvName(k);
 const usageDollarsShort = (v) => v >= 10 ? `$${Math.round(v).toLocaleString('en-US')}` : v > 0 ? `$${v.toFixed(2)}` : '$0';
 const usageToday = () => UsageTools.date(new Date());
-const usageRangeLabel = () => Usage.preset === '1' ? 'Today' : Usage.preset === '7' ? 'Last 7 days' : Usage.preset === '30' ? 'Last 30 days' : Usage.preset === '365' ? 'Last 12 months' : `${UsageTools.shortDate(Usage.range.start)} – ${UsageTools.shortDate(Usage.range.through)}`;
+const usageFilters = () => Object.keys(Usage.filters).filter((k) => Usage.filters[k]);
+const usageOneDay = () => Usage.range.start === Usage.range.through;
+const USAGE_PRESETS = [['1', 'Today'], ['7', '7 days'], ['month', 'This month'], ['365', '12 months'], ['custom', 'Choose dates']];
+const usagePresetRange = (preset, now = new Date()) => (preset === 'month' ? UsageTools.monthRange(0, now) : preset === '365' ? UsageTools.monthRange(11, now) : UsageTools.range(Number(preset), now));
 // Bars by month once a range spans more than a month: chosen, or by month past three.
 const usagePeriod = (days = UsageTools.dates(Usage.range).length) => days <= 31 ? 'day' : Usage.period || (days > 92 ? 'month' : 'day');
 // How far back the custom range reaches: the server reads ranges of up to 3660 days.
@@ -199,19 +222,41 @@ const usageRecordsFrom = () => {
 };
 const usageDayCost = (day) => day.priced ? UsageTools.dollars(day.cost) : day.calls ? 'Unpriced' : '$0.00';
 
+// What both halves of Activity open with, and the way from one to the other.
+const activityHeadHTML = (page) => `<div class="page-head activity-head"><div><h1 class="h-page">Activity</h1><p class="lead">${page === 'usage'
+  ? 'What your use would have cost at API prices. This is an estimate, not a bill.' : 'The latest requests. Open one to see which account answered, and why.'}</p></div>
+  <nav class="seg" aria-label="View">${[['usage', '#/activity', 'Cost and speed'], ['requests', '#/requests', 'Requests']].map(([id, href, label]) => `<a href="${href}"${id === page ? ' aria-current="page"' : ''}>${label}</a>`).join('')}</nav></div>`;
+// Something the page is narrowed down to; pressing it takes that away again.
+const onlyChipHTML = (attrs, what) => `<button class="only-chip" type="button" ${attrs} title="Show everything again"><span>Only</span> ${what} <span aria-hidden="true">×</span></button>`;
+
 // The page is drawn once; after that each section is its own patch target (a
 // display:contents wrapper, so the layout is unchanged) and repaints only when its
 // markup changes. A read repaints the sections it feeds.
 const USAGE_PARTS = {
   head: () => usageHeadHTML(),
   notices: () => usageNoticesHTML(),
-  cost: () => (Usage.summary ? usageCostHTML() : !Usage.loading && !Usage.error ? '<div class="card pad"><h2 class="h-sec">No usage loaded</h2><p class="meta">Refresh to read persisted metadata.</p></div>' : ''),
-  entrypoints: () => (Usage.summary && Usage.entrypoints ? usageEntrypointsHTML() : ''),
-  speed: () => (Usage.summary && Usage.speed ? usageSpeedHTML() : ''),
-  breakdown: () => (Usage.summary ? usageBreakdownHTML() : ''),
-  clients: () => (Usage.summary ? usageClientsHTML() : ''),
-  drawer: () => (Usage.drawerOpen ? usageDrawerHTML() : ''),
+  cost: () => (Usage.summary ? usageCostHTML() : Usage.loading || !Usage.loaded ? '<div class="u-wait" aria-busy="true" aria-label="Loading"><div class="skel"></div><div class="skel"></div></div>' : ''),
+  where: () => (Usage.summary ? usageWhereHTML() : ''),
+  tokens: () => (Usage.summary ? usageFold('tokens', 'Tokens and calls', usageTokensHTML) : ''),
+  speed: () => (Usage.summary && Usage.speed ? usageFold('speed', 'Speed and first token', usageSpeedHTML) : ''),
+  days: () => (Usage.summary && !usageOneDay() ? usageFold('days', 'Compare providers or models over time', () => `<div id="usage-chart" class="u-chart">${usageChartHTML()}</div>`) : ''),
+  clients: () => (Usage.summary ? usageFold('clients', 'Clients and the models they used', usageClientsHTML) : ''),
+  entrypoints: () => (Usage.summary && usageEntrypointData() ? usageFold('entrypoints', 'How Claude Code was started', usageEntrypointsHTML) : ''),
+  facts: () => (Usage.summary ? usageFold('facts', 'What these numbers count', usageFactsHTML) : ''),
 };
+// What each section can't be drawn without. While that is on its way, what was there stays
+// (dimmed) rather than making the page jump.
+const USAGE_NEEDS = { cost: 'summary', where: 'summary', tokens: 'summary', days: 'summary', clients: 'summary', facts: 'summary', speed: 'speed', entrypoints: 'entrypoints' };
+// The numbers behind the page, folded. What is folded isn't worked out until it opens.
+function usageFold(id, title, body) {
+  const open = Usage.folds.has(id);
+  return `<details class="fold" data-usage-fold="${id}"${open ? ' open' : ''}><summary>${title}</summary><div class="fold-body">${open ? body() : ''}</div></details>`;
+}
+function usageFoldOpen(id, open) {
+  if (Usage.folds.has(id) === open) return;
+  if (open) Usage.folds.add(id); else Usage.folds.delete(id);
+  usageRender(undefined, [id]);
+}
 // What a full render drew in each section, handed to the patcher by bindUsage.
 let usageShell = null;
 const usagePart = (name) => {
@@ -221,60 +266,53 @@ const usagePart = (name) => {
 };
 function usageHTML() {
   usageShell = {};
-  return `<div class="usage-page">
+  if (typeof loadForecast === 'function') loadForecast();
+  return `<div class="activity-page usage-page">${activityHeadHTML('usage')}
     ${usagePart('head')}
     ${usagePart('notices')}
-    <div id="usage-results" class="usage-results" aria-busy="${Usage.loading}">${usagePart('cost')}${usagePart('entrypoints')}${usagePart('speed')}${usagePart('breakdown')}
-    ${usagePart('clients')}</div>
-    ${usagePart('drawer')}
+    <div id="usage-results" class="usage-results" aria-busy="${Usage.loading}">${usagePart('cost')}${usagePart('where')}
+      <div class="u-more-parts">${['tokens', 'speed', 'days', 'clients', 'entrypoints', 'facts'].map(usagePart).join('')}</div></div>
   </div>`;
 }
+// What is wrong, and what makes the figures too low.
 function usageNoticesHTML() {
-  const u = Usage;
-  const reasons = u.summary?.combined?.totals?.unpriced_reasons || {};
-  const missing = Number(reasons.missing_usage || 0) + Number(reasons.incomplete_usage || 0);
+  const u = Usage, state = u.status?.health?.state;
+  if (state === 'disabled') return `<div class="notice usage-message"><span class="grow">Usage history is switched off, so there is nothing to show here.</span><a class="btn sm" href="#/settings/usage">Open settings</a></div>`;
+  const history = usageButton('open-collection', 'Open usage history', '', false, 'btn sm');
+  // Records lost now deserve a warning; an unclean stop in the past is told under the numbers.
+  const h = u.status?.health || {}, losing = Number(h.dropped || 0) + Number(h.rejected || 0) + Number(h.writer_errors || 0) > 0;
+  const trouble = { error: 'Usage isn’t being recorded. Requests still work.', stopped: 'Usage isn’t being recorded. Requests still work.', degraded: losing && 'Some usage may be missing: not everything could be recorded.' }[state];
+  const stale = usageStaleLine();
   return `${u.error ? `<div class="notice usage-message err" role="alert"><span class="grow">${S.private ? 'Usage could not be loaded. Try refreshing.' : ux(u.error)}</span>${usageButton('refresh', 'Retry', '', false, 'btn sm')}</div>` : ''}
-    ${u.actionError && !u.drawerOpen ? `<p class="notice usage-message err" role="alert">${S.private ? 'The action failed. Retry or check server logs.' : ux(u.actionError)}</p>` : ''}
-    ${missing ? `<p class="usage-message meta">${usageCount(missing)} calls have missing or incomplete token usage, often after cancellation or upstream errors. Their costs remain unknown and are excluded from estimates. Adding model prices cannot recover missing usage.</p>` : ''}
-    ${u.loading && !u.summary ? '<p class="usage-message meta" role="status">Loading usage metadata…</p>' : ''}`;
+    ${trouble ? `<div class="notice usage-message warn"><span class="grow">${trouble}</span>${history}</div>` : ''}
+    ${stale ? `<div class="notice usage-message warn"><span class="grow">${stale}</span>${history}</div>` : ''}`;
 }
 
-// The header dot also turns amber for a stale collector; the drawer's health line does not.
-function usageHealthDot(collectors = true) {
+function usageHealthDot() {
   const state = Usage.status?.health?.state;
-  if (!state) return 'idle';
-  if (['error', 'stopped'].includes(state)) return 'err';
-  const stale = collectors && (Usage.status?.collectors || []).some((c) => !c.revoked && c.state === 'offline');
-  return state === 'degraded' || stale ? 'warn' : state === 'disabled' ? 'idle' : 'ok';
+  return !state || state === 'disabled' ? 'idle' : ['error', 'stopped'].includes(state) ? 'err' : state === 'degraded' ? 'warn' : 'ok';
 }
-function usageBoundary() {
-  const r = Usage.range, tz = Usage.timezone;
-  const text = Usage.preset === '1' ? `Today, ${UsageTools.dayLabel(r.through)}` : `${UsageTools.dayLabel(r.start)} – ${UsageTools.dayLabel(r.through)}`;
-  return `<span class="u-boundary" title="${ux(`${r.start} 00:00 inclusive → ${r.end} 00:00 exclusive`)}">${ux(text)} · ${ux(tz)}</span>`;
+const usageBoundary = () => {
+  const r = Usage.range;
+  return `<span title="${ux(`${r.start} 00:00 inclusive → ${r.end} 00:00 exclusive`)}">${ux(usageOneDay() ? UsageTools.dayLabel(r.through) : `${UsageTools.dayLabel(r.start)} – ${UsageTools.dayLabel(r.through)}`)}</span>`;
+};
+// What a filter selects, by name. An account says its service too: two can share an email.
+function usageFilterName(k, v) {
+  if (k === 'account') {
+    const a = usageAccount(v);
+    return `<span data-no-i18n>${usageAccountName(v)}</span>${a && typeof serviceName === 'function' ? ` <span>(${ux(serviceName(a))})</span>` : ''}`;
+  }
+  if (k === 'client') return `<span data-no-i18n>${usageSensitive(usageClientLabel(v))}</span>`;
+  if (k === 'provider') return `<span>${ux(usageProvName(v))}</span>`;
+  return `<span class="mono">${ux(v)}</span>`;
 }
 function usageHeadHTML() {
-  const u = Usage, phone = usagePhone();
-  const presets = `<div class="seg u-range" role="group" aria-label="Date range">${[['1', 'Today'], ['7', '7 days'], ['30', '30 days'], ['365', '12 months'], ['custom', 'Custom']].map(([v, label]) => `<button type="button" data-usage-act="range" data-value="${v}" aria-pressed="${u.preset === v}">${label}</button>`).join('')}</div>`;
-  const collection = `<button class="btn u-collection" type="button" data-usage-act="open-collection" aria-haspopup="dialog"><span class="dot s7 ${usageHealthDot()}"></span>Collection</button>`;
-  const refresh = `<button class="icon-btn row" type="button" data-usage-act="refresh" title="Refresh · updates every minute" aria-label="Refresh usage"${u.loading ? ' disabled' : ''}><svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M11.5 7a4.5 4.5 0 1 1-1.3-3.2"/><path d="M11.5 1.8v2.6H8.9"/></svg></button>`;
+  const u = Usage, on = usageFilters();
+  const presets = `<div class="seg u-range" role="group" aria-label="Period">${USAGE_PRESETS.map(([v, label]) => `<button type="button" data-usage-act="range" data-value="${v}" aria-pressed="${u.preset === v}">${label}</button>`).join('')}</div>`;
+  const chips = on.map((k) => onlyChipHTML(`data-usage-act="clear-filter" data-value="${k}"`, usageFilterName(k, u.filters[k]))).join('');
   const today = usageToday(), min = UsageTools.shift(today, -USAGE_HISTORY_DAYS);
-  const custom = u.preset === 'custom' ? `<form id="usage-range" class="u-custom"><label class="u-field"><span>From</span><input type="date" name="start" value="${ux(u.range.start)}" min="${min}" max="${today}" required></label><label class="u-field"><span>Through</span><input type="date" name="through" value="${ux(u.range.through)}" min="${min}" max="${today}" required></label><button class="btn" type="submit">Apply dates</button>${u.customError ? `<span class="u-custom-err" role="alert">${ux(u.customError)}</span>` : ''}</form>` : '';
-  const labels = { model: 'Model', account: 'Account', provider: 'Provider', client: 'Client', entrypoint: 'Entrypoint' };
-  const pills = Object.keys(labels).filter((k) => u.filters[k]).map((k) => {
-    const v = u.filters[k];
-    const value = k === 'account' ? usageAccountName(v) : k === 'client' ? usageSensitive(usageClientLabel(v)) : k === 'provider' ? ux(usageProvName(v)) : ux(v);
-    return phone
-      ? `<button class="u-pill" type="button" data-usage-act="clear-filter" data-value="${k}" aria-label="Remove ${labels[k]} filter"><span class="dim">${labels[k]}</span><span class="mono">${value}</span><span class="dim" aria-hidden="true">×</span></button>`
-      : `<span class="u-pill"><span class="dim">${labels[k]}</span><span class="mono">${value}</span><button type="button" data-usage-act="clear-filter" data-value="${k}" aria-label="Remove ${labels[k]} filter">×</button></span>`;
-  }).join('');
-  if (phone) {
-    return `<div class="u-head">${presets}${custom}<div class="u-headline">${usageBoundary()}${collection}</div>${pills ? `<div class="u-pills">${pills}</div>` : ''}</div>`;
-  }
-  return `<div class="u-head">
-    <div class="u-titlerow"><div class="u-title"><h1 class="h-page">Usage</h1><p class="meta">What your traffic would cost at published API prices, in USD. Proxy traffic and imported Claude Code, Codex and Antigravity history are combined, with each call counted once. An estimate, not a subscription bill.</p></div>${presets}${collection}</div>
-    ${custom}
-    <div class="u-filterrow">${pills ? `${pills}<button class="u-clear" type="button" data-usage-act="clear-filters">Clear filters</button>` : '<span class="meta">All models, accounts, providers and clients. Click a row in the breakdown to narrow it down.</span>'}<span class="grow"></span>${usageBoundary()}${refresh}</div>
-  </div>`;
+  const custom = u.preset === 'custom' ? `<form id="usage-range" class="u-custom"><label class="u-field"><span>From</span><input type="date" name="start" value="${ux(u.range.start)}" min="${min}" max="${today}" required></label><label class="u-field"><span>Through</span><input type="date" name="through" value="${ux(u.range.through)}" min="${min}" max="${today}" required></label><button class="btn" type="submit">Show</button>${u.customError ? `<span class="u-custom-err" role="alert">${ux(u.customError)}</span>` : ''}</form>` : '';
+  return `<div class="u-head"><div class="u-tools">${presets}${chips ? `<div class="only-chips">${chips}${on.length > 1 ? usageButton('clear-filters', 'Show everything', '', false, 'linkbtn') : ''}</div>` : ''}</div>${custom}</div>`;
 }
 
 function usageCoverageLine(t) {
@@ -318,26 +356,199 @@ function usageCacheLifetimes(tokens = {}) {
   if (tokens.cache_write == null) parts.push('total unknown');
   return `Cache write lifetimes: ${parts.join(', ')}`;
 }
+// Money as people read it: two decimals, and the difference between nothing and no price.
+const usageMoney = (nanos) => {
+  if (nanos == null || !Number.isFinite(Number(nanos))) return 'No price';
+  const v = Number(nanos) / 1e9;
+  return v > 0 && v < 0.01 ? '<$0.01' : `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+};
+// A forecast isn't exact to the cent, so it isn't written as if it were.
+const usageAbout = (nanos) => usageDollarsShort(Number(nanos || 0) / 1e9);
+const USAGE_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+// Where usage is heading, while it is about today and about everything (a forecast isn't
+// made for one model or account).
+function usageForecast() {
+  const f = typeof S !== 'undefined' ? S.forecast : null;
+  return f?.ready && f.day?.date === usageToday() ? f : null;
+}
+// The line beside the figure: what it is part of, or where it is heading.
+function usageSentenceHTML(cost) {
+  const u = Usage, on = usageFilters(), f = usageForecast(), month = USAGE_MONTHS[Number(usageToday().slice(5, 7)) - 1];
+  if (on.length) {
+    const whole = u.base?.combined?.totals?.estimated_cost_nanos;
+    const share = Number(whole) > 0 && cost != null ? `<span>${usageCostShare({ estimated_cost_nanos: Number(cost) || 0 }, Number(whole))[1].replace('—', '0%')} of ${usageMoney(whole)}.</span>` : '';
+    const c = on.length === 1 && on[0] === 'client' && u.preset === 'month' && f?.clients?.[u.filters.client];
+    return `${share}${c && c.likely > c.so_far ? ` <span>Likely about ${usageAbout(c.likely)} by the end of ${month}.</span>` : ''}`;
+  }
+  if (u.range.through !== usageToday()) return '';
+  if (!f) return typeof S !== 'undefined' && S.forecast?.reason === 'history' ? '<span>Forecasts start after three full days of use.</span>' : '';
+  if (u.preset === '1') return `<span>Likely about ${usageAbout(f.day.likely)} by midnight, between ${usageAbout(f.day.low)} and ${usageAbout(f.day.high)}.</span>`;
+  if ((u.preset === 'month' || u.preset === '365') && f.month) return `<span>${month} is likely to end at about ${usageAbout(f.month.likely)}.</span>`;
+  return `<span>Today is likely to end at about ${usageAbout(f.day.likely)}.</span>`;
+}
 function usageCostHTML() {
-  const u = Usage, s = u.summary, t = usageCombined().totals || {}, tokens = t.tokens || {}, phone = usagePhone();
-  const days = UsageTools.dates(u.range);
-  const word = usageRangeLabel().toUpperCase();
-  const cost = t.estimated_cost_nanos;
-  const sub = u.preset === '1' ? 'So far today · priced calls only' : `Avg ${ux(UsageTools.dollars(cost == null ? null : Number(cost) / Math.max(1, days.length)))} a day · priced calls only`;
-  const missingWrite = Number(t.missing_token_counts?.cache_write || 0);
-  const stats = [[usageCount(t.observations ?? 0), 'Calls'], [usageCount(t.history_only ?? 0), 'From history only'], [UsageTools.compact(tokens.input), 'Tokens in'], [UsageTools.compact(tokens.output), 'Tokens out'], [UsageTools.compact(tokens.cache_read), 'Cache read'],
-    [tokens.cache_write == null ? 'Unknown' : UsageTools.compact(tokens.cache_write), tokens.cache_write != null && missingWrite > 0 ? 'Cache write, partial' : 'Cache write']];
-  const stale = usageStaleLine(), lifetimes = usageCacheLifetimes(tokens), from = usageRecordsFrom();
-  const kept = from && u.range.start < from ? `Before ${UsageTools.dayLabel(from)}, calls are kept as totals: retention deleted their individual records and kept their cost and tokens` : '';
-  return `<section class="card u-cost" aria-labelledby="usage-cost-label">
-    <div class="u-cost-top"><div class="u-total"><span class="label" id="usage-cost-label">ESTIMATED COST · ${ux(word)}</span><span class="u-total-v">${t.aggregation_overflow && cost == null ? 'Out of range' : ux(UsageTools.dollars(cost ?? (t.observations ? null : 0)))}</span><span class="u-total-sub">${sub}</span></div>
-    <dl class="u-stats">${stats.map(([v, l]) => `<div><dd>${ux(v)}</dd><dt>${ux(l)}</dt></div>`).join('')}</dl></div>
-    ${days.length > 1 ? `<div id="usage-chart" class="u-chart">${usageChartHTML()}</div>` : ''}
-    ${lifetimes ? `<div class="u-foot"><span class="fg2">${ux(lifetimes)}</span></div>` : ''}
-    ${kept ? `<div class="u-foot"><span class="fg2">${ux(kept)}</span></div>` : ''}
-    <div class="u-foot"><span class="fg2">${ux(usageCoverageLine(t))}</span>${stale ? `<span class="warn">${stale}</span>` : ''}${phone ? '' : `<span class="grow"></span><span>Unknown usage and missing prices are left out, never counted as zero · catalogue ${ux(s.pricing?.version || u.status?.pricing?.version || 'unknown')}</span>`}</div>
+  const t = usageCombined().totals || {}, cost = t.estimated_cost_nanos;
+  const calls = Number(t.observations || 0), unpriced = Number(t.unpriced || 0);
+  const figure = t.aggregation_overflow && cost == null ? 'Out of range' : cost == null && calls ? 'No known price' : usageMoney(cost ?? 0);
+  const gap = unpriced ? `<p class="note u-gap${unpriced / Math.max(1, calls) >= 0.05 ? ' warn' : ''}"><span>${usageCount(unpriced)} of ${usageCount(calls)} calls have no known price and aren’t counted.</span> ${usageButton('show-facts', 'See why', '', false, 'linkbtn')}</p>` : '';
+  const how = typeof S !== 'undefined' && (S.forecast?.ready || S.forecast?.reason === 'history') ? usageFold('how', 'How the forecast works', usageHowHTML) : '';
+  return `<section class="u-cost" aria-label="Cost">
+    <div class="u-sum"><p class="u-big">${ux(figure)}</p><div class="u-says"><p>${usageSentenceHTML(cost)}</p>${gap}</div></div>
+    ${usageColumnsHTML()}
+    ${how ? `<div class="u-how">${how}</div>` : ''}
   </section>`;
 }
+const usageHowHTML = () => `<div class="u-prose"><p>It takes what you used so far today. Then it adds what you usually use in the hours that are left, from your last seven days of the same kind: work days or weekend days.</p>
+  <p>The later it gets, the more today’s own pace counts, so the forecast gets better during the day.</p>
+  <p>A month adds up its days the same way. A limit uses the pace of its own period so far, and the same daily rhythm, up to its reset.</p>
+  <p>A forecast appears after three full days of use. Work outside Fusebox makes it less exact.</p></div>`;
+
+// ---------------------------------------------------------------- the chart
+
+// Cost, calls and calls without a price for each day (or month) of a summary.
+function usageByDate(summary, months) {
+  const out = new Map();
+  for (const r of summary?.combined?.trends?.provider || summary?.combined?.trend || []) {
+    const key = months ? String(r.date).slice(0, 7) : r.date;
+    if (!out.has(key)) out.set(key, { cost: 0, calls: 0, unpriced: 0 });
+    const d = out.get(key);
+    d.cost += Number(r.estimated_cost_nanos || 0); d.calls += Number(r.observations || 0); d.unpriced += Number(r.unpriced || 0);
+  }
+  return out;
+}
+const usageHoursKey = () => JSON.stringify([Usage.range.start, Usage.filters]);
+const usageHourText = (at) => { const d = new Date(at); return `${String(d.getHours()).padStart(2, '0')}:00`; };
+// The bars, each with what is known (`cost`), the selected part of it (`part`, while
+// something is selected) and what is likely still to come (`ahead`). Null while a day's
+// hours aren't known.
+function usageBars() {
+  const u = Usage, today = usageToday(), f = usageForecast(), some = usageFilters().length > 0;
+  if (usageOneDay()) {
+    const known = f && u.range.start === today ? new Map(f.day.hours.map((h) => [h.at_ms, h])) : null;
+    const read = u.hours?.key === usageHoursKey() ? u.hours : null;
+    if (!known && !read?.done || some && read?.failed) return null;
+    return UsageTools.hours(u.range.start).map((at) => {
+      const h = known?.get(at), r = read?.at.get(at), now = Date.now() >= at && Date.now() < at + 3600e3;
+      const base = { key: usageHourText(at), name: usageHourText(at), now, later: at > Date.now(), calls: r?.calls, unpriced: r?.unpriced };
+      if (!some) return { ...base, cost: Number(h ? h.used : r?.cost || 0), ahead: Number(h?.ahead || 0) };
+      // Without the forecast's hours only the selected part of the day is known.
+      return known ? { ...base, cost: Math.max(Number(h?.used || 0), r?.cost || 0), part: r?.cost || 0, ahead: 0 } : { ...base, cost: r?.cost || 0, ahead: 0 };
+    });
+  }
+  const days = UsageTools.dates(u.range), months = days.length > 92;
+  // This month shows its whole length: the days to come are where it is heading.
+  const end = u.preset === 'month' ? UsageTools.shift(`${UsageTools.shift(`${today.slice(0, 7)}-28`, 4).slice(0, 7)}-01`, 0) : u.range.end;
+  const keys = months ? UsageTools.months(days) : UsageTools.dates({ start: u.range.start, end });
+  const whole = usageByDate(some && u.base ? u.base : u.summary, months), part = some && u.base ? usageByDate(u.summary, months) : null;
+  const ahead = new Map();
+  if (f && !some) {
+    if (months) { if (f.month) ahead.set(f.month.month, f.month.likely - f.month.so_far); } else {
+      if (u.preset === 'month') for (const d of f.month?.days || []) ahead.set(d.date, d.ahead);
+      ahead.set(today, f.day.likely - f.day.so_far);
+    }
+  }
+  return keys.map((key) => {
+    const p = UsageTools.parts(months ? `${key}-01` : key), d = whole.get(key), now = key === (months ? today.slice(0, 7) : today);
+    return { key, now, later: key > today, name: months ? `${USAGE_MONTHS[Number(key.slice(5)) - 1]} ${p.y}` : now ? 'Today' : `${p.w} ${p.d} ${p.m}`,
+      cost: d?.cost || 0, calls: (part ? part.get(key) : d)?.calls || 0, unpriced: (part ? part.get(key) : d)?.unpriced || 0,
+      ...(part ? { part: part.get(key)?.cost || 0 } : {}), ahead: Math.max(0, Number(ahead.get(key) || 0)) };
+  });
+}
+// Which bars carry a name under them: enough to find your way, never touching.
+function usageTicks(bars, unit) {
+  const n = bars.length, phone = usagePhone(), now = bars.findIndex((b) => b.now);
+  const text = (b, i) => {
+    if (unit === 'hour') return b.key;
+    if (unit === 'month') return UsageTools.parts(`${b.key}-01`).m + (i > 0 && b.key.endsWith('-01') && n <= 12 && !phone ? ` ${b.key.slice(0, 4)}` : '');
+    if (b.now) return 'Today';
+    const p = UsageTools.parts(b.key);
+    return n <= 7 ? `${p.w} ${p.d}` : `${p.d} ${p.m}`;
+  };
+  const step = unit === 'hour' ? (phone ? 6 : 4) : n <= (phone ? 7 : 12) || unit === 'month' && n <= 12 ? 1 : Math.max(7, Math.ceil(n / (phone ? 4 : 8)));
+  const room = Math.ceil(n / (phone ? 7 : 14));
+  return bars.map((b, i) => ({ b, i })).filter(({ b, i }) => (step === 1 || unit === 'hour' ? i % step === 0 : b.now || (i % step === 0 && (now < 0 || Math.abs(i - now) > room))))
+    .map(({ b, i }) => ({ at: (i + 0.5) / n * 100, edge: step === 1 ? '' : i === 0 ? 'lft' : i === n - 1 ? 'rgt' : '', text: text(b, i) }));
+}
+function usageColumnsHTML() {
+  const bars = Usage.bars = usageBars() || [];
+  if (!bars.length) return usageOneDay() && !Usage.hours?.failed ? '<div class="u-cols-box" aria-busy="true"><div class="u-cols"></div><div class="u-xs"></div></div>' : '';
+  const unit = usageOneDay() ? 'hour' : bars[0].key.length === 7 ? 'month' : 'day', some = bars.some((b) => b.part != null);
+  const max = Math.max(...bars.map((b) => b.cost + b.ahead)) * 1.04 || 1;
+  const h = (v) => (v > 0 ? Math.max(0.8, v / max * 100) : 0).toFixed(2);
+  const cols = bars.map((b) => `<span class="u-col">${b.ahead > 0 ? `<i class="go" style="height:${h(b.ahead)}%"></i>` : ''}${b.part != null
+    ? `${b.cost - b.part > 0 ? `<i class="rest" style="height:${h(b.cost - b.part)}%"></i>` : ''}${b.part > 0 ? `<i class="sel" style="height:${h(b.part)}%"></i>` : ''}` : b.cost > 0 ? `<i style="height:${h(b.cost)}%"></i>` : ''}</span>`).join('');
+  const top = bars.reduce((a, b) => (b.cost > a.cost ? b : a));
+  const label = `Cost by ${unit}. ${top.cost > 0 ? `Highest: ${top.name}, ${usageMoney(top.cost)}. ` : ''}The arrow keys read out each bar.`;
+  const legend = bars.some((b) => b.ahead > 0) ? '<i class="k1"></i>used<i class="k2"></i>forecast' : some ? '<i class="k3"></i>selected<i class="k4"></i>everything else' : '';
+  return `<div class="u-cols-box"><div class="u-cols" tabindex="0" role="img" aria-label="${ux(label)}" data-usage-cols>${cols}</div>
+    <div class="u-xs" aria-hidden="true">${usageTicks(bars, unit).map((x) => `<span class="${x.edge}" style="left:${x.at.toFixed(2)}%">${ux(x.text)}</span>`).join('')}</div>
+    <div class="u-col-tip" role="status" hidden></div>${legend ? `<div class="lg">${legend}</div>` : ''}</div>`;
+}
+// What one bar says, in the parts a translation needs.
+function usageBarHTML(b) {
+  const parts = [`<b>${ux(b.name)}</b>`];
+  if (b.part != null) parts.push(`<span>${usageMoney(b.part)} of ${usageMoney(b.cost)}</span>`);
+  else if (b.later) { if (!b.ahead) parts.push('<span>Still to come</span>'); } else parts.push(`<span>${b.calls && b.unpriced >= b.calls ? 'No known price' : usageMoney(b.cost)}</span>`);
+  if (b.ahead > 0) parts.push(`<span>${b.later ? `likely ${usageAbout(b.ahead)}` : `likely ${usageAbout(b.cost + b.ahead)} in the end`}</span>`);
+  if (b.calls) parts.push(`<span class="dim">${usageCount(b.calls)} ${b.calls === 1 ? 'call' : 'calls'}</span>`);
+  if (b.calls && b.unpriced && b.unpriced < b.calls) parts.push(`<span class="dim">${usageCount(b.unpriced)} without a price</span>`);
+  return parts.join(' ');
+}
+// Points at a bar, by the pointer or the arrow keys; null lets go.
+function usageBarAt(i) {
+  const box = document.querySelector('.u-cols-box'), tip = box?.querySelector('.u-col-tip');
+  Usage.barAt = i;
+  if (!tip) return;
+  box.querySelector('.u-col.on')?.classList.remove('on');
+  const b = i == null ? null : Usage.bars[i];
+  if (!b) { tip.hidden = true; return; }
+  const col = box.querySelectorAll('.u-col')[i];
+  col.classList.add('on');
+  tip.innerHTML = usageBarHTML(b);
+  tip.hidden = false;
+  const half = tip.offsetWidth / 2;
+  tip.style.left = `${Math.max(half, Math.min(box.clientWidth - half, col.offsetLeft + col.offsetWidth / 2))}px`;
+}
+
+// ---------------------------------------------------------------- the numbers behind it
+
+function usageTokensHTML() {
+  const t = usageCombined().totals || {}, tokens = t.tokens || {}, cost = t.estimated_cost_nanos, days = UsageTools.dates(Usage.range).length;
+  const missingWrite = Number(t.missing_token_counts?.cache_write || 0);
+  const stats = [[usageCount(t.observations ?? 0), 'Calls'], ...(t.history_only ? [[usageCount(t.history_only), 'From history only']] : []), [UsageTools.compact(tokens.input), 'Tokens in'], [UsageTools.compact(tokens.output), 'Tokens out'], [UsageTools.compact(tokens.cache_read), 'Cache read'],
+    [tokens.cache_write == null ? 'Unknown' : UsageTools.compact(tokens.cache_write), tokens.cache_write != null && missingWrite > 0 ? 'Cache write, partial' : 'Cache write']];
+  if (days > 1) stats.push([usageMoney(cost == null ? null : Number(cost) / days), 'A day, on average']);
+  const lifetimes = usageCacheLifetimes(tokens);
+  const rows = usageRows(Usage.dim).rows, shown = Usage.showAll ? rows : rows.slice(0, usageRowLimit());
+  const table = shown.map((r) => {
+    const x = usageBreakdownRow(Usage.dim, r), [cov, cls] = usageCoverage(r);
+    return `<tr><th scope="row"${x.mono ? ' class="mono"' : ''}>${x.sensitive ? usageSensitive(x.name) : ux(x.name)}</th><td>${usageCount(r.observations)}</td><td>${ux(UsageTools.compact(r.tokens?.input))}</td><td>${ux(UsageTools.compact(r.tokens?.output))}</td><td class="${cls}" title="${ux(usageCoverageLine(r))}">${ux(cov)}</td></tr>`;
+  }).join('');
+  return `<dl class="u-stats">${stats.map(([v, l]) => `<div><dd>${ux(v)}</dd><dt>${ux(l)}</dt></div>`).join('')}</dl>
+    ${lifetimes ? `<p class="note">${ux(lifetimes)}</p>` : ''}
+    ${table ? `<div class="u-scroll"><table class="u-table"><thead><tr><th scope="col">${USAGE_DIMS.find(([k]) => k === Usage.dim)[1]}</th><th scope="col">Calls</th><th scope="col">Tokens in</th><th scope="col">Tokens out</th><th scope="col">Priced</th></tr></thead><tbody>${table}</tbody></table></div>` : ''}`;
+}
+// What is and isn't in the figures, in sentences.
+function usageFactsHTML() {
+  const t = usageCombined().totals || {}, reasons = t.unpriced_reasons || {}, from = usageRecordsFrom(), first = usageCombined().proxy_first_event_at_ms;
+  const missing = Number(reasons.missing_usage || 0) + Number(reasons.incomplete_usage || 0);
+  const lines = [
+    `${usageBoundary()} · <span>${ux(Usage.timezone)}</span>`,
+    '<span>Requests through Fusebox and imported Claude Code, Codex and Antigravity history are added up, and each call counts once.</span>',
+    `<span>${ux(usageCoverageLine(t))}</span>`,
+    missing ? `<span>${usageCount(missing)} ${missing === 1 ? 'call has' : 'calls have'} no complete token count, often because they were cancelled or failed. Their cost is unknown and left out. A model price can’t change that.</span>` : '',
+    Number(reasons.unknown_model) ? `<span>${usageCount(reasons.unknown_model)} ${reasons.unknown_model === 1 ? 'call used a model' : 'calls used models'} without a known price. You can set prices in the settings file, under usage.pricing-overrides.</span>` : '',
+    first ? `<span>Fusebox has counted since ${ux(UsageTools.dayLabel(UsageTools.localDate(Number(first), Usage.timezone)))}. Anything before that comes from imported history.</span>` : '',
+    from && Usage.range.start < from ? `<span>${ux(`Before ${UsageTools.dayLabel(from)}, calls are kept as totals: retention deleted their individual records and kept their cost and tokens`)}</span>` : '',
+    Usage.status?.health?.recovery_warning ? '<span>Fusebox was once stopped without warning. A few requests from just before that may be missing.</span>' : '',
+    `<span>Price list</span> <span class="mono">${ux(Usage.summary?.pricing?.version || Usage.status?.pricing?.version || 'unknown')}</span>`,
+  ];
+  return `<ul class="u-facts">${lines.filter(Boolean).map((l) => `<li>${l}</li>`).join('')}</ul>
+    <div class="u-actions">${usageButton('open-collection', 'Open usage history', 'aria-haspopup="dialog"', false, 'btn sm')}${usageButton('refresh', 'Refresh', 'title="It also refreshes by itself every minute"', Usage.loading, 'btn sm')}</div>`;
+}
+
+// ---------------------------------------------------------------- compared over time
 
 // A snapshot's trend is immutable; hover, focus and section repaints reuse its
 // aggregation. Keep only the current chart so old snapshots can be reclaimed.
@@ -372,10 +583,10 @@ function usageChartHTML() {
     const p = UsageTools.parts(months ? `${d.date}-01` : d.date);
     // A month names its year at the first bar and every January.
     const text = months ? (i === 0 || p.m === 'Jan' ? `${p.m} '${String(p.y).slice(2)}` : p.m) : days.length <= 10 ? (phone ? p.w.slice(0, 2) : `${p.w} ${p.d}`) : p.monday ? `${p.m} ${p.d}` : '';
-    return `<span${d.date === current ? ' class="today"' : ''}>${ux(text)}</span>`;
+    return `<span${d.date === current ? ' class="now"' : ''}>${ux(text)}</span>`;
   }).join('');
   const period = UsageTools.dates(u.range).length > 31 ? `<div class="seg u-seg" role="group" aria-label="Bar per">${[['day', 'Day'], ['month', 'Month']].map(([v, l]) => `<button type="button" data-usage-act="period" data-value="${v}" aria-pressed="${c.period === v}">${l}</button>`).join('')}</div>` : '';
-  return `<div class="u-chart-head"><span class="label">BY ${months ? 'MONTH' : 'DAY'}</span>${calls ? '' : '<span class="meta u-chart-scope">Priced calls only</span>'}<span class="grow"></span>${period}${seg('stack', [['provider', 'Provider'], ['model', 'Model']], 'stack', 'Stack bars by')}${seg('metric', [['cost', 'Cost'], ['calls', 'Calls']], 'metric', 'Bar value')}</div>
+  return `<div class="u-chart-head"><h3>By ${months ? 'month' : 'day'}</h3>${calls ? '' : '<span class="meta u-chart-scope">Priced calls only</span>'}<span class="grow"></span>${period}${seg('stack', [['provider', 'Provider'], ['model', 'Model']], 'stack', 'Stack bars by')}${seg('metric', [['cost', 'Cost'], ['calls', 'Calls']], 'metric', 'Bar value')}</div>
     ${legend ? `<div class="u-legend">${legend}</div>` : ''}
     <div class="u-bars${days.length > 20 ? ' dense' : ''}" data-usage-bars>${bars}</div>
     <div class="u-days${days.length > 20 ? ' dense' : ''}" aria-hidden="true">${labels}</div>
@@ -436,14 +647,14 @@ function usageEntrypointsHTML() {
   const labels = days.length > 1 ? c.series.map((d) => {
     const p = UsageTools.parts(d.date);
     const text = days.length <= 10 ? (phone ? p.w.slice(0, 2) : `${p.w} ${p.d}`) : p.monday ? `${p.m} ${p.d}` : '';
-    return `<span${d.date === today ? ' class="today"' : ''}>${ux(text)}</span>`;
+    return `<span${d.date === today ? ' class="now"' : ''}>${ux(text)}</span>`;
   }).join('') : '';
-  return `<section class="card u-ep" aria-labelledby="usage-ep-label">
-    <div class="u-chart-head"><span class="label" id="usage-ep-label">CLAUDE CODE ENTRYPOINTS · ${ux(usageRangeLabel().toUpperCase())}</span><span class="grow"></span>${legend}</div>
+  return `<div class="u-ep">
+    <div class="u-chart-head">${legend}</div>
     <div class="u-ep-figs"><div class="u-ep-fig"><b>${ux(usageShare(c.sdk, all))}</b><span>of ${ux(usageCount(all))} calls had an SDK label</span></div>${latest}</div>
     ${bars ? `<div class="u-bars u-ep-bars${days.length > 20 ? ' dense' : ''}">${bars}</div><div class="u-days${days.length > 20 ? ' dense' : ''}" aria-hidden="true">${labels}</div>` : ''}
     <p class="u-ep-note">Claude Code names its entrypoint in the User-Agent; Fusebox records it and passes it on unchanged. The Agent SDK labels (sdk-ts, sdk-cli) are reported to use the 5-hour window about 1.8× faster than cli (anthropics/claude-code#97074). Only calls that named one are counted.</p>
-  </section>`;
+  </div>`;
 }
 
 // Output speed per model: tokens a second once generation started, from the
@@ -580,7 +791,7 @@ function usageSpeedPlotHTML(c) {
   const xlabels = keys.map((k, i) => {
     if (i % every && i !== keys.length - 1) return '';
     const text = chart.period === 'month' ? UsageTools.monthLabel(k) : (() => { const p = UsageTools.parts(k); return keys.length <= 10 ? (phone ? p.w.slice(0, 2) : `${p.w} ${p.d}`) : `${p.m} ${p.d}`; })();
-    return `<span style="left:${(x(i) / 10).toFixed(2)}%"${k === today || k === today.slice(0, 7) && chart.period === 'month' ? ' class="today"' : ''}>${ux(text)}</span>`;
+    return `<span style="left:${(x(i) / 10).toFixed(2)}%"${k === today || k === today.slice(0, 7) && chart.period === 'month' ? ' class="now"' : ''}>${ux(text)}</span>`;
   }).join('');
   const legend = `<div class="u-legend u-sp-legend">${series.map((l) => `<span>${l.speed === 'standard' ? `<i style="background:${l.color}"></i>` : `<svg viewBox="0 0 16 8" aria-hidden="true"><line x1="0" x2="16" y1="4" y2="4" stroke="${l.color}" stroke-width="2" stroke-dasharray="${l.speed === 'fast' ? '4 3' : '1.5 2.5'}"/></svg>`}<span class="mono">${ux(l.model || 'Unknown model')}</span>${l.speed === 'standard' ? '' : ` ${ux(USAGE_SPEED_TIERS[l.speed])}`}</span>`).join('')}</div>`;
   const what = metric === 'rate' ? 'Output tokens a second' : 'Seconds to first token';
@@ -628,10 +839,9 @@ function usageSpeedRowHTML(m, max, phone) {
 function usageSpeedHTML() {
   const c = usageSpeedData();
   if (!c) return '';
-  const phone = usagePhone(), range = ux(usageRangeLabel().toUpperCase());
+  const phone = usagePhone();
   if (!c.list.length) {
-    return `<section class="card u-sp" aria-labelledby="usage-sp-label"><div class="u-chart-head"><span class="label" id="usage-sp-label">OUTPUT SPEED BY MODEL · ${range}</span></div>
-      <p class="u-sp-none">${c.backfilling ? 'Adding timings to earlier calls; this fills in shortly.' : 'No timed calls in this range. Fusebox times the calls it serves; imported history has no timings.'}</p></section>`;
+    return `<div class="u-sp"><p class="u-sp-none">${c.backfilling ? 'Adding timings to earlier calls; this fills in shortly.' : 'No timed calls in this range. Fusebox times the calls it serves; imported history has no timings.'}</p></div>`;
   }
   const providers = [...new Set(c.list.map((m) => m.provider))];
   if (Usage.speedProvider && !providers.includes(Usage.speedProvider)) Usage.speedProvider = '';
@@ -652,30 +862,29 @@ function usageSpeedHTML() {
   const head = (key, text, cls = '') => `<button type="button" class="u-sp-sort${cls}" data-usage-act="speed-sort" data-value="${key}" aria-pressed="${sort === key}">${text}${sort === key ? (key === 'first' ? ' ▴' : ' ▾') : ''}</button>`;
   const days = UsageTools.dates(Usage.range).length;
   const period = days === 1 ? 'day before' : `previous ${days} days`;
-  const th = phone ? '' : `<div class="u-sp-th"><span>MODEL</span>${head('rate', 'OUTPUT SPEED', ' l')}${head('first', 'FIRST TOKEN', ' r')}<span class="r">FAST</span><span class="r u-wide" title="${ux(`Output speed against the ${period}`)}">CHANGE</span><span class="r u-wide">TOKENS OUT</span>${head('calls', 'CALLS', ' r')}</div>`;
+  const th = phone ? '' : `<div class="u-sp-th"><span>Model</span>${head('rate', 'Output speed', ' l')}${head('first', 'First token', ' r')}<span class="r">Fast</span><span class="r u-wide" title="${ux(`Output speed against the ${period}`)}">Change</span><span class="r u-wide">Tokens out</span>${head('calls', 'Calls', ' r')}</div>`;
   const stats = [[numbersText(c.list.length), 'Models'], [usageCount(c.timed), 'Timed calls'], [usageCount(c.calls - c.timed), 'Not timed']];
   if (c.fastShare != null) stats.push([`${Math.round(c.fastShare * 100)}%`, `${c.providers.length === 1 ? `${usageProvName(c.providers[0])} calls` : 'Calls'} on Fast`]);
   if (c.gain) stats.push([`×${c.gain.ratio.toFixed(1)}`, `Fast vs Standard · ${c.gain.model}`]);
   const metric = `<div class="seg u-seg" role="group" aria-label="Chart"><button type="button" data-usage-act="speed-metric" data-value="rate" aria-pressed="${Usage.speedMetric === 'rate'}">Speed</button><button type="button" data-usage-act="speed-metric" data-value="first" aria-pressed="${Usage.speedMetric === 'first'}">First token</button></div>`;
   const list = phone ? `<div class="u-sp-list">${body}${more}</div>` : `<div class="u-sp-table">${th}${body}${more}</div>`;
-  return `<section class="card u-sp" aria-labelledby="usage-sp-label">
-    <div class="u-sp-top"><span class="label" id="usage-sp-label">OUTPUT SPEED BY MODEL · ${range}</span><dl class="u-stats">${stats.map(([v, k]) => `<div><dd>${ux(v)}</dd><dt>${ux(k)}</dt></div>`).join('')}</dl></div>
+  return `<div class="u-sp"><div class="u-sp-top"><dl class="u-stats">${stats.map(([v, k]) => `<div><dd>${ux(v)}</dd><dt>${ux(k)}</dt></div>`).join('')}</dl></div>
     <div class="u-sp-ctl">${chips}<span class="grow"></span><span class="meta">Click a model to chart it</span></div>
     ${list}
-    <div class="u-chart-head u-sp-chart-head"><span class="label">BY ${usagePeriod(days) === 'month' ? 'MONTH' : 'DAY'}</span><span class="meta">${Usage.speedMetric === 'rate' ? 'Output tokens a second' : 'Seconds to first token'} · charted models</span><span class="grow"></span>${metric}</div>
+    <div class="u-chart-head u-sp-chart-head"><h3>By ${usagePeriod(days) === 'month' ? 'month' : 'day'}</h3><span class="meta">${Usage.speedMetric === 'rate' ? 'Output tokens a second' : 'Seconds to first token'} · charted models</span><span class="grow"></span>${metric}</div>
     <div id="usage-speed-chart">${usageSpeedPlotHTML(c)}</div>
     <div class="u-foot u-sp-foot"><span>Speed is output tokens over the time after generation started, summed over calls, so long answers count more. Reasoning tokens count as output, and first token is when reasoning began.</span><span>Fast is the tier the call asked for. Not timed: failed and cancelled calls, calls without streamed content or reported output, reasoning with no known start, and answers that arrived in one piece.${c.backfilling ? ' Earlier calls are still getting their timings.' : ''}</span></div>
-  </section>`;
+  </div>`;
 }
 
-const USAGE_DIMS = [['model', 'Model'], ['account', 'Account'], ['provider', 'Provider'], ['client', 'Client / origin'], ['entrypoint', 'Entrypoint']];
+const USAGE_DIMS = [['model', 'Model'], ['client', 'Client'], ['account', 'Account'], ['provider', 'Provider'], ['entrypoint', 'Entrypoint']];
 // The Entrypoint tab appears once a Claude Code call has named one.
 // The entrypoints read lists calls that named one; the rest of the summary's calls
 // make the "No entrypoint" row. Both reads use the same range and filters.
-function usageEntrypointRows() {
-  const rows = Usage.entrypoints?.breakdown;
+function usageEntrypointRows(read = Usage.entrypoints, t = usageCombined().totals || {}) {
+  const rows = read?.breakdown;
   if (!rows) return [];
-  const t = usageCombined().totals || {}, sum = (f) => rows.reduce((n, r) => n + Number(f(r) || 0), 0);
+  const sum = (f) => rows.reduce((n, r) => n + Number(f(r) || 0), 0);
   const rest = (total, f) => (total == null ? null : Math.max(0, Number(total) - sum(f)));
   const observations = rest(t.observations ?? 0, (r) => r.observations);
   if (!observations) return rows;
@@ -683,8 +892,7 @@ function usageEntrypointRows() {
     unpriced: rest(t.unpriced ?? 0, (r) => r.unpriced), partial: rest(t.partial ?? 0, (r) => r.partial), missing_usage: rest(t.missing_usage ?? 0, (r) => r.missing_usage),
     tokens: { input: rest(t.tokens?.input, (r) => r.tokens?.input), output: rest(t.tokens?.output, (r) => r.tokens?.output) } }]);
 }
-const usageBreakdowns = () => ({ ...(usageCombined().breakdowns || {}), entrypoint: usageEntrypointRows() });
-const usageDims = (b) => USAGE_DIMS.filter(([k]) => k !== 'entrypoint' || Usage.filters.entrypoint || (b.entrypoint || []).some((r) => r.id != null));
+const usageDims = () => USAGE_DIMS.filter(([k]) => k !== 'entrypoint' || Usage.filters.entrypoint || (Usage.entrypoints?.breakdown || []).some((r) => r.id != null));
 function usageBreakdownRow(dim, r) {
   if (dim === 'entrypoint') {
     const sdk = usageSdkEntrypoint(r.id);
@@ -692,12 +900,12 @@ function usageBreakdownRow(dim, r) {
       icon: `<span class="u-sq" aria-hidden="true"><i class="${r.id == null ? '' : sdk ? 'u-ep-sdk' : 'u-ep-other'}"></i></span>`,
       tag: sdk ? `<span class="u-ep-tag" title="${ux(USAGE_SDK_NOTE)}">SDK</span>` : '' };
   }
-  if (dim === 'model') return { name: r.id || 'Unknown model', mono: true, sub: usageProvName(r.provider), logo: usageLogo(r.provider) };
+  if (dim === 'model') return { name: r.id || 'Unknown model', mono: true, logo: usageLogo(r.provider) };
   if (dim === 'provider') return { name: usageProvName(r.id), sub: r.accounts ? `${r.accounts} account${r.accounts === 1 ? '' : 's'}` : 'No account reported', logo: usageLogo(r.id) };
   if (dim === 'account') {
     const a = usageAccount(r.id);
     if (!a) return { name: r.id == null ? 'No account reported' : r.id, sensitive: r.id != null, sub: r.id == null ? 'Imported history does not record the account' : usageProvName(r.provider), logo: usageLogo(r.provider) };
-    return { name: typeof acctLabel === 'function' ? acctLabel(a) : a.label, sub: `${typeof provName === 'function' ? provName(a) : a.provider} · ${(typeof planName === 'function' && planName(a)) || (typeof authName === 'function' ? authName(a) : '')}`, logo: typeof acctLogo === 'function' ? acctLogo(a, 16) : '' };
+    return { name: typeof acctLabel === 'function' ? acctLabel(a) : a.label, sub: typeof serviceName === 'function' ? serviceName(a) : typeof provName === 'function' ? provName(a) : a.provider, logo: typeof acctLogo === 'function' ? acctLogo(a, 16) : '' };
   }
   const collector = String(r.id || '').startsWith('collector:');
   return { name: r.id == null ? 'No client reported' : usageClientLabel(r.id), sensitive: r.id != null, sub: collector ? 'Collector' : '', square: true };
@@ -715,42 +923,50 @@ function usageCoverage(r) {
   if (r.unpriced) return [`${usageCount(r.unpriced)} unpriced`, 'warn'];
   if (r.partial) return [`${usageCount(r.partial)} partial`, 'warn'];
   if (r.missing_usage) return [`${usageCount(r.missing_usage)} no usage`, 'warn'];
-  return ['Full', 'dim'];
+  return ['All', 'dim'];
 }
 // A row's share of the range's estimated cost: the bar's fraction and its label.
 function usageCostShare(r, total) {
   const share = total > 0 && r.estimated_cost_nanos != null ? Number(r.estimated_cost_nanos) / total : 0;
   return [share, total > 0 && r.estimated_cost_nanos ? (share * 100 < 1 ? '<1%' : `${Math.round(share * 100)}%`) : '—'];
 }
-function usageBreakdownHTML() {
-  const u = Usage, b = usageBreakdowns(), phone = usagePhone();
-  // A range without entrypoints has no Entrypoint tab to stay on.
-  if (!usageDims(b).some(([k]) => k === u.dim)) u.dim = 'model';
-  const rows = b[u.dim] || [], total = Number(usageCombined().totals?.estimated_cost_nanos || 0);
-  const rowLimit = u.dim === 'model' ? 20 : 8;
-  const shown = u.showAll ? rows : rows.slice(0, rowLimit);
+// The rows of a split. Of the split something is selected in, the other rows stay, so
+// another can be chosen; any other split shows what the selection was made of.
+function usageRows(dim) {
+  const on = usageFilters(), whole = on.length === 1 && on[0] === dim && !!Usage.base;
+  const from = whole ? Usage.base : Usage.summary, total = Number(from?.combined?.totals?.estimated_cost_nanos || 0);
+  const rows = dim === 'entrypoint' ? usageEntrypointRows(whole ? Usage.baseEntrypoints || Usage.entrypoints : Usage.entrypoints, from?.combined?.totals) : from?.combined?.breakdowns?.[dim] || [];
+  return { rows, total, speed: whole && Usage.baseSpeed ? Usage.baseSpeed : Usage.speed };
+}
+const usageRowLimit = () => (Usage.dim === 'model' ? 20 : 8);
+// Output tokens a second of each model, both speeds together.
+function usageModelRates(speed) {
+  const sums = new Map();
+  for (const r of speed?.models || []) sums.set(r.model, usageSpeedSum([sums.get(r.model) || {}, r]));
+  return new Map([...sums].map(([model, t]) => [model, usageRate(t)]));
+}
+function usageWhereHTML() {
+  const u = Usage, dims = usageDims();
+  // A range without entrypoints has no Entrypoint split to stay on.
+  if (!dims.some(([k]) => k === u.dim)) u.dim = 'model';
+  const { rows, total, speed } = usageRows(u.dim), limit = usageRowLimit(), shown = u.showAll ? rows : rows.slice(0, limit);
+  const model = u.dim === 'model', rates = model ? usageModelRates(speed) : null;
+  const most = Math.max(0, ...rows.map((r) => Number(r.estimated_cost_nanos || 0)));
   u.rows = shown.map((r) => r.id);
-  const tabs = `<div class="u-tabs" role="tablist" aria-label="Breakdown">${usageDims(b).map(([k, l]) => `<button type="button" role="tab" data-usage-act="dim" data-value="${k}" aria-selected="${u.dim === k}">${l} <span class="mono dim">${(b[k] || []).length}</span></button>`).join('')}</div>`;
+  const seg = `<div class="seg" role="group" aria-label="Split by">${dims.map(([k, l]) => `<button type="button" data-usage-act="dim" data-value="${k}" aria-pressed="${u.dim === k}">${l}</button>`).join('')}</div>`;
   const body = shown.map((r, i) => {
-    const x = usageBreakdownRow(u.dim, r), selected = r.id != null && u.filters[u.dim] === r.id;
-    const [share, pct] = usageCostShare(r, total);
-    const [cov, covCls] = usageCoverage(r);
-    const coverageTitle = ux(usageCoverageLine(r));
-    const name = x.sensitive ? usageSensitive(x.name) : ux(x.name);
-    const icon = x.icon || (x.square ? '<span class="u-sq" aria-hidden="true"><i></i></span>' : x.logo || '<span class="u-sq" aria-hidden="true"><i></i></span>');
-    const cost = r.estimated_cost_nanos != null ? UsageTools.dollars(r.estimated_cost_nanos) : 'Unpriced';
-    const attrs = r.id != null ? `data-usage-act="filter-row" data-index="${i}" aria-pressed="${selected}"` : 'disabled';
-    const bar = `<span class="u-share-bar"><i style="width:${(share * 100).toFixed(1)}%"></i></span>`;
-    if (phone) return `<button type="button" class="u-bd-item${selected ? ' on' : ''}" ${attrs}><span class="u-bd-l1">${icon}<span class="u-bd-name${x.mono ? ' mono' : ''}">${name}</span>${x.tag || ''}<span class="u-bd-cost${cost === 'Unpriced' ? ' dim' : ''}">${ux(cost)}</span></span><span class="u-bd-l2">${bar}<span class="dim">${ux(pct)} · ${usageCount(r.observations)} calls</span>${cov !== 'Full' ? `<span class="${covCls}" title="${coverageTitle}">${ux(cov)}</span>` : ''}</span></button>`;
-    return `<button type="button" class="u-bd-row${selected ? ' on' : ''}" ${attrs}><span class="u-bd-who">${icon}<span class="cell2">${x.tag ? `<span class="u-ep-name"><span class="${x.mono ? 'mono' : ''}">${name}</span>${x.tag}</span>` : `<span class="${x.mono ? 'mono' : ''}">${name}</span>`}${x.sub ? `<span class="dim">${ux(x.sub)}</span>` : ''}</span></span><span class="u-share">${bar}<span class="fg2">${ux(pct)}</span></span><span class="r">${usageCount(r.observations)}</span><span class="r mono fg2 u-wide">${ux(UsageTools.compact(r.tokens?.input))}</span><span class="r mono fg2 u-wide">${ux(UsageTools.compact(r.tokens?.output))}</span><span class="r u-bd-cost${cost === 'Unpriced' ? ' dim' : ''}">${ux(cost)}</span><span class="r ${covCls}" title="${coverageTitle}">${ux(cov)}</span></button>`;
+    const x = usageBreakdownRow(u.dim, r), selected = r.id != null && u.filters[u.dim] === r.id, cost = r.estimated_cost_nanos;
+    const icon = x.icon || x.logo || (x.square ? '' : '<span class="u-sq" aria-hidden="true"><i></i></span>');
+    const rate = model ? rates.get(r.id) : null;
+    return `<button type="button" class="u-row${selected ? ' on' : ''}" ${r.id != null ? `data-usage-act="filter-row" data-index="${i}" aria-pressed="${selected}"` : 'disabled'}><span class="u-who">${icon}<span class="cell2"><span${x.mono ? ' class="mono"' : ''}${x.sensitive ? ' data-no-i18n' : ''}>${x.sensitive ? usageSensitive(x.name) : ux(x.name)}</span>${x.sub ? `<span class="sub">${ux(x.sub)}</span>` : ''}</span>${x.tag || ''}</span>
+      <span class="u-bar1" aria-hidden="true"><i style="width:${most > 0 ? (Number(cost || 0) / most * 100).toFixed(1) : 0}%"></i></span><span class="r u-c${cost == null ? ' dim' : ''}">${usageMoney(cost)}</span><span class="r u-n dim">${usageCount(r.observations)}<span class="u-n-w"> ${Number(r.observations) === 1 ? 'call' : 'calls'}</span></span><span class="r u-v dim">${model ? (rate == null ? '—' : `${usageRateText(rate)} tok/s`) : usageCostShare(r, total)[1]}</span></button>`;
   }).join('');
-  const more = rows.length > rowLimit ? `<button type="button" class="u-more" data-usage-act="show-all">${u.showAll ? `Show top ${rowLimit}` : `Show all ${rows.length}`}</button>` : '';
-  const empty = rows.length ? '' : '<p class="u-empty">No records match these filters.</p>';
-  if (phone) return `<section class="sec u-breakdown"><h2 class="h-sec">Breakdown · ${ux(usageRangeLabel())}</h2>${tabs}<div class="card u-bd-list">${body}${empty}${more}</div></section>`;
-  const dimLabel = USAGE_DIMS.find(([k]) => k === u.dim)[1].toUpperCase();
-  return `<section class="card u-breakdown"><div class="u-bd-head"><span class="label">BREAKDOWN · ${ux(usageRangeLabel().toUpperCase())}</span>${tabs}<span class="grow"></span><span class="meta">Priced calls only · Click a row to filter the page</span></div>
-    <div class="u-bd-th" aria-hidden="true"><span>${ux(dimLabel)}</span><span>SHARE OF COST</span><span class="r">CALLS</span><span class="r u-wide">IN</span><span class="r u-wide">OUT</span><span class="r">EST. COST</span><span class="r">COVERAGE</span></div>
-    ${body}${empty}${more}</section>`;
+  const label = USAGE_DIMS.find(([k]) => k === u.dim)[1];
+  const more = rows.length > limit ? `<button type="button" class="u-more" data-usage-act="show-all">${u.showAll ? `Show top ${limit}` : `Show all ${rows.length}`}</button>` : '';
+  return `<section class="sec" aria-labelledby="usage-where"><div class="sec-head"><h2 class="h-sec" id="usage-where">Where it went</h2><span class="grow"></span>${seg}</div>
+    <div class="card u-where"><div class="u-row u-th" aria-hidden="true"><span>${label}</span><span class="u-bar1-h"></span><span class="r">Cost</span><span class="r u-n">Calls</span><span class="r">${model ? 'Speed' : 'Share'}</span></div>
+    ${body || '<p class="u-empty">Nothing was used in this period.</p>'}${more}</div>
+    <p class="note">Select a row to see only that. The choice stays when you split it another way.</p></section>`;
 }
 
 // Top clients: what each client used in the range, largest estimated cost first, and
@@ -784,36 +1000,69 @@ function usageClientsHTML() {
   }).join('');
   const more = rows.length > USAGE_CLIENT_ROWS ? `<button type="button" class="u-more" data-usage-act="clients-all">${u.clientsAll ? `Show top ${USAGE_CLIENT_ROWS}` : `Show all ${rows.length}`}</button>` : '';
   const empty = rows.length ? '' : '<p class="u-empty">No records match these filters.</p>';
-  const th = phone || !rows.length ? '' : '<div class="u-tc-th" aria-hidden="true"><span>CLIENT</span><span>SHARE OF COST</span><span class="r">EST. COST</span><span class="r">TOKENS</span><span>MODELS</span></div>';
-  return `<section class="sec u-clients" aria-labelledby="usage-clients-title"><div class="sec-head"><h2 class="h-sec" id="usage-clients-title">Top clients</h2>${phone ? '' : '<span class="meta">By estimated cost at API list prices</span>'}</div>
-    <div class="card u-tc-table">${th}${body}${empty}${more}</div></section>`;
+  const th = phone || !rows.length ? '' : '<div class="u-tc-th" aria-hidden="true"><span>Client</span><span>Share of cost</span><span class="r">Cost</span><span class="r">Tokens</span><span>Models</span></div>';
+  return `<div class="u-tc-table">${th}${body}${empty}${more}</div>`;
 }
 
-function usageDrawerHTML() {
-  const status = Usage.status, health = status?.health || {};
-  const word = { healthy: 'Healthy', degraded: 'Degraded', stopped: 'Stopped', disabled: 'Disabled', error: 'Unavailable' }[health.state] || 'Not loaded';
+// ---------------------------------------------------------------- usage history
+
+// Where usage records come from, and how fresh they are: imports, collectors, the
+// database. It works wherever it is put (the side panel, Settings): its buttons and forms
+// are bound by their attributes, and it repaints itself there (usagePaintCollection).
+function usageCollectionHTML() {
+  // It may be put on a page before anything was read.
+  if (!Usage.status && !usageReads.has('status') && !S.locked) setTimeout(usageLoadStatus);
+  return `<div class="side-parts u-history" data-usage-collection>${usageCollectionInner()}</div>`;
+}
+function usageCollectionInner() {
+  // Its buttons point into the reading they were drawn from, also once a newer one is here.
+  const status = Usage.shown = Usage.status, health = status?.health || {};
+  const word = { healthy: 'Everything is recorded', degraded: 'Not everything could be recorded', stopped: 'Stopped', disabled: 'Switched off', error: 'Unavailable' }[health.state] || 'Loading…';
   const gap = health.historical_gap || {}, gaps = Object.values(gap).some((n) => n > 0);
   const gapText = gaps ? `Earlier writer sessions recorded ${[['dropped', 'dropped'], ['rejected', 'rejected'], ['writer_errors', 'writer errors']].filter(([k]) => gap[k]).map(([k, l]) => `${usageCount(gap[k])} ${l}`).join(', ')}. Totals for those periods may be low.` : '';
-  return `<div class="scrim" data-usage-act="close-collection"></div>
-  <aside class="drawer u-drawer" id="usage-drawer" role="dialog" aria-modal="true" aria-labelledby="usage-drawer-title">
-    <div class="drawer-head"><div class="cell2 grow"><h2 id="usage-drawer-title">Collection</h2><span class="meta">Where usage records come from, and how fresh they are</span></div><button class="close-btn" type="button" data-usage-act="close-collection"><kbd class="kbd">Esc</kbd>Close</button></div>
-    <div class="drawer-body">
-      ${Usage.actionError ? `<p class="notice usage-message err" role="alert">${S.private ? 'The action failed. Retry or check server logs.' : ux(Usage.actionError)}</p>` : ''}
-      <div class="block u-health"><span class="label">ANALYTICS HEALTH</span>
-        <div class="statline"><span class="dot ${usageHealthDot(false)}"></span><span>${ux(word)}</span><span class="dim">· last commit ${ux(usageClock(health.last_commit_at_ms))}</span></div>
-        ${health.message ? `<p class="meta">${S.private ? 'See server status for details' : ux(health.message)}</p>` : ''}
-        <div class="figs u-figs">${[['queue_depth', 'Queued'], ['dropped', 'Dropped'], ['writer_errors', 'Writer errors'], ['rejected', 'Rejected']].map(([k, l]) => `<div><b>${usageCount(health[k])}</b><span>${l}</span></div>`).join('')}</div>
-        ${usageDatabaseHTML(status?.database)}
-        ${gaps || health.recovery_warning ? `<div class="notice warn"><span class="dot s7 warn"></span><span class="grow">${ux(gapText)}${health.recovery_warning ? `${gaps ? ' ' : ''}An earlier or concurrent writer may have left usage uncommitted.` : ''}</span></div>` : ''}
-        <span class="meta">Proxy records count once they are committed to disk. Gaps and writer errors can make totals incomplete.</span></div>
-      <div class="block"><span class="label">LOCAL HISTORY IMPORTS</span><span class="meta">Reads usage metadata from Claude Code, Codex or Antigravity history on this server and rescans about every 30 seconds. Each record keeps the time it happened, not the time it was imported. No transcript content is stored.</span>${['claude_code', 'codex', 'antigravity'].map(usageImportHTML).join('')}</div>
-      <div class="block"><span class="label">COLLECTORS</span><span class="meta">Send usage metadata from another machine. Each credential is shown once. Last contact is a health signal; last sync reports durable ingestion.</span>
-        <form id="usage-enroll" class="u-inline"><input name="label" type="${S.private ? 'password' : 'text'}" value="${S.private ? '' : ux(Usage.collectorDraft)}" placeholder="${S.private ? 'Label hidden' : 'Label, e.g. Work laptop'}" aria-label="Collector label" maxlength="120" required autocomplete="off"${Usage.busy ? ' disabled' : ''}><button class="btn" type="submit"${Usage.busy ? ' disabled' : ''}>Enroll collector</button></form>
-        ${usageCredentialHTML()}
-        <div class="u-collectors">${(status?.collectors || []).map(usageCollectorHTML).join('') || '<p class="meta">No collectors enrolled.</p>'}</div></div>
-    </div>
-  </aside>`;
+  const trouble = Usage.actionError || (!status && Usage.error);
+  return `${trouble ? `<p class="notice usage-message err" role="alert">${S.private ? 'The action failed. Retry or check server logs.' : ux(trouble)}</p>` : ''}
+    <section class="block u-health"><h3>Recording</h3>
+      <div class="statline"><span class="dot ${usageHealthDot()}"></span><span>${ux(word)}</span>${health.last_commit_at_ms ? `<span class="dim">· last saved ${ux(usageClock(health.last_commit_at_ms))}</span>` : ''}</div>
+      ${health.message ? `<p class="meta">${S.private ? 'See server status for details' : ux(health.message)}</p>` : ''}
+      <div class="figs u-figs">${[['queue_depth', 'Waiting'], ['dropped', 'Dropped'], ['writer_errors', 'Write errors'], ['rejected', 'Rejected']].map(([k, l]) => `<div><b>${status ? usageCount(health[k]) : '—'}</b><span>${l}</span></div>`).join('')}</div>
+      ${usageDatabaseHTML(status?.database)}
+      ${gaps || health.recovery_warning ? `<div class="notice warn"><span class="dot s7 warn"></span><span class="grow">${ux(gapText)}${health.recovery_warning ? `${gaps ? ' ' : ''}An earlier or concurrent writer may have left usage uncommitted.` : ''}</span></div>` : ''}
+      <p class="note">A request counts once it is saved to disk. Gaps and write errors can make totals too low.</p></section>
+    <section class="block"><h3>History on this server</h3><p class="note">Reads tokens and models from the history that Claude Code, Codex or Antigravity keep on this server, about every 30 seconds. Each record keeps the time it happened, not the time it was imported. What was said is never stored.</p>${['claude_code', 'codex', 'antigravity'].map(usageImportHTML).join('')}</section>
+    <section class="block"><h3>History on other computers</h3><p class="note">A collector sends the same from another computer. Its credential is shown once. Last contact says it is alive; last sync says its records are saved here.</p>
+      <form id="usage-enroll" class="u-inline"><input name="label" type="${S.private ? 'password' : 'text'}" value="${S.private ? '' : ux(Usage.collectorDraft)}" placeholder="${S.private ? 'Label hidden' : 'Label, e.g. Work laptop'}" aria-label="Collector label" maxlength="120" required autocomplete="off"${Usage.busy ? ' disabled' : ''}><button class="btn" type="submit"${Usage.busy ? ' disabled' : ''}>Add a collector</button></form>
+      ${usageCredentialHTML()}
+      <div class="u-collectors">${(status?.collectors || []).map(usageCollectorHTML).join('') || (status ? '<p class="meta">No collectors yet.</p>' : '')}</div></section>`;
 }
+// Repaints it wherever it is. What someone is typing is left alone unless they asked for
+// something themselves.
+function usagePaintCollection(asked = false) {
+  for (const el of document.querySelectorAll('[data-usage-collection]')) {
+    const active = document.activeElement;
+    if (!asked && active?.matches('input') && el.contains(active)) continue;
+    const html = usageCollectionInner();
+    if (usagePainted.get(el) === html) continue;
+    const selector = el.contains(active) ? usageFocusSelector(active) : null;
+    el.innerHTML = html;
+    usagePainted.set(el, html);
+    if (selector) el.querySelector(selector)?.focus({ preventScroll: true });
+  }
+}
+function usageLoadStatus() {
+  if (S.route !== 'usage') Usage.error = '';
+  return usageRead('status', '/usage/status', Usage.sequence);
+}
+if (typeof SIDES !== 'undefined') SIDES.collection = {
+  title: () => 'Usage history',
+  sub: () => '<span>Where usage comes from, and how fresh it is</span>',
+  body: () => usageCollectionHTML(),
+  keep: () => true, // it repaints itself, so what is typed stays
+  open: () => { Usage.actionError = ''; Usage.confirm = null; usageLoadStatus(); },
+  close: () => { Usage.confirm = null; Usage.actionError = ''; },
+};
+const usageOpenCollection = () => openSide('collection');
+
 // The usage database on disk (null while it is off): its size, how fast it grows, the
 // disk space left under it, and whether older records are being compressed.
 function usageDatabaseHTML(db) {
@@ -881,57 +1130,63 @@ function usageCredentialHTML() {
 }
 
 function usageFocusSelector(el) {
-  if (!el || !el.closest('.usage-page')) return null;
-  // Both the scrim and the button close Collection. Only the button can receive focus.
-  if (el.dataset.usageAct === 'close-collection') return '#usage-drawer [data-usage-act="close-collection"]';
+  if (!el || !el.closest('.usage-page, [data-usage-collection]')) return null;
+  if (el.dataset.usageCols != null) return '[data-usage-cols]';
   if (el.dataset.usageDay) return `[data-usage-day="${el.dataset.usageDay}"]`;
   if (el.dataset.usageAct) return `[data-usage-act="${el.dataset.usageAct}"]${el.dataset.value ? `[data-value="${el.dataset.value}"]` : ''}${el.dataset.source ? `[data-source="${el.dataset.source}"]` : ''}${el.dataset.index ? `[data-index="${el.dataset.index}"]` : ''}`;
+  const fold = el.matches?.('summary') && el.parentElement?.dataset.usageFold;
+  if (fold) return `[data-usage-fold="${fold}"] > summary`;
   const form = el.closest('form');
   if (form && el.name) return `${form.id ? `#${form.id}` : `[data-usage-import="${form.dataset.usageImport}"]`} [name="${el.name}"]`;
   return null;
 }
 // The markup each section last received; a section whose markup is unchanged is left alone.
 const usagePainted = new WeakMap();
-// Repaints the page's sections (all of them unless named). The first call on a fresh
-// route draws the whole page; later calls patch only the sections whose markup changed,
-// keeping focus, the drawer's scroll and hover where they were.
-function usageRender(focusSelector, parts = Object.keys(USAGE_PARTS)) {
-  if (S.route !== 'usage' || S.locked) return;
+// Repaints the page's sections (all of them unless named) and the usage history where it
+// is open. The first call on a fresh route draws the whole page; later calls patch only
+// the sections whose markup changed, keeping focus and scroll where they were.
+function usageRender(focusSelector, parts) {
+  if (S.locked) return;
+  if (typeof document !== 'undefined' && document.querySelectorAll && (!parts || parts.includes('collection'))) {
+    usagePaintCollection(!parts);
+    if (focusSelector) document.querySelector(`[data-usage-collection] ${focusSelector}`)?.focus({ preventScroll: true });
+  }
+  if (S.route !== 'usage') return;
   const active = document.activeElement;
   const selector = focusSelector || usageFocusSelector(active) || Usage.focus;
   Usage.focus = selector;
   const results = document.getElementById('usage-results');
-  const scroll = document.querySelector('#usage-drawer .drawer-body')?.scrollTop;
   if (!results) {
     render();
-    if (scroll) { const body = document.querySelector('#usage-drawer .drawer-body'); if (body) body.scrollTop = scroll; }
     if (selector) document.querySelector(selector)?.focus({ preventScroll: true });
     return;
   }
   let lost = !active || active === document.body;
-  for (const name of parts) {
-    const el = document.getElementById(`usage-part-${name}`);
-    if (!el) continue;
-    const html = USAGE_PARTS[name]();
+  for (const name of parts || Object.keys(USAGE_PARTS)) {
+    // The forecast's explanation is inside the figure's section.
+    const el = document.getElementById(`usage-part-${name === 'how' ? 'cost' : name}`), draw = USAGE_PARTS[name === 'how' ? 'cost' : name];
+    if (!el || !draw) continue;
+    if (Usage.loading && USAGE_NEEDS[name] && !Usage[USAGE_NEEDS[name]] && usagePainted.get(el)) continue;
+    const html = draw();
     if (usagePainted.get(el) === html) continue;
     if (el.contains(active)) lost = true;
     el.innerHTML = html;
     usagePainted.set(el, html);
+    if (name === 'cost' && Usage.barAt != null) usageBarAt(Usage.barAt);
   }
-  results.setAttribute('aria-busy', String(Usage.loading));
-  if (scroll) { const body = document.querySelector('#usage-drawer .drawer-body'); if (body && body.scrollTop !== scroll) body.scrollTop = scroll; }
+  results.setAttribute('aria-busy', String(Usage.loading && !Usage.summary));
   // Focus goes back where it was when a repaint took it away, or where the caller asked.
   if (selector && (focusSelector || lost || !document.contains(active))) document.querySelector(selector)?.focus({ preventScroll: true });
 }
 // Hover and stacking only touch the chart; the rest of the page keeps its DOM.
 function usageRenderChart() {
   const el = typeof document !== 'undefined' && document.getElementById('usage-chart');
-  if (!el) return usageRender();
+  if (!el) return;
   const focus = usageFocusSelector(document.activeElement);
   el.innerHTML = usageChartHTML();
-  // The cost section's markup now differs from what it last received as a whole.
-  const cost = document.getElementById('usage-part-cost');
-  if (cost) usagePainted.delete(cost);
+  // The section's markup now differs from what it last received as a whole.
+  const part = document.getElementById('usage-part-days');
+  if (part) usagePainted.delete(part);
   if (focus) el.querySelector(focus)?.focus({ preventScroll: true });
 }
 // A pointer/focus move changes only selection and its readout. Retaining the bar
@@ -949,22 +1204,33 @@ function usageHover(day) {
     if (bar.className !== cls) bar.className = cls;
   }
   readout.innerHTML = usageReadoutHTML(chart, hover);
-  const cost = document.getElementById('usage-part-cost');
-  if (cost) usagePainted.delete(cost);
+  const part = document.getElementById('usage-part-days');
+  if (part) usagePainted.delete(part);
 }
-// Account changes reach account names in the filter and the breakdown.
+// The light and dark themes draw the lines and groups in other tones.
+function usageThemeChanged() {
+  usageRenderChart(); usageRender(undefined, ['speed']);
+}
+// Account changes reach account names in the filter and the tables.
 function usageAccountsChanged() {
-  usageRender(undefined, ['head', 'breakdown']);
+  usageRender(undefined, ['head', 'where', 'tokens']);
+}
+// A new forecast reaches the figure's sentence and its chart. Without one, a day's hours
+// have to be read instead.
+function usageForecastChanged() {
+  usageRender(undefined, ['cost']);
+  if (Usage.summary && !Usage.loading) usageReadHours(Usage.sequence);
 }
 // What each read feeds.
 const USAGE_READ_PARTS = {
-  summary: ['head', 'notices', 'cost', 'entrypoints', 'speed', 'breakdown', 'clients'],
-  status: ['head', 'notices', 'cost', 'drawer'],
-  entrypoints: ['entrypoints', 'breakdown'],
-  speed: ['speed'],
+  summary: ['head', 'notices', 'cost', 'where', 'tokens', 'speed', 'days', 'clients', 'entrypoints', 'facts'],
+  status: ['notices', 'facts', 'collection'],
+  entrypoints: ['where', 'entrypoints'],
+  speed: ['where', 'speed'],
+  base: ['cost', 'where', 'tokens'], baseEntrypoints: ['where'], baseSpeed: ['where'],
 };
-const USAGE_LOAD_PARTS = ['head', 'notices', 'cost', 'entrypoints', 'speed', 'breakdown', 'clients'];
-const usageQuery = () => UsageTools.query(Usage.range, Usage.filters, Usage.timezone);
+const USAGE_LOAD_PARTS = USAGE_READ_PARTS.summary;
+const usageQuery = (filters = Usage.filters) => UsageTools.query(Usage.range, filters, Usage.timezone);
 function usageSelectStack(summary) {
   const combined = summary?.combined;
   if (combined?.trends?.[Usage.stack]) {
@@ -999,8 +1265,8 @@ async function usageRead(field, path, sequence) {
   } catch (e) {
     if (current() && e.name !== 'AbortError') {
       if (field !== 'status') Usage[field] = null;
-      // Without entrypoints or speed the page only lacks their cards and tab.
-      if (field !== 'entrypoints' && field !== 'speed') Usage.error = e.message === 'locked' ? 'Management authentication required.' : e.message;
+      // Without the others the page only lacks what they add.
+      if (field === 'summary' || field === 'status') Usage.error = e.message === 'locked' ? 'Management authentication required.' : e.message;
     }
   } finally {
     const active = current();
@@ -1009,7 +1275,7 @@ async function usageRead(field, path, sequence) {
   }
 }
 async function usageLoad() {
-  const u = Usage, sequence = ++u.sequence;
+  const u = Usage, sequence = ++u.sequence, on = usageFilters();
   usageCancelReads();
   u.loading = true; u.error = ''; u.loaded = true;
   usageRender(undefined, USAGE_LOAD_PARTS);
@@ -1021,68 +1287,91 @@ async function usageLoad() {
       usageRead('entrypoints', `/usage/entrypoints?${query}`, sequence),
       usageRead('speed', `/usage/speed?${query}`, sequence),
       usageRead('status', '/usage/status', sequence),
+      // The same period with nothing selected.
+      ...(on.length ? [usageRead('base', `/usage/dashboard?${usageQuery({})}&stack=${u.stack}`, sequence)] : []),
+      ...(on.join() === 'entrypoint' ? [usageRead('baseEntrypoints', `/usage/entrypoints?${usageQuery({})}`, sequence)] : []),
+      ...(on.join() === 'model' ? [usageRead('baseSpeed', `/usage/speed?${usageQuery({})}`, sequence)] : []),
     ]);
   } catch (e) { if (sequence === u.sequence) u.error = e.message === 'locked' ? 'Management authentication required.' : e.message; }
   finally { if (sequence === u.sequence) { u.loading = false; usageRender(undefined, USAGE_LOAD_PARTS); } }
+  if (sequence === u.sequence && u.summary) await usageReadHours(sequence);
+}
+// One day's cost by the hour, when the forecast doesn't say: for another day than today,
+// and for what is selected. An hour at a time, and each one only once: the past doesn't
+// change (calls that end late reach back an hour or two).
+async function usageReadHours(sequence) {
+  const u = Usage, forecast = typeof S !== 'undefined' ? S.forecast : undefined, some = usageFilters().length > 0, today = u.range.start === usageToday();
+  if (!usageOneDay() || forecast === undefined || today && !some && (!forecast || usageForecast())) return;
+  const key = usageHoursKey(), controller = new AbortController();
+  usageCancelRead('hours');
+  usageReads.set('hours', controller);
+  if (u.hours?.key !== key) u.hours = { key, at: new Map(), done: false };
+  const h = u.hours, now = Date.now(), known = today && usageForecast() ? new Map(forecast.day.hours.map((x) => [x.at_ms, x])) : null;
+  const current = () => !controller.signal.aborted && sequence === u.sequence && u.hours === h;
+  try {
+    for (const at of UsageTools.hours(u.range.start, now)) {
+      if (h.at.has(at) && at < now - 3 * 3600e3 || known?.get(at)?.used === 0) continue;
+      const q = new URLSearchParams(usageQuery());
+      q.set('start', new Date(at).toISOString()); q.set('end', new Date(at + 3600e3).toISOString());
+      const t = (await api(`/usage/dashboard?${q}`, { signal: controller.signal }))?.combined?.totals || {};
+      if (!current()) return;
+      h.at.set(at, { cost: Number(t.estimated_cost_nanos || 0), calls: Number(t.observations || 0), unpriced: Number(t.unpriced || 0) });
+    }
+    h.done = true; h.failed = false;
+  } catch { if (current() && !h.done) h.failed = true; } finally {
+    if (usageReads.get('hours') === controller) usageReads.delete('hours');
+  }
+  if (current()) usageRender(undefined, ['cost']);
 }
 // Both chart groupings arrive in the same snapshot; toggling needs no round trip.
 function usageLoadStack() {
   usageSelectStack(Usage.summary); usageRenderChart();
 }
 // Range and filter changes read everything again.
-function usageReload() { Usage.hoverDay = null; Usage.summary = null; Usage.entrypoints = null; Usage.speed = null; return usageLoad(); }
+function usageReload() {
+  Object.assign(Usage, { hoverDay: null, barAt: null, summary: null, entrypoints: null, speed: null });
+  if (!usageFilters().length) Object.assign(Usage, { base: null, baseEntrypoints: null, baseSpeed: null });
+  return usageLoad();
+}
+// Another period: nothing from the last one fits.
+function usageSetRange(range) {
+  Object.assign(Usage, { range, customError: '', showAll: false, base: null, baseEntrypoints: null, baseSpeed: null });
+  return usageReload();
+}
+// Selecting something, or letting go of it. What the page shows with nothing selected is
+// kept, so the rest of each bar and the other rows are there at once.
+function usageSetFilters(filters) {
+  const u = Usage;
+  if (!usageFilters().length) Object.assign(u, { base: u.summary, baseEntrypoints: u.entrypoints, baseSpeed: u.speed });
+  Object.assign(u.filters, filters);
+  if (usageFilters().length || !u.base) return usageReload();
+  Object.assign(u, { summary: usageSelectStack(u.base), entrypoints: u.baseEntrypoints || u.entrypoints, speed: u.baseSpeed || u.speed, base: null, baseEntrypoints: null, baseSpeed: null, barAt: null });
+  usageRender();
+  return usageLoad();
+}
 async function usageMutate(path, body, after) {
   Usage.busy = true; Usage.actionError = ''; usageRender();
   try {
     const r = await api(path, { method: 'POST', ...(body ? { body: JSON.stringify(body) } : {}) });
     if (after) after(r);
-    await usageLoad();
+    await (S.route === 'usage' ? usageLoad() : usageLoadStatus());
   } catch (e) { Usage.actionError = e.message; }
   finally { Usage.busy = false; usageRender(); }
 }
-let usageDrawerOpener = null;
-function usageOpenDrawer() {
-  usageDrawerOpener = document.activeElement;
-  Usage.drawerOpen = true; Usage.actionError = '';
-  document.body.style.overflow = 'hidden';
-  usageRender('#usage-drawer [data-usage-act="close-collection"]');
-}
-function usageCloseDrawer() {
-  if (!Usage.drawerOpen) return;
-  Usage.drawerOpen = false; Usage.confirm = null; Usage.focus = null;
-  document.body.style.overflow = '';
-  usageRender(usageDrawerOpener?.dataset?.usageAct ? `[data-usage-act="${usageDrawerOpener.dataset.usageAct}"]` : '[data-usage-act="open-collection"]');
-  usageDrawerOpener = null;
-}
-// Opens Usage focused on one client without placing its name or ID in the URL.
+// Shows one client's spending: this month (or today), whatever page asks. Its name and id
+// stay out of the address.
 function usageOpenClient(clientId, scope = 'month', now = new Date()) {
   if (!clientId) return;
-  const today = UsageTools.date(now);
-  const monthStart = `${today.slice(0, 7)}-01`;
-  const isDay = scope === 'day' || monthStart === today;
-  Usage.preset = isDay ? '1' : 'custom';
-  Usage.range = isDay ? UsageTools.range(1, now) : { start: monthStart, through: today, end: UsageTools.shift(today, 1) };
-  Usage.filters = { provider: '', model: '', account: '', client: clientId, entrypoint: '' };
-  Usage.dim = 'model';
-  Usage.period = '';
-  Usage.showAll = false;
-  Usage.hoverDay = null;
-  Usage.customError = '';
-  Usage.drawerOpen = false;
-  Usage.focus = null;
-  Usage.summary = null;
-  Usage.entrypoints = null;
-  Usage.speed = null;
-  Usage.loaded = false;
-  Usage.loading = false;
-}
-function usageOpenCollection() {
-  usageSuspendReads();
-  Usage.status = null;
-  Usage.focus = '#usage-drawer [data-usage-act="close-collection"]';
-  Usage.drawerOpen = true;
-  Usage.actionError = '';
-  Usage.confirm = null;
+  const preset = scope === 'day' ? '1' : 'month';
+  Object.assign(Usage, {
+    preset, range: usagePresetRange(preset, now), filters: { provider: '', model: '', account: '', client: clientId, entrypoint: '' },
+    dim: 'model', period: '', showAll: false, hoverDay: null, barAt: null, customError: '', focus: null,
+    summary: null, entrypoints: null, speed: null, base: null, baseEntrypoints: null, baseSpeed: null, loaded: false, loading: false,
+  });
+  if (typeof document === 'undefined') return;
+  if (S.route === 'usage') { render(); window.scrollTo(0, 0); return; }
+  // Unless the caller already went there.
+  queueMicrotask(() => { if (!/^#\/?(?:usage|activity)(?:[/?]|$)/.test(location.hash)) location.hash = '#/activity'; });
 }
 function bindUsage() {
   if (usageShell && typeof document !== 'undefined' && document.getElementById) {
@@ -1092,10 +1381,6 @@ function bindUsage() {
     }
   }
   usageShell = null;
-  if (Usage.drawerOpen && typeof document !== 'undefined' && document.body) {
-    document.body.style.overflow = 'hidden';
-    if (!Usage.loaded && Usage.focus) document.querySelector(Usage.focus)?.focus({ preventScroll: true });
-  }
   if (!Usage.loaded && !Usage.loading) usageLoad();
 }
 
@@ -1117,7 +1402,7 @@ if (typeof document !== 'undefined') {
         UsageTools.shift(start, 0); UsageTools.shift(through, 0);
         if (through < start) throw new Error('The end date must be on or after the start date.');
         if (start < min || through > today) throw new Error(`Choose dates between ${UsageTools.shortDate(min)}, ${min.slice(0, 4)} and ${UsageTools.shortDate(today)}, ${today.slice(0, 4)}.`);
-        Usage.range = { start, through, end: UsageTools.shift(through, 1) }; Usage.customError = ''; usageReload();
+        usageSetRange({ start, through, end: UsageTools.shift(through, 1) });
       } catch (e) { Usage.customError = e.message; usageRender(); }
     } else if (form.id === 'usage-enroll') {
       const label = String(values.get('label') || Usage.collectorDraft).trim();
@@ -1166,17 +1451,18 @@ if (typeof document !== 'undefined') {
     const el = event.target.closest('[data-usage-act]');
     if (!el || el.disabled) return;
     const act = el.dataset.usageAct, index = Number(el.dataset.index);
-    if (act === 'refresh') { if (Usage.preset !== 'custom') Usage.range = UsageTools.range(Number(Usage.preset)); return usageLoad(); }
+    if (act === 'refresh') { if (Usage.preset !== 'custom') Usage.range = usagePresetRange(Usage.preset); return usageLoad(); }
     if (act === 'range') {
       Usage.preset = el.dataset.value; Usage.customError = '';
-      if (Usage.preset === 'custom') return usageRender('#usage-range [name="start"]');
-      Usage.range = UsageTools.range(Number(Usage.preset)); return usageReload();
+      if (Usage.preset === 'custom') return usageRender('#usage-range [name="start"]', ['head']);
+      return usageSetRange(usagePresetRange(Usage.preset));
     }
     if (act === 'stack') { if (Usage.stack !== el.dataset.value) { Usage.stack = el.dataset.value; usageLoadStack(); } return; }
     if (act === 'metric') { Usage.metric = el.dataset.value; return usageRenderChart(); }
     if (act === 'period') { Usage.period = el.dataset.value; Usage.hoverDay = null; return usageRenderChart(); }
-    if (act === 'dim') { Usage.dim = el.dataset.value; Usage.showAll = false; return usageRender(); }
-    if (act === 'show-all') { Usage.showAll = !Usage.showAll; return usageRender(); }
+    if (act === 'dim') { Usage.dim = el.dataset.value; Usage.showAll = false; return usageRender(undefined, ['where', 'tokens']); }
+    if (act === 'show-all') { Usage.showAll = !Usage.showAll; return usageRender(undefined, ['where', 'tokens']); }
+    if (act === 'show-facts') { usageFoldOpen('facts', true); return document.querySelector('[data-usage-fold="facts"]')?.scrollIntoView({ block: 'nearest' }); }
     if (act === 'speed-pick') {
       const picked = Usage.speedPicked || {}, key = el.dataset.value;
       if (key in picked) delete picked[key];
@@ -1196,26 +1482,27 @@ if (typeof document !== 'undefined') {
     if (act === 'filter-row') {
       const id = Usage.rows[index];
       if (id == null) return;
-      Usage.filters[Usage.dim] = Usage.filters[Usage.dim] === id ? '' : id;
-      return usageReload();
+      return usageSetFilters({ [Usage.dim]: Usage.filters[Usage.dim] === id ? '' : id });
     }
-    if (act === 'clear-filter') { Usage.filters[el.dataset.value] = ''; return usageReload(); }
-    if (act === 'clear-filters') { Object.keys(Usage.filters).forEach((k) => { Usage.filters[k] = ''; }); return usageReload(); }
-    if (act === 'open-collection') return usageOpenDrawer();
-    if (act === 'close-collection') return usageCloseDrawer();
+    if (act === 'clear-filter' || act === 'clear-filters') {
+      Usage.focus = null;
+      usageSetFilters(act === 'clear-filters' ? { provider: '', model: '', account: '', client: '', entrypoint: '' } : { [el.dataset.value]: '' });
+      return document.querySelector(`[data-usage-act="range"][data-value="${Usage.preset}"]`)?.focus({ preventScroll: true });
+    }
+    if (act === 'open-collection') return usageOpenCollection();
     if (act === 'scan') return usageMutate('/usage/imports/scan', { source: el.dataset.source });
     if (act === 'toggle-import') {
-      const item = Usage.status?.imports?.[index];
+      const item = Usage.shown?.imports?.[index];
       if (item) return usageMutate('/usage/imports', { source: item.source, root: item.root, enabled: !item.enabled });
     }
     if (act === 'revoke' || act === 'rotate') {
       if (Usage.credential && act === 'rotate') { Usage.actionError = 'Save and dismiss the current credential before rotating another.'; return usageRender(); }
-      const collector = Usage.status?.collectors?.[index];
+      const collector = Usage.shown?.collectors?.[index];
       if (collector) Usage.confirm = { action: act, id: collector.id, label: collector.label || collector.id };
       return usageRender('[data-usage-act="confirm"]');
     }
     if (act === 'watch-account') {
-      const collector = Usage.status?.collectors?.[index];
+      const collector = Usage.shown?.collectors?.[index];
       const accountKey = el.dataset.accountKey || null;
       const body = accountKey ? { account_key: accountKey } : {};
       if (collector) return usageMutate(`/usage/collectors/${encodeURIComponent(collector.id)}/watch-account`, body, () => { toast('Added an Antigravity account'); if (typeof refreshAccounts === 'function') refreshAccounts(); });
@@ -1228,15 +1515,34 @@ if (typeof document !== 'undefined') {
     if (act === 'dismiss-credential') { Usage.credential = null; Usage.credentialFor = null; return usageRender('#usage-enroll input'); }
     if (act === 'copy-credential') navigator.clipboard.writeText(Usage.credential).then(() => toast('Enrollment credential copied')).catch(() => { Usage.actionError = 'Clipboard unavailable. Turn privacy off and select the credential to copy it.'; usageRender(); });
   });
-  document.addEventListener('keydown', (event) => {
-    if (!Usage.drawerOpen || S.route !== 'usage' || S.palette) return;
-    if (event.key === 'Escape') { event.preventDefault(); usageCloseDrawer(); }
-    else if (event.key === 'Tab' && typeof trapFocus === 'function') trapFocus(event, document.getElementById('usage-drawer'));
+  // The cost chart reads out the bar under the pointer, or the one the arrow keys reach.
+  const barUnder = (event) => {
+    const cols = event.target.closest?.('[data-usage-cols]');
+    if (!cols) return;
+    const box = cols.getBoundingClientRect(), n = Usage.bars.length;
+    usageBarAt(Math.max(0, Math.min(n - 1, Math.floor((event.clientX - box.left) / box.width * n))));
+  };
+  document.addEventListener('pointermove', barUnder);
+  document.addEventListener('pointerdown', barUnder);
+  document.addEventListener('pointerout', (event) => {
+    const cols = event.target.closest?.('[data-usage-cols]');
+    if (cols && event.pointerType !== 'touch' && !cols.contains(event.relatedTarget)) usageBarAt(null);
   });
+  document.addEventListener('focusout', (event) => { if (event.target.matches?.('[data-usage-cols]') && document.contains(event.target)) usageBarAt(null); });
+  document.addEventListener('keydown', (event) => {
+    if (!event.target.matches?.('[data-usage-cols]')) return;
+    const n = Usage.bars.length, now = Usage.bars.findIndex((b) => b.now), at = Usage.barAt ?? (now < 0 ? n - 1 : now);
+    const to = { ArrowRight: Usage.barAt == null ? at : at + 1, ArrowLeft: Usage.barAt == null ? at : at - 1, Home: 0, End: n - 1 }[event.key];
+    if (to == null || !n) return;
+    event.preventDefault();
+    usageBarAt(Math.max(0, Math.min(n - 1, to)));
+  });
+  document.addEventListener('toggle', (event) => {
+    const id = event.target.dataset?.usageFold;
+    if (id) usageFoldOpen(id, event.target.open);
+  }, true);
   addEventListener('hashchange', () => {
-    if (/^#\/?usage(?:[/?]|$)/.test(location.hash)) return;
-    usageSuspendReads();
-    if (Usage.drawerOpen) { Usage.drawerOpen = false; Usage.confirm = null; document.body.style.overflow = ''; }
+    if (!/^#\/?(?:usage|activity)(?:[/?]|$)/.test(location.hash)) usageSuspendReads();
   });
   addEventListener('pagehide', usageSuspendReads);
   addEventListener('pageshow', (event) => {
@@ -1246,7 +1552,8 @@ if (typeof document !== 'undefined') {
 
 // Refresh persistent analytics while the page is open; never interrupts a source action.
 if (typeof document !== 'undefined') setInterval(() => {
-  if (S.route !== 'usage' || S.locked || Usage.loading || Usage.busy || document.hidden) return;
-  if (Usage.preset !== 'custom') Usage.range = UsageTools.range(Number(Usage.preset));
+  if (S.locked || Usage.loading || Usage.busy || document.hidden) return;
+  if (S.route !== 'usage') { if (document.querySelector('[data-usage-collection]')) usageLoadStatus(); return; }
+  if (Usage.preset !== 'custom') Usage.range = usagePresetRange(Usage.preset);
   usageLoad();
 }, 60000);
