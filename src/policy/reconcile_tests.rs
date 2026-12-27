@@ -304,14 +304,17 @@ async fn acknowledgment_sql_holds_no_request_lock_and_keeps_later_completions() 
 fn day_and_month_rolls_reset_the_matching_unknown_flags_and_fail_closed() {
     let mut s =
         Spends { day: Some(NaiveDate::from_ymd_opt(2026, 10, 30).unwrap()), available: true, ..Default::default() };
-    s.by_client.insert("laptop".into(), Totals { tokens_today: 10, cost_nanos: 20, unknown_tokens: 1, unpriced: 2 });
+    s.by_client.insert(
+        "laptop".into(),
+        Totals { tokens_today: 10, cost_nanos: 20, unknown_tokens: 1, unpriced: 2, unpriced_summarized: 1 },
+    );
     s.roll_at(NaiveDate::from_ymd_opt(2026, 10, 31).unwrap());
     let t = s.by_client["laptop"];
-    assert_eq!((t.tokens_today, t.cost_nanos, t.unknown_tokens, t.unpriced), (0, 20, 0, 2));
+    assert_eq!((t.tokens_today, t.cost_nanos, t.unknown_tokens, t.unpriced, t.unpriced_summarized), (0, 20, 0, 2, 1));
     assert!(!s.available);
     s.roll_at(NaiveDate::from_ymd_opt(2026, 11, 1).unwrap());
     let t = s.by_client["laptop"];
-    assert_eq!((t.tokens_today, t.cost_nanos, t.unknown_tokens, t.unpriced), (0, 0, 0, 0));
+    assert_eq!((t.tokens_today, t.cost_nanos, t.unknown_tokens, t.unpriced, t.unpriced_summarized), (0, 0, 0, 0, 0));
     assert!(!s.available);
 }
 
@@ -381,7 +384,13 @@ async fn pending_rollover_keeps_monthly_cost_but_only_todays_unknown_tokens() {
                         .single()
                         .unwrap()
                         .timestamp_millis(),
-                    totals: Totals { tokens_today: tokens, cost_nanos: cost, unknown_tokens: 1, unpriced: 1 },
+                    totals: Totals {
+                        tokens_today: tokens,
+                        cost_nanos: cost,
+                        unknown_tokens: 1,
+                        unpriced: 1,
+                        unpriced_summarized: 0,
+                    },
                 },
             );
         }
@@ -536,5 +545,298 @@ async fn a_table_started_this_month_leaves_older_rows_out_and_refuses_older_mont
     assert!(!clients.spend.lock().available);
     reconcile_at(Local.with_ymd_and_hms(2026, 11, 5, 12, 0, 0).single().unwrap()).await.unwrap();
     assert!(clients.spend.lock().available);
+    db.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn retention_preserves_current_month_client_budgets_across_timezones_and_unpriced_rows() {
+    let db = Db::new();
+    let mut records = Vec::new();
+    // Spread proxy records across a month boundary and fractional-hour offsets (+05:30, +05:45).
+    for (i, ts) in [
+        "2026-10-31T18:10:00Z", // before Nov 1 in +05:45 (00:00 +05:45 = 18:15Z)
+        "2026-10-31T18:20:00Z", // inside Nov 1 in +05:45, before Nov 1 in +05:30 (18:30Z)
+        "2026-10-31T18:40:00Z", // inside Nov 1 in +05:30 and +05:45, before Nov 1 UTC
+        "2026-11-01T00:05:00Z", // inside Nov 1 UTC
+        "2026-11-01T06:20:00Z", // trimmed earlier in the month
+        "2026-11-03T12:10:00Z", // stays live
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut o = observation(format!("r-{i}"), at(ts));
+        if i == 4 {
+            // An unpriced call that will be summarized by retention.
+            o.actual_model = Some("unknown-model".into());
+        }
+        records.push(o);
+    }
+    // An imported copy must never enter client budgets.
+    let mut imported = observation("imp-1", at("2026-11-01T02:00:00Z"));
+    imported.source = "codex".into();
+    records.push(imported);
+
+    let periods = [
+        ("2026-11-03T00:00:00Z", "2026-11-01T00:00:00Z"),
+        ("2026-11-03T00:00:00+05:30", "2026-11-01T00:00:00+05:30"),
+        ("2026-11-03T00:00:00+05:45", "2026-11-01T00:00:00+05:45"),
+    ];
+
+    let before: Vec<Vec<Row>> = db
+        .store
+        .call(move |c| {
+            insert_batch(c, &records)?;
+            periods.iter().map(|(d, m)| rows(c, RECONCILE_TOTALS, at(d), at(m))).collect()
+        })
+        .await
+        .unwrap();
+
+    // Summarize everything before Nov 2 into kept totals (inside the current month).
+    db.store.call(|c| crate::usage::store::retain_before(c, at("2026-11-02T00:00:00Z"))).await.unwrap();
+
+    let (after, summarized_unpriced): (Vec<Vec<Row>>, i64) = db
+        .store
+        .call(move |c| {
+            let after =
+                periods.iter().map(|(d, m)| rows(c, RECONCILE_TOTALS, at(d), at(m))).collect::<Result<_, _>>()?;
+            let summarized: i64 = c
+                .prepare(RECONCILE_TOTALS)?
+                .query_map([at("2026-11-03T00:00:00Z"), at("2026-11-01T00:00:00Z")], |r| r.get::<_, i64>(5))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .sum();
+            Ok((after, summarized))
+        })
+        .await
+        .unwrap();
+    assert_eq!(after, before, "monthly client totals must stay identical after retention rollover");
+    assert!(summarized_unpriced >= 1);
+
+    // Budget admission and /v1/usage/me stay blocked on the summarized unpriced row and
+    // report honestly that summarized records cannot be repriced.
+    let clients = Clients::new(Some(db.store.clone()));
+    let writer = clients.clone();
+    db.store
+        .call(move |c| {
+            writer.reconcile_with_clock(
+                c,
+                || Local.with_ymd_and_hms(2026, 11, 3, 15, 0, 0).single().unwrap(),
+                Instant::now() + Duration::from_secs(10),
+            )
+        })
+        .await
+        .unwrap();
+    let client = crate::config::NamedClient {
+        id: "laptop".into(),
+        label: "Laptop".into(),
+        key: "k".into(),
+        usd_per_month: Some(100.0),
+        ..Default::default()
+    };
+    let monthly_err = clients
+        .monthly_usage_with(&client, 100.0, NaiveDate::from_ymd_opt(2026, 11, 3).unwrap(), local_month_bounds)
+        .unwrap_err();
+    let MonthlyUsageError::Accounting(denied) = monthly_err else { panic!("expected accounting denial") };
+    assert_eq!(denied.status, 503);
+    assert!(denied.message.contains("already summarized and cannot be repriced"), "{}", denied.message);
+    // Align day with Local::now() so admit() exercises the same summarized unpriced denial path.
+    clients.spend.lock().day = Some(Local::now().date_naive());
+    assert_eq!(clients.usage("laptop").unpriced_summarized_month, 1);
+    let admit_denied = clients.admit(&client, &HeaderMap::new(), false).unwrap_err();
+    assert_eq!(admit_denied.status, 503);
+    assert!(admit_denied.message.contains("already summarized and cannot be repriced"), "{}", admit_denied.message);
+
+    // Explicit purge removes kept client totals too.
+    db.store.purge(at("2026-11-02T00:00:00Z")).await.unwrap();
+    let after_explicit = db
+        .store
+        .call(|c| rows(c, RECONCILE_TOTALS, at("2026-11-03T00:00:00Z"), at("2026-11-01T00:00:00Z")))
+        .await
+        .unwrap();
+    assert_eq!(after_explicit[0].4, 0, "explicit purge removes summarized unpriced count");
+    db.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn summarized_client_totals_preserve_64_bit_overflow_and_pre_upgrade_gap_fails_closed() {
+    let db = Db::new();
+    let mut a = observation("huge-a", at("2026-11-01T10:00:00Z"));
+    let mut b = observation("huge-b", at("2026-11-01T10:05:00Z"));
+    a.tokens.input = Some(100);
+    b.tokens.input = Some(100);
+    db.store
+        .call(move |c| {
+            insert_batch(c, &[a, b])?;
+            c.execute("UPDATE usage_observations SET cost_nanos=?1", [i64::MAX])?;
+            // Must not throw SQLite `integer overflow` during retention staging.
+            crate::usage::store::retain_before(c, at("2026-11-02T00:00:00Z"))?;
+            let ty: String = c.query_row(
+                "SELECT typeof(cost_nanos) FROM usage_history_client_totals WHERE client_id='laptop'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(ty, "real", "overflowing summarized cost must stay REAL");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let clients = Clients::new(Some(db.store.clone()));
+    let writer = clients.clone();
+    assert!(
+        db.store
+            .call(move |c| {
+                writer.reconcile_with_clock(
+                    c,
+                    || Local.with_ymd_and_hms(2026, 11, 5, 12, 0, 0).single().unwrap(),
+                    Instant::now() + Duration::from_secs(10),
+                )
+            })
+            .await
+            .is_err(),
+        "overflowing summarized cost must fail closed"
+    );
+    db.store.shutdown().await.unwrap();
+
+    // Simulate a pre-upgrade DB that already had `totals_before_ms` mid-month without
+    // `usage_history_client_totals`: reopening records `client_totals_history_from`.
+    // Monthly USD budgets must fail closed with an honest message while daily-token-only
+    // clients stay admitted, and next month monthly budgets resume cleanly.
+    let dir = std::env::temp_dir().join(format!("fusebox-preupgrade-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test.sqlite3");
+    let store = Store::open(&path, 64, 365, None).unwrap();
+    store
+        .call(|c| {
+            c.execute_batch("DROP TABLE usage_history_client_totals;")?;
+            c.execute(
+                "DELETE FROM usage_meta WHERE key IN ('client_totals_history_from','client_totals_history_through')",
+                [],
+            )?;
+            c.execute(
+                "INSERT OR REPLACE INTO usage_meta(key,value) VALUES('totals_before_ms',?1)",
+                [at("2026-11-10T00:00:00Z").to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+
+    let store = Store::open(&path, 64, 365, None).unwrap();
+    let clients = Clients::new(Some(store.clone()));
+    let w1 = clients.clone();
+    store
+        .call(move |c| {
+            w1.reconcile_with_clock(
+                c,
+                || Local.with_ymd_and_hms(2026, 11, 15, 12, 0, 0).single().unwrap(),
+                Instant::now() + Duration::from_secs(10),
+            )
+        })
+        .await
+        .unwrap();
+    // Align day with Local::now() so admit() tests the reconciled state directly.
+    clients.spend.lock().day = Some(Local::now().date_naive());
+    let daily_only = NamedClient {
+        id: "daily".into(),
+        label: "Daily".into(),
+        key: "k1".into(),
+        tokens_per_day: Some(10_000),
+        ..Default::default()
+    };
+    let monthly = NamedClient {
+        id: "monthly".into(),
+        label: "Monthly".into(),
+        key: "k2".into(),
+        usd_per_month: Some(100.0),
+        ..Default::default()
+    };
+    assert!(
+        clients.admit(&daily_only, &HeaderMap::new(), false).is_ok(),
+        "daily-token-only clients must stay admitted when only monthly history is incomplete"
+    );
+    assert!(clients.usage("monthly").monthly_history_incomplete);
+    let err = clients.admit(&monthly, &HeaderMap::new(), false).unwrap_err();
+    assert_eq!(err.status, 503);
+    assert!(err.message.contains("summarized by an older version"), "{}", err.message);
+    let monthly_err =
+        clients.monthly_usage_with(&monthly, 100.0, Local::now().date_naive(), local_month_bounds).unwrap_err();
+    let MonthlyUsageError::Accounting(denied) = monthly_err else { panic!("expected accounting denial") };
+    assert!(denied.message.contains("summarized by an older version"), "{}", denied.message);
+
+    // Next month resumes normally for monthly budgets too.
+    let w2 = clients.clone();
+    store
+        .call(move |c| {
+            w2.reconcile_with_clock(
+                c,
+                || Local.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).single().unwrap(),
+                Instant::now() + Duration::from_secs(10),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(!clients.spend.lock().monthly_history_incomplete);
+    store.shutdown().await.unwrap();
+
+    // Simulate rollback to an older release that advances `totals_before_ms` mid-month
+    // while `usage_history_client_totals` already exists, then re-upgrading.
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO usage_meta(key,value) VALUES('totals_before_ms',?1)",
+            [at("2026-12-10T00:00:00Z").to_string()],
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, 64, 365, None).unwrap();
+    let clients = Clients::new(Some(store.clone()));
+    let w3 = clients.clone();
+    store
+        .call(move |c| {
+            w3.reconcile_with_clock(
+                c,
+                || Local.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).single().unwrap(),
+                Instant::now() + Duration::from_secs(10),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        clients.spend.lock().monthly_history_incomplete,
+        "rollback-then-reupgrade purge gap must be detected and fail closed on monthly budgets"
+    );
+    store.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn multi_chunk_retention_inside_one_bucket_accumulates_client_totals_exactly() {
+    let db = Db::new();
+    let base = at("2026-11-01T10:00:00Z");
+    let records: Vec<Observation> = (0..6).map(|i| observation(format!("dense-{i}"), base + i * 60_000)).collect();
+    let before = db
+        .store
+        .call(move |c| {
+            insert_batch(c, &records)?;
+            rows(c, RECONCILE_TOTALS, at("2026-11-02T00:00:00Z"), at("2026-11-01T00:00:00Z"))
+        })
+        .await
+        .unwrap();
+    // Summarize the single 15-minute bucket in two separate mid-bucket steps.
+    db.store.call(move |c| crate::usage::store::retain_before(c, base + 3 * 60_000)).await.unwrap();
+    let mid = db
+        .store
+        .call(|c| rows(c, RECONCILE_TOTALS, at("2026-11-02T00:00:00Z"), at("2026-11-01T00:00:00Z")))
+        .await
+        .unwrap();
+    assert_eq!(mid, before);
+    db.store.call(move |c| crate::usage::store::retain_before(c, base + 10 * 60_000)).await.unwrap();
+    let after = db
+        .store
+        .call(|c| rows(c, RECONCILE_TOTALS, at("2026-11-02T00:00:00Z"), at("2026-11-01T00:00:00Z")))
+        .await
+        .unwrap();
+    assert_eq!(after, before);
     db.store.shutdown().await.unwrap();
 }

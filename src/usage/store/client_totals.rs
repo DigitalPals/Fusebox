@@ -19,6 +19,8 @@ const CHANGED: &str = "source,client_id,event_at_ms,input,cache_read,cache_write
 const DEFINITION: &str = "1";
 const DEFINITION_KEY: &str = "client_totals_definition";
 const FROM_KEY: &str = "client_totals_from";
+pub(super) const HISTORY_FROM_KEY: &str = "client_totals_history_from";
+pub(super) const HISTORY_THROUGH_KEY: &str = "client_totals_history_through";
 
 /// The first bucket a new table holds: midnight UTC a day before the month starts,
 /// which is before that month's local start in every time zone.
@@ -35,6 +37,16 @@ pub(crate) fn start(conn: &Connection) -> Result<i64> {
         .context("client totals are not installed")
 }
 
+/// Where summarized client totals (`usage_history_client_totals`) began covering
+/// retention deletions. A pre-upgrade database that had already purged into the
+/// current month without this table fails closed until next month.
+pub(crate) fn history_start(conn: &Connection) -> Result<i64> {
+    Ok(conn
+        .query_row("SELECT CAST(value AS INTEGER) FROM usage_meta WHERE key=?1", [HISTORY_FROM_KEY], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
 fn included(alias: &str) -> String {
     format!(
         "{alias}.source='proxy' AND {alias}.client_id IS NOT NULL
@@ -42,7 +54,7 @@ fn included(alias: &str) -> String {
     )
 }
 
-fn amounts(alias: &str) -> [String; 4] {
+pub(super) fn amounts(alias: &str) -> [String; 4] {
     let tokens = format!("COALESCE({alias}.input,0)+COALESCE({alias}.cache_write,0)+COALESCE({alias}.output,0)");
     let chargeable = format!(
         "({tokens}+COALESCE({alias}.cache_read,0)>0 OR json_extract(usage_document({alias}.payload),'$.status')<400)"
