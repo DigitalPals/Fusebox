@@ -3110,7 +3110,7 @@ async function pollOverview() {
     S.overview = await api('/overview');
     if (S.route === 'overview') patchHomeLive();
     if (S.drawer) loadActivity(S.drawer, true);
-    if (showsForecast()) loadForecast();
+    loadForecast();
   } catch {}
 }
 setInterval(() => { if (!document.hidden && Date.now() - overviewAt >= 30000) pollOverview(); }, 60000);
@@ -3137,6 +3137,7 @@ async function boot() {
     return;
   }
   render();
+  loadForecast();
   // The panel an address names opens once its page is there.
   const { side, query } = parseHash();
   routedQuery = query.toString();

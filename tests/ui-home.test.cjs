@@ -152,6 +152,13 @@ test('the head counts what can take work and names the first to run out', () => 
   assert.doesNotMatch(d.run('homeHeadHTML()'), /ops@/, 'hidden emails stay hidden');
 });
 
+test('the first to run out counts the 5-hour limit too, as the list does', () => {
+  const d = home([sub('week', [week(60, FRI)]), sub('hours', [five(70), week(10, FRI)])], { forecast: { ready: true, clients: {}, limits: {
+    week: [limit('week', FRI, 0, { out_at: '2026-12-28T13:00:00Z' })], hours: [limit('5h', FIVE, 0, { out_at: '2026-12-27T17:00:00Z' })] } } });
+  assert.match(text(d.run('homeHeadHTML()')), /hours@quietloop\.dev will likely be the first to run out, about 18:00/);
+  assert.deepEqual(order(d.run('homeSubsHTML()')), ['hours', 'week']);
+});
+
 test('today says how it compares with a usual day, or that it needs more history', () => {
   const hours = Array.from({ length: 24 }, (_, hour) => ({ hour, at_ms: Date.parse('2026-12-26T23:00:00Z') + hour * 3600e3, used: hour < 16 ? 1e9 : 0, usual: 7e8, ahead: hour > 15 ? 9e8 : 0 }));
   const d = home([sub('a', [week(5)])], { forecast: { ready: true, limits: {}, clients: {}, day: { date: '2026-12-27', kind: 'weekend', so_far: 16e9, likely: 23.2e9, low: 20e9, high: 27e9, usual: 16.8e9, hours } } });

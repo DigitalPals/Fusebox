@@ -105,7 +105,8 @@ function foldHTML(id, title, body, cls = '') {
 
 // Where usage is heading (`/api/usage/forecast`): today's cost by midnight, this month's,
 // each client's budget, and what is likely left of every limit when it resets. It changes
-// slowly, so it is read once a minute while a page that shows it is open.
+// slowly, so it is read once a minute while the dashboard is open: every page counts what
+// needs you, and a client's spent budget comes from here.
 const FORECAST_EVERY = 60000;
 let forecastLoading = null;
 function loadForecast(force = false) {
@@ -120,9 +121,9 @@ function loadForecast(force = false) {
   }).finally(() => { forecastLoading = null; });
   return forecastLoading;
 }
-const showsForecast = () => ['overview', 'usage', 'clients'].includes(S.route) || !!S.drawer;
 function forecastShown() {
   if (S.locked || !S.overview) return;
+  renderFaults();
   if (S.route === 'overview') patchHome();
   if (S.route === 'usage' && typeof usageForecastChanged === 'function') usageForecastChanged();
   if (S.route === 'clients' && typeof clientsForecastChanged === 'function') clientsForecastChanged();
@@ -219,20 +220,22 @@ function accountStateHTML(a) {
 const paused = (a) => { const st = acctState(a); return st.cls === 'cooling' && st.model === '*'; };
 const running = (a) => { const st = acctState(a); return st.cls === 'ready' || (st.cls === 'cooling' && st.model !== '*'); };
 
+// When the first of an account's limits likely runs out, in milliseconds; null when all last.
+function firstOut(a) {
+  const outs = (a.quota?.windows || []).map((w) => limitState(a, w)?.out).filter(Boolean).map((t) => Date.parse(t));
+  return outs.length ? Math.min(...outs) : null;
+}
+
 const HOME_SORTS = [['out', 'Runs out first'], ['reset', 'Resets first'], ['order', 'My order']];
 function sortedSubs(list) {
   const week = (a) => windowOf(a, false);
-  const soonest = (a) => {
-    const outs = (a.quota?.windows || []).map((w) => limitState(a, w)?.out).filter(Boolean).map((t) => Date.parse(t));
-    return outs.length ? Math.min(...outs) : null;
-  };
   const rank = (a) => {
     if (a.disabled) return [9, 0];
     if (S.homeSort === 'reset') { const at = Date.parse(week(a)?.resets_at); return [Number.isFinite(at) ? 1 : 2, at || 0]; }
     if (S.homeSort !== 'out') return [1, 0];
     if (paused(a)) return [0, 0];
     if (!running(a)) return [4, 0];
-    const out = soonest(a);
+    const out = firstOut(a);
     if (out) return [1, out];
     const s = limitState(a, week(a));
     return s ? [2, s.likely ?? s.left] : [3, 0];
@@ -276,7 +279,8 @@ function needsList() {
     const a = f.id ? accountById(f.id) : null;
     const name = a ? acctLabel(a) : f.label ? who(f.label) : '';
     const prov = a ? provName(a) : f.provider || '';
-    const of = [prov, name].filter(Boolean).join(' · ');
+    // An API key's label can open with its provider's name already.
+    const of = [name.startsWith(prov) ? '' : prov, name].filter(Boolean).join(' · ');
     const detail = String(hideEmails(f.detail || ''));
     const base = { key: f.key || '', title: `${f.title}${of ? ` · ${of}` : ''}`, detail, act: 'open-acc', id: f.id || '', button: 'See what’s wrong' };
     if (f.kind === 'signin' || f.signin) return { ...base, title: `${name} was signed out of ${a && a.provider === 'codex' ? 'ChatGPT' : prov}`, detail: 'It takes no work until you sign in again.', act: 'signin-again', button: 'Sign in again' };
@@ -330,7 +334,7 @@ function homeTitle() {
 function homeHeadHTML() {
   const subs = (S.accounts || []).filter((a) => !a.disabled && metered(a) && !a.watch);
   const up = subs.filter(running).length;
-  const first = subs.filter(running).map((a) => ({ a, at: limitState(a, windowOf(a, false))?.out })).filter((x) => x.at).sort((x, y) => Date.parse(x.at) - Date.parse(y.at))[0];
+  const first = subs.filter(running).map((a) => ({ a, at: firstOut(a) })).filter((x) => x.at).sort((x, y) => x.at - y.at)[0];
   const lead = S.live === 'offline' ? '<p class="lead">Trying to reach it again. What you see is from before.</p>'
     : subs.length ? `<p class="lead"><span>${up} of ${plural(subs.length, 'subscription')} can take work.</span>${first ? ` <span>${esc(acctLabel(first.a))} will likely be the first to run out, about ${esc(dayTime(first.at))}.</span>` : ''}</p>` : '';
   return `<div><h1 class="h-page">${esc(homeTitle())}</h1>${lead}<p class="live-line" id="home-live">${homeLiveHTML()}</p></div>`;

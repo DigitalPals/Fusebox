@@ -1553,3 +1553,4 @@ button.u-row:not(:disabled):hover, .u-row.on { background: var(--row-hover); }
   .mtabs a { position: relative; } .mtabs .unsaved-mark { position: absolute; top: 5px; right: calc(50% - 18px); }
   .set-find { height: 44px; }
 }
+@media (max-width: 759px) { .page-head > .grow { display: none; } }
