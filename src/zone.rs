@@ -49,7 +49,7 @@ impl Zone {
     }
 
     /// Milliseconds the zone is ahead of UTC at the instant `ms`.
-    fn offset_ms(&self, ms: i64) -> i64 {
+    pub fn offset_ms(&self, ms: i64) -> i64 {
         i64::from(self.0.to_offset(timestamp(ms)).seconds()) * 1000
     }
 

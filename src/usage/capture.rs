@@ -160,11 +160,7 @@ impl RequestUsage {
         let _ = self.finish(None, None, false);
         self.account = Some((acct.clone(), acct.state.lock().identity_epoch));
         let id = uuid::Uuid::new_v4().to_string();
-        let provider = match acct.provider {
-            crate::accounts::Provider::Claude => "anthropic",
-            crate::accounts::Provider::Codex => "openai",
-            p => p.as_str(),
-        };
+        let provider = provider_name(acct.provider);
         let mut o = Observation::new("proxy", id.clone(), provider, chrono::Utc::now().timestamp_millis());
         o.parser_version = "proxy-native-v1".into();
         o.requested_model = self.requested_model.clone();
@@ -243,6 +239,15 @@ impl Drop for Finished<'_> {
         if let (Some(store), Some(observation)) = (self.store, self.observation.take()) {
             store.enqueue(observation);
         }
+    }
+}
+
+/// The provider's name in usage records.
+pub(crate) fn provider_name(p: crate::accounts::Provider) -> &'static str {
+    match p {
+        crate::accounts::Provider::Claude => "anthropic",
+        crate::accounts::Provider::Codex => "openai",
+        p => p.as_str(),
     }
 }
 

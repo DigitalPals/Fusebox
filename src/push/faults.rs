@@ -205,6 +205,16 @@ impl AccountView {
     /// Can't take any request now: paused whole for a limit, its sign-in expired,
     /// Anthropic put it on hold, or Google holds it out.
     fn unavailable(&self) -> bool {
+    /// Switched on, signed in and not on hold; it may be out of quota for now.
+    pub fn serving(&self) -> bool {
+        !self.disabled && !self.signin_error() && !self.account_on_hold && self.google_hold.is_none()
+    }
+
+    /// Can take a request now.
+    pub fn ready(&self) -> bool {
+        !self.disabled && !self.unavailable()
+    }
+
         matches!(self.pauses.get("*"), Some((_, "quota" | "rate_limit" | "credit")))
             || self.signin_error()
             || self.account_on_hold

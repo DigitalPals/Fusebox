@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 use crate::accounts::{Credential, Provider};
 use crate::config::Notifications;
 use crate::state::App;
+use crate::forecast::limits::{Seen, Subject};
 use faults::{AccountView, Event, Fault};
 
 const CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -541,6 +542,31 @@ fn views(app: &App) -> Vec<AccountView> {
             let (api_key, sign_in) = match &*a.cred.read() {
                 Credential::ApiKey { .. } => (true, false),
                 Credential::OAuth(o) => (false, !o.raw.contains_key("service_account")),
+/// Every account's limits, for the forecast.
+pub(crate) fn forecast_subjects(app: &App) -> Vec<Subject> {
+    subjects(app, &views(app))
+}
+
+fn subjects(app: &App, accounts: &[AccountView]) -> Vec<Subject> {
+    app.pool
+        .all()
+        .iter()
+        .zip(accounts)
+        .filter(|(account, view)| account.id == view.id)
+        .map(|(account, view)| {
+            let st = account.state.lock();
+            Subject {
+                id: view.id.clone(),
+                provider: crate::usage::capture::provider_name(account.provider),
+                serving: view.serving(),
+                windows: view.windows.clone(),
+                current: st.attribution.current.iter().map(Seen::from).collect(),
+                previous: st.attribution.previous.iter().map(Seen::from).collect(),
+            }
+        })
+        .collect()
+}
+
             };
             let compat = a.group.clone().filter(|g| !g.is_empty()).unwrap_or_else(|| "Compatible".into());
             let group_name = match a.provider {

@@ -87,6 +87,31 @@ Google embedding chunks run sequentially by default. `embeddings.concurrency` en
 
 JSON API requests and multipart image edits support `Content-Encoding: gzip` or `zstd`, as well as uncompressed bodies. Authentication runs before decompression; both compressed and decoded bodies are limited to 256 MiB. Unsupported or stacked encodings return 415, malformed compressed bodies return 400, and oversized bodies return 413. Encoding and JSON validation failures appear in request statistics and logs without a provider attempt.
 
+## Usage forecast
+
+`GET /api/usage/forecast?timezone=Europe/Amsterdam` says where usage is heading: today's cost by midnight, this month's cost, each named client's month and budget, and what every subscription limit likely has left when it resets. It takes the management key, like the other `/api/usage` reads; days and hours are those of `timezone` (UTC without one, 400 for an unknown one). Money is in nanodollars at API list prices, and `so_far` matches `/api/usage/dashboard` for the same day or month.
+
+```json
+{
+  "ready": true, "reason": null, "history_days": 28, "generated_at_ms": 1798362000000, "timezone": "Europe/Amsterdam",
+  "day": { "date": "2026-12-27", "so_far": 41000000000, "likely": 63000000000, "low": 55000000000, "high": 80000000000, "usual": 60000000000,
+    "hours": [{ "hour": 0, "at_ms": 1798326000000, "used": 900000000, "usual": 800000000, "ahead": 0 }] },
+  "month": { "month": "2026-12", "so_far": 1500000000000, "likely": 1750000000000, "low": 1690000000000, "high": 1830000000000,
+    "days": [{ "date": "2026-12-27", "ahead": 22000000000 }] },
+  "clients": { "laptop": { "so_far": 90000000000, "likely": 100000000000, "out_at": "2026-12-30T14:00:00+00:00", "blocked": false } },
+  "limits": { "file:claude-work.json": [{ "name": "week", "model": null, "resets_at": "2026-12-31T01:40:00+00:00", "used": 58.0,
+    "left_at_reset": 12.4, "low": 0.0, "high": 25.1, "out_at": null, "ahead": [[1798362000000, 58.0]], "readings": [[1798200000000, 21.0]] }] }
+}
+```
+
+- **What is usual:** for each weekday and hour, the average cost of the last four of that weekday, days without use included, from the first use on. A weekday seen only once is averaged with the days like it (weekdays, or weekend days); one not seen yet uses those. Today never counts toward its own average.
+- **Today:** what is spent, plus what is usual for the rest of the day, at today's level: halfway between usual and how busy today has been so far (between a third and three times as busy; usual until 5% of a usual day has passed). `low` and `high` are the quietest and busiest of the same days. `hours` has 23 or 25 entries when the clocks change; `ahead` is what is still expected in that hour.
+- **This month:** what is spent, the rest of today, and the usual days to the end of the month (`days`, today first). `low` and `high` follow the quietest and busiest of the last four weeks.
+- **`clients`:** each named client by its own habits, up to its `usd-per-month`. `out_at` is when the budget is likely reached this month; null when it isn't, or already was. `blocked` is true while requests are refused for the budget (reached, or a request without a known price). What a client can't use any more isn't in the day's and month's forecast either. The budget goes by its own count, which includes every attempt and the server's calendar month.
+- **`limits`:** for every account, the windows that can be forecast. The window's own use says how fast it goes and the provider's usual hours say when, so use outside Fusebox counts too. The windows before it weigh in, less as more of this one has passed. `ahead` walks from now to the reset, by the hour (15 minutes for windows of a day or less), and ends at 100 at `out_at` when it runs out. `readings` are what the provider reported in this window: the first of each hour and the latest. A window is left out when it has no reset time, has reset, is used up or hasn't started, or when under a tenth of its usual activity has passed and no earlier window is known. Accounts that are switched off, watch-only, signed out or on hold have an empty list.
+
+`ready` is false, `day` and `month` are null and the lists are empty with fewer than three whole days of history (`"reason": "history"`), with usage tracking off (`disabled`) or when its database can't be opened (`unavailable`). The averages, and the month up to yesterday, are read at most every 15 minutes; today is always current. These are estimates: they don't know about a holiday, a new project, or a limit that will hold up another one.
+
 ## Providers
 
 | Provider | Sign-in | Models | Speaks upstream |
