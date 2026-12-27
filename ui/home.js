@@ -210,9 +210,10 @@ function accountStateText(a) {
 
 function accountStateHTML(a) {
   const [text, cls] = accountStateText(a);
-  const n = inFlight(a);
-  const busy = n && !text ? `<span class="dot ok lamp s7"></span><span>${plural(n, 'request')} now</span>` : '';
-  return `<span class="acc-state ${cls}" data-state="${esc(a.id)}">${busy || esc(text)}</span>`;
+  // A watched account's own runs (T3 Code, through a collector) light the lamp too.
+  const n = !text || text === 'Only watched' ? inFlight(a) : 0;
+  if (n) return `<span class="acc-state" data-state="${esc(a.id)}"><span class="dot ok lamp s7"></span><span>${plural(n, a.watch ? 'run' : 'request')} now</span></span>`;
+  return `<span class="acc-state ${cls}" data-state="${esc(a.id)}">${esc(text)}</span>`;
 }
 
 const paused = (a) => { const st = acctState(a); return st.cls === 'cooling' && st.model === '*'; };
@@ -246,7 +247,7 @@ function accountWhoHTML(a, detail) {
 }
 
 function subRowHTML(a) {
-  const name = `${esc(serviceName(a))}${a.quota?.subscription_inactive ? ' · subscription inactive' : ''}`;
+  const name = `${esc(serviceName(a))}${a.quota?.subscription_inactive ? ' · subscription inactive' : ''}${a.watch ? ` · ${esc(watchReadText(a))}` : ''}`;
   const short = windowOf(a, true);
   const long = windowOf(a, false);
   const limitsOnly = !a.quota?.windows?.length && a.quota?.limits?.length;

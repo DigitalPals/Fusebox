@@ -29,9 +29,9 @@ function dashboard(route = 'overview') {
   const note = (name) => (...args) => calls.push([name, ...args]);
   const context = {
     S, setTimeout() {}, requestAnimationFrame: (fn) => { frames.push(fn); return frames.length; },
-    patchMainline: note('mainline'), patchFigures: note('figures'), patchBars: note('bars'), patch: note('patch'), patchChanged: note('patchChanged'),
+    patchHomeLive: note('home'), patch: note('patch'), patchChanged: note('patchChanged'),
     renderFaults: note('faults'), insertRequests: (logs) => calls.push(['insert', Array.from(logs, (l) => l.id)]), refreshRequests: note('refresh'),
-    recentHTML() {}, pauseHTML() {}, detRequestsHTML() {}, drawerRequestsHTML() {},
+    pauseHTML() {},
     patchModelFailures: note('models'), loadActivity: note('activity'), $: () => null,
     isErr: (r) => r.status >= 400 && r.status !== 499, isRerouted: (r) => /^moved/.test(r.routing_reason || ''),
     accountOf: () => null, textMatches: () => true,
@@ -54,8 +54,7 @@ test('a burst of requests updates the data at once and the page once', () => {
   assert.equal(d.frames.length, 1, 'one frame is asked for');
   assert.equal(d.calls.length, 0, 'nothing is drawn before it');
   d.frames[0]();
-  assert.deepEqual(d.calls.map(([name]) => name), ['mainline', 'figures', 'bars', 'patch']);
-  assert.equal(d.calls[3][1], 'recent');
+  assert.deepEqual(d.calls.map(([name]) => name), ['home'], 'only the line about now');
   assert.deepEqual(Array.from(d.S.fresh.keys()), [1, 2, 3, 4, 5], 'new rows glow once they are drawn');
   d.request();
   assert.equal(d.frames.length, 2, 'the next request asks for the next frame');
@@ -90,15 +89,15 @@ test('faults come from the server once its list arrives; until then from the log
   assert.deepEqual(d.calls, []);
 });
 
-test('only the account page or drawer a request went to is touched', () => {
-  const d = dashboard('accounts');
-  d.S.sub = 'a';
+test('only the open account a request went to is touched', () => {
+  const d = dashboard('config');
+  d.S.drawer = 'a';
   d.request({ account_id: 'b' });
   d.frames[0]();
   assert.deepEqual(d.calls, []);
   d.request({ account_id: 'a' });
   d.frames[1]();
-  assert.deepEqual(d.calls.map(([name, id]) => [name, id]), [['patch', 'det-reqs'], ['activity', 'a']]);
+  assert.deepEqual(d.calls.map(([name, id]) => [name, id]), [['activity', 'a']]);
 });
 
 test('chip counts come from one pass and match the filters', () => {

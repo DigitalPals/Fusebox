@@ -12,16 +12,16 @@ function piece(start) {
   return source.slice(at, end);
 }
 function load() {
-  const ctx = { S:{quotaDisplay:'remaining'}, when:()=> 'tomorrow', meterHTML:(q)=>`<meter>${q.remaining}</meter>` };
+  const ctx = { S:{}, when:()=> 'tomorrow', limitBarHTML:(s)=>`<meter>${s.left}</meter>` };
   vm.createContext(ctx);
-  vm.runInContext(['const esc =','function quotaOf(','function quotaPercent(','function quotaLimitsHTML(','const windowTitle =','const windowLabel =','function windowSeconds('].map(piece).join('\n'),ctx);
+  vm.runInContext(['const esc =','function quotaOf(','function quotaPercent(','function quotaLimitsHTML(','const windowTitle ='].map(piece).join('\n'),ctx);
   return (limits,compact=false) => vm.runInContext(`quotaLimitsHTML(${JSON.stringify({quota:{limits}})},${compact})`,ctx);
 }
 
 test('spending limits show provider amounts and scope without inventing dollars or a duration', () => {
   const html = load()([{name:'Individual spending limit',scope:{kind:'account'},used:0,limit:20,used_percent:0,unit:'credits'}]);
   assert.match(html,/0 \/ 20 credits/);
-  assert.match(html,/100%/);
+  assert.match(html,/100% left/);
   assert.match(html,/Applies to all models/);
   assert.match(html,/No reset time reported/);
   assert.doesNotMatch(html,/\$|5-hour|Weekly/);

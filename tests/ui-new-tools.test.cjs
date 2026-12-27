@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 // The dashboard's newer tools, run from its own sources: the config diff shown before a
-// save, webhook destinations, client limit summaries and quota pace.
+// save, webhook destinations, and client limit summaries.
 const config = fs.readFileSync(path.join(__dirname, '../ui/config.js'), 'utf8');
 const app = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
 // A whole top-level function or one-line const from app.js; fails loudly if renamed.
@@ -19,12 +19,11 @@ function piece(start) {
 
 function load(extra = {}) {
   const context = {
-    S: { private: false, quotaDisplay: 'used', config: { values: {}, busy: false, clientUsage: null } },
+    S: { private: false, config: { values: {}, busy: false, clientUsage: null } },
     ICON: { copy: '' }, document: { addEventListener() {} }, crypto: globalThis.crypto, URL, ...extra,
   };
   vm.createContext(context);
-  const helpers = [piece('const esc = (v) =>'), piece('function fmt(n) {'), piece('const plural = (n, word'), piece('function quotaOf(w, now'),
-    piece('function windowSeconds(w) {'), piece('function windowElapsed(w, now')].join('\n');
+  const helpers = [piece('const esc = (v) =>'), piece('function fmt(n) {'), piece('const plural = (n, word'), piece('function quotaOf(w, now')].join('\n');
   vm.runInContext(`${helpers}\n${config}`, context);
   // Values cross back through JSON, so they compare like this realm's own.
   return (code) => {
@@ -70,14 +69,4 @@ test('client limits read as one line, with what was used when it is known', () =
   assert.match(run(`namedLimitsText(${JSON.stringify(client)})`), /1\.2M of 5M tokens today · \$3\.10 of \$100 this month/);
   assert.match(run(`namedLimitsText({ id: 'x', expires: '2001-01-31' })`), /^expired /);
   assert.equal(run(`namedLimitsText({ id: 'x' })`), '');
-});
-
-test('the pace mark follows elapsed time for known usage windows', () => {
-  const run = load();
-  const now = Date.parse('2026-10-13T12:00:00Z');
-  const resetsIn = (h) => new Date(now + h * 3600e3).toISOString();
-  const fast = { name: '5h', used: 80, resets_at: resetsIn(2.5) };
-  assert.equal(run(`windowElapsed(${JSON.stringify(fast)}, ${now})`), 0.5);
-  assert.equal(run(`windowElapsed(${JSON.stringify({ name: 'week', used: 10, resets_at: resetsIn(84) })}, ${now})`), 0.5);
-  assert.equal(run(`windowElapsed(${JSON.stringify({ name: 'month', used: 10, resets_at: resetsIn(1) })}, ${now})`), null);
 });

@@ -27,9 +27,7 @@ function load(accounts) {
   vm.runInContext([
     piece("const DEVICE_CODE ="), piece('function ago(iso)'), piece('const SIGNIN_ERR ='), piece('const WATCH_STALE_MS ='),
     piece('const watchWhere ='), piece('function watchReadText(a)'), piece('function watchAlert(a, st)'),
-    piece('function watchState(a)'), piece('function acctState(a)'), piece('function authName(a)'), piece('function acctSub(a)'),
-    piece('const metered ='), piece('const ovAccounts ='), piece('function subsMeta(short'), piece('function routeStepText(step, a)'),
-    piece('function drawerActionsHTML(a)'), piece('function breakerHTML(a)'),
+    piece('function watchState(a)'), piece('function acctState(a)'), piece('function authName(a)'), piece('const metered ='), piece('function routeStepText(step, a)'),
   ].join('\n'), context);
   return (code) => vm.runInContext(code, context);
 }
@@ -57,24 +55,35 @@ test('each reading state reads plainly', () => {
 
 test('the account line names the collector and when it read', () => {
   const run = load([watcher({}), watcher({ state: null, read_at: null, collector_label: null })]);
-  assert.equal(run('acctSub(S.accounts[0])'), 'Antigravity · OAuth · read by The Dragon 3m ago');
-  assert.equal(run('acctSub(S.accounts[1])'), 'Antigravity · OAuth · waiting for its collector');
+  assert.equal(run('watchReadText(S.accounts[0])'), 'read by The Dragon 3m ago');
+  assert.equal(run('watchReadText(S.accounts[1])'), 'waiting for its collector');
   assert.equal(run('routeStepText({ state: "disabled" }, S.accounts[0]).txt'), 'Watch only · skipped');
 });
 
-test('watch-only accounts have no Refresh button while OAuth accounts keep it', () => {
+const { dashboard, text } = require('./ui-load.cjs');
+// The same accounts on Home, with the whole dashboard running.
+function home(accounts, state = {}) {
+  const d = dashboard();
+  const count = { requests: 1, failures: 0, cancelled: 0 };
+  d.set({ accounts: accounts.map((a) => ({ label: a.id, cooldowns: {}, cooldown_kinds: {}, counters: count, ...a })), overview: { totals: { requests: 1 }, series: [], active: 0, client_keys: [], auth_dir: '/x' }, faultList: null, live: 'live', served: true, route: 'overview', ...state });
+  return d;
+}
+
+test('watch-only accounts have nothing to refresh, test or switch, while OAuth accounts keep it', () => {
   const plain = { id: 'c', provider: 'claude', kind: 'oauth', disabled: false };
-  const run = load([watcher({}), plain]);
-  assert.doesNotMatch(run('breakerHTML(S.accounts[0])'), /data-act="refresh"/);
-  assert.doesNotMatch(run('drawerActionsHTML(S.accounts[0])'), /data-act="refresh"/);
-  assert.match(run('breakerHTML(S.accounts[1])'), /data-act="refresh"/);
-  assert.match(run('drawerActionsHTML(S.accounts[1])'), /data-act="refresh"/);
+  const d = home([watcher({}), plain], { drawer: watcher({}).id });
+  assert.doesNotMatch(d.run('detailBodyHTML()'), /data-act="(refresh|test|toggle|priority)"/);
+  d.set({ drawer: 'c' });
+  for (const act of ['refresh', 'test', 'toggle', 'priority']) assert.match(d.run('detailBodyHTML()'), new RegExp(`data-act="${act}"`));
 });
 
-test('healthy watch accounts count alongside subscriptions in Overview header', () => {
-  const claude = { id: 'c', provider: 'claude', kind: 'oauth', disabled: false, counters: { requests: 1 } };
-  assert.equal(load([claude, watcher({})])('subsMeta()'), '2 of 2 ready · smart routing');
-  assert.equal(load([claude, watcher({ state: 'signed_out' })])('subsMeta()'), '1 of 2 ready · smart routing');
+test('watched accounts show their limits but never count as able to take work', () => {
+  const claude = { id: 'c', provider: 'claude', kind: 'oauth', disabled: false };
+  const d = home([claude, watcher({})]);
+  assert.match(text(d.run('homeHeadHTML()')), /1 of 1 subscription can take work/);
+  assert.match(text(d.run('homeSubsHTML()')), /Antigravity · read by The Dragon 3m ago .*Only watched/);
+  const out = home([claude, watcher({ state: 'signed_out' })]);
+  assert.match(text(out.run('needsHTML()')), /agy signed out/, 'its collector needs someone');
 });
 
 test('the alert says what to do at the collector', () => {
@@ -112,25 +121,13 @@ test('the new text has Chinese', () => {
 });
 
 test('a watch-only account lights its lamp while T3 Code runs are active', () => {
-  const swStart = app.indexOf('const statusWord =');
-  const swEnd = app.indexOf('\n};\n', swStart) + 3;
-  const context = {
-    S: { accounts: [watcher({})], load: { 'file:antigravity-watch-e7b2a50e.json': { in_flight: 2, sessions: 1 } } },
-    fmt: String, esc: String, plural: (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`,
-    provName: () => 'Antigravity', left: () => '',
-  };
-  vm.createContext(context);
-  vm.runInContext([
-    piece('const WATCH_STALE_MS ='), piece('const watchWhere ='), piece('function watchState(a)'),
-    piece('function acctState(a)'), piece('const inFlight ='), piece('function statusHTML(a'),
-    app.slice(swStart, swEnd),
-  ].join('\n'), context);
-  const html = vm.runInContext('statusHTML(S.accounts[0])', context);
-  assert.match(html, /class="dot ok lamp"/);
-  assert.match(html, /Serving 2/);
-  assert.equal(vm.runInContext('statusWord(S.accounts[0])', context), 'Serving 2');
-  context.S.load = {};
-  assert.equal(vm.runInContext('statusWord(S.accounts[0])', context), 'Ready');
+  const id = watcher({}).id;
+  const d = home([watcher({})], { load: { [id]: { in_flight: 2, sessions: 1 } } });
+  const html = d.run('accountStateHTML(S.accounts[0])');
+  assert.match(html, /class="dot ok lamp s7"/);
+  assert.match(text(html), /^2 runs now$/);
+  d.set({ load: {} });
+  assert.equal(text(d.run('accountStateHTML(S.accounts[0])')), 'Only watched');
 });
 
 test('multi-account Antigravity quota lines match each watch account by account_key', () => {

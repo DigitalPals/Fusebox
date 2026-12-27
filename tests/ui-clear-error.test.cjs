@@ -104,7 +104,7 @@ test('a successful response cannot overwrite a newer account snapshot received w
 
 test('an account Google holds out shows why, links only to Google, and says clearing puts it back', () => {
   const d = dashboard();
-  const holds = source.slice(source.indexOf('const holdTitle ='), source.indexOf('function runAlert('));
+  const holds = source.slice(source.indexOf('const holdTitle ='), source.indexOf('// ----', source.indexOf('const holdLink =')));
   vm.runInContext(holds + '\n' + piece('function holdHTML('), d.context);
   d.a.provider = 'antigravity';
   d.a.last_error = 'Google suspended this account for a terms-of-service violation: disabled.';
@@ -127,7 +127,7 @@ test('an account Google holds out shows why, links only to Google, and says clea
 
 test('clearing the error that tells of a hold ends it in the dashboard too', async () => {
   const d = dashboard();
-  vm.runInContext(source.slice(source.indexOf('const holdTitle ='), source.indexOf('function runAlert(')) + '\n' + piece('function holdHTML('), d.context);
+  vm.runInContext(source.slice(source.indexOf('const holdTitle ='), source.indexOf('// ----', source.indexOf('const holdLink ='))) + '\n' + piece('function holdHTML('), d.context);
   d.a.google_hold = { kind: 'suspended', message: 'disabled', error_id: 'occurrence-1' };
   const operation = d.clear();
   d.resolve({ last_error: null, last_error_id: null, last_error_until: null, google_hold: null });

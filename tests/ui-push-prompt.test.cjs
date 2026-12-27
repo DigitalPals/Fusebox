@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-// The overview's "Turn on notifications?", run from the dashboard's own sources: it shows
+// Home's "Turn on notifications?", run from the dashboard's own sources: it shows
 // while this device can get notifications and doesn't, and stays away once answered.
 const source = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
 function piece(start) {
@@ -102,7 +102,7 @@ test('"Not now" waits 30 days, also after a reload', async () => {
   await d.open();
   d.context.pushLater();
   assert.equal(d.prompt(), '');
-  assert.ok(d.calls.includes('You can turn them on under Config, Notifications'));
+  assert.ok(d.calls.includes('You can turn them on in Settings, under Notifications'));
 
   const later = async (days) => {
     const next = device({ saved: d.kept });

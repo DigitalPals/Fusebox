@@ -87,7 +87,7 @@ test('accounts without a 5-hour limit have no starter; settings say why', () => 
   run(`S.accounts = [{id:'a',label:'ultra',window_starter_supported:true,quota:{no_five_hour_limit:true,windows:[]}},{id:'b',label:'max',window_starter_supported:true}];
     S.config.values['window-starter'].mode='always'; S.config.values['window-starter'].accounts=['a'];`);
   const html = run('configWindowStarterHTML()');
-  assert.match(html, /data-id="a" checked><span>ultra · no 5h limit</);
+  assert.match(html, /data-id="a" checked><span>ultra · no 5-hour limit</);
   assert.match(html, /data-id="b" ><span>max</);
   assert.doesNotMatch(html, /Unavailable account/);
 });

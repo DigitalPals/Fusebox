@@ -145,7 +145,7 @@ test('controls, focused editors, nested scrollers and overlays keep their gestur
     (d) => { d.context.document.activeElement = { closest: () => true }; },
     (d) => { Object.assign(d.target, { overflowY: 'auto', scrollHeight: 500, clientHeight: 100 }); },
     (d) => { d.target.parentElement = d.element({ overflowX: 'scroll', scrollWidth: 500, clientWidth: 100 }); },
-    ...['drawer', 'palette', 'faults', 'panel', 'addModel'].map((key) => (d) => { d.context.S[key] = true; }),
+    ...['side', 'palette', 'addModel'].map((key) => (d) => { d.context.S[key] = true; }),
     (d) => { d.context.S.config.review = {}; },
     (d) => { d.modal.open = true; },
   ];
@@ -182,7 +182,7 @@ test('cancel, navigation, rotation, backgrounding and an overlay appearing cance
   for (const event of ['touchcancel', 'hashchange', 'resize', 'visibilitychange', 'pagehide', 'overlay']) {
     const d = dashboard();
     d.start(); d.move(200);
-    if (event === 'overlay') d.context.S.drawer = true;
+    if (event === 'overlay') d.context.S.side = { kind: 'account', id: 'a' };
     else d.dispatch(event);
     d.end(); d.paint();
     assert.equal(d.calls.fetch, 0, event);
