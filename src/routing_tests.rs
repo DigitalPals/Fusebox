@@ -841,6 +841,12 @@ async fn http_tasks_stay_pinned_and_migrate_only_when_quota_runs_out() {
         let migrated = fixture.logs(4).await.pop().unwrap();
         assert_eq!(migrated.routing_reason, Some("quota_exhausted"));
         assert_eq!(migrated.routing_attempts.len(), 2);
+        let attempts = &migrated.routing_attempts;
+        assert_eq!(attempts[0].status, Some(429));
+        assert_eq!(attempts[1].status, Some(200));
+        assert_eq!(attempts[0].transport, Some("http"));
+        assert!(attempts.iter().all(|a| a.destination == Some("custom")));
+        assert!(!serde_json::to_string(attempts).unwrap().contains("127.0.0.1"));
         assert_eq!(migrated.routing_attempts[0].reason, "session_reused");
         assert_eq!(migrated.routing_attempts[1].reason, "quota_exhausted");
         assert_eq!(
@@ -2380,10 +2386,14 @@ async fn native_websocket_reconnect_replays_history_and_quota_failover_stays_on_
         assert_eq!(logs[0].routing_reason, Some("new_session"));
         let migration = logs.iter().find(|log| log.routing_reason == Some("quota_exhausted")).unwrap();
         assert_eq!(migration.status, 200);
-        assert_eq!(
-            migration.routing_attempts[0].previous_account,
-            Some(logs[0].routing_attempts[0].account_id.clone())
-        );
+        let attempts = &migration.routing_attempts;
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].transport, Some("ws"));
+        assert_eq!(attempts[0].account_id, logs[0].routing_attempts[0].account_id);
+        assert_eq!(attempts[0].status, Some(429));
+        assert_eq!(attempts[1].reason, "quota_exhausted");
+        assert_eq!(attempts[1].previous_account, Some(logs[0].routing_attempts[0].account_id.clone()));
+        assert_eq!(attempts[1].status, Some(200));
         assert_eq!(logs.last().unwrap().routing_reason, Some("session_reused"));
     }
 }

@@ -562,6 +562,8 @@ impl WireTap {
 /// Records the request in stats when finished (or dropped mid-stream).
 pub struct Tracker {
     pub(crate) epoch: AttemptEpoch,
+    // A model group can move to another model, with a new tracker for it.
+    group_routes: Option<Arc<parking_lot::Mutex<Vec<RoutingAttempt>>>>,
     app: Arc<App>,
     log: RequestLog,
     started: Instant,
@@ -624,6 +626,7 @@ impl Tracker {
         Self {
             app: app.clone(),
             epoch: AttemptEpoch::default(),
+            group_routes: None,
             analytics: Some(crate::usage::capture::RequestUsage::new(app.usage.clone(), model)),
             downstream: crate::diagnostics::Downstream::current(),
             logical_final: true,
@@ -845,16 +848,40 @@ impl Tracker {
             self.log.routing_reason = Some(selected.reason);
         }
         self.log.routing_strategy = selected.strategy;
-        self.log.routing_attempts.push(RoutingAttempt {
-            account_id: selected.account.id.clone(),
-            account: selected.account.label.clone(),
-            reason: selected.reason,
-            previous_account: selected.previous_account.clone(),
-        });
+        self.log.routing_attempts.push(RoutingAttempt::selected(selected));
         self.attempt(&selected.account);
         if let Some(c) = self.usage_tap() {
             c.model(&selected.model);
         }
+    }
+
+    pub(crate) fn upstream(&mut self, destination: &'static str, transport: &'static str) {
+        if let Some(attempt) = self.log.routing_attempts.last_mut() {
+            attempt.destination = Some(destination);
+            attempt.transport = Some(transport);
+        }
+    }
+
+    pub(crate) fn attempt_result(&mut self, status: u16, failure: Option<&'static str>) {
+        if let Some(attempt) = self.log.routing_attempts.last_mut() {
+            attempt.status = Some(status);
+            attempt.failure = failure;
+        }
+    }
+
+    pub(crate) fn embedding_route(&mut self, acct: &Account, url: &str) {
+        self.log.routing_attempts.push(RoutingAttempt::new(acct));
+        self.upstream(RoutingAttempt::destination(url), "http");
+    }
+
+    pub(crate) fn resume_routes(&mut self, recovery: &mut Recovery) {
+        self.log.routing_attempts = std::mem::take(&mut recovery.routes);
+    }
+
+    /// The fallback's request panel shows how the turn reached HTTP, without
+    /// changing the per-transport counters or billing an extra attempt.
+    pub(crate) fn save_routes(&mut self, recovery: &mut Recovery) {
+        recovery.routes = std::mem::take(&mut self.log.routing_attempts);
     }
 
     pub fn cache_policy(&mut self, policy: crate::cache::Policy) {
@@ -1028,6 +1055,18 @@ impl Tracker {
         self.app.stats.active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         let usage = if self.log.chunks > 0 { &self.stream_usage } else { usage };
         let (input, output, cache) = crate::state::usage_tokens(usage);
+        // Keep a provider refusal even when the pool translated the final
+        // answer (e.g. into a wait). A stream failure supersedes its 200 headers.
+        if self.log.attempts > 0
+            && let Some(attempt) = self.log.routing_attempts.last_mut()
+            && (attempt.status.is_none() || (attempt.status.is_some_and(|s| s < 400) && status >= 400))
+        {
+            attempt.status = Some(status);
+            attempt.failure = self.log.failure_kind;
+        }
+        if let Some(routes) = &self.group_routes {
+            routes.lock().clone_from(&self.log.routing_attempts);
+        }
         self.log.status = status;
         self.log.latency_ms = latency_ms;
         self.log.input_tokens = input;
@@ -2476,6 +2515,8 @@ pub async fn execute(app: Arc<App>, call: Call) -> Reply {
 /// A native WebSocket and its HTTP fallback share one turn's retry limits.
 #[derive(Default)]
 pub(crate) struct Recovery {
+    pub(crate) routes: Vec<RoutingAttempt>,
+    group_routes: Option<Arc<parking_lot::Mutex<Vec<RoutingAttempt>>>>,
     pub(crate) skip: Option<String>,
     pub(crate) refreshed: Option<String>,
     pub(crate) search_retried: bool,
@@ -3011,6 +3052,7 @@ async fn execute_models(app: Arc<App>, mut call: Call, mut recovery: Recovery) -
     let raw = call.requested_model();
     let (base, _) = ir::split_model_suffix(&raw);
     let Some(group) = cfg.model_groups.get(&base) else { return execute_inner(app, call, &mut budget).await };
+    budget.recovery.group_routes = Some(Default::default());
     let order = group_order(group, call.session.as_deref());
     let mut last = None;
     for (i, model) in order.iter().enumerate() {
@@ -3554,6 +3596,11 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     let (only, model) = app.pool.route(&model);
     let model = app.pool.canonical(&model, only.as_ref());
     let mut tracker = Tracker::new(&app, call.format, call.stream, call.transport, &model);
+    tracker.resume_routes(&mut budget.recovery);
+    tracker.group_routes.clone_from(&budget.recovery.group_routes);
+    if let Some(routes) = &tracker.group_routes {
+        tracker.log.routing_attempts.append(&mut routes.lock());
+    }
     tracker.client_app(&call.headers);
     let routing_body = call.routing_fields();
     tracker.requested_speed(&routing_body);
@@ -3803,6 +3850,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             let acct = &selected.account;
             if siwc {
                 if let Err(e) = crate::siwc::ready(&app, acct).await {
+                    tracker.attempt_result(401, Some("credential_refresh"));
                     tracker.diagnostic_failure(crate::diagnostics::Failure::classified("siwc_unavailable"));
                     tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                         "Sign in with ChatGPT can't serve this request: {e:#}");
@@ -3812,6 +3860,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     continue;
                 }
             } else if let Err(e) = crate::oauth::ensure_ready(&app, acct).await {
+                tracker.attempt_result(401, Some("credential_refresh"));
                 let failure = crate::diagnostics::Failure {
                     kind: "credential_refresh",
                     causes: crate::diagnostics::cause_chain(e.as_ref()),
@@ -3852,6 +3901,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             tried.push(selected.account.id.clone());
             // Its own limit turned the request away, not a failure of the account, whether
             // another account answers or not.
+            tracker.attempt_result(429, Some("account_busy"));
             tracker.acct = None;
             // Another account with a free slot may take it, if the session's policy lets it
             // go there (`never` keeps it on its account); otherwise waiting again would only
@@ -4022,6 +4072,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         let tool_restore = prepared.tool_restore.clone();
         tracker.cache_policy(prepared.policy.clone());
         let client = app.http.for_account(&acct);
+        tracker.upstream(RoutingAttempt::destination(&prepared.url), if devin { "connect_rpc" } else { "http" });
         let mut rb = client.post(&prepared.url);
         for (k, v) in &prepared.headers {
             rb = rb.header(k.as_str(), v.as_str());
@@ -4062,6 +4113,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 return error_reply(call.format, 504, msg);
             }
             let msg = stalled_message(first_token);
+            tracker.attempt_result(504, Some("upstream_stalled"));
             tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_stalled"));
             let benched =
                 bench_stalled(&app, (&acct, epoch), &model, only.as_ref(), &residency_excluded, &msg, codex_client);
@@ -4077,6 +4129,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             Ok(r) => r,
             Err(e) => {
                 let msg = format!("upstream connection failed: {e}");
+                tracker.attempt_result(502, Some("upstream_connect"));
                 let failure = crate::diagnostics::Failure::http("upstream_connect", &e);
                 tracker.diagnostic_failure(failure.clone());
                 tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
@@ -4109,6 +4162,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         }
 
         let status = resp.status().as_u16();
+        let destination = RoutingAttempt::destination(resp.url().as_str());
+        tracker.upstream(destination, if devin { "connect_rpc" } else { "http" });
+        tracker.attempt_result(status, None);
         if let Some(c) = tracker.usage_tap() {
             c.headers(resp.headers(), status);
         }
@@ -4563,6 +4619,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         let mut body: Option<ByteStream> = None;
         let mut stalled = false;
         if is_sse && !devin {
+            tracker.upstream(destination, "sse");
             // A wait the provider names for a failure inside the stream is in these headers.
             let stream_headers = resp.as_ref().map(|r| r.headers().clone()).unwrap_or_default();
             let stream: ByteStream = Box::pin(resp.take().expect("response").bytes_stream());
@@ -4593,6 +4650,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     body = Some(stream);
                 }
                 Boot::Failed { status, message, held } => {
+                    tracker.attempt_result(status, None);
                     if !ambiguous_upstream_status(status) {
                         tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                             status, "upstream failed before its first token");
@@ -4749,6 +4807,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 Some(Some(Event::Error { status, message })) if message == crate::devin::EMPTY_COMPLETION => {
                     tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                         status, "Devin returned an empty completion before any content; trying another account");
+                    tracker.attempt_result(502, Some("upstream_empty_completion"));
                     tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_empty_completion"));
                     tried.push(acct.id.clone());
                     last_error = Some((status, formats::error_body(call.format, status, &message)));
@@ -4772,6 +4831,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 Some(None) => {
                     tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                         "Devin closed the stream before any event; trying another account");
+                    tracker.attempt_result(502, Some("upstream_empty_completion"));
                     tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_empty_completion"));
                     tried.push(acct.id.clone());
                     last_error = Some((502, formats::error_body(call.format, 502, crate::devin::EMPTY_COMPLETION)));
@@ -4788,6 +4848,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 return error_reply(call.format, 504, msg);
             }
             let msg = stalled_message(first_token);
+            tracker.attempt_result(504, Some("upstream_stalled"));
             tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_stalled"));
             let benched =
                 bench_stalled(&app, (&acct, epoch), &model, only.as_ref(), &residency_excluded, &msg, codex_client);
@@ -6080,6 +6141,21 @@ mod tests {
             .iter()
             .map(|(name, value)| (reqwest::header::HeaderName::from_static(name), value.parse().unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn attempt_destinations_are_public_names_only() {
+        for (url, public) in [
+            ("https://user:pass@api.openai.com:443/org/name?key=secret#fragment", "api.openai.com"),
+            ("wss://chatgpt.com/backend-api/codex/responses?auth=secret", "chatgpt.com"),
+            ("https://eu-aiplatform.googleapis.com/v1/projects/secret", "aiplatform.googleapis.com"),
+            ("https://api.openai.com.tenant.example/key", "custom"),
+            ("http://user:secret@127.0.0.1:8000", "custom"),
+            ("https://api.openai.com@private.example/secret", "custom"),
+            ("invalid url", "custom"),
+        ] {
+            assert_eq!(RoutingAttempt::destination(url), public);
+        }
     }
 
     #[test]

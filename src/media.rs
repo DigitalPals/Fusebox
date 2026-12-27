@@ -283,6 +283,18 @@ pub(crate) async fn send(
     send_checked(app, acct, url, headers, body).await.map_err(MediaError::into_pair)
 }
 
+// The media operation chooses its URL inside the provider-specific code.
+// Keep the observed target local to that operation, including on failure.
+// Embedding callers of send_checked record their own per-account route.
+tokio::task_local! {
+    static MEDIA_TARGET: std::cell::Cell<Option<(&'static str, &'static str)>>;
+}
+
+fn media_target(url: &str, transport: &'static str) {
+    let _ =
+        MEDIA_TARGET.try_with(|target| target.set(Some((crate::state::RoutingAttempt::destination(url), transport))));
+}
+
 async fn send_checked(
     app: &App,
     acct: &Account,
@@ -290,6 +302,7 @@ async fn send_checked(
     headers: &[(String, String)],
     body: &Value,
 ) -> Result<reqwest::Response, MediaError> {
+    media_target(url, "http");
     let mut rb = app.http.for_account(acct).post(url);
     for (k, v) in headers {
         rb = rb.header(k.as_str(), v.as_str());
@@ -300,6 +313,9 @@ async fn send_checked(
         .send()
         .await
         .map_err(|e| MediaError::from(fail(502, format!("upstream connection failed: {e}"))))?;
+    let stream =
+        resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("event-stream"));
+    media_target(resp.url().as_str(), if stream { "sse" } else { "http" });
     crate::quota::observe(acct, resp.headers(), epoch.quota);
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
@@ -729,6 +745,7 @@ where
         let (acct, upstream_model) = (selected.account, selected.model);
         tried.push(acct.id.clone());
         if let Err(e) = crate::oauth::ensure_ready(app, &acct).await {
+            tracker.attempt_result(401, Some("credential_refresh"));
             last = Some(fail(401, format!("token refresh failed: {e}")));
             continue;
         }
@@ -736,7 +753,17 @@ where
             Credential::OAuth(o) => Some(o.access_token.clone()),
             _ => None,
         };
-        match op(acct.clone(), upstream_model.clone()).await {
+        tracker.epoch = acct.attempt_epoch();
+        let (result, target) = MEDIA_TARGET
+            .scope(std::cell::Cell::new(None), async {
+                let result = op(acct.clone(), upstream_model.clone()).await;
+                (result, MEDIA_TARGET.with(std::cell::Cell::get))
+            })
+            .await;
+        if let Some((destination, transport)) = target {
+            tracker.upstream(destination, transport);
+        }
+        match result {
             Ok(v) => {
                 tracker.observe_wire(&v);
                 acct.record_ok_for(tracker.epoch);
@@ -749,6 +776,7 @@ where
                 return Ok(v);
             }
             Err(MediaError { status, body, request_fault }) => {
+                tracker.attempt_result(status, None);
                 tracker.observe_wire(&body);
                 if let Some(c) = tracker.usage_tap() {
                     c.headers(&HeaderMap::new(), status);

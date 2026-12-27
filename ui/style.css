@@ -1074,6 +1074,8 @@ button.u-sp-row:hover { background: var(--row-hover); }
 .q-pairs dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
 .q-pairs .mono { font-size: 12.5px; }
 .q-cache { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--fg-2); overflow-wrap: anywhere; }
+.q-tried li + li { margin-top: 10px; }
+.q-tried .meta { overflow-wrap: anywhere; }
 .q-tried { margin: 0; padding-left: 20px; font-size: 13.5px; }
 .block > p { text-wrap: pretty; overflow-wrap: anywhere; }
 

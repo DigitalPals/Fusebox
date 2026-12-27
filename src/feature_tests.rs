@@ -717,6 +717,13 @@ async fn model_groups_move_on_and_background_calls_go_elsewhere() {
     let (status, answer) = ask(&s, "client", "smart", &[]).await;
     assert_eq!(status, 200);
     assert!(answer.ends_with(":gpt-up"), "{answer}");
+    {
+        let recent = s.app.stats.recent.lock();
+        let routes = &recent.back().unwrap().routing_attempts;
+        assert_eq!(routes.first().unwrap().status, Some(404));
+        assert_eq!(routes.last().unwrap().status, Some(200));
+        assert_eq!(routes.last().unwrap().transport, Some("sse"));
+    }
     // The group is listed for clients.
     let models: Value = reqwest::Client::new()
         .get(format!("{}/v1/models", s.proxy.url))

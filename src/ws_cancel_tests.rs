@@ -599,6 +599,23 @@ async fn a_busy_first_frame_falls_back_to_http_but_never_after_output_or_on_a_ba
             let kinds: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
             assert_eq!(kinds, ["response.created", "response.output_text.delta", "response.completed"], "{name}");
             assert_eq!(http.len(), 1, "{name}");
+            let log = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(log) = app.stats.recent.lock().back().filter(|l| l.status == 200).cloned() {
+                        break log;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let attempts = &log.routing_attempts;
+            assert_eq!(attempts.len(), 2, "{name}");
+            assert_eq!(attempts[0].transport, Some("ws"));
+            assert!(attempts[0].status.is_some_and(|s| s >= 400));
+            assert_eq!(attempts[1].transport, Some("sse"));
+            assert_eq!(attempts[1].status, Some(200));
+            assert!(attempts.iter().all(|a| a.destination == Some("custom")));
             if name.starts_with("rate limit") {
                 assert_ne!(http[0], websocket[0], "{name}: a rate limit moves the turn to another account");
             }

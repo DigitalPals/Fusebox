@@ -525,6 +525,7 @@ async fn run(
             Err(Failure { error: (status, err), completed: false })
                 if !crate::proxy::ambiguous_upstream_status(status) && (status == 429 || status >= 500) =>
             {
+                tracker.attempt_result(status, None);
                 let (until, reason) = (Utc::now() + chrono::Duration::seconds(30), format!("{status}: embeddings"));
                 if status == 429 {
                     acct.rate_limit_for(tracker.epoch, &model, until, &reason);
@@ -640,6 +641,7 @@ async fn request(
     tracker: &mut Tracker,
 ) -> Result<Value, (u16, Value)> {
     tracker.attempt(acct);
+    tracker.embedding_route(acct, url);
     if let Some(c) = tracker.usage_tap() {
         c.model(model);
     }
@@ -701,6 +703,7 @@ async fn google(
     } else {
         5
     };
+    tracker.embedding_route(acct, &url);
     let mut jobs = texts.chunks(limit).enumerate().map(|(index, chunk)| {
         let mut req = if vertex {
             json!({"instances":chunk.iter().map(|t|json!({"content":t})).collect::<Vec<_>>(),"parameters":{"autoTruncate":false}})

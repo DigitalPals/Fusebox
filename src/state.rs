@@ -738,6 +738,62 @@ pub struct RoutingAttempt {
     pub account: String,
     pub reason: &'static str,
     pub previous_account: Option<String>,
+    /// Only fixed public host names or "custom". No part of a configured URL
+    /// (which can include a tenant name or a credential) is retained.
+    pub destination: Option<&'static str>,
+    pub transport: Option<&'static str>,
+    pub status: Option<u16>,
+    pub failure: Option<&'static str>,
+}
+
+impl RoutingAttempt {
+    pub fn new(account: &crate::accounts::Account) -> Self {
+        Self {
+            account_id: account.id.clone(),
+            account: account.label.clone(),
+            reason: "",
+            previous_account: None,
+            destination: None,
+            transport: None,
+            status: None,
+            failure: None,
+        }
+    }
+
+    pub fn selected(selection: &crate::affinity::Selected) -> Self {
+        Self {
+            reason: selection.reason,
+            previous_account: selection.previous_account.clone(),
+            ..Self::new(&selection.account)
+        }
+    }
+
+    pub fn destination(url: &str) -> &'static str {
+        const PUBLIC: &[&str] = &[
+            "api.anthropic.com",
+            "api.openai.com",
+            "chatgpt.com",
+            "chat.openai.com",
+            "generativelanguage.googleapis.com",
+            "aiplatform.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "api.kimi.com",
+            "api.kimi.ai",
+            "api.meta.ai",
+            "api.x.ai",
+            "cli-chat-proxy.grok.com",
+            "server.codeium.com",
+        ];
+        let Ok(parsed) = url::Url::parse(url) else { return "custom" };
+        let Some(host) = parsed.host_str() else { return "custom" };
+        if host.ends_with("-aiplatform.googleapis.com")
+            || (host.starts_with("aiplatform.") && host.ends_with(".rep.googleapis.com"))
+        {
+            return "aiplatform.googleapis.com";
+        }
+        PUBLIC.iter().copied().find(|h| *h == host).unwrap_or("custom")
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

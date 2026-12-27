@@ -54,7 +54,10 @@ impl UpstreamFailure {
     fn socket(operation: &'static str, error: &tungstenite::Error) -> Self {
         Self {
             operation,
-            status: 502,
+            status: match error {
+                tungstenite::Error::Http(response) if operation == "handshake" => response.status().as_u16(),
+                _ => 502,
+            },
             message: format!("codex websocket {operation} failed: {}", socket_error(error)),
             diagnostic: crate::diagnostics::Failure {
                 kind: "upstream_websocket",
@@ -117,6 +120,7 @@ async fn close_upstream(up: &mut Upstream, connection_id: &str, phase: &'static 
 
 struct Session {
     upstream: Option<(Arc<Account>, Upstream)>,
+    upstream_destination: &'static str,
     /// Response ids known to the current upstream socket.
     upstream_responses: HashSet<String>,
     /// Epoch of the last turn, so late quota events cannot undo a newer quota refresh.
@@ -144,6 +148,7 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             upstream: None,
+            upstream_destination: "custom",
             upstream_responses: HashSet::new(),
             upstream_quota_epoch: 0,
             upstream_identity_epoch: 0,
@@ -717,24 +722,10 @@ enum Native {
 async fn connect(
     app: &App,
     acct: &Arc<Account>,
-    client_headers: &HeaderMap,
-    session: &str,
-    model: &str,
-    service_tier: Option<&str>,
-    siwc: bool,
+    url: &str,
+    headers: Vec<(String, String)>,
 ) -> Result<Upstream, UpstreamFailure> {
-    let (url, mut headers) = crate::upstream::codex_ws_url_for(
-        acct,
-        &app.cfg(),
-        client_headers,
-        model,
-        service_tier,
-        siwc.then_some(session),
-    );
-    if !siwc {
-        crate::upstream::bind_codex_session(&mut headers, session);
-    }
-    let mut req = tungstenite::client::IntoClientRequest::into_client_request(url.as_str())
+    let mut req = tungstenite::client::IntoClientRequest::into_client_request(url)
         .map_err(|e| UpstreamFailure::socket("handshake", &e))?;
     for (k, v) in headers {
         if let (Ok(name), Ok(val)) =
@@ -996,7 +987,19 @@ async fn native_turn(
             return Native::Fallback("siwc_unavailable");
         }
         let service_tier = body["service_tier"].as_str();
-        match connect(app, &acct, headers, &provider_session, &upstream_model, service_tier, siwc).await {
+        let (url, mut upstream_headers) = crate::upstream::codex_ws_url_for(
+            &acct,
+            &app.cfg(),
+            headers,
+            &upstream_model,
+            service_tier,
+            siwc.then_some(&provider_session),
+        );
+        if !siwc {
+            crate::upstream::bind_codex_session(&mut upstream_headers, &provider_session);
+        }
+        sess.upstream_destination = crate::state::RoutingAttempt::destination(&url);
+        match connect(app, &acct, &url, upstream_headers).await {
             Ok(ws) => {
                 sess.upstream_siwc = siwc;
                 sess.upstream_siwc_generation = siwc_generation;
@@ -1008,6 +1011,12 @@ async fn native_turn(
             }
             Err(e) => {
                 e.log(&sess.connection_id, "handshake_fallback");
+                let mut attempt = crate::state::RoutingAttempt::selected(&selected);
+                attempt.destination = Some(sess.upstream_destination);
+                attempt.transport = Some("ws");
+                attempt.status = Some(e.status);
+                attempt.failure = Some("upstream_connect");
+                recovery.routes.push(attempt);
                 return Native::Fallback("connect_failed");
             }
         }
@@ -1065,7 +1074,9 @@ async fn native_turn(
     tracker.requested_speed(&payload);
     tracker.session(sess.key.as_deref(), sess.source, &cfg);
     tracker.latency_context(latency_context);
+    tracker.resume_routes(recovery);
     tracker.selected(&selected);
+    tracker.upstream(sess.upstream_destination, "ws");
     let quota_epoch = tracker.epoch.quota;
     sess.upstream_quota_epoch = quota_epoch;
     tracker.slot = Some(slot);
@@ -1102,6 +1113,8 @@ async fn native_turn(
         // A send only fails or times out with part of the message still unwritten, and the
         // socket is dropped here, so upstream never received the request: HTTP runs it once.
         sess.discard_upstream();
+        tracker.attempt_result(failure.status, Some("upstream_send"));
+        tracker.save_routes(recovery);
         tracker.cancel();
         return Native::Fallback("send_failed");
     }
@@ -1317,6 +1330,7 @@ async fn native_turn(
                 if uncommitted && !generate_false && elsewhere() {
                     recovery.skip = Some(acct.id.clone());
                     tracker.finish_fallback(status, &usage, Some(msg));
+                    tracker.save_routes(recovery);
                     return Native::Fallback("upstream_failed");
                 }
                 let body = json!({"error":{"message":msg,"type":"server_error","code":responses::error_code(status)}});
@@ -1357,6 +1371,8 @@ async fn native_turn(
                 if retry && uncommitted {
                     sess.discard_upstream();
                     close_upstream(&mut up, &sess.connection_id, "auth_rejected").await;
+                    tracker.attempt_result(status, None);
+                    tracker.save_routes(recovery);
                     tracker.cancel();
                     return Native::Retry;
                 }
@@ -1393,6 +1409,8 @@ async fn native_turn(
                         if uncommitted {
                             sess.discard_upstream();
                             close_upstream(&mut up, &sess.connection_id, "auth_rejected").await;
+                            tracker.attempt_result(status, None);
+                            tracker.save_routes(recovery);
                             tracker.cancel();
                             return Native::Retry;
                         }
@@ -1436,6 +1454,8 @@ async fn native_turn(
                 {
                     recovery.search_retried = true;
                     sess.upstream = Some((acct, up));
+                    tracker.attempt_result(status, None);
+                    tracker.save_routes(recovery);
                     tracker.cancel();
                     return Native::Retry;
                 }
@@ -1471,6 +1491,7 @@ async fn native_turn(
                 sess.discard_upstream();
                 close_upstream(&mut up, &sess.connection_id, reason).await;
                 tracker.finish_fallback(status, &usage, Some(msg));
+                tracker.save_routes(recovery);
                 return Native::Fallback(reason);
             }
         }
