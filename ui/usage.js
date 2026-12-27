@@ -176,7 +176,7 @@ const Usage = {
   filters: { provider: '', model: '', account: '', client: '', entrypoint: '' },
   stack: 'provider', metric: 'cost', period: '', hoverDay: null, dim: 'model', showAll: false, clientsAll: false,
   customError: '', folds: new Set(), bars: [], barAt: null,
-  summary: null, status: null, shown: null, entrypoints: null, speed: null,
+  summary: null, status: null, shown: null, entrypoints: null, speed: null, costDetails: null,
   // While something is selected: the same period without it (the rest of each bar, and
   // the other rows to choose from).
   base: null, baseEntrypoints: null, baseSpeed: null,
@@ -247,6 +247,7 @@ const USAGE_PARTS = {
   cost: () => (Usage.summary ? usageCostHTML() : Usage.loading || !Usage.loaded ? '<div class="u-wait" aria-busy="true" aria-label="Loading"><div class="skel"></div><div class="skel"></div></div>' : ''),
   where: () => (Usage.summary ? usageWhereHTML() : ''),
   tokens: () => (Usage.summary ? usageFold('tokens', 'Tokens and calls', usageTokensHTML) : ''),
+  costDetails: () => (Usage.summary ? usageFold('costDetails', 'Cache savings and speed premiums', usageCostDetailsHTML) : ''),
   speed: () => (Usage.summary && Usage.speed ? usageFold('speed', 'Speed and first token', usageSpeedHTML) : ''),
   days: () => (Usage.summary && !usageOneDay() ? usageFold('days', 'Compare providers or models over time', () => `<div id="usage-chart" class="u-chart">${usageChartHTML()}</div>`) : ''),
   clients: () => (Usage.summary ? usageFold('clients', 'Clients and the models they used', usageClientsHTML) : ''),
@@ -264,6 +265,11 @@ function usageFold(id, title, body) {
 function usageFoldOpen(id, open) {
   if (Usage.folds.has(id) === open) return;
   if (open) Usage.folds.add(id); else Usage.folds.delete(id);
+  if (id === 'costDetails') {
+    usageCancelRead(id);
+    Usage.costDetails = null;
+    if (open && !Usage.loading) usageReadCosts(Usage.sequence);
+  }
   usageRender(undefined, [id]);
 }
 // What a full render drew in each section, handed to the patcher by bindUsage.
@@ -280,7 +286,7 @@ function usageHTML() {
     ${usagePart('head')}
     ${usagePart('notices')}
     <div id="usage-results" class="usage-results" aria-busy="${Usage.loading}">${usagePart('cost')}${usagePart('where')}
-      <div class="u-more-parts">${['tokens', 'speed', 'days', 'clients', 'entrypoints', 'facts'].map(usagePart).join('')}</div></div>
+      <div class="u-more-parts">${['tokens', 'costDetails', 'speed', 'days', 'clients', 'entrypoints', 'facts'].map(usagePart).join('')}</div></div>
   </div>`;
 }
 // What is wrong, and what makes the figures too low.
@@ -532,6 +538,24 @@ function usageBarAt(i) {
 }
 
 // ---------------------------------------------------------------- the numbers behind it
+
+function usageCostDetailsHTML() {
+  const d = Usage.costDetails;
+  if (!d) return Usage.loading || usageReads.has('costDetails')
+    ? '<p class="note" role="status">Comparing saved prices…</p>'
+    : '<p class="note" role="status">Couldn’t load cost details. Try a shorter date range or refresh.</p>';
+  const total = d.calls;
+  const figure = (title, amount, calls, explanation) => {
+    const value = amount == null ? 'Unavailable' : amount > 0 && amount < 100000 ? '<$0.0001' : UsageTools.dollars(amount);
+    const coverage = calls > 0 && calls < total ? `<span class="meta">${usageCount(calls)} of ${usageCount(total)} calls</span>` : '';
+    return `<div><dt>${title}</dt><dd><span>${ux(value)}</span>${coverage}</dd><dd class="meta">${explanation}</dd></div>`;
+  };
+  const partial = d.cache_calls < total || d.speed_calls < total;
+  return `<dl class="u-comparisons">
+    ${figure('Cache savings', d.cache_savings_nanos, d.cache_calls, 'Price difference between cached and fresh input.')}
+    ${figure('Speed premium', d.speed_premium_nanos, d.speed_calls, 'Extra cost for Fast and Ultrafast compared with standard speed.')}
+  </dl>${partial ? '<p class="note">Estimates leave out calls without the required rates and calls kept only as totals.</p>' : ''}`;
+}
 
 function usageTokensHTML() {
   const t = usageCombined().totals || {}, tokens = t.tokens || {}, cost = t.estimated_cost_nanos, days = UsageTools.dates(Usage.range).length;
@@ -1276,10 +1300,11 @@ function usageForecastChanged() {
 }
 // What each read feeds.
 const USAGE_READ_PARTS = {
-  summary: ['head', 'notices', 'cost', 'where', 'tokens', 'speed', 'days', 'clients', 'entrypoints', 'facts'],
+  summary: ['head', 'notices', 'cost', 'where', 'tokens', 'costDetails', 'speed', 'days', 'clients', 'entrypoints', 'facts'],
   status: ['notices', 'facts', 'collection'],
   entrypoints: ['where', 'entrypoints'],
   speed: ['where', 'speed'],
+  costDetails: ['costDetails'],
   base: ['cost', 'where', 'tokens'], baseEntrypoints: ['where'], baseSpeed: ['where'],
 };
 const USAGE_LOAD_PARTS = USAGE_READ_PARTS.summary;
@@ -1304,7 +1329,7 @@ function usageCancelReads() {
 function usageSuspendReads() {
   ++Usage.sequence;
   usageCancelReads();
-  Usage.loading = false; Usage.loaded = false;
+  Usage.loading = false; Usage.loaded = false; Usage.costDetails = null;
 }
 async function usageRead(field, path, sequence) {
   usageCancelRead(field);
@@ -1327,10 +1352,15 @@ async function usageRead(field, path, sequence) {
     if (active) usageRender(undefined, USAGE_READ_PARTS[field]);
   }
 }
+// Read saved prices only while the section is open. Let the usual dashboard
+// reads finish first so this scan never occupies one of their reader slots.
+function usageReadCosts(sequence) {
+  return usageRead('costDetails', `/usage/cost-details?${usageQuery()}`, sequence);
+}
 async function usageLoad() {
   const u = Usage, sequence = ++u.sequence, on = usageFilters();
   usageCancelReads();
-  u.loading = true; u.error = ''; u.loaded = true;
+  u.loading = true; u.error = ''; u.loaded = true; u.costDetails = null;
   usageRender(undefined, USAGE_LOAD_PARTS);
   try {
     const query = usageQuery();
@@ -1346,7 +1376,13 @@ async function usageLoad() {
       ...(on.join() === 'model' ? [usageRead('baseSpeed', `/usage/speed?${usageQuery({})}`, sequence)] : []),
     ]);
   } catch (e) { if (sequence === u.sequence) u.error = e.message === 'locked' ? 'Management authentication required.' : e.message; }
-  finally { if (sequence === u.sequence) { u.loading = false; usageRender(undefined, USAGE_LOAD_PARTS); } }
+  finally {
+    if (sequence === u.sequence) {
+      u.loading = false;
+      if (u.summary && u.folds.has('costDetails')) usageReadCosts(sequence);
+      usageRender(undefined, USAGE_LOAD_PARTS);
+    }
+  }
   if (sequence === u.sequence && u.summary) await usageReadHours(sequence);
 }
 // One day's cost by the hour, when the forecast doesn't say: for another day than today,

@@ -638,6 +638,78 @@ impl Summary {
     }
 }
 
+/// Keep the usual dashboard on its rollups. Only this expanded section needs
+/// per-call price snapshots. Shares the combined view's filters and winners.
+pub(super) fn cost_details(conn: &Connection, q: &Query) -> Result<Value> {
+    use crate::usage::{pricing::Snapshot, types::Tokens};
+    #[derive(Default)]
+    struct Estimate {
+        calls: i64,
+        nanos: i128,
+    }
+    impl Estimate {
+        fn add(&mut self, amount: Option<i64>) {
+            if let Some(amount) = amount {
+                self.calls += 1;
+                self.nanos += i128::from(amount);
+            }
+        }
+        fn value(&self) -> Option<i64> {
+            (self.calls > 0).then(|| i64::try_from(self.nanos).ok()).flatten()
+        }
+    }
+
+    let r = range(q)?;
+    let (where_sql, values) = filter(q, &r, "o");
+    let where_sql = combined(conn, &where_sql)?;
+    // Calls reduced to retained totals have no rate card. Count these for
+    // coverage in the same read transaction, never as zero-dollar savings.
+    let mut kept = Summary::new(r.tz.clone());
+    kept.kept(conn, q, &r, q.entrypoint.is_some())?;
+    let mut calls = kept.totals.observations;
+    let (mut cache, mut speed) = (Estimate::default(), Estimate::default());
+    let mut decoder = codec::Decoder::new(conn);
+    let mut statement = conn.prepare(&format!(
+        "SELECT o.cost_nanos,x.snapshot_json,o.input,o.cache_read,o.cache_write,o.write_1h,o.output,x.payload
+         FROM usage_entries o INDEXED BY usage_entries_event_time JOIN usage_observations x ON x.id=o.id
+         WHERE {where_sql}"
+    ))?;
+    let mut rows = statement.query(rusqlite::params_from_iter(values))?;
+    while let Some(row) = rows.next()? {
+        read::check()?;
+        calls += 1;
+        if row.get_ref(0)? == rusqlite::types::ValueRef::Null {
+            continue;
+        }
+        let snapshot: Snapshot = serde_json::from_str(&decoder.decode(row.get_ref(1)?)?)?;
+        if snapshot.rate.is_none() {
+            continue;
+        }
+        let details = if snapshot.t3_rates() {
+            let tokens = Tokens {
+                input: row.get(2)?,
+                cache_read: row.get(3)?,
+                cache_write: row.get(4)?,
+                write_1h: row.get(5)?,
+                output: row.get(6)?,
+                ..Default::default()
+            };
+            snapshot.comparisons(&tokens, false)
+        } else {
+            // Legacy provider pricing also needs region and all write lifetimes.
+            let o: Observation = serde_json::from_str(&decoder.decode(row.get_ref(7)?)?)?;
+            snapshot.comparisons(&o.tokens, matches!(o.inference_geo.as_deref(), Some("us" | "us-only")))
+        };
+        cache.add(details.cache_savings);
+        speed.add(details.speed_premium);
+    }
+    Ok(json!({
+        "calls": calls,
+        "cache_savings_nanos": cache.value(), "cache_calls": cache.calls,
+        "speed_premium_nanos": speed.value(), "speed_calls": speed.calls,
+    }))
+}
+
 pub(super) fn summary(conn: &Connection, q: &Query) -> Result<Value> {
     summary_with(conn, q, true)
 }

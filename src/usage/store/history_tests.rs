@@ -136,6 +136,60 @@ async fn retain(store: &Store, before: i64) {
 }
 
 #[tokio::test]
+async fn cost_comparisons_follow_combined_filters_and_show_coverage_after_retention() {
+    let p = temp("comparisons");
+    let store = Store::open(&p, 64, 3650, None).unwrap();
+    let at = at("2026-10-01T04:20:00Z");
+    let mut fast = call("proxy", "fast", "openai", at);
+    fast.response_id = Some("shared".into());
+    fast.set_requested_speed(Some("priority"));
+    fast.account_id = Some("personal".into());
+    let mut imported = call("codex", "duplicate", "openai", at + 1);
+    imported.response_id = fast.response_id.clone();
+    let mut unknown = call("proxy", "unpriced", "openai", at + 2);
+    unknown.actual_model = Some("custom-unknown".into());
+    let mut regular = call("proxy", "regular", "anthropic", at + 3);
+    regular.entrypoint = Some("cli".into());
+    store.call(move |c| insert_batch(c, &[fast, imported, unknown, regular])).await.unwrap();
+
+    let q = Query { start: Some("2026-10-01".into()), end: Some("2026-10-02".into()), ..Default::default() };
+    let both = store.cost_details(q.clone()).await.unwrap();
+    let premium = 1000 * 2000 + 100 * 100 + 10 * 2500 + 100 * 10_000;
+    assert_eq!(
+        both,
+        json!({"calls":3, "speed_calls":2,"speed_premium_nanos":premium,
+        "cache_calls":2,"cache_savings_nanos":100 * (1900 * 2 + 2700)})
+    );
+    for (filter, calls, covered) in [
+        (Query { account: Some("personal".into()), ..q.clone() }, 1, 1),
+        (Query { source: Some("codex".into()), ..q.clone() }, 0, 0),
+        (Query { provider: Some("openai".into()), ..q.clone() }, 2, 1),
+        (Query { entrypoint: Some("cli".into()), ..q.clone() }, 1, 1),
+        (Query { model: Some("custom-unknown".into()), ..q.clone() }, 1, 0),
+    ] {
+        let values = store.cost_details(filter.clone()).await.unwrap();
+        assert_eq!(values["calls"], calls);
+        assert_eq!(values["calls"], store.dashboard(filter).await.unwrap()["combined"]["totals"]["observations"]);
+        assert_eq!(values["speed_calls"], covered);
+        assert_eq!(values["cache_calls"], covered);
+        assert_eq!(values["cache_savings_nanos"].is_null(), covered == 0);
+    }
+    retain(&store, at + 2).await;
+    assert_eq!(
+        store.cost_details(q.clone()).await.unwrap(),
+        json!({"calls":3,
+        "speed_calls":1,"speed_premium_nanos":0, "cache_calls":1,"cache_savings_nanos":270000})
+    );
+    retain(&store, at + 4).await;
+    assert_eq!(
+        store.cost_details(q).await.unwrap(),
+        json!({"calls":3,
+        "speed_calls":0,"speed_premium_nanos":null, "cache_calls":0,"cache_savings_nanos":null})
+    );
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn past_days_and_months_read_the_same_after_their_records_are_deleted() {
     let p = temp("parity");
     let store = Store::open(&p, 64, 3650, None).unwrap();

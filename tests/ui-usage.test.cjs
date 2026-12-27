@@ -1161,3 +1161,51 @@ test('Codex active and archived folders have independent opt-ins, drafts and pri
   assert.doesNotMatch(html(), /data-usage-import=/);
   assert.match(html(), /Codex archive/);
 });
+
+test('cost comparisons show priced zero, partial coverage and unavailable estimates separately', () => {
+  const d = dashboard();
+  d.seed({ summary: { combined: {} }, costDetails: { calls: 5, cache_savings_nanos: 8_500_000_000, cache_calls: 3, speed_premium_nanos: 0, speed_calls: 5 } });
+  assert.doesNotMatch(d.run('USAGE_PARTS.costDetails()'), /\$8\.50/);
+  d.run('Usage.folds.add("costDetails")');
+  let html = d.run('USAGE_PARTS.costDetails()');
+  assert.match(html, /Cache savings<.*\$8\.50.*3 of 5 calls/);
+  assert.match(html, /Speed premium<.*\$0\.00.*Fast and Ultrafast/);
+  assert.match(html, /kept only as totals/);
+  d.seed({ costDetails: { calls: 5, cache_savings_nanos: null, cache_calls: 0, speed_premium_nanos: null, speed_calls: 0 } });
+  html = d.run('USAGE_PARTS.costDetails()');
+  assert.equal((html.match(/Unavailable/g) || []).length, 2);
+  assert.doesNotMatch(html, /\$0\.00/);
+});
+
+test('saved prices load on demand, follow filters and ignore a late answer after closing', async () => {
+  const pending = pendingApi(true);
+  const d = dashboard({ api: pending.api });
+  d.seed({ summary: { combined: {} } });
+  d.run('usageFoldOpen("costDetails", true)');
+  assert.equal(pending.calls.length, 1);
+  assert.match(pending.calls[0].endpoint, /^\/usage\/cost-details\?start=/);
+  assert.match(d.run('usageCostDetailsHTML()'), /Comparing saved prices/);
+  const update = d.run('usageSetFilters({model: "gpt-6.1-sol"})');
+  assert.ok(pending.calls[0].signal.aborted);
+  for (const call of pending.calls.slice(1)) call.resolve({ combined: {} });
+  await update;
+  const filtered = pending.calls.at(-1);
+  assert.match(filtered.endpoint, /^\/usage\/cost-details\?.*model=gpt-6.1-sol/);
+  filtered.resolve({ calls: 1, cache_savings_nanos: 2_000_000_000, cache_calls: 1, speed_premium_nanos: 0, speed_calls: 1 });
+  await new Promise(setImmediate);
+  pending.calls[0].resolve({ calls: 99 });
+  await new Promise(setImmediate);
+  assert.match(d.run('usageCostDetailsHTML()'), /\$2\.00/);
+  d.run('usageFoldOpen("costDetails", false); usageFoldOpen("costDetails", true); usageFoldOpen("costDetails", false)');
+  const closed = pending.calls.at(-1);
+  assert.ok(closed.signal.aborted);
+  closed.resolve({ calls: 4 });
+  await new Promise(setImmediate);
+  assert.equal(d.run('Usage.costDetails'), null);
+  d.run('usageFoldOpen("costDetails", true)');
+  pending.calls.at(-1).reject(new Error('private database details'));
+  await new Promise(setImmediate);
+  const error = d.run('usageCostDetailsHTML()');
+  assert.match(error, /Couldn’t load cost details/);
+  assert.doesNotMatch(error, /private database details|\$2\.00/);
+});

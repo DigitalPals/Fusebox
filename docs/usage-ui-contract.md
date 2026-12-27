@@ -220,6 +220,16 @@ renders Unpriced; a literal zero renders $0.00. All server strings are escaped.
 Facets should represent the complete selectable filter domain for the range,
 not only the current observation page.
 
+## GET /api/usage/cost-details
+
+Activity reads this only while **Cache savings and speed premiums** is open. It uses the dashboard's combined accounting, range and filters, including `entrypoint`. The response contains only aggregate values.
+
+- `calls` counts all matching calls, including those kept only as totals.
+- `cache_savings_nanos` and `speed_premium_nanos` sum the comparisons made using saved rates. A missing comparison or an amount outside signed 64-bit range returns `null`.
+- `cache_calls` and `speed_calls` count calls included in each figure. A known standard-speed call contributes zero to the premium.
+
+Closing the section cancels its read. The usual dashboard refresh can still finish if this query times out. See [the calculation](usage-costs.md#cache-savings-and-speed-premiums).
+
 ## GET /api/usage/summary — retired
 
 This management-authenticated route returns **410 Gone**, including when analytics

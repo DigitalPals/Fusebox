@@ -1124,6 +1124,10 @@ button.u-row:not(:disabled):hover, .u-row.on { background: var(--row-hover); }
 .u-n-w { display: none; }
 
 /* the numbers behind it, folded */
+.u-comparisons { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 18px 30px; margin: 0; }
+.u-comparisons dt { color: var(--fg-2); font-size: 13px; }
+.u-comparisons dd { margin: 3px 0 0; }
+.u-comparisons dd:first-of-type { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font-size: 20px; font-weight: 500; }
 .u-more-parts { border-bottom: 1px solid var(--line); }
 .u-more-parts .fold-body { gap: 16px; padding: 4px 0 24px; }
 .u-how .fold { border: 0; } .u-how .fold > summary { justify-content: flex-start; gap: 10px; padding: 6px 0; font-weight: 400; color: var(--fg-2); }
