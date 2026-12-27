@@ -1122,7 +1122,7 @@ pub fn observe_meta_frame_for(acct: &Account, v: &Value, epoch: crate::accounts:
         return;
     }
     let reading = readings::meta(v);
-    let Some(mut st) = acct.attempt_state(epoch) else { return };
+    let Some(mut st) = acct.quota_attempt_state(epoch) else { return };
     if reading.tier.is_some() {
         st.quota.meta_tier = reading.tier;
     }
@@ -1130,9 +1130,7 @@ pub fn observe_meta_frame_for(acct: &Account, v: &Value, epoch: crate::accounts:
     if windows.is_empty() {
         return;
     }
-    if !st.quota_refreshing {
-        st.set_quota(windows, None);
-    }
+    st.set_quota(windows, None);
 }
 
 /// Keeps quota and model lists fresh for signed-in Claude, ChatGPT and Meta accounts.

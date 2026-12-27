@@ -896,6 +896,27 @@ fn a_reset_clears_exhaustion_the_proxy_detected() {
 }
 
 #[test]
+fn a_banked_claim_keeps_new_nonquota_refusals_but_discards_pending_quota() {
+    let (_temp, app, acct) = fixture(Provider::Claude, 1);
+    let model = "claude-sonnet-5-5";
+    let until = Utc::now() + chrono::Duration::minutes(1);
+    let before = acct.attempt_epoch();
+    let guard = QuotaGuard::new(&app, &acct, "account-1");
+    let during = acct.attempt_epoch();
+    acct.rate_limit_for(before, model, until, "old rate limit");
+    assert!(acct.state.lock().cooldowns.is_empty());
+    acct.exhaust_for(during, model, until, "uncertain quota");
+    assert!(acct.state.lock().quota_cooldowns.is_empty());
+    acct.rate_limit_for(during, model, until, "new rate limit");
+    drop(guard);
+    acct.exhaust_for(during, model, until, "stale quota");
+    let st = acct.state.lock();
+    assert!(st.quota_cooldowns.is_empty());
+    assert_eq!(st.cooldowns.get(model), Some(&until));
+    assert_eq!(st.last_error(Utc::now()), Some("new rate limit"));
+}
+
+#[test]
 fn authoritative_refresh_recovers_routing_and_retains_overload() {
     let (_temp, app, acct) = fixture(Provider::Claude, 1);
     crate::quota::usage(&mut acct.state.lock(), Provider::Claude, &claude_usage());

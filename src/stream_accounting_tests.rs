@@ -705,6 +705,10 @@ async fn a_reset_invalidates_pending_stream_observers_but_a_poll_allows_new_refu
     let fresh = account.attempt_epoch();
     account.state.lock().quota_epoch += 1;
     let later = Utc::now() + Duration::minutes(5);
+    account.cool_for(stale, model, later, "503: embeddings");
+    assert!(account.cooling_until(model).is_none());
+    account.cool_for(fresh, model, later, "503: embeddings");
+    assert_eq!(account.cooling_until(model), Some(later));
     account.rate_limit_for(fresh, model, later, "new limit");
     account.record_ok_for(stale);
     account.rate_limit_for(stale, model, later + Duration::hours(1), "old limit");

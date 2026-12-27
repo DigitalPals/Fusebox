@@ -530,7 +530,7 @@ async fn run(
                 if status == 429 {
                     acct.rate_limit_for(tracker.epoch, &model, until, &reason);
                 } else {
-                    acct.cool(Some(&model), until, &reason);
+                    acct.cool_for(tracker.epoch, &model, until, &reason);
                 }
                 last = Some((status, err));
             }

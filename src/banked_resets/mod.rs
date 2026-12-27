@@ -546,6 +546,7 @@ impl QuotaGuard {
         for a in &accounts {
             let mut st = a.state.lock();
             st.quota_epoch += 1;
+            st.reset_epoch += 1;
             st.quota_refreshing = true;
         }
         Self { accounts, account: account.into() }

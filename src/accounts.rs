@@ -1454,7 +1454,7 @@ impl Account {
         claim: &'static str,
         resets: DateTime<Utc>,
     ) {
-        let Some(mut st) = self.attempt_state(epoch) else { return };
+        let Some(mut st) = self.quota_attempt_state(epoch) else { return };
         let now = Utc::now();
         st.limit_claims.retain(|_, named| named.until > now);
         st.limit_claims.insert(model.to_string(), LimitClaim { until, claim, resets });
@@ -1518,11 +1518,17 @@ impl Account {
     /// usage accounting or credential rejection, both of which must still run.
     pub fn attempt_state(&self, epoch: AttemptEpoch) -> Option<parking_lot::MutexGuard<'_, AccountState>> {
         let st = self.state.lock();
-        (st.reset_epoch == epoch.reset && !st.quota_refreshing).then_some(st)
+        (st.reset_epoch == epoch.reset).then_some(st)
+    }
+
+    /// During a banked claim, an attempt already waiting for a slot can
+    /// start. Its quota is uncertain, but unrelated refusals still count.
+    pub fn quota_attempt_state(&self, epoch: AttemptEpoch) -> Option<parking_lot::MutexGuard<'_, AccountState>> {
+        self.attempt_state(epoch).filter(|st| !st.quota_refreshing)
     }
 
     pub fn exhaust_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
-        let Some(mut st) = self.attempt_state(epoch) else { return };
+        let Some(mut st) = self.quota_attempt_state(epoch) else { return };
         if !self.account_on_hold_locked(&st) {
             st.quota_cooldowns.insert(model.to_string(), until);
             st.pause_error(reason, true, model, until);
@@ -1558,7 +1564,7 @@ impl Account {
                 siblings.push(candidate);
             }
         }
-        let Some(mut st) = self.attempt_state(epoch) else { return };
+        let Some(mut st) = self.quota_attempt_state(epoch) else { return };
         if !self.account_on_hold_locked(&st) {
             for sibling in siblings {
                 let slot = st.quota_cooldowns.entry(sibling).or_insert(until);
@@ -1571,11 +1577,18 @@ impl Account {
     /// Pauses the account (or one model) for a problem that stays shown until a
     /// request succeeds, such as a sign-in or permission problem (stalls use `stall`).
     pub fn cool(&self, model: Option<&str>, until: DateTime<Utc>, reason: &str) {
-        let mut st = self.state.lock();
-        if self.account_on_hold_locked(&st) {
+        self.cool_locked(&mut self.state.lock(), model.unwrap_or("*"), until, reason);
+    }
+
+    pub fn cool_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
+        let Some(mut st) = self.attempt_state(epoch) else { return };
+        self.cool_locked(&mut st, model, until, reason);
+    }
+
+    fn cool_locked(&self, st: &mut AccountState, key: &str, until: DateTime<Utc>, reason: &str) {
+        if self.account_on_hold_locked(st) {
             return;
         }
-        let key = model.unwrap_or("*");
         st.cooldowns.insert(key.to_string(), until);
         st.limit_pauses.remove(key);
         st.set_error(reason);
