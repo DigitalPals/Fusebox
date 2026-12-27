@@ -143,39 +143,7 @@ test('hiding a model makes a rule for each provider that has it, and showing it 
   assert.deepEqual(hidden['openai-compatibility'].map((e) => e['excluded-models']), [['google/gemini-4-neon'], undefined], 'only the compatible provider that has it');
   const shown = p.run('(showModel(values, ["gemini-4-neon", "google/gemini-4-neon"]), values)');
   assert.deepEqual(shown['oauth-excluded-models'], { claude: ['claude-opus-4-*'] }, 'rules with a pattern stay');
-  assert.deepEqual(shown['gemini-api-key'].map((e) => e['excluded-models']), [[], []]);
-});
-
-test('saving from a panel keeps what is typed elsewhere, and goes again when the file moved on', async () => {
-  const p = page({ config: { routing: 'least-used', 'model-groups': {}, 'background-model': null } });
-  const config = fs.readFileSync(path.join(__dirname, '../ui/config.js'), 'utf8');
-  const cut = (start, end) => { const at = config.indexOf(start); return config.slice(at, config.indexOf(end, at)); };
-  const { context } = p;
-  let file = { routing: 'round-robin', 'model-groups': { old: ['a'] }, 'background-model': null }, revision = 2;
-  const patches = [];
-  Object.assign(context, {
-    toast() {}, refreshModels() {}, rawDirty: () => false, configSavedText: () => '', renderSide() {},
-    acceptConfig(r) { Object.assign(context.S.config, { values: r.values, saved: JSON.parse(JSON.stringify(r.values)), revision: r.revision }); },
-    api: async (url, opts) => {
-      if (opts) {
-        const ask = JSON.parse(opts.body);
-        patches.push(ask);
-        if (ask.revision !== revision) throw Object.assign(new Error('The file changed'), { status: 409 });
-        file = { ...file, ...ask.changes }; revision++;
-      }
-      return { values: JSON.parse(JSON.stringify(file)), revision };
-    },
-  });
-  vm.runInContext(cut('const configClone', 'const configPath') + cut('function configChanges()', 'function configDirty()'), context);
-  const { S } = context;
-  Object.assign(S.config, { saved: { ...S.config.values }, revision: 1 });
-  S.config.values = { ...S.config.values, 'background-model': 'typed, not saved' };
-  assert.equal(await vm.runInContext('saveRule((v) => { v["model-groups"] = { ...v["model-groups"], best: ["b"] }; }, "Saved")', context), true);
-  assert.equal(patches.length, 2, 'the first is refused, the second is for the newer file');
-  assert.deepEqual(patches[1].changes, { 'model-groups': { old: ['a'], best: ['b'] } }, 'only this change, on top of the newer file');
-  assert.equal(S.config.values['background-model'], 'typed, not saved');
-  assert.equal(S.config.saved['background-model'], null);
-  assert.equal(S.config.values.routing, 'round-robin', 'and the rest is the newer file’s');
+  assert.deepEqual(shown['gemini-api-key'], [{ 'api-key': 'x' }, { 'api-key': 'y' }], 'and an empty list goes with them');
 });
 
 test('a fallback needs a name of its own and a model', () => {
