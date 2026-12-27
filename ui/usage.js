@@ -279,7 +279,9 @@ function usageNoticesHTML() {
   const u = Usage, state = u.status?.health?.state;
   if (state === 'disabled') return `<div class="notice usage-message"><span class="grow">Usage history is switched off, so there is nothing to show here.</span><a class="btn sm" href="#/settings/usage">Open settings</a></div>`;
   const history = usageButton('open-collection', 'Open usage history', '', false, 'btn sm');
-  const trouble = { error: 'Usage isn’t being recorded. Requests still work.', stopped: 'Usage isn’t being recorded. Requests still work.', degraded: 'Some usage may be missing: not everything could be recorded.' }[state];
+  // Records lost now deserve a warning; an unclean stop in the past is told under the numbers.
+  const h = u.status?.health || {}, losing = Number(h.dropped || 0) + Number(h.rejected || 0) + Number(h.writer_errors || 0) > 0;
+  const trouble = { error: 'Usage isn’t being recorded. Requests still work.', stopped: 'Usage isn’t being recorded. Requests still work.', degraded: losing && 'Some usage may be missing: not everything could be recorded.' }[state];
   const stale = usageStaleLine();
   return `${u.error ? `<div class="notice usage-message err" role="alert"><span class="grow">${S.private ? 'Usage could not be loaded. Try refreshing.' : ux(u.error)}</span>${usageButton('refresh', 'Retry', '', false, 'btn sm')}</div>` : ''}
     ${trouble ? `<div class="notice usage-message warn"><span class="grow">${trouble}</span>${history}</div>` : ''}
@@ -539,6 +541,7 @@ function usageFactsHTML() {
     Number(reasons.unknown_model) ? `<span>${usageCount(reasons.unknown_model)} ${reasons.unknown_model === 1 ? 'call used a model' : 'calls used models'} without a known price. You can set prices in the settings file, under usage.pricing-overrides.</span>` : '',
     first ? `<span>Fusebox has counted since ${ux(UsageTools.dayLabel(UsageTools.localDate(Number(first), Usage.timezone)))}. Anything before that comes from imported history.</span>` : '',
     from && Usage.range.start < from ? `<span>${ux(`Before ${UsageTools.dayLabel(from)}, calls are kept as totals: retention deleted their individual records and kept their cost and tokens`)}</span>` : '',
+    Usage.status?.health?.recovery_warning ? '<span>Fusebox was once stopped without warning. A few requests from just before that may be missing.</span>' : '',
     `<span>Price list</span> <span class="mono">${ux(Usage.summary?.pricing?.version || Usage.status?.pricing?.version || 'unknown')}</span>`,
   ];
   return `<ul class="u-facts">${lines.filter(Boolean).map((l) => `<li>${l}</li>`).join('')}</ul>

@@ -1109,6 +1109,12 @@ test('what stops the counting is said on the page, with the way to it', () => {
   const d = dashboard();
   d.seed({ status: { health: { state: 'error' } } });
   assert.match(d.run('usageNoticesHTML()'), /Usage isn’t being recorded\. Requests still work\.[\s\S]*data-usage-act="open-collection"/);
+  d.seed({ status: { health: { state: 'degraded', dropped: 3 } } });
+  assert.match(d.run('usageNoticesHTML()'), /not everything could be recorded/);
+  // An unclean stop in the past is no news every day: it is told with what the numbers count.
+  d.seed({ status: { health: { state: 'degraded', dropped: 0, recovery_warning: 'Previous unclosed writer sessions' } } });
+  assert.equal(d.run('usageNoticesHTML()').trim(), '');
+  assert.match(d.run('usageFactsHTML()'), /once stopped without warning/);
   d.seed({ status: { health: { state: 'healthy' }, collectors: [{ id: 'x', label: 'Laptop', state: 'offline', covered_sources: ['codex'] }] } });
   assert.match(d.run('usageNoticesHTML()'), /Laptop has not synced yet, so its recent Codex history may be missing/);
   d.seed({ status: { health: { state: 'disabled' } }, error: 'Usage analytics is disabled' });

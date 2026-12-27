@@ -1429,6 +1429,8 @@
       "Calls ▾": "调用 ▾",
       "↳ Fast": "↳ 快速",
       "↳ Standard": "↳ 标准",
+      "Fusebox was once stopped without warning.": "Fusebox 曾经意外停止过。",
+      "A few requests from just before that may be missing.": "在那之前的少数请求可能缺失。",
       "A new conversation.": "一个新对话。",
       "It went to an account with a saved reset that ends soon, so that its limit is used first.": "它交给了一个保存的重置即将到期的账号，以便先用掉它的限额。",
       "The conversation stays there.": "对话会留在那里。",
