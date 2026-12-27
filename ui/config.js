@@ -552,7 +552,7 @@ function clientIdentitiesHTML() {
     <p class="note">It learns these from clients that have “Learn from this client” switched on. Forget drops what it learned and keeps the versions set in the file.</p>
     <div class="actions"><button type="button" class="btn" data-config-act="identity-reload"${c.identitiesBusy ? ' disabled' : ''}>Read again</button>
     <button type="button" class="btn" data-config-act="identity-reset"${c.identitiesBusy ? ' disabled' : ''}>Forget what it learned</button></div>
-    ${c.identitiesError ? `<p class="note err" role="alert">${esc(c.identitiesError)}</p>` : ''}
+    ${c.identitiesError ? `<p class="note err" role="alert">${esc(privateError(c.identitiesError))}</p>` : ''}
     <details class="cfg-more" data-cfg-open="identities"${c.opens?.identities ? ' open' : ''}><summary>Versions, and where they come from</summary><pre class="code">${esc(details)}</pre></details>`;
 }
 
@@ -744,7 +744,7 @@ function configYamlHTML() {
   }
   if (r.text == null) {
     if (!r.failed) loadRawConfig();
-    return r.failed ? `<p class="note err" role="alert">${esc(r.failed)}</p>` : `<div class="skel-rows" aria-busy="true" aria-label="Loading">${'<div class="skel"></div>'.repeat(4)}</div>`;
+    return r.failed ? `<p class="note err" role="alert">${esc(privateError(r.failed))}</p>` : `<div class="skel-rows" aria-busy="true" aria-label="Loading">${'<div class="skel"></div>'.repeat(4)}</div>`;
   }
   return `<label class="sr-only" for="cfg-yaml">config.yaml</label>
     <textarea id="cfg-yaml" class="editor" spellcheck="false" autocapitalize="off" autocomplete="off">${esc(r.text)}</textarea>`;

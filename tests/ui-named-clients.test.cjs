@@ -942,3 +942,17 @@ test('a new client that couldn’t be saved after its panel was closed is said, 
   assert.ok(html.includes('disk full') && html.includes('value="Kitchen"'));
   assert.equal(page.run('editsWaiting()'), true, 'loading the page again asks about the name');
 });
+
+test('what is done for one client leaves another one’s failed save alone', () => {
+  const page = clients({ 'named-clients': [desk, whombat] });
+  page.S.side = { kind: 'client', id: 'whombat-cybex' };
+  const fail = () => { page.named.failed = { part: 'budget', id: 'desk', lines: ['Not saved.'] }; };
+  for (const act of ["namedAction('named-remove', 'whombat-cybex')", "namedAction('named-keep', 'whombat-cybex')", "namedAction('named-undo', 'whombat-cybex', { dataset: { section: 'budget' } })", "settledPart('budget')"]) {
+    fail();
+    page.run(act);
+    assert.equal(page.named.failed?.id, 'desk', act);
+  }
+  page.S.side = { kind: 'client', id: 'desk' };
+  page.run("namedAction('named-undo', 'desk', { dataset: { section: 'budget' } })");
+  assert.equal(page.named.failed, null);
+});

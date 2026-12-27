@@ -214,7 +214,7 @@ function modelsHTML() {
   loadModelRules();
   return `<form id="config-form" class="models-page" novalidate aria-label="Models">
     <div class="page-head"><div><h1 class="h-page">Models</h1><p class="lead">Every model your accounts can use. Open one to try it, hide it, or see which account answers next.</p></div><span class="grow"></span><button class="btn" type="button" data-act="add-model">Add a model</button></div>
-    <div id="models-note">${removedNoteHTML()}</div>
+    <div id="models-note">${modelsNoteHTML()}</div>
     <section class="sec" id="models-fallbacks" aria-labelledby="fallbacks-title"><div class="sec-head"><h2 class="h-sec" id="fallbacks-title">Fallbacks</h2><span class="grow"></span><button class="linkbtn" type="button" data-act="edit-fallback" data-id="">New fallback</button><span id="fallback-new-mark">${newFallbackMark()}</span></div>
       <div class="card m-sets"><div id="models-groups">${groupsCardHTML()}</div><div id="models-background">${backgroundHTML()}</div></div></section>
     <section class="sec" aria-labelledby="all-models-title"><div class="sec-head"><h2 class="h-sec" id="all-models-title">All models</h2><span class="meta" id="models-count">${modelsCountText()}</span><span class="grow"></span>
@@ -254,8 +254,7 @@ function modelsPrivacy() {
 }
 
 function patchModels() {
-  settleFixes();
-  patchChanged('models-note', removedNoteHTML);
+  patchChanged('models-note', modelsNoteHTML);
   patchChanged('models-groups', groupsCardHTML);
   patchChanged('fallback-new-mark', newFallbackMark);
   patchChanged('models-count', modelsCountText);
@@ -263,6 +262,7 @@ function patchModels() {
   patchModelList();
 }
 
+const modelsNoteHTML = () => removedNoteHTML() + lostFixesHTML();
 // Models someone added that Fusebox has since learned, and so took off the list.
 function removedNoteHTML() {
   const seen = Date.parse(store.get('removedSeen') || '') || 0;
@@ -791,7 +791,7 @@ const plainFallback = (g) => (g ? { models: [...groupModels(g)], balance: groupB
 const fallbackIn = (groups, name) => plainFallback(groups && Object.hasOwn(groups, name) ? groups[name] : null);
 // What is being edited. `seen` holds each fallback by name as the person last saw it.
 const fallbackDraft = (id, g = fallbackIn(fallbacks(), id)) => ({ id, name: id, models: [...(g?.models || [])], balance: !!g?.balance, add: '', err: '', busy: false, confirm: false, conflict: null, seen: id ? { [id]: g } : {} });
-const fallbackTouched = (f) => f.name !== f.id || !!f.add || !sameValue({ models: f.models, balance: f.balance }, f.id ? f.seen[f.id] : { models: [], balance: false });
+const fallbackTouched = (f) => f.name !== f.id || !!f.add || !sameValue({ models: f.models, balance: f.balance }, (f.id && f.seen[f.id]) || { models: [], balance: false });
 
 // Changes to a fallback, by its name ('' for a new one), whose panel was closed before they
 // were saved: they are there when it is opened again. Cancel and Save end them.
@@ -809,6 +809,7 @@ SIDES.fallback = {
     if (S.fallback?.id !== id) S.fallback = fallbackDrafts[id] || fallbackDraft(id);
     delete fallbackDrafts[id];
     S.fallback.confirm = false;
+    fallbackMoved(); // it may have changed while its panel was closed
   },
   close: () => {
     keepFallback();
@@ -925,7 +926,7 @@ async function storeFallback(act, change, text, name) {
     await saveRule((values) => { values['model-groups'] = change(values['model-groups'] || {}); }, text,
       { about: (values) => names.map((n) => fallbackIn(values['model-groups'], n)), was: names.map((n) => (Object.hasOwn(f.seen, n) ? f.seen[n] : null)) });
     // The panel under this one is about the fallback by its old name.
-    S.sideBack = S.sideBack.filter((s) => name || !(s.kind === 'model' && s.id === f.id)).map((s) => (s.kind === 'model' && s.id === f.id ? { ...s, id: name } : s));
+    S.sideBack = S.sideBack.filter((s) => (name || !(s.kind === 'model' && s.id === f.id)) && !(s.kind === 'fallback' && s.id === f.id && name !== f.id)).map((s) => (s.kind === 'model' && s.id === f.id ? { ...s, id: name } : s));
     if (S.fallback === f && S.side?.kind === 'fallback') return leaveFallback();
     // Its panel was closed, or another one is over it, by now: it is done all the same.
     if (fallbackDrafts[f.id] === f) delete fallbackDrafts[f.id];
@@ -1183,10 +1184,10 @@ function keepFix(id) {
   if (!formTouched(form)) return void delete fixDrafts[id];
   fixDrafts[id] = { values: Object.fromEntries([...form.elements].filter((el) => el.name && fixTyped(el)).map((el) => [el.name, el.value])), was: form.dataset.was };
 }
-// A model that left the list has no panel to go on in, so what was typed for it is over.
-function settleFixes() {
-  if (!S.models.length || !S.routes) return;
-  for (const id of Object.keys(fixDrafts)) if (!canTry(id)) { delete fixDrafts[id]; toast(`${id} is not offered any more, so your correction was not saved.`); }
+// A model that isn't in the list, perhaps only for a moment, has no panel to go on in: what was
+// typed for it is said here, and stays until it is back or let go.
+function lostFixesHTML() {
+  return Object.keys(fixDrafts).filter((id) => !canTry(id)).map((id) => `<div class="notice"><div class="cell2"><span class="mono">${esc(id)}</span><span class="note">It isn’t offered now, so your correction isn’t saved yet.</span></div><button class="btn sm" type="button" data-act="drop-fix" data-id="${esc(id)}">Discard it</button></div>`).join('');
 }
 function restoreFix(id) {
   const draft = fixDrafts[id], form = draft && fixForm(id);
@@ -1281,8 +1282,9 @@ const MODEL_ACTS = {
   'remove-model': (id, el) => removeModel(id, el.dataset.provider),
   'dismiss-removed': () => {
     store.set('removedSeen', (S.routes?.removed_models || []).map((r) => r.at).sort().pop() || new Date().toISOString());
-    patchChanged('models-note', removedNoteHTML);
+    patchChanged('models-note', modelsNoteHTML);
   },
+  'drop-fix': (id) => { delete fixDrafts[id]; patchChanged('models-note', modelsNoteHTML); },
   'clear-model-filter': () => { $('#model-filter').value = ''; filterModels(''); $('#model-filter').focus(); },
   'view-model': (id) => openRequests({ show: 'errors', model: id }),
   'maker-fold': (id) => { if (!makersShut.delete(id)) makersShut.add(id); patchModelList(); },

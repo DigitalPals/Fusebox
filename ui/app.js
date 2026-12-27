@@ -1645,7 +1645,7 @@ function windowStarterHTML(a) {
   const status = active ? `Window resets ${when(reset)}` : message || (a.window_starter_selected ? 'Automatic starting is enabled for this account.' : 'Automatic starting is off for this account.');
   const check = active || held;
   return `<div class="window-starter block" aria-label="Window starter"><div class="cell2"><span class="label">Window starter</span>
-    <span class="fg2">${esc(status)}</span>
+    <span class="fg2">${esc(privateText(status))}</span>
     ${held ? `<span class="small dim">${esc(`Next starter allowed ${when(v.retry_after)}`)}</span>` : ''}
     ${v?.attempted_at ? `<span class="small dim">${esc(`Last requested ${when(v.attempted_at)}${v.automatic ? ' · automatic' : ' · manual'}`)}</span>` : ''}
     <span class="small dim">Starting sends a small Claude request and uses subscription quota.</span></div>
@@ -3188,7 +3188,7 @@ async function boot() {
     await loadAll();
   } catch (e) {
     if (!(e instanceof ApiError && (e.status === 401 || e.status === 403))) {
-      view.innerHTML = `<div class="lock"><h1>Can't reach Fusebox</h1><p>${esc(e.message)}. Check that the server is running, then reload.</p></div>`;
+      view.innerHTML = `<div class="lock"><h1>Can't reach Fusebox</h1><p>${esc(privateText(e.message))}. Check that the server is running, then reload.</p></div>`;
     }
     return;
   }

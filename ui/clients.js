@@ -481,6 +481,11 @@ function clientBodyHTML(id) {
 
 // The client whose panel is open; a failed save is said there, and nowhere else.
 const panelId = () => (S.side?.kind === 'client' ? S.side.id : '');
+// Why a save failed is over for this client; that of another one stays until it is opened.
+function failureOver(id) {
+  const n = S.config.named;
+  if (n.failed?.id === id) n.failed = null;
+}
 function failedHTML(part) {
   const f = S.config.named.failed;
   if (f?.part !== part || f.id !== panelId()) return '';
@@ -704,7 +709,8 @@ async function saveClients(make, said, part = '', then = () => {}, about = panel
   if (c.busy) return false;
   if (rawDirty()) { n.failed = { part, id: about, lines: ['You changed the settings file and didn’t save it yet. Save or undo that first, under Settings.'] }; clientsPaint(); return false; }
   const back = holdFocus();
-  Object.assign(n, { failed: null, note: '' });
+  failureOver(about);
+  n.note = '';
   c.busy = true; clientsPaint();
   let ok = false;
   try {
@@ -804,7 +810,7 @@ function keepNewer(id, sent) {
 // Nothing is unsaved in a part any more, so what was said about it is over too.
 function settledPart(part) {
   const n = S.config.named;
-  if (n.failed?.part !== part) return;
+  if (n.failed?.part !== part || n.failed.id !== panelId()) return;
   n.failed = null;
   $(`#side-body [data-failed="${part}"]`)?.remove();
 }
@@ -909,7 +915,7 @@ function openClientRequests(id) {
 function namedAction(act, id, button = null) {
   const n = S.config.named;
   const focus = (a) => $(`#side-body [data-config-act="${a}"]`)?.focus();
-  const ask = (what, then) => { Object.assign(n, { confirm: what, asked: what ? configClone(namedClient(id) ?? sharedKeyOf(id) ?? null) : null, failed: null }); clientSidePaint(); focus(then); };
+  const ask = (what, then) => { Object.assign(n, { confirm: what, asked: what ? configClone(namedClient(id) ?? sharedKeyOf(id) ?? null) : null }); failureOver(id); clientSidePaint(); focus(then); };
   if (act === 'named-note-ok') { lostDrafts = []; n.note = ''; return clientsPaint(); }
   if (act === 'named-usage') return openNamedClientUsage(id, button?.dataset?.scope || 'month');
   if (act === 'named-collection') return openUsageCollection();
@@ -923,7 +929,7 @@ function namedAction(act, id, button = null) {
   if (act === 'named-undo') {
     const part = button.dataset.section;
     dropDraft(id, PART_FIELDS[part]);
-    n.failed = null;
+    failureOver(id);
     clientSidePaint(); clientsChanged();
     return $(`#side-body [data-part="${part}"] input`)?.focus();
   }

@@ -620,11 +620,42 @@ test('a fallback changed here and removed somewhere else stays in the list to de
   assert.equal(d.run("!!SIDES.fallback.gone('aa')"), false, 'and it opens');
 });
 
-test('a correction for a model that left the list is over, and said once', () => {
+test('a correction for a model nobody offers now stays, is said, and can be let go', async () => {
   const d = open(settingsFile({}));
-  d.raw("fixDrafts['old-model'] = { values: { context_window: '1' }, was: 'null' }; fixDrafts['claude-opus-5-6'] = { values: { context_window: '2' }, was: 'null' }; settleFixes(); settleFixes()");
+  d.raw("fixDrafts['old-model'] = { values: { context_window: '1' }, was: 'null' }; fixDrafts['claude-opus-5-6'] = { values: { context_window: '2' }, was: 'null' }");
+  assert.match(text(d.run('lostFixesHTML()')), /^old-model It isn’t offered now, so your correction isn’t saved yet\. Discard it$/);
+  d.raw("S.models = [...S.models, { id: 'old-model', provider: 'claude' }]");
+  assert.equal(d.run('lostFixesHTML()'), '', 'back again: its panel has it');
+  d.raw('S.models = S.models.slice(0, -1)');
+  await d.act('drop-fix', 'old-model');
   assert.deepEqual(d.run('Object.keys(fixDrafts)'), ['claude-opus-5-6']);
-  assert.deepEqual(d.said, ['old-model is not offered any more, so your correction was not saved.']);
+});
+
+test('a fallback removed while another one was open over it leaves no empty change behind', () => {
+  const d = open(settingsFile({ 'model-groups': { aa: ['claude-opus-5-6'], bb: ['gpt-6.2-sol'] } }));
+  d.call('openFallback', 'aa');
+  d.raw("openSide('model', 'bb'); openFallback('bb'); delete S.routes.groups.aa; backSide(); backSide()");
+  assert.equal(d.run('S.side'), null, 'there is nothing to go back to');
+  assert.equal(d.run('modelEditsWaiting()'), false);
+});
+
+test('a changed fallback that was removed says so as it opens', () => {
+  const d = open(settingsFile({ 'model-groups': { aa: ['claude-opus-5-6'] } }));
+  d.call('openFallback', 'aa');
+  d.raw('S.fallback.models.push("claude-haiku-5-5"); closeSide(); S.routes.groups = {}');
+  d.call('openFallback', 'aa');
+  assert.match(d.form(), /This fallback was removed somewhere else in the meantime/);
+});
+
+test('going back after a fallback got another name doesn’t open the old one', async () => {
+  const file = settingsFile({ 'model-groups': { aa: ['claude-opus-5-6'], bb: ['gpt-6.2-sol'] } });
+  const d = open(file);
+  d.call('openFallback', 'aa');
+  d.raw("S.fallback.name = 'cc'; saveFallback(); openSide('model', 'bb'); openFallback('bb')");
+  await settle();
+  assert.deepEqual(Object.keys(file.values['model-groups']).sort(), ['bb', 'cc']);
+  assert.ok(!d.run('S.sideBack').some((s) => s.kind === 'fallback' && s.id === 'aa'));
+  assert.equal(d.run('modelEditsWaiting()'), false);
 });
 
 test('hiding names keeps a typed correction with what it was made over', () => {

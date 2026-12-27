@@ -211,4 +211,9 @@ test('a day a week away is that day in Chinese too, never the hour beside it', (
   assert.equal(tr('about Sun 3 Jan'), '约 1月3日 周日');
   assert.equal(tr('back Mon 02:00'), '周一 02:00 恢复');
   assert.equal(tr('resets Thu'), '周四 重置');
+  assert.equal(tr('is paused until Sun 3 Jan 16:14'), '暂停至 1月3日 周日 16:14');
+  assert.equal(tr('Sun 3 Jan, 16:14'), '1月3日 周日 16:14');
+  assert.equal(tr('in 6 days'), '6 天后');
+  assert.equal(tr('Added claude-opus-6'), '已添加 claude-opus-6');
+  assert.equal(tr('Removed claude-opus-6'), '已移除 claude-opus-6');
 });
