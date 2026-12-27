@@ -1,40 +1,21 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
-const vm = require('node:vm');
-const config = fs.readFileSync(path.join(__dirname, '../ui/config.js'), 'utf8');
-const clients = fs.readFileSync(path.join(__dirname, '../ui/clients.js'), 'utf8');
-const app = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
-const esc = (s) => String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
+const { dashboard } = require('./ui-load.cjs');
 const policy = { mode: 'off', accounts: [], model: 'claude-haiku-4-5-20251001', timezone: 'Europe/Amsterdam', weekdays: [1, 2, 3, 4, 5], start: '08:00', end: '18:00' };
-function piece(name) {
-  const at = app.indexOf(name);
-  assert.ok(at >= 0);
-  if (name.startsWith('const')) return app.slice(at, app.indexOf('\n', at));
-  const end = app.indexOf('\n}\n', at);
-  assert.ok(end > at, `app.js no longer ends ${name}`);
-  return app.slice(at, end + 2);
-}
+
 function load(extra = {}) {
-  const ctx = { SIDES: {}, S: { accounts: [], config: { values: { 'window-starter': structuredClone(policy) }, errors: {}, secrets: {} } },
-    esc, acctLabel: (a) => a.label, when: (s) => s,
-    windowOf: (a) => a.quota?.windows?.find((w) => w.name === '5h'),
-    noShortLimit: (a) => !!a.quota?.no_five_hour_limit && !a.quota?.windows?.find((w) => w.name === '5h'),
-    noShortNote: (a) => (ctx.noShortLimit(a) ? ' · no 5h limit' : ''),
-    document: { addEventListener() {} }, ...extra };
-  vm.createContext(ctx);
-  vm.runInContext(piece('const HIDDEN'), ctx);
-  vm.runInContext(clients, ctx);
-  vm.runInContext(config, ctx);
-  vm.runInContext(piece('function windowStarterHTML'), ctx);
-  vm.runInContext(piece('async function windowStarterAction'), ctx);
-  return { ctx, run: (s) => vm.runInContext(s, ctx) };
+  const d = dashboard();
+  Object.assign(d.context, extra);
+  d.context.__v = { values: { 'window-starter': structuredClone(policy) }, defaults: {}, revision: 'r1' };
+  d.raw('acceptConfig(__v); S.accounts = []; S.route = "config"');
+  // The rows of the settings page about it, as the page draws them.
+  const rows = () => [...d.raw('settingsListHTML()').matchAll(/<div class="set[^>]*data-setting="window-starter[\s\S]*?(?=<div class="set[ "]|<\/section>)/g)].map((m) => m[0]).join('');
+  return { run: d.raw, rows };
 }
 
 test('settings default to off and explain quota use without silently selecting accounts', () => {
-  const { run } = load();
-  const html = run('configWindowStarterHTML()');
+  const { rows } = load();
+  const html = rows();
   assert.match(html, /aria-pressed="true">Off/);
   assert.match(html, /uses a little of the subscription/i);
   assert.match(html, /does not make the week’s limit larger/);
@@ -42,11 +23,11 @@ test('settings default to off and explain quota use without silently selecting a
 });
 
 test('working hours expose timezone, weekdays, times and explicit safe account selection', () => {
-  const { run } = load();
+  const { run, rows } = load();
   run(`S.accounts = [{id:'a',label:'<name>',window_starter_supported:true},{id:'b',label:'API key',window_starter_supported:false}]; S.config.values['window-starter'].mode='working-hours'; S.config.values['window-starter'].accounts=['a','gone'];`);
-  const html = run('configWindowStarterHTML()');
+  const html = rows();
   assert.match(html, /data-id="a" checked/);
-  assert.match(html, /&lt;name>/);
+  assert.match(html, /&lt;name&gt;/);
   assert.doesNotMatch(html, /data-id="b"/);
   assert.match(html, /Not connected any more<\/span> <span class="mono">gone/);
   assert.match(html, /Time zone/);
@@ -74,15 +55,15 @@ test('manual action remains available with automation off and holds only offer s
 
 test('active windows use the provider reset time and unavailable messages are escaped', () => {
   const { run } = load();
-  run(`var a={id:'a',window_starter_supported:true,quota:{windows:[{name:'5h',resets_at:'2099-01-01T00:00:00Z'}]},window_starter:{status:'unavailable',message:'<unsafe>'}}`);
-  assert.match(run('windowStarterHTML(a)'), /Window resets 2099-01-01T00:00:00Z/);
+  run(`var a={id:'a',window_starter_supported:true,quota:{windows:[{name:'5h',used:10,resets_at:'2099-01-01T00:00:00Z'}]},window_starter:{status:'unavailable',message:'<unsafe>'}}`);
+  assert.ok(run('windowStarterHTML(a)').includes(`Window resets ${run("when('2099-01-01T00:00:00Z')")}`));
   assert.match(run('windowStarterHTML(a)'), /data-act="window-check"/);
   run('a.quota=null');
-  assert.match(run('windowStarterHTML(a)'), /&lt;unsafe>/);
+  assert.match(run('windowStarterHTML(a)'), /&lt;unsafe&gt;/);
 });
 
 test('accounts without a 5-hour limit have no starter; settings say why', () => {
-  const { run } = load();
+  const { run, rows } = load();
   run(`var a={id:'a',window_starter_supported:true,window_starter_selected:true,quota:{no_five_hour_limit:true,windows:[]}}`);
   assert.equal(run('windowStarterHTML(a)'), '');
   run(`a.quota=null; a.window_starter={status:'not_needed',message:'No limit here',retry_after:'2099-01-01T00:00:00Z'}`);
@@ -90,7 +71,7 @@ test('accounts without a 5-hour limit have no starter; settings say why', () => 
   // Still selectable: the flag can clear again, and the selection should survive that.
   run(`S.accounts = [{id:'a',label:'ultra',window_starter_supported:true,quota:{no_five_hour_limit:true,windows:[]}},{id:'b',label:'max',window_starter_supported:true}];
     S.config.values['window-starter'].mode='always'; S.config.values['window-starter'].accounts=['a'];`);
-  const html = run('configWindowStarterHTML()');
+  const html = rows();
   assert.match(html, /data-id="a" checked><span><span>ultra<\/span> <span class="dim">no 5-hour limit</);
   assert.match(html, /data-id="b" ><span><span>max</);
   assert.doesNotMatch(html, /Not connected any more/);
@@ -109,16 +90,17 @@ test('a 5-hour limit reported since the last starter check overrides its not_nee
 test('manual requests carry a unique ID and status checks never ask for generation', async () => {
   const calls = [];
   const a = { id: 'account/a', window_starter_supported: true };
-  const { ctx, run } = load({ accountById: () => a, crypto: require('node:crypto').webcrypto,
-    refreshViews() {}, refreshAccounts: async () => {}, toast() {},
+  const { run } = load({ crypto: require('node:crypto').webcrypto,
+    refreshViews() {}, toast() {},
     api: async (url, opts) => { calls.push({ url, body: JSON.parse(opts.body) }); return { status: 'inactive', message: 'Inactive' }; },
   });
+  run('S').accounts = [a];
   await run(`windowStarterAction('account/a', true)`);
   await run(`windowStarterAction('account/a', false)`);
   assert.equal(calls[0].url, '/accounts/account%2Fa/window-starter');
   assert.equal(calls[0].body.check_only, true);
   assert.equal(calls[1].body.check_only, false);
   assert.notEqual(calls[0].body.request_id, calls[1].body.request_id);
-  assert.equal(ctx.S.windowStarterBusy['account/a'], undefined);
+  assert.equal(run('S').windowStarterBusy['account/a'], undefined);
   assert.equal(a.last_error, undefined);
 });

@@ -3,18 +3,17 @@
 // Clients: the computers and tools that use Fusebox, each with a key of its own, so what it
 // uses can be seen and a budget can apply. The page is the list; everything about one client
 // opens in the side panel (SIDES.client), and a new one is made there too (SIDES['new-client']).
-// Changes here are saved at once. What someone is typing is kept in S.config.named.drafts, so
-// a live update or a failed save never wipes it.
+// Changes here are saved at once. What someone is typing is kept per client (clientDrafts), so
+// a live update, a failed save, another panel or another page never wipes it.
 
 const namedIdle = () => ({
   create: { label: '', far: false, error: '' }, // the form for a new client
-  drafts: {},     // what is being typed in the open client's forms, by field
   far: {},        // clients whose setup is shown for another computer
   shown: {},      // clients whose key is shown in full
   fresh: null,    // the client just made: { id, state: 'waiting' | 'works' | 'failed', error }
   replaced: null, // the client whose key was just replaced
   confirm: null,  // what is being asked: 'replace' or 'remove'
-  failed: null,   // a save that didn't work: { part, text }
+  failed: null,   // a save that didn't work: { part, text } or, in our own words, { part, lines }
   note: '',       // something worth knowing about the last save
 });
 
@@ -50,15 +49,76 @@ function namedLabelProblem(label, list, except = null) {
 
 const LONG_DATE = { day: 'numeric', month: 'long' };
 const dayMonth = (when) => new Date(when).toLocaleDateString('en-GB', LONG_DATE);
-const monthNow = () => new Date().toLocaleDateString('en-GB', { month: 'long' });
+// Budgets go by the days and months of the computer Fusebox runs on (`period` of
+// /api/clients/usage), Activity and the forecast by those of this browser.
+const budgetPeriod = () => S.config.clientUsage?.period || null;
+const monthNow = () => new Date(budgetPeriod() ? `${budgetPeriod().day}T12:00:00` : Date.now()).toLocaleDateString('en-GB', { month: 'long' });
+const startsMonth = (ms) => { const d = new Date(ms); return d.getDate() === 1 && !d.getHours() && !d.getMinutes(); };
+const otherClock = () => { const p = budgetPeriod(); return !!p && !(startsMonth(p.month_start_ms) && startsMonth(p.month_end_ms)); };
+
+// ---------------------------------------------------------------- what is being typed
+
+// By client, then by field: { text, base }. `base` is what was saved when the typing began:
+// when that is no longer so at the save, someone else changed the same field.
+const clientDrafts = {};
+const draftKey = (id) => (sharedKeyOf(id) != null ? `key:${sharedKeyOf(id)}` : id);
+const draftsOf = (id) => clientDrafts[draftKey(id)] || {};
+const hasDraft = (id, fields = null) => Object.keys(draftsOf(id)).some((f) => !fields || fields.includes(f));
+
+// A field as it is saved, in the words of its input.
+function savedText(id, field) {
+  const client = namedClient(id);
+  if (!client) return '';
+  if (field === 'label') return client.label || client.id;
+  const kind = LIMITS.find(([key]) => key === field)?.[3];
+  const value = client[field];
+  return kind === 'list' ? (value || []).join(', ')
+    : kind === 'map' ? Object.entries(value || {}).map(([p, t]) => `${p} = ${t}`).join(', ')
+    : String(value ?? '');
+}
+const fieldText = (id, field) => draftsOf(id)[field]?.text ?? savedText(id, field);
+
+function setDraft(id, field, text) {
+  const key = draftKey(id);
+  const base = draftsOf(id)[field]?.base ?? savedText(id, field);
+  if (text !== base) { (clientDrafts[key] ||= {})[field] = { text, base }; return; }
+  dropDraft(id, [field]);
+}
+function dropDraft(id, fields = null) {
+  const key = draftKey(id);
+  for (const f of fields || Object.keys(clientDrafts[key] || {})) if (clientDrafts[key]) delete clientDrafts[key][f];
+  if (clientDrafts[key] && !Object.keys(clientDrafts[key]).length) delete clientDrafts[key];
+}
+
+const HIDES = new Set(['label', 'addresses']); // fields whose content hides with names and addresses
+// Stops a save of fields that someone else changed since they were typed in, once: the draft
+// stays, and now stands against what is saved.
+function draftClash(id, fields) {
+  const lines = [];
+  for (const f of fields) {
+    const d = draftsOf(id)[f], now = savedText(id, f);
+    if (!d || now === d.base) continue;
+    const name = f === 'label' ? 'Name' : LIMITS.find(([key]) => key === f)[1];
+    if (now !== d.text) lines.push(!now ? `“${name}” was emptied somewhere else.` : S.private && HIDES.has(f) ? `“${name}” was changed somewhere else.` : `“${name}” was changed to ${now} somewhere else.`);
+    d.base = now;
+  }
+  if (lines.length) throw new ClashError([...lines, 'Save again to use yours, or undo to keep theirs.']);
+}
+
+// Closing the page would lose them.
+const draftsWaiting = () => Object.keys(clientDrafts).some((key) => (key.startsWith('key:') ? sharedKeys().includes(key.slice(4)) : !!namedClient(key)));
+window.addEventListener?.('beforeunload', (e) => { if (draftsWaiting()) e.preventDefault(); });
+// Hiding names and keys in another tab hides them here too, also in an open panel. The other
+// listeners (app.js) take over the choice first.
+window.addEventListener?.('storage', (e) => { if (/\.private$/.test(e.key || '')) setTimeout(clientSidePaint, 0); });
 
 // ---------------------------------------------------------------- what a client used, and why it is blocked
 
 // What a client can be limited to: [key, label, placeholder, kind, help]. The first two are
 // its budget, the rest are under "More limits".
 const LIMITS = [
-  ['usd-per-month', 'A month, in dollars', 'No budget', 'num', 'Counted at API prices.'],
-  ['tokens-per-day', 'Tokens a day', 'No limit', 'int', 'What it sends and gets back. Reading from the cache doesn’t count.'],
+  ['usd-per-month', 'A month, in dollars', 'No budget', 'num', 'Counted at API prices, by the month of the computer Fusebox runs on.'],
+  ['tokens-per-day', 'Tokens a day', 'No limit', 'int', 'What it sends and gets back, by the day of that computer. Reading from the cache doesn’t count.'],
   ['models', 'Models it may use', 'claude-*, gpt-6-astra', 'list', 'Separate them with commas; * stands for anything. Empty means every model.'],
   ['model-map', 'Swap a model for another', 'claude-opus-* = claude-sonnet-5-5', 'map', 'Write asked = given, separated by commas. The given model may carry an effort, as in gpt-6-astra = gpt-6-astra-mini(low). “Models it may use” is checked after the swap.'],
   ['user-agents', 'Programs that may use it', 'claude-cli/*, codex*', 'list', 'What the program calls itself (its User-Agent). Empty means any.'],
@@ -118,7 +178,8 @@ function clientMoney(client) {
   const f = S.forecast?.ready ? S.forecast.clients?.[client.id] : null;
   const known = u && !['disabled', 'refreshing', 'stale', 'unavailable'].includes(u.accounting);
   const used = known ? Number(u.usd_month || 0) : f ? f.so_far / 1e9 : null;
-  const likely = f && used != null ? Math.max(used, f.likely / 1e9) : null;
+  // The forecast says what is still to come; what was counted so far is the budget's.
+  const likely = f && used != null ? used + Math.max(0, f.likely - f.so_far) / 1e9 : null;
   const out = f?.out_at && Date.parse(f.out_at) > Date.now() ? f.out_at : null;
   return { used, likely, out, unpriced: known ? Number(u.unpriced_month || 0) : 0, tokens: known ? Number(u.tokens_today || 0) : null, unknown: known ? Number(u.unknown_tokens_today || 0) : 0 };
 }
@@ -129,6 +190,8 @@ function clientBarHTML(part, label, cls = '') {
   const width = Math.max(0, Math.min(100, part * 100));
   return `<span class="lbar ${cls}" role="meter" aria-label="${esc(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(width)}"><i style="width:${width.toFixed(1)}%"></i></span>`;
 }
+
+const OTHER_CLOCK = 'Days and months here go by the clock of the computer Fusebox runs on, as budgets do. Activity goes by the clock of this one, so its amounts can differ.';
 
 // The right half of a client's row: its cost against its budget, or what it cost, and what
 // stands in its way.
@@ -177,16 +240,18 @@ function clientsListHTML() {
   const sharedUsed = S.config.clientUsage?.shared_last_used || [];
   const list = namedClients(), shared = sharedKeys();
   const seen = (id) => S.config.clientUsage?.addresses?.[id]?.[0];
+  const unsaved = (id) => (hasDraft(id) ? '<span class="unsaved">Not saved</span> ' : '');
   const lastUsed = (at) => (at ? `Used ${liveAgo(at)}` : S.config.clientUsage ? 'Not used yet' : '');
   const row = (id, name, sub, right) => `<button class="client-row" type="button" data-act="open-client" data-id="${esc(id)}"><span class="cell2"><span>${name}</span><span class="meta">${sub}</span></span><span class="client-use">${right}</span><span class="chev" aria-hidden="true">${ICON.chev}</span></button>`;
   const named = list.map((client) => {
     const from = seen(client.id);
-    const sub = `<span>${lastUsed(used[client.id] || from?.last)}</span>${from ? ` <span>from <span class="mono">${esc(addrText(from.ip))}</span></span>` : ''}`;
+    const sub = `${unsaved(client.id)}<span>${lastUsed(used[client.id] || from?.last)}</span>${from ? ` <span>from <span class="mono">${esc(addrText(from.ip))}</span></span>` : ''}`;
     return `<li>${row(client.id, esc(namedName(client)), sub, clientUseHTML(client))}</li>`;
   });
-  const unnamed = shared.map((key, i) => `<li>${row(`~${i}`, `<span>Key without a name</span> <span class="mono dim">${esc(configMask(key))}</span>`, `<span>${lastUsed(sharedUsed[i])}</span>`, '<span class="dim">Give it a name to track it and set a budget</span>')}</li>`);
+  const unnamed = shared.map((key, i) => `<li>${row(`~${i}`, `<span>Key without a name</span> <span class="mono dim">${esc(configMask(key))}</span>`, `${unsaved(`~${i}`)}<span>${lastUsed(sharedUsed[i])}</span>`, '<span class="dim">Give it a name to track it and set a budget</span>')}</li>`);
   return `<div class="sec-head"><h2 class="h-sec">${plural(list.length + shared.length, 'key')}</h2><span class="grow"></span><span class="meta">${S.forecast?.ready ? `${monthNow()} so far, and the likely total` : `${monthNow()} so far`}</span></div>
-    <ul class="card client-list">${named.join('')}${unnamed.join('')}</ul>`;
+    <ul class="card client-list">${named.join('')}${unnamed.join('')}</ul>
+    ${otherClock() ? `<p class="note">${OTHER_CLOCK}</p>` : ''}`;
 }
 
 // Keys and addresses with requests in progress or connections open, and those seen in the
@@ -244,7 +309,7 @@ async function loadClientUsage(force = false) {
     renderSide();
     // Another tool (Whombat, for one) can add clients of its own: read the settings again.
     const known = Object.keys(c.clientUsage.clients || {});
-    if (c.values && !configDirty() && !rawDirty() && !c.busy && !Object.keys(c.named.drafts).length && known.some((id) => !namedClient(id))) await loadConfig(true);
+    if (c.values && !configDirty() && !rawDirty() && !c.busy && known.some((id) => !namedClient(id))) await loadConfig(true);
   } catch { /* the list still shows without it */ }
 }
 const clientShows = () => S.route === 'clients' || S.side?.kind === 'client';
@@ -281,22 +346,24 @@ SIDES.client = {
     return at ? `<span>Used ${liveAgo(at)}</span>${from ? ` <span>from <span class="mono">${esc(addrText(from.ip))}</span></span>` : ''}` : 'Not used yet';
   },
   open: () => {
-    Object.assign(S.config.named, { drafts: {}, confirm: null, failed: null });
+    Object.assign(S.config.named, { confirm: null, failed: null });
     if (!S.config.values) loadConfig();
     loadClientUsage();
     loadForecast();
   },
   close: (id) => {
     const n = S.config.named;
-    Object.assign(n, { drafts: {}, confirm: null, failed: null, shown: {}, replaced: null });
+    Object.assign(n, { confirm: null, failed: null, shown: {}, replaced: null });
     if (n.fresh?.id === id) n.fresh = null;
     if (S.setupOrigin) { setupFor(null); refreshSetups(); } // a setup on the page behind it has the usual address
+    clientsChanged(); // what is typed and not saved shows in the list
   },
-  keep: () => Object.keys(S.config.named.drafts).length > 0 || typing('#side-body'),
+  keep: (id) => hasDraft(id) || typing('#side-body'),
   body: clientBodyHTML,
 };
 
 function clientBodyHTML(id) {
+  if (S.private) S.config.named.shown = {}; // a key shown before stays hidden afterwards too
   if (!S.config.values) return S.config.msg ? `<p class="note err" role="alert">${esc(S.config.msg.text)}</p>` : skeletonHTML();
   const client = namedClient(id);
   if (!client) return sharedKeyOf(id) == null ? '' : sharedKeyBodyHTML(id, sharedKeyOf(id));
@@ -312,12 +379,16 @@ function clientBodyHTML(id) {
     ${clientKeyHTML(client)}
     ${foldHTML('client|from', 'Where it was used from', namedAddressesHTML(client))}
     ${foldHTML('client|name', 'Rename', clientNameHTML(client))}
-    <div class="line">${S.private ? '' : `<button class="link" type="button" data-config-act="named-requests" data-id="${esc(id)}">See its requests</button>`}<span class="grow"></span>
+    <div class="line"><button class="link" type="button" data-config-act="named-requests" data-id="${esc(id)}">See its requests</button><span class="grow"></span>
       ${n.confirm === 'remove' ? '' : `<button class="btn danger" type="button" data-config-act="named-remove" data-id="${esc(id)}">Remove client</button>`}</div>
     ${n.confirm === 'remove' ? clientAskHTML(id, `Remove ${esc(namedName(client))}? Tools that use its key stop working.${namedClients().length === 1 && !sharedKeys().length ? ' It is the last key, so Fusebox will accept requests without a key again.' : ''}`, 'named-remove-yes', 'Remove') : ''}${failedHTML('remove')}</div>`;
 }
 
-const failedHTML = (part) => (S.config.named.failed?.part === part ? `<p class="note err" role="alert">${esc(S.config.named.failed.text)}</p>` : '');
+function failedHTML(part) {
+  const f = S.config.named.failed;
+  if (f?.part !== part) return '';
+  return `<p class="note err" role="alert">${f.lines ? f.lines.map((l) => `<span>${esc(l)}</span>`).join(' ') : esc(privateError(f.text))}</p>`;
+}
 const busyAttr = () => (S.config.busy ? ' disabled' : '');
 
 function clientAskHTML(id, text, act, label) {
@@ -329,24 +400,24 @@ function freshHTML() {
   const f = S.config.named.fresh;
   if (!f) return '';
   if (f.state === 'works') return '<p class="client-first ok" role="status">It works. The first request just arrived.</p>';
-  if (f.state === 'failed') return `<p class="client-first" role="status"><span class="warn">A request arrived with this key, but it failed.</span> <span class="note">${esc(hideEmails(f.error))}</span></p>`;
+  if (f.state === 'failed') return `<p class="client-first" role="status"><span class="warn">A request arrived with this key, but it failed.</span> <span class="note">${esc(privateError(f.error))}</span></p>`;
   return '<p class="client-first" role="status"><span class="pulse" aria-hidden="true"></span> <span>Waiting for the first request…</span></p>';
 }
 
-// A field's text: what is being typed, or what is saved.
-function limitText(client, key, kind) {
-  const drafts = S.config.named.drafts;
-  if (Object.hasOwn(drafts, key)) return drafts[key];
-  return kind === 'list' ? (client[key] || []).join(', ')
-    : kind === 'map' ? Object.entries(client[key] || {}).map(([p, t]) => `${p} = ${t}`).join(', ')
-    : client[key] ?? '';
+// A form's buttons: Save, and Undo while something in it isn't saved.
+function formButtons(id, part, fields, label) {
+  const typed = hasDraft(id, fields);
+  return `<div class="actions"><button class="btn${typed ? ' primary' : ''}" type="submit" id="client-save-${part}"${busyAttr()}>${label}</button><button class="btn ghost" type="button" data-config-act="named-undo" data-id="${esc(id)}" data-section="${part}"${typed ? '' : ' hidden'}${busyAttr()}>Undo</button></div>`;
 }
+const BUDGET_FIELDS = LIMITS.map(([key]) => key).filter((key) => BUDGET.has(key));
+const LIMIT_FIELDS = LIMITS.map(([key]) => key).filter((key) => !BUDGET.has(key));
+const PART_FIELDS = { budget: BUDGET_FIELDS, limits: LIMIT_FIELDS, name: ['label'] };
 
 function limitFieldHTML(client, [key, label, placeholder, kind, help]) {
   const type = kind === 'date' ? 'date' : key === 'addresses' && S.private ? 'password' : kind === 'list' || kind === 'map' ? 'text' : 'number';
   return `<div class="field"><label for="limit-${key}">${esc(label)}</label>
     <input id="limit-${key}" name="${key}" data-client-field${type === 'number' ? ' class="plain"' : ''} type="${type}" ${kind === 'int' ? 'min="1" step="1" inputmode="numeric"' : kind === 'num' ? 'min="0.01" step="0.01" inputmode="decimal"' : ''}
-      value="${esc(String(limitText(client, key, kind)))}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${help ? ` aria-describedby="limit-${key}-help"` : ''}${busyAttr()}>
+      value="${esc(fieldText(client.id, key))}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${help ? ` aria-describedby="limit-${key}-help"` : ''}${busyAttr()}>
     ${help ? `<small id="limit-${key}-help">${esc(help)}</small>` : ''}</div>`;
 }
 
@@ -356,25 +427,24 @@ function clientBudgetHTML(client) {
   const cap = Number(client['usd-per-month']) || 0;
   const then = b?.blocked || ended ? '' : m.out && cap ? `<span class="note warn">${outText(m.out)}</span>`
     : m.likely != null && m.used ? `<span class="note">Likely ${usdAbout(m.likely * 1e9)} by the end of the month</span>` : m.used === 0 && !m.unpriced ? '<span class="note">Nothing used yet</span>' : '';
-  const used = m.used == null ? '' : `<div class="line"><div class="cell2"><span>${m.unpriced ? 'At least ' : ''}${dollars(m.used)} used in ${monthNow()}</span>${then}</div><button class="btn" type="button" data-act="client-spending" data-id="${id}">See spending</button></div>`;
+  const spending = (scope, aria) => `<button class="btn" type="button" data-config-act="named-usage" data-id="${id}" data-scope="${scope}" aria-label="${aria}">See spending</button>`;
+  const used = m.used == null ? '' : `<div class="line"><div class="cell2"><span>${m.unpriced ? 'At least ' : ''}${dollars(m.used)} used in ${monthNow()}</span>${then}</div>${spending('month', 'See spending this month')}</div>`;
   const act = !b?.action || b.action.label === 'See spending' ? '' : `<button class="btn sm" type="button" data-config-act="${b.action.kind === 'usage' ? 'named-usage' : 'named-collection'}" data-id="${id}" data-scope="${b.action.scope || ''}">${b.action.label}</button>`;
   const why = ended ? `<div class="notice warn"><p>${ended}. Change its last day under “More limits”.</p></div>`
     : b?.blocked ? `<div class="notice warn client-blocked"><div class="cell2"><p class="${b.cls}">${b.reasons.map((r) => `<span>${esc(r)}.</span>`).join(' ')}</p><p class="note">${esc(b.detail)}</p></div>${act}</div>` : '';
-  const tokens = client['tokens-per-day'] && m.tokens != null ? `<p class="note">${m.unknown ? 'At least ' : ''}${fmt(m.tokens)} of ${fmt(client['tokens-per-day'])} tokens used today</p>` : '';
-  const typed = [...BUDGET].some((key) => Object.hasOwn(S.config.named.drafts, key));
+  const tokens = client['tokens-per-day'] && m.tokens != null ? `<div class="line"><div class="cell2"><span>${m.unknown ? 'At least ' : ''}${fmt(m.tokens)} of ${fmt(client['tokens-per-day'])} tokens used today</span></div>${spending('day', 'See spending today')}</div>` : '';
   return `<section class="block" aria-label="Budget"><h3>Budget</h3>${why}${used}${tokens}
     <form class="client-form two" id="client-budget" data-id="${id}" data-part="budget" novalidate>${LIMITS.filter(([key]) => BUDGET.has(key)).map((l) => limitFieldHTML(client, l)).join('')}
-      <div class="actions"><button class="btn${typed ? ' primary' : ''}" type="submit" id="client-save-budget"${busyAttr()}>Save budget</button></div></form>${failedHTML('budget')}</section>`;
+      ${formButtons(client.id, 'budget', BUDGET_FIELDS, 'Save budget')}</form>${otherClock() ? `<p class="note">${OTHER_CLOCK}</p>` : ''}${failedHTML('budget')}</section>`;
 }
 
 function clientLimitsHTML(client) {
   const id = esc(client.id);
   const codex = Number(client['usd-per-month']) > 0;
-  const typed = LIMITS.some(([key]) => !BUDGET.has(key) && Object.hasOwn(S.config.named.drafts, key));
   const line = (act, on, label, help, off = false) => `<div class="line client-switch"><div class="cell2"><span id="${act}-label">${label}</span><span class="note" id="${act}-help">${help}</span></div>
     <button class="switch" type="button" role="switch" aria-checked="${!!on}" aria-labelledby="${act}-label" aria-describedby="${act}-help" data-config-act="${act}" data-id="${id}"${off || S.config.busy ? ' disabled' : ''}></button></div>`;
   return `<form class="client-form" id="client-limits" data-id="${id}" data-part="limits" novalidate>${LIMITS.filter(([key]) => !BUDGET.has(key)).map((l) => limitFieldHTML(client, l)).join('')}
-      <div class="actions"><button class="btn${typed ? ' primary' : ''}" type="submit" id="client-save-limits"${busyAttr()}>Save limits</button></div></form>${failedHTML('limits')}
+      ${formButtons(client.id, 'limits', LIMIT_FIELDS, 'Save limits')}</form>${failedHTML('limits')}
     ${line('named-codex-usage', codex && client['codex-usage'], 'Show the budget in Codex', codex ? 'Codex 0.178 and later can then read what is left of this client’s monthly budget, with this key.' : 'Set a monthly budget first.', !codex)}
     ${line('named-trust-identity', client['trust-client-identity'], 'Learn from this client', 'Fusebox may copy the version this client reports when it speaks to a provider for others.')}${failedHTML('switch')}`;
 }
@@ -444,12 +514,10 @@ function namedAddressesHTML(client) {
 }
 
 function clientNameHTML(client) {
-  const drafts = S.config.named.drafts;
-  const value = Object.hasOwn(drafts, 'label') ? drafts.label : client.label || client.id;
   return `<form class="client-form" id="client-name" data-id="${esc(client.id)}" data-part="name" novalidate><div class="field"><label for="client-label">Name</label>
-      <input id="client-label" name="label" data-client-field type="${S.private ? 'password' : 'text'}" value="${esc(value)}" maxlength="100" autocomplete="off" class="plain" aria-describedby="client-label-help"${busyAttr()}>
+      <input id="client-label" name="label" data-client-field type="${S.private ? 'password' : 'text'}" value="${esc(fieldText(client.id, 'label'))}" maxlength="100" autocomplete="off" class="plain" aria-describedby="client-label-help"${busyAttr()}>
       <small id="client-label-help">${S.private ? 'Its history and limits stay with it.' : `Its history and limits stay with it: they go by its id, <span class="mono">${esc(client.id)}</span>.`}</small></div>
-    <div class="actions"><button class="btn${Object.hasOwn(drafts, 'label') ? ' primary' : ''}" type="submit" id="client-save-name"${busyAttr()}>Save name</button></div></form>${failedHTML('name')}`;
+    ${formButtons(client.id, 'name', ['label'], 'Save name')}</form>${failedHTML('name')}`;
 }
 
 // ---- a key without a name
@@ -458,13 +526,12 @@ function clientNameHTML(client) {
 // Naming it makes it a client with the same key, so whatever uses it keeps working.
 function sharedKeyBodyHTML(id, key) {
   const n = S.config.named;
-  const typed = Object.hasOwn(n.drafts, 'label');
   const shown = !S.private && n.shown[id];
   return `<div class="side-parts"><section class="block"><h3 id="whose">Whose key is this?</h3>
       <form class="client-form" id="client-claim" data-id="${esc(id)}" data-part="name" novalidate><div class="field"><label class="sr-only" for="client-label">Name</label>
-        <input id="client-label" name="label" data-client-field class="plain" type="${S.private ? 'password' : 'text'}" value="${esc(n.drafts.label || '')}" placeholder="Such as: Kitchen laptop" maxlength="100" autocomplete="off" aria-describedby="client-claim-help"${busyAttr()}>
+        <input id="client-label" name="label" data-client-field class="plain" type="${S.private ? 'password' : 'text'}" value="${esc(fieldText(id, 'label'))}" placeholder="Such as: Kitchen laptop" maxlength="100" autocomplete="off" aria-describedby="client-claim-help"${busyAttr()}>
         <small id="client-claim-help">The key itself stays the same, so nothing stops working. With a name you can see what it uses and set a budget.</small></div>
-        <div class="actions"><button class="btn${typed ? ' primary' : ''}" type="submit" id="client-save-name"${busyAttr()}>Save name</button></div></form>${failedHTML('name')}</section>
+        ${formButtons(id, 'name', ['label'], 'Save name')}</form>${failedHTML('name')}</section>
     <section class="block" aria-label="Key"><h3>Key</h3><div class="line"><span class="mono client-key">${esc(shown ? key : configMask(key))}</span><span class="grow"></span>
       ${S.private ? '' : `<button class="btn" type="button" data-config-act="named-reveal" data-id="${esc(id)}" aria-pressed="${!!shown}">${shown ? 'Hide' : 'Show'}</button>`}<button class="btn" type="button" data-act="copy" data-text="${esc(key)}" data-toast="Key copied" aria-label="Copy the key">Copy</button></div></section>
     ${n.confirm === 'remove' ? clientAskHTML(id, `Remove this key? Tools that use it stop working.${sharedKeys().length === 1 && !namedClients().length ? ' It is the last key, so Fusebox will accept requests without a key again.' : ''}`, 'named-remove-yes', 'Remove')
@@ -477,7 +544,7 @@ SIDES['new-client'] = {
   title: () => 'Add a client',
   sub: () => 'A computer or tool that will use Fusebox',
   open: () => { S.config.named.failed = null; if (!S.config.values) loadConfig(); },
-  close: () => { S.config.named.create = namedIdle().create; },
+  close: () => { S.config.named.create.error = ''; }, // a name typed so far is still there the next time
   keep: () => !!S.config.values && !!$('#client-new'), // it repaints itself, so what is typed stays
   body: newClientHTML,
 };
@@ -497,44 +564,51 @@ function newClientHTML() {
 async function addNamedClient() {
   const n = S.config.named;
   const label = n.create.label.trim();
-  const list = namedClients();
-  n.create.error = namedLabelProblem(label, list);
+  n.create.error = namedLabelProblem(label, namedClients());
   if (n.create.error) { clientSidePaint(); return $('#client-new-name')?.focus(); }
-  const client = { id: namedClientId(label, list.map((x) => x.id)), label, key: generateClientKey() };
+  const key = generateClientKey();
   const far = n.create.far;
-  if (!await saveClients({ 'named-clients': [...configClone(list), client] }, 'Saved', 'new')) return;
+  let id;
+  const make = () => {
+    const list = namedClients();
+    const problem = namedLabelProblem(label, list);
+    if (problem) throw new ClashError([problem]);
+    id = namedClientId(label, list.map((x) => x.id));
+    return { 'named-clients': [...configClone(list), { id, label, key }] };
+  };
+  if (!await saveClients(make, 'Saved', 'new')) return;
   // The panel turns into the new client's: its setup, and a line that waits for its first request.
-  n.far[client.id] = far;
-  n.shown[client.id] = true;
+  n.far[id] = far;
+  n.shown[id] = true;
   n.create = namedIdle().create;
-  n.fresh = { id: client.id, state: 'waiting', error: '' };
+  n.fresh = { id, state: 'waiting', error: '' };
   if (S.side?.kind !== 'new-client') return;
-  showSide({ kind: 'client', id: client.id });
-  if (S.route === 'clients') history.replaceState(null, '', SIDES.client.hash(client.id));
+  showSide({ kind: 'client', id });
+  if (S.route === 'clients') history.replaceState(null, '', SIDES.client.hash(id));
 }
 
 // ---------------------------------------------------------------- saving
 
-// Edits elsewhere that aren't saved yet stay as they are (configPatch); only a changed
-// settings file has to be dealt with first.
-async function saveClients(changes, said, part = '') {
+// Saves what `make` gives. It is asked again when someone else saved in the meantime, so it
+// always starts from the newest clients, and throws when they changed the same thing. `then`
+// runs once it is saved, before the page and the panel are drawn again.
+async function saveClients(make, said, part = '', then = () => {}) {
   const c = S.config;
   const n = c.named;
   if (c.busy) return false;
-  if (rawDirty()) { n.failed = { part, text: 'You changed the settings file and didn’t save it yet. Save or undo that first, under Settings.' }; clientsPaint(); return false; }
+  if (rawDirty()) { n.failed = { part, lines: ['You changed the settings file and didn’t save it yet. Save or undo that first, under Settings.'] }; clientsPaint(); return false; }
   const back = holdFocus();
   Object.assign(n, { failed: null, note: '' });
   c.busy = true; clientsPaint();
   let ok = false;
   try {
-    const result = await configPatch(changes);
+    const result = await configPatch(make);
     ok = true;
     if (result.rewritten) n.note = 'The layout of config.yaml couldn’t be kept, so its comments are gone. The original is in config.yaml.bak.';
+    then();
     toast(said);
   } catch (e) {
-    n.failed = { part, text: e.message };
-    // The file changed under us, by another tool or window: show it as it is now.
-    if (e.status === 409 && !configDirty()) { c.busy = false; await loadConfig(true); n.failed = { part, text: 'The settings were changed somewhere else in the meantime. They are up to date again here; please try once more.' }; }
+    n.failed = e.lines ? { part, lines: e.lines } : e.status === 409 ? { part, lines: ['The settings are being changed somewhere else as well. Try again.'] } : { part, text: e.message };
   }
   c.busy = false; clientsPaint(); back();
   if (ok) { refreshAccounts(); loadClientUsage(true); }
@@ -543,21 +617,26 @@ async function saveClients(changes, said, part = '') {
 
 // The clients with one changed: `undefined` takes a field out. Fields the dashboard doesn't
 // know (now or later) stay as they are.
-const namedEdit = (client, change) => ({ 'named-clients': namedClients().map((x) => {
-  const copy = configClone(x);
-  if (x !== client) return copy;
-  for (const [key, value] of Object.entries(change)) if (value === undefined) delete copy[key]; else copy[key] = value;
-  return copy;
-}) });
+function namedEdit(id, change) {
+  if (!namedClient(id)) throw new ClashError(['This client was removed somewhere else.']);
+  return { 'named-clients': namedClients().map((x) => {
+    const copy = configClone(x);
+    if (x.id !== id) return copy;
+    for (const [key, value] of Object.entries(change)) if (value === undefined) delete copy[key]; else copy[key] = value;
+    return copy;
+  }) };
+}
 
-// A form of limits as fields to save; { error, key } when one can't be.
-function readLimits(form) {
+// The typed fields of a form as values to save; { error, key } when one can't be. Fields
+// nobody touched aren't among them: what the page shows of those may be old by now.
+function readLimits(form, id) {
   const change = {};
   for (const [key, label, , kind] of LIMITS) {
     const field = form.elements[key];
     if (!field) continue;
+    const bad = !!field.validity?.badInput;
+    if (!bad && !hasDraft(id, [key])) continue;
     const raw = field.value.trim();
-    const bad = field.validity?.badInput;
     if (!raw && !bad) { change[key] = undefined; continue; }
     if (kind === 'list') change[key] = raw.split(',').map((p) => p.trim()).filter(Boolean);
     else if (kind === 'map') {
@@ -581,95 +660,113 @@ function readLimits(form) {
 
 async function saveLimits(form) {
   const n = S.config.named;
-  const client = namedClient(form.dataset.id);
-  if (!client || S.config.busy) return;
-  const { change, key, error } = readLimits(form);
-  if (error) { n.failed = { part: form.dataset.part, text: error }; clientSidePaint(); return $(`#limit-${key}`)?.focus(); }
-  // Without a monthly budget there is nothing for Codex to show.
-  if ('usd-per-month' in change && !change['usd-per-month']) change['codex-usage'] = undefined;
-  if (!await saveClients(namedEdit(client, change), 'Saved', form.dataset.part)) return;
-  for (const name of Object.keys(change)) delete n.drafts[name];
+  const { id, part } = form.dataset;
+  if (!namedClient(id) || S.config.busy) return;
+  const { change, key, error } = readLimits(form, id);
+  if (error) { n.failed = { part, lines: [error] }; clientSidePaint(); return $(`#limit-${key}`)?.focus(); }
+  const fields = Object.keys(change);
+  if (!fields.length) return;
+  const make = () => {
+    draftClash(id, fields);
+    // Without a monthly budget there is nothing for Codex to show.
+    return namedEdit(id, 'usd-per-month' in change && !change['usd-per-month'] ? { ...change, 'codex-usage': undefined } : change);
+  };
+  if (!await saveClients(make, 'Saved', part)) return;
+  dropDraft(id, fields);
   clientSidePaint();
 }
 
 async function renameNamedClient(form) {
   const n = S.config.named;
-  const client = namedClient(form.dataset.id);
-  if (!client) return;
+  const { id } = form.dataset;
+  if (!namedClient(id) || !hasDraft(id, ['label'])) return;
   const label = form.elements.label.value.trim();
-  const problem = label === client.label ? '' : namedLabelProblem(label, namedClients(), client.id);
-  if (problem) { n.failed = { part: 'name', text: problem }; clientSidePaint(); return $('#client-label')?.focus(); }
-  if (label !== client.label && !await saveClients(namedEdit(client, { label }), 'Saved', 'name')) return;
-  delete n.drafts.label;
-  n.failed = null;
+  const check = () => { const problem = namedLabelProblem(label, namedClients(), id); if (problem) throw new ClashError([problem]); };
+  try { check(); } catch (e) { n.failed = { part: 'name', lines: e.lines }; clientSidePaint(); return $('#client-label')?.focus(); }
+  if (!await saveClients(() => { draftClash(id, ['label']); check(); return namedEdit(id, { label }); }, 'Saved', 'name')) return;
+  dropDraft(id, ['label']);
   clientSidePaint();
 }
 
 async function nameSharedKey(form) {
   const n = S.config.named;
-  const key = sharedKeyOf(form.dataset.id);
+  const { id } = form.dataset;
+  const key = sharedKeyOf(id);
   const label = form.elements.label.value.trim();
-  const list = namedClients();
-  const problem = namedLabelProblem(label, list) || (key == null ? 'This key changed in the file. Close this panel and try again.' : '');
-  if (problem) { n.failed = { part: 'name', text: problem }; clientSidePaint(); return $('#client-label')?.focus(); }
-  const client = { id: namedClientId(label, list.map((x) => x.id)), label, key };
-  // One save moves the key, so there is no moment it doesn't work.
-  const named = list.some((x) => x.key === key) ? configClone(list) : [...configClone(list), client];
-  if (!await saveClients({ 'api-keys': sharedKeys().filter((k) => k !== key), 'named-clients': named }, 'Saved. The key keeps working.', 'name')) return;
-  if (S.side?.id !== form.dataset.id) return;
-  showSide({ kind: 'client', id: (namedClients().find((x) => x.key === key) || client).id });
-  if (S.route === 'clients') history.replaceState(null, '', SIDES.client.hash(S.side.id));
+  const make = () => {
+    const list = namedClients();
+    const problem = namedLabelProblem(label, list) || (key == null || !sharedKeys().includes(key) ? 'This key changed in the file. Close this panel and try again.' : '');
+    if (problem) throw new ClashError([problem]);
+    const client = { id: namedClientId(label, list.map((x) => x.id)), label, key };
+    // One save moves the key, so there is no moment it doesn't work.
+    return { 'api-keys': sharedKeys().filter((k) => k !== key), 'named-clients': list.some((x) => x.key === key) ? configClone(list) : [...configClone(list), client] };
+  };
+  try { make(); } catch (e) { n.failed = { part: 'name', lines: e.lines }; clientSidePaint(); return $('#client-label')?.focus(); }
+  // The draft goes by the key, which has a name after this.
+  const draft = draftKey(id);
+  await saveClients(make, 'Saved. The key keeps working.', 'name', () => {
+    delete clientDrafts[draft];
+    const named = namedClients().find((x) => x.key === key);
+    if (!named || S.side?.id !== id) return;
+    showSide({ kind: 'client', id: named.id });
+    if (S.route === 'clients') history.replaceState(null, '', SIDES.client.hash(named.id));
+  });
 }
 
 // A new key under the same id, so the client keeps its name, limits and history.
 async function replaceNamedKey(id) {
   const n = S.config.named;
-  const client = namedClient(id);
-  if (!client || !await saveClients(namedEdit(client, { key: generateClientKey() }), 'Key replaced', 'key')) return;
+  const before = namedClient(id)?.key;
+  const key = generateClientKey();
+  const make = () => {
+    if (namedClient(id) && namedClient(id).key !== before) throw new ClashError(['This key was just replaced somewhere else. Replace it again only if that wasn’t you.']);
+    return namedEdit(id, { key });
+  };
+  if (before == null || !await saveClients(make, 'Key replaced', 'key')) return;
   Object.assign(n, { confirm: null, replaced: id });
-  n.shown[id] = true;
+  if (!S.private) n.shown[id] = true;
   clientSidePaint();
   $('#side-body [data-toast="Key copied"]')?.focus();
 }
 
 async function removeClient(id) {
-  const key = sharedKeyOf(id);
-  const changes = key != null ? { 'api-keys': sharedKeys().filter((k) => k !== key) } : { 'named-clients': namedClients().filter((x) => x.id !== id) };
+  const key = sharedKeyOf(id), draft = draftKey(id);
+  const make = () => (key != null ? { 'api-keys': sharedKeys().filter((k) => k !== key) } : { 'named-clients': namedClients().filter((x) => x.id !== id) });
+  if (!await saveClients(make, 'Removed', 'remove')) return;
+  delete clientDrafts[draft];
   // The next key without a name takes this one's place in the file, so close this panel.
-  if (await saveClients(changes, 'Removed', 'remove') && S.side?.kind === 'client' && S.side.id === id) closeSide();
+  if (S.side?.kind === 'client' && S.side.id === id) closeSide();
 }
 
 async function toggleNamedCodexUsage(id) {
   const client = namedClient(id);
   if (!client) return;
   const on = !client['codex-usage'];
-  if (on && !(Number(client['usd-per-month']) > 0)) return;
-  // Off leaves the field out rather than writing false.
-  if (await saveClients(namedEdit(client, { 'codex-usage': on || undefined }), 'Saved', 'switch')) refreshSetups();
+  const budget = () => Number(namedClient(id)?.['usd-per-month']) > 0;
+  if (on && !budget()) return;
+  const make = () => {
+    if (on && namedClient(id) && !budget()) throw new ClashError(['Its monthly budget was taken off somewhere else.']);
+    return namedEdit(id, { 'codex-usage': on || undefined }); // off leaves the field out rather than writing false
+  };
+  if (await saveClients(make, 'Saved', 'switch')) refreshSetups();
 }
 
 // ---------------------------------------------------------------- actions
 
-// Shows Activity for one client, without its name or id in the address.
+// Shows Activity for one client: today or this month, whichever the amount it is about covers.
 function openNamedClientUsage(id, scope = 'month') {
   if (!id) return;
   closeSide({ route: true });
-  if (typeof usageOpenClient === 'function') usageOpenClient(id, scope);
-  if (S.route === 'usage' && typeof usageReload === 'function') { usageReload(); return; }
-  location.hash = '#/activity';
+  usageOpenClient(id, scope);
 }
 
 function openUsageCollection() {
-  if (typeof usageOpenCollection === 'function') usageOpenCollection();
+  usageOpenCollection();
 }
 
 function openClientRequests(id) {
-  const client = namedClient(id);
-  if (!client) return;
   closeSide({ route: true });
-  Object.assign(S, { filter: client.label || client.id, reqChip: 'all', reqAcc: null, reqSess: null });
-  if (S.route === 'requests') return refreshRequests();
-  location.hash = '#/requests';
+  openRequests({ client: id });
 }
 
 function namedAction(act, id, button = null) {
@@ -685,6 +782,13 @@ function namedAction(act, id, button = null) {
     if (act === 'named-new-far') n.create.far = far; else n.far[id] = far;
     return clientSidePaint();
   }
+  if (act === 'named-undo') {
+    const part = button.dataset.section;
+    dropDraft(id, PART_FIELDS[part]);
+    n.failed = null;
+    clientSidePaint(); clientsChanged();
+    return $(`#side-body [data-part="${part}"] input`)?.focus();
+  }
   if (act === 'named-reveal') { n.shown[id] = !n.shown[id]; return clientSidePaint(); }
   if (act === 'named-replace') return ask('replace', 'named-keep');
   if (act === 'named-remove') return ask('remove', 'named-keep');
@@ -693,7 +797,8 @@ function namedAction(act, id, button = null) {
   if (act === 'named-remove-yes') return removeClient(id);
   if (act === 'named-trust-identity') {
     const client = namedClient(id);
-    return client && saveClients(namedEdit(client, { 'trust-client-identity': !client['trust-client-identity'] }), 'Saved', 'switch');
+    const on = !client?.['trust-client-identity'];
+    return client && saveClients(() => namedEdit(id, { 'trust-client-identity': on }), 'Saved', 'switch');
   }
 }
 
@@ -711,7 +816,11 @@ document.addEventListener('input', (e) => {
     n.create.label = e.target.value;
     if (n.create.error) { n.create.error = ''; e.target.removeAttribute('aria-invalid'); $('#client-new-error').textContent = ''; }
   } else if (e.target.matches?.('[data-client-field]')) {
-    n.drafts[e.target.name] = e.target.value;
-    e.target.form?.querySelector('[type="submit"]')?.classList.add('primary');
+    const form = e.target.form;
+    const { id, part } = form.dataset;
+    setDraft(id, e.target.name, e.target.value);
+    const typed = hasDraft(id, PART_FIELDS[part]);
+    form.querySelector('[type="submit"]').classList.toggle('primary', typed);
+    form.querySelector('[data-config-act="named-undo"]').hidden = !typed;
   }
 });

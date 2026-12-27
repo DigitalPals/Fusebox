@@ -1,37 +1,9 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
-const vm = require('node:vm');
+const { dashboard } = require('./ui-load.cjs');
 
-// The dashboard's newer tools, run from its own sources: the config diff shown before a
-// save, and webhook destinations.
-const config = fs.readFileSync(path.join(__dirname, '../ui/config.js'), 'utf8');
-const clients = fs.readFileSync(path.join(__dirname, '../ui/clients.js'), 'utf8');
-const app = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
-// A whole top-level function or one-line const from app.js; fails loudly if renamed.
-function piece(start) {
-  const at = app.indexOf(start);
-  assert.ok(at >= 0, `app.js no longer has ${start}`);
-  const end = start.startsWith('function') ? app.indexOf('\n}\n', at) + 2 : app.indexOf('\n', at);
-  assert.ok(end > at, `app.js no longer ends ${start}`);
-  return app.slice(at, end);
-}
-
-function load(extra = {}) {
-  const context = {
-    S: { private: false, config: { values: {}, busy: false, clientUsage: null } },
-    ICON: { copy: '' }, document: { addEventListener() {} }, crypto: globalThis.crypto, URL, ...extra,
-  };
-  vm.createContext(context);
-  const helpers = [piece('const esc = (v) =>'), piece('function fmt(n) {'), piece('const plural = (n, word')].join('\n');
-  vm.runInContext(`var SIDES = {};\n${helpers}\n${clients}\n${config}`, context);
-  // Values cross back through JSON, so they compare like this realm's own.
-  return (code) => {
-    const value = vm.runInContext(code, context);
-    return value !== null && typeof value === 'object' ? JSON.parse(JSON.stringify(value)) : value;
-  };
-}
+// The lines shown before a save, and webhook destinations.
+const load = () => dashboard().run;
 
 test('the review shows added and removed lines with a little context and folds the rest', () => {
   const run = load();

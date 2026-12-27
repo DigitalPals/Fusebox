@@ -46,6 +46,18 @@ function configHelp(path, text) {
   return text ? `<small id="${configId(path)}-help">${esc(text)}</small>` : '';
 }
 
+// What the server says can name a client, an address, a folder or a link. While those are
+// hidden, so are they in there.
+const IN_TEXT = /https?:\/\/[^\s"'”)]+|\b\d{1,3}(?:\.\d{1,3}){3}(?:\/\d+)?\b|(?:~|\b[A-Za-z]:)?[\\/][\w.@-]+[\\/][^\s"'”):]*/g;
+function privateError(text) {
+  if (!S.private) return String(text ?? '');
+  let out = String(hideEmails(text) ?? '').replace(IN_TEXT, HIDDEN);
+  for (const c of configGet(['named-clients']) || []) for (const name of [c.label, c.id]) {
+    if (name) out = out.replace(new RegExp(`(?<![\\w-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`, 'g'), '••••••');
+  }
+  return out;
+}
+
 // The input of a text, number or secret setting. `scale` shows a value in a larger unit than
 // the file keeps (megabytes for bytes); `private` hides it while emails and keys are hidden.
 function configInput(path, label, opts = {}) {
@@ -70,7 +82,7 @@ const configErrorHTML = (path) => `<small id="${configId(path)}-error" class="cf
 
 // A secret's input with its Show and Clear buttons.
 function configSecretHTML(path, label, opts = {}) {
-  return `<div class="cfg-secret">${configInput(path, label, opts)}<button type="button" class="btn ghost" data-config-act="reveal" data-path="${configPath(path)}" aria-label="Show ${esc(label)}">Show</button>
+  return `<div class="cfg-secret">${configInput(path, label, opts)}${S.private ? '' : `<button type="button" class="btn ghost" data-config-act="reveal" data-path="${configPath(path)}" aria-label="Show ${esc(label)}">Show</button>`}
     ${configGet(path) && !opts.bare ? `<button type="button" class="btn ghost" data-config-act="clear-secret" data-path="${configPath(path)}" aria-label="Clear ${esc(label)}">Clear</button>` : ''}</div>`;
 }
 
@@ -275,9 +287,6 @@ function windowStarterRows() {
     text([...path, 'model'], 'Model for the small request', 'A Claude model the chosen accounts have, by its own name.', 'starter model', { on, required: true }),
   ];
 }
-// Its settings as one piece, for a look at them together.
-const configWindowStarterHTML = () => windowStarterRows().filter((r) => r.on !== false).map((r) => settingHTML(r)).join('');
-
 function windowAccountsHTML() {
   const chosen = configGet(['window-starter', 'accounts']) || [];
   const accounts = (S.accounts || []).filter((a) => a.window_starter_supported);
@@ -384,13 +393,16 @@ function lookAction(act, value) {
 
 // ---------------------------------------------------------------- finding a setting
 
-const settingWords = (group, r) => plain([r.label, r.help, r.old, r.key, r.key.replace(/\./g, ' '), group.title].join(' '));
+// A text as the page shows it in another language, or nothing in English.
+const shownAs = (text) => (typeof window === 'undefined' ? '' : window.FUSEBOX_I18N?.tr?.(text)) || '';
+const settingWords = (group, r) => plain([r.label, r.help, r.old, r.key, r.key.replace(/\./g, ' '), group.title, shownAs(r.label), shownAs(group.title)].join(' '));
+const elsewhereWords = ([label, words, , page]) => plain([label, words, page, shownAs(label), shownAs(page)].join(' '));
 
 // For Find anything (paletteItems in app.js).
 function settingsIndex() {
   return [
     ...SETTING_GROUPS.flatMap((g) => settingRows(g).map((r) => ({ label: r.label, words: settingWords(g, r), hash: `#/settings/${encodeURIComponent(r.key)}`, hint: 'Setting' }))),
-    ...SETTINGS_ELSEWHERE.map(([label, words, hash, page]) => ({ label, words: plain(words), hash, hint: `Setting on ${page}` })),
+    ...SETTINGS_ELSEWHERE.map((x) => ({ label: x[0], words: elsewhereWords(x), hash: x[2], hint: `Setting on ${x[3]}` })),
   ];
 }
 
@@ -412,8 +424,17 @@ function settingPlace(name) {
 // Opens the page at a setting (onRoute): its fold open, the row marked and in sight.
 function settingsGo(name) {
   const c = S.config;
-  Object.assign(c, { hit: null, go: null, q: '' });
+  Object.assign(c, { hit: null, go: null, q: '', later: null });
   if (!name) return;
+  // Which rows there are, and which key an account is, is only known with the settings.
+  if (!c.values) c.later = name;
+  const account = /^key-(\d+)$/.exec(name);
+  if (account) {
+    const at = c.values ? providerKeyHash(S.accounts?.[Number(account[1])]) : '';
+    const own = at.slice('#/settings/'.length) || 'keys';
+    if (c.values && S.route === 'config') { S.sub = own; history.replaceState(null, '', `#/settings/${own}`); }
+    name = own;
+  }
   const place = settingPlace(name);
   if (!place) return;
   c.hit = place.key || null;
@@ -436,13 +457,18 @@ function settingsArrive() {
   }, 0);
 }
 
-// An API key's own settings (address, models, headers): where its account's panel can link to.
+// An API key's own settings (address, models, headers): where its account's panel links to.
+// Until the settings are there the link says which account it is by its place in the list,
+// and settingsGo finds the key once they are.
 function providerKeyHash(a) {
   if (a?.kind !== 'api-key') return '';
+  const of = (x) => x.kind === 'api-key' && x.provider === a.provider && x.group === a.group && x.label === a.label;
+  if (!S.config.values) { const i = (S.accounts || []).findIndex((x) => x.id === a.id); return i < 0 ? '#/settings/keys' : `#/settings/key-${i}`; }
   for (const [provider, , field] of CONFIG_PROVIDERS) {
-    const entries = configGet([field]) || [];
-    const at = provider === 'compat' ? entries.findIndex((e) => e.name && e.name === a.group) : a.provider === provider ? entries.findIndex((e) => e.label === a.label || maskEnds(e['api-key'], a.label)) : -1;
-    if (at >= 0) return `#/settings/${field}.${at}`;
+    const own = (configGet([field]) || []).map((e, i) => [e, i]).filter(([e]) => (provider === 'compat' ? e.name && e.name === a.group : a.provider === provider && (e.label === a.label || maskEnds(e['api-key'], a.label))));
+    // Two keys that look the same: the first account is the first key.
+    const nth = (S.accounts || []).filter(of).findIndex((x) => x.id === a.id);
+    if (own.length) return `#/settings/${field}.${(own[nth] || own[0])[1]}`;
   }
   return '#/settings/keys';
 }
@@ -458,7 +484,7 @@ function settingsListHTML() {
   const section = (g, rows) => `<section class="sec" id="settings-${g.id}" tabindex="-1" aria-labelledby="settings-${g.id}-title"><div class="sec-head"><h2 class="h-sec" id="settings-${g.id}-title">${esc(g.title)}</h2>${g.sub ? `<span class="meta">${esc(g.sub)}</span>` : ''}</div>${card(g, rows)}</section>`;
   if (q) {
     const found = SETTING_GROUPS.map((g) => [g, settingRows(g).filter((r) => settingWords(g, r).includes(q))]).filter(([, rows]) => rows.length);
-    const other = SETTINGS_ELSEWHERE.filter(([label, words, , page]) => plain(`${label} ${words} ${page}`).includes(q));
+    const other = SETTINGS_ELSEWHERE.filter((x) => elsewhereWords(x).includes(q));
     return found.map(([g, rows]) => section(g, rows)).join('')
       + (other.length ? `<section class="sec"><h2 class="h-sec">On another page</h2><ul class="card set-else">${other.map(([label, , hash, page]) => `<li><a href="${hash}"><span>${esc(label)}</span><span class="dim">${esc(page)}</span><span class="chev" aria-hidden="true">${ICON.chev}</span></a></li>`).join('')}</ul></section>` : '')
       || '<p class="meta" role="status">Nothing found. Every setting is also in config.yaml, under “Settings file”.</p>';
@@ -479,6 +505,8 @@ function configHTML() {
   const waiting = configWaitHTML('Settings');
   if (waiting) return waiting;
   const c = S.config;
+  if (c.later) settingsGo(c.later);
+  if (!S.private) c.reveal = false; // the file is shown for as long as things are hidden, once asked
   const restart = { host: 'address', 'bind address': 'address', tls: 'HTTPS', debug: 'detailed logs', 'debug logging': 'detailed logs', 'usage storage': 'usage history' };
   return `<div class="page-head"><div><h1 class="h-page">Settings</h1><p class="lead">Settings for one account, client or model are on that account, client or model.</p></div></div>
     ${c.reloadConfirm ? '<div class="notice" role="alert"><p class="grow">Reading the file again drops your unsaved changes.</p><div class="actions"><button class="btn ghost" type="button" data-config-act="cancel-reload">Keep editing</button><button class="btn" type="button" data-config-act="confirm-reload">Read it and drop them</button></div></div>' : ''}
@@ -555,7 +583,7 @@ function configWebhooksHTML() {
   const rows = hooks.map((url, i) => {
     const result = w.results[url];
     return `<div class="hook-row"><span class="cell2"><span>${esc(webhookKind(url) || 'Webhook')}</span><span class="mono meta">${esc(S.private ? HIDDEN : webhookHost(url))}</span></span>
-      <span class="hook-result ${result?.ok ? 'ok' : result ? 'err' : ''}" role="status">${esc(result ? result.text : '')}</span>
+      <span class="hook-result ${result?.ok ? 'ok' : result ? 'err' : ''}" role="status">${esc(result ? privateError(result.text) : '')}</span>
       <span class="actions"><button type="button" class="btn sm" data-config-act="hook-test" data-index="${i}"${w.testing === url ? ' disabled' : ''}>${w.testing === url ? 'Sending…' : 'Send test'}</button>
       <button type="button" class="btn sm danger" data-config-act="remove" data-path="${configPath(['notifications', 'webhooks', i])}" aria-label="Remove the ${esc(webhookKind(url) || 'webhook')} destination">Remove</button></span></div>`;
   }).join('');
@@ -619,15 +647,15 @@ function configProvidersHTML() {
     ${entries.length ? entries.map((entry, i) => {
       const path = [field, i];
       const openKey = `${field}:${i}`;
-      const title = compatible ? entry.name || `Provider ${i + 1}` : entry.label || `${label} key ${i + 1}`;
+      const title = (!S.private && (compatible ? entry.name : entry.label)) || (compatible ? `Provider ${i + 1}` : `${label} key ${i + 1}`);
       const meta = compatible ? `${plural((entry['api-keys'] || []).length, 'key')} · ${plural((entry.models || []).length, 'model')}` : configMask(entry['api-key']);
       return `<details class="cfg-provider" data-cfg-open="${openKey}" ${c.opens[openKey] ? 'open' : ''}>
         <summary>${configLogo(provider, entry.name || entry['base-url'])}<span class="nm">${esc(title)}</span>
-          ${compatible && entry.disabled ? '<span class="badge">Switched off</span>' : entry.prefix ? `<span class="badge">${esc(entry.prefix)}/</span>` : ''}
+          ${compatible && entry.disabled ? '<span class="badge">Switched off</span>' : entry.prefix ? `<span class="badge">${esc(who(entry.prefix))}/</span>` : ''}
           <span class="meta-r">${esc(meta)}</span><span class="cfg-chevron" aria-hidden="true">›</span></summary>
         <div class="cfg-provider-body"><div class="cfg-grid">
-          ${compatible ? configField([...path, 'name'], 'Provider name', { required: true, mono: false }) : configField([...path, 'label'], 'Label', { nullable: true, mono: false, placeholder: 'Optional' })}
-          ${configField([...path, 'base-url'], 'Base URL', { type: 'url', required: compatible, nullable: !compatible, placeholder: compatible ? 'http://localhost:11434/v1' : 'Provider default' })}
+          ${compatible ? configField([...path, 'name'], 'Provider name', { required: true, mono: false, private: true }) : configField([...path, 'label'], 'Label', { nullable: true, mono: false, private: true, placeholder: 'Optional' })}
+          ${configField([...path, 'base-url'], 'Base URL', { type: 'url', private: true, required: compatible, nullable: !compatible, placeholder: compatible ? 'http://localhost:11434/v1' : 'Provider default' })}
           ${!compatible ? configField([...path, 'api-key'], 'API key', { type: 'password', required: true, wide: true }) : ''}
           ${compatible ? configStrings([...path, 'api-keys'], 'API keys', 'Leave empty for local servers that do not require authentication.', true) : ''}
           ${compatible ? configAliases([...path, 'models']) : ''}
@@ -683,6 +711,8 @@ function configNoticesHTML() {
 
 // The whole file, for settings the page doesn't cover.
 const rawDirty = () => S.config.raw.text != null && S.config.raw.text !== S.config.raw.saved;
+
+function editRaw(text) { S.config.raw.text = text; S.config.msg = null; configUpdateFoot(); }
 
 function configFileHTML() {
   const c = S.config;
@@ -768,6 +798,7 @@ function diffHTML(ops) {
 
 // The changes as lines of config.yaml. `notes` say what they mean when that isn't obvious
 // (a restart, who gets in); `title` asks the question.
+let reviewAsked = 0; // the last preview asked for; an older answer comes too late
 function openReview(before, after, run, { returnFocus = '[data-config-act="save"]', notes = [], title = 'Save these changes?' } = {}) {
   const ops = lineDiff(before, after);
   S.config.review = { ops, run, returnFocus, notes, title, added: ops.filter(([t]) => t === '+').length, removed: ops.filter(([t]) => t === '-').length };
@@ -802,10 +833,17 @@ function configReviewHTML() {
     </div>`;
 }
 
+// A sheet belongs to the page it was asked on: going anywhere else is "Keep editing".
+window.addEventListener?.('hashchange', () => { reviewAsked++; S.config.review = null; });
 document.addEventListener('keydown', (e) => {
-  if (!S.config.review) return;
-  if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeReview(); } else if (e.key === 'Tab') trapFocus(e, $('.review'));
+  const sheet = S.config.review && $('.review');
+  if (!sheet) return;
+  if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeReview(); } else if (e.key === 'Tab') trapFocus(e, sheet);
 });
+
+// Repaints the page after something that took a while. By then another page may be open,
+// which only has the mark on the Settings tab to follow.
+function configRepaint() { if (CONFIG_PAGES.includes(S.route)) render(); else configMarks(); }
 
 async function saveRawConfig() {
   const c = S.config;
@@ -827,7 +865,7 @@ async function writeRawConfig() {
     configSaved(res);
     refreshAccounts();
   } catch (e) { configFailed(e); }
-  c.busy = false; render();
+  c.busy = false; configRepaint();
   const ta2 = $('#cfg-yaml');
   if (ta2 && pos) { ta2.focus({ preventScroll: true }); ta2.selectionStart = ta2.selectionEnd = pos[0]; ta2.scrollTop = pos[1]; }
 }
@@ -866,7 +904,7 @@ function configFootHTML() {
   const f = configFootState();
   if (!f.msg) return '';
   const off = c.busy ? ' disabled' : '';
-  return `<span class="msg ${f.msg.kind}" role="status">${esc(f.msg.text)}</span><span class="grow"></span>
+  return `<span class="msg ${f.msg.kind}" role="status">${f.msg.lines ? f.msg.lines.map((l) => `<span>${esc(l)}</span>`).join(' ') : esc(f.msg.server ? privateError(f.msg.text) : f.msg.text)}</span><span class="grow"></span>
     ${f.msg.reload ? `<button type="button" class="btn" data-config-act="confirm-reload"${off}>Read the file again</button>` : ''}
     ${f.dirty ? `<button type="button" class="linkbtn" data-config-act="changes"${off}>See changes</button><button type="button" class="btn" data-config-act="discard"${off}>Undo</button>
     <button type="button" class="btn primary" data-config-act="save" title="${MOD}S"${off}>${c.busy ? 'Saving…' : 'Save'}</button>`
@@ -913,6 +951,8 @@ function configMarks() {
   }
 }
 
+// The settings as the server has them now. Edits on this page are gone after this:
+// takeSettings puts them back on top.
 function acceptConfig(result) {
   const c = S.config;
   Object.assign(c, { values: result.values, saved: configClone(result.values), defaults: result.defaults, revision: result.revision,
@@ -922,14 +962,24 @@ function acceptConfig(result) {
   if (c.named) c.named.confirm = null;
 }
 
-// `quiet` keeps what is shown until the new settings are there.
-async function loadConfig(quiet = false) {
+// `quiet` keeps what is shown until the new settings are there. Whoever asks while they are
+// on their way waits for the same answer.
+let configLoading = null;
+function loadConfig(quiet = false) {
+  if (configLoading) return configLoading;
+  if (S.config.loading || S.config.busy) return Promise.resolve();
+  return (configLoading = readConfig(quiet).finally(() => { configLoading = null; }));
+}
+async function readConfig(quiet) {
   const c = S.config;
-  if (c.loading || c.busy) return;
   c.loading = true;
   if (!quiet) c.msg = null;
-  try { acceptConfig(await api('/config/settings')); if (c.opens['adv:reach']) loadClientIdentities(); }
-  catch (e) { if (!quiet) c.msg = { kind: 'err', text: e.message }; }
+  try {
+    const now = await api('/config/settings');
+    // Nobody asked for a quiet read, so an edit made in the meantime stays.
+    if (quiet) takeSettings(now); else { acceptConfig(now); c.clash = []; }
+    if (c.opens['adv:reach']) loadClientIdentities();
+  } catch (e) { if (!quiet) c.msg = { kind: 'err', text: e.message, server: true }; }
   c.loading = false;
   if (quiet && S.route === 'clients') clientsPaint(); else if (CONFIG_PAGES.includes(S.route)) render();
   if (['client', 'new-client'].includes(S.side?.kind)) clientSidePaint();
@@ -1048,36 +1098,89 @@ function configShowError(path) {
   render(); go();
 }
 
-// Sends changes with the revision they were made against; the server refuses them (409) once
-// the file moved on. When someone else only changed other settings (another tool adding a
-// client, say), they are sent again on top of that; nobody's change is ever written over.
-async function patchSettings(changes, more = {}) {
+// Someone else may save between your edit and your save: another tab, another tool. Their
+// change is never written over unseen. Every save names the revision it was made against and
+// the server refuses it (409) once the file moved on; then the newer settings are taken in,
+// and what you changed is put on top part by part (mergeEdits). Where both changed the same
+// thing yours stays on the page, unsaved, and you are told (clash): saving again is a choice.
+
+const isMap = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+// `mine` and `theirs` both started as `base`. `clash` collects the places both changed.
+function mergeEdits(base, mine, theirs, path, clash) {
+  if (configEqual(mine, base)) return theirs;
+  if (configEqual(theirs, base) || configEqual(mine, theirs)) return mine;
+  if (isMap(base) && isMap(mine) && isMap(theirs)) {
+    const out = {};
+    for (const key of new Set([...Object.keys(theirs), ...Object.keys(mine)])) {
+      const value = mergeEdits(base[key], mine[key], theirs[key], [...path, key], clash);
+      if (value !== undefined) Object.defineProperty(out, key, { value, writable: true, enumerable: true, configurable: true });
+    }
+    return out;
+  }
+  clash.push(path);
+  return mine;
+}
+
+// Takes in newer settings and puts the edits that aren't saved yet back on top. `done` are
+// the settings this very answer is about.
+function takeSettings(result, done = []) {
   const c = S.config;
-  const send = () => api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: c.revision, changes, ...more }) });
+  const { saved, values, secrets, errors } = c;
+  const raw = rawDirty() ? c.raw : null;
+  const edits = Object.keys(configChanges()).filter((key) => !done.includes(key));
+  const clash = clashes().filter((path) => !done.includes(path[0]));
+  acceptConfig(result);
+  for (const key of edits) {
+    const value = mergeEdits(saved[key], values[key], result.values[key], [key], clash);
+    if (value === undefined) delete c.values[key]; else configSet([key], configClone(value));
+  }
+  c.clash = clash;
+  if (edits.length) Object.assign(c, { secrets, errors });
+  if (raw) c.raw = raw;
+}
+
+// The places both sides changed that are still unsaved here, and what they are called.
+const clashes = () => { const changed = configChanges(); return (S.config.clash || []).filter((path) => Object.hasOwn(changed, path[0])); };
+function clashName(path) {
+  const key = path.join('.');
+  const row = SETTING_GROUPS.flatMap((g) => g.rows()).find((r) => key === r.key || key.startsWith(`${r.key}.`) || r.key.startsWith(`${key}.`));
+  const provider = CONFIG_PROVIDERS.find(([, , field]) => field === path[0]);
+  return row ? row.label : provider ? `${provider[1]} keys` : MODEL_SETTINGS[path[0]] || key;
+}
+const clashLines = (paths) => [...new Set(paths.map(clashName))].map((name) => `“${name}” was changed somewhere else too.`);
+class ClashError extends Error {
+  constructor(lines) { super(lines.join(' ')); this.lines = lines; }
+}
+
+// What a save of these settings sends: the edits as they are by then. A clash stops it once.
+function editsOf(keys, told = false) {
+  return () => {
+    const paths = told ? [] : clashes().filter((path) => keys.includes(path[0]));
+    if (paths.length) {
+      S.config.clash = clashes().filter((path) => !paths.includes(path));
+      throw new ClashError([...clashLines(paths), 'Save again to use yours, or undo to keep theirs.']);
+    }
+    const changes = configChanges();
+    return Object.fromEntries(keys.filter((key) => Object.hasOwn(changes, key)).map((key) => [key, changes[key]]));
+  };
+}
+
+// Sends what `make` gives. When the file moved on, `make` is asked again with the newer
+// settings taken in; it throws when they changed the very thing this save is about.
+async function patchSettings(make, more = {}) {
+  const send = () => { const changes = make(); return api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: S.config.revision, changes, ...more }) }); };
   try { return await send(); } catch (e) {
     if (e.status !== 409) throw e;
-    const now = await api('/config/settings');
-    const mine = { ...configChanges(), ...changes };
-    if (Object.keys(mine).some((key) => !configEqual(c.saved[key], now.values[key]))) throw e;
-    keepEdits(() => acceptConfig(now), configChanges());
+    takeSettings(await api('/config/settings'));
     return send();
   }
 }
 
-// Takes in new settings and puts the edits that aren't saved yet back on top.
-function keepEdits(accept, edits) {
-  const c = S.config;
-  const { secrets, errors } = c;
-  accept();
-  const kept = Object.entries(edits);
-  for (const [key, value] of kept) c.values[key] = value;
-  if (kept.length) Object.assign(c, { secrets, errors });
-}
-
 // Edits to other settings that aren't saved yet stay as they are.
-async function configPatch(changes) {
-  const result = await patchSettings(changes);
-  keepEdits(() => acceptConfig(result), Object.fromEntries(Object.entries(configChanges()).filter(([key]) => !Object.hasOwn(changes, key))));
+async function configPatch(make) {
+  let sent = {};
+  const result = await patchSettings(() => (sent = make()));
+  takeSettings(result, Object.keys(sent));
   // The setup texts read the keys from the overview; keep them current until it refreshes.
   Object.assign(S.overview, { client_keys: result.values['api-keys'] || [], named_clients: (result.values['named-clients'] || []).length });
   return result;
@@ -1090,7 +1193,7 @@ function configSaved(result) {
   S.config.msg = text ? { kind: 'ok', text } : null;
   if (!text) toast('Saved');
 }
-function configFailed(e) { S.config.msg = { kind: 'err', text: e.message, reload: e.status === 409 }; }
+function configFailed(e) { S.config.msg = { kind: 'err', text: e.message, lines: e.lines, server: !e.lines, reload: e.status === 409 }; }
 
 // A changed dashboard key must also open the dashboard for this browser's next request.
 function keepDashboardKey(old) {
@@ -1129,7 +1232,7 @@ async function saveConfig() {
   if (c.busy || c.review || !configDirty() || !configValidate()) return;
   const notes = configConsequences(configChanges());
   if (notes.length) return reviewConfig(notes);
-  return commitConfig(configChanges());
+  return commitConfig(Object.keys(configChanges()));
 }
 
 // The changes as lines of the file, before saving or just to see them.
@@ -1138,13 +1241,18 @@ async function reviewConfig(notes = configConsequences(configChanges()), returnF
   if (c.busy || c.review) return;
   if (rawDirty()) return openReview(c.raw.saved, c.raw.text, writeRawConfig, { returnFocus, title: 'Save the settings file?' });
   if (!configDirty() || !configValidate()) return;
-  const changes = configChanges();
+  const keys = Object.keys(configChanges());
+  // The sheet shows theirs beside yours, so it is also the answer to a clash.
+  const told = clashes().length ? clashLines(clashes()) : [];
+  c.clash = [];
+  const asked = ++reviewAsked;
   c.busy = true; c.msg = null; render();
   try {
-    const preview = await patchSettings(changes, { dry_run: true });
+    const preview = await patchSettings(editsOf(keys, !!told.length), { dry_run: true });
     c.busy = false;
-    openReview(preview.before, preview.after, () => commitConfig(changes), { returnFocus, notes });
-  } catch (e) { c.busy = false; configFailed(e); render(); }
+    if (asked !== reviewAsked) return configRepaint();
+    openReview(preview.before, preview.after, () => commitConfig(keys), { returnFocus, notes: [...told, ...notes] });
+  } catch (e) { c.busy = false; configFailed(e); configRepaint(); }
 }
 
 // A save disables what it is about for a moment, and with it whatever had the focus.
@@ -1154,18 +1262,18 @@ function holdFocus() {
   return () => { if (at && (!document.activeElement || document.activeElement === document.body)) $(at)?.focus({ preventScroll: true }); };
 }
 
-async function commitConfig(changes) {
+async function commitConfig(keys) {
   const c = S.config;
   const back = holdFocus();
   const oldKey = c.saved['management-key'];
   c.busy = true; c.msg = null; render();
   try {
-    const result = await configPatch(changes);
+    const result = await configPatch(editsOf(keys));
     configSaved(result);
     keepDashboardKey(oldKey);
     refreshAccounts();
   } catch (e) { configFailed(e); }
-  c.busy = false; render(); back();
+  c.busy = false; configRepaint(); back();
 }
 
 function discardConfig() {
@@ -1173,7 +1281,7 @@ function discardConfig() {
   if (c.busy) return;
   if (rawDirty()) Object.assign(c.raw, { text: c.raw.saved });
   else Object.assign(c, { values: configClone(c.saved), secrets: {} });
-  Object.assign(c, { errors: {}, msg: null, reloadConfirm: false });
+  Object.assign(c, { errors: {}, msg: null, reloadConfirm: false, clash: [] });
   render();
 }
 
@@ -1182,17 +1290,16 @@ function bindConfig() {
   configMarks();
   if (!form) return;
   settingsArrive();
-  const ta = $('#cfg-yaml');
-  ta?.addEventListener('input', () => { S.config.raw.text = ta.value; S.config.msg = null; configUpdateFoot(); });
-  ta?.addEventListener('keydown', (e) => {
-    if (e.key === 'Tab' && !e.shiftKey) {
-      e.preventDefault();
-      ta.setRangeText('  ', ta.selectionStart, ta.selectionEnd, 'end');
-      S.config.raw.text = ta.value; configUpdateFoot();
-    }
+  // On the form, which stays: a fold or a search draws the text area anew.
+  form.addEventListener('keydown', (e) => {
+    if (e.target.id !== 'cfg-yaml' || e.key !== 'Tab' || e.shiftKey || e.target.readOnly) return;
+    e.preventDefault();
+    e.target.setRangeText('  ', e.target.selectionStart, e.target.selectionEnd, 'end');
+    editRaw(e.target.value);
   });
   form.addEventListener('submit', (e) => { e.preventDefault(); saveConfig(); });
   form.addEventListener('input', (e) => {
+    if (e.target.id === 'cfg-yaml') return editRaw(e.target.value);
     const input = e.target.closest('[data-cfg]');
     if (!input) return;
     const path = JSON.parse(input.dataset.cfg);
