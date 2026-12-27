@@ -291,7 +291,10 @@ function needsList() {
     const client = (S.config.values?.['named-clients'] || []).find((x) => x.id === id);
     if (!S.config.values) { homeClientNames(); continue; }
     if (!client) continue;
-    list.push({ key: '', title: `${namedName(client)} has used its budget for this month`, detail: 'Its requests are refused until next month, unless you raise the budget.', act: 'open-client', id, button: 'Change budget', act2: 'client-spending', button2: 'See spending' });
+    // A request without a known price closes a budget too: its use can't be counted.
+    const spent = Number(c.so_far || 0) >= Number(client['usd-per-month'] || 0) * 1e9 * 0.995;
+    list.push({ key: '', title: spent ? `${namedName(client)} has used its budget for this month` : `${namedName(client)} is refused: its budget can’t be counted`,
+      detail: spent ? 'Its requests are refused until next month, unless you raise the budget.' : 'It used a model without a known price. See its spending for which one.', act: 'open-client', id, button: 'Change budget', act2: 'client-spending', button2: 'See spending' });
   }
   return list;
 }

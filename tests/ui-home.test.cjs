@@ -131,11 +131,13 @@ test('before the server’s list arrives, the page works out the same from what 
 });
 
 test('a client whose budget is spent needs you, with its spending one click away', () => {
-  const d = home([sub('a', [week(5)])], { forecast: { ready: true, limits: {}, clients: { ci: { blocked: true, so_far: 1, likely: 1 }, ok: { blocked: false } } } });
-  d.raw(`S.config.values = { 'named-clients': [{ id: 'ci', label: 'CI runner', key: 'k' }, { id: 'ok', label: 'Fine', key: 'k2' }] }`);
+  const d = home([sub('a', [week(5)])], { forecast: { ready: true, limits: {}, clients: { ci: { blocked: true, so_far: 400e9, likely: 400e9 }, ok: { blocked: false } } } });
+  d.raw(`S.config.values = { 'named-clients': [{ id: 'ci', label: 'CI runner', key: 'k', 'usd-per-month': 400 }, { id: 'ok', label: 'Fine', key: 'k2' }] }`);
   const html = d.run('needsHTML()');
   assert.match(text(html), /CI runner has used its budget for this month .* See spending Change budget/);
   assert.match(html, /data-act="client-spending" data-id="ci"/);
+  d.raw('S.forecast.clients.ci.so_far = 1e9');
+  assert.match(text(d.run('needsHTML()')), /CI runner is refused: its budget can’t be counted It used a model without a known price/);
   d.set({ private: true });
   assert.doesNotMatch(d.run('needsHTML()'), /CI runner/);
 });
