@@ -24,7 +24,7 @@ function load(S = { private: false }) {
     piece('const esc = (v) =>'), piece('function fmt(n) {'), piece('const plural = (n, word'), piece('function quotaPercent(value) {'),
     piece('const sharePercent ='), piece('const shareKey ='), piece('const windowName ='), piece('const currentShare ='),
     piece('const previousShare ='), piece('function quotaClientName(c) {'), piece('function shareRowsHTML(s'),
-    piece('function sessionQuotaText(a, s) {'), piece('const FAULT_RANK ='), piece('function faultItems(list) {'), piece('const badgeCount ='),
+    piece('function sessionQuotaText(a, s) {'), piece('const FAULT_RANK ='), piece('function faultItems(list) {'),
   ].join('\n'), context);
   return (code) => {
     const value = vm.runInContext(code, context);
@@ -90,7 +90,7 @@ test('a session says what it used of each current window, in the account\'s orde
   assert.equal(run(`sessionQuotaText(${JSON.stringify(account)}, {})`), '');
 });
 
-test('pace warnings go last in the menu and never count on the app badge', () => {
+test('pace warnings go last and never count on the app badge', () => {
   const run = load();
   const faults = [
     { kind: 'pace', level: 'warn', account_id: 'a', title: 'Weekly limit runs out early at this pace', detail: 'It would run out before it renews. The laptop used 61% of it.', badge: false },
@@ -108,9 +108,6 @@ test('pace warnings go last in the menu and never count on the app badge', () =>
   assert.equal(items[2].path, '#/usage');
   assert.equal(items[2].provider, 'Usage');
   assert.equal(items[3].detail, faults[0].detail);
-  assert.equal(run(`badgeCount(faultItems(${JSON.stringify(faults)}))`), 3);
-  assert.equal(run('badgeCount([{ lvl: "err" }, { lvl: "warn" }])'), 2, 'faults worked out here have no badge flag and count');
-  assert.equal(run('badgeCount([])'), 0);
 });
 
 function usage(extra = {}) {

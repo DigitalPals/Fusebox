@@ -502,70 +502,6 @@ function configWaitHTML(title) {
 const groupModels = (g) => (Array.isArray(g) ? g : g?.models || []);
 const groupBalanced = (g) => !Array.isArray(g) && !!g?.balance;
 
-function configGroupsHTML() {
-  const groups = configGet(['model-groups']) || {};
-  const rows = Object.entries(groups).map(([name, g], i) => {
-    const on = groupBalanced(g);
-    return `<div class="cfg-row group-row">
-      <div class="field"><label class="sr-only" for="group-name-${i}">Group ${i + 1} name</label>
-        <input id="group-name-${i}" type="text" value="${esc(name)}" data-group-name="${esc(name)}" placeholder="smart" required autocomplete="off" spellcheck="false"></div>
-      <span class="arrow" aria-hidden="true">→</span>
-      <div class="field"><label class="sr-only" for="group-models-${i}">Models in group ${i + 1}</label>
-        <input id="group-models-${i}" type="text" value="${esc(groupModels(g).join(', '))}" data-group-models="${esc(name)}" placeholder="claude-opus-5-5, gpt-6-astra" required autocomplete="off" spellcheck="false"></div>
-      <button type="button" class="fork" role="switch" aria-checked="${on}" data-config-act="group-balance" data-name="${esc(name)}" title="Spread new sessions across the models instead of trying them in order"><span class="switch sm" aria-hidden="true"${on ? ' data-on="true"' : ''}></span>Spread</button>
-      <button type="button" class="btn danger" data-config-act="group-remove" data-name="${esc(name)}" aria-label="Remove group ${esc(name)}">Remove</button></div>`;
-  });
-  return `<div class="cfg-list wide">${configListHead('Model groups', 'One model name for several models. Each model takes over when the one before it can’t answer, or, with Spread, new sessions start on different models.', 'Add group', 'data-config-act="group-add"')}
-    ${rows.join('') || '<p class="cfg-empty">No model groups.</p>'}</div>`;
-}
-
-function groupAction(act, name) {
-  const groups = configGet(['model-groups']) || {};
-  if (act === 'group-add') {
-    let n = Object.keys(groups).length + 1;
-    while (Object.hasOwn(groups, `group-${n}`)) n++;
-    configSet(['model-groups'], { ...groups, [`group-${n}`]: [] });
-  } else if (act === 'group-remove') {
-    configSet(['model-groups'], Object.fromEntries(Object.entries(groups).filter(([k]) => k !== name)));
-  } else if (act === 'group-balance') {
-    const g = groups[name];
-    configSet(['model-groups'], { ...groups, [name]: groupBalanced(g) ? groupModels(g) : { models: groupModels(g), balance: true } });
-  }
-  S.config.msg = null;
-  render();
-  if (act === 'group-add') $$('[data-group-name]').pop()?.select();
-  else if (act === 'group-balance') $(`[data-config-act="group-balance"][data-name="${CSS.escape(name)}"]`)?.focus();
-}
-
-// Typing in a group's row edits it in place, keeping the order of groups.
-document.addEventListener('input', (e) => {
-  const groups = configGet(['model-groups']) || {};
-  const models = e.target.closest('[data-group-models]');
-  if (models) {
-    const name = models.dataset.groupModels;
-    const list = models.value.split(',').map((m) => m.trim()).filter(Boolean);
-    configSet(['model-groups'], { ...groups, [name]: groupBalanced(groups[name]) ? { models: list, balance: true } : list });
-    S.config.msg = null; configUpdateFoot();
-    return;
-  }
-  const input = e.target.closest('[data-group-name]');
-  if (!input) return;
-  const old = input.dataset.groupName;
-  const name = input.value.trim();
-  if (!name || /\s/.test(name) || (name !== old && Object.hasOwn(groups, name))) {
-    input.setCustomValidity('Use a unique name without spaces.');
-    return;
-  }
-  input.setCustomValidity('');
-  if (name === old) return;
-  configSet(['model-groups'], Object.fromEntries(Object.entries(groups).map(([k, v]) => [k === old ? name : k, v])));
-  const row = input.closest('.group-row');
-  input.dataset.groupName = name;
-  row.querySelector('[data-group-models]').dataset.groupModels = name;
-  for (const b of row.querySelectorAll('[data-name]')) b.dataset.name = name;
-  S.config.msg = null; configUpdateFoot();
-});
-
 // What Fusebox says it is when it speaks to a provider, and which clients it learned that from.
 function clientIdentitiesHTML() {
   const c = S.config;
@@ -1343,7 +1279,6 @@ document.addEventListener('click', (e) => {
   if (act === 'dismiss') return configSay('', '');
   if (act.startsWith('look-')) return lookAction(act, button.dataset.section);
   if (act.startsWith('named-')) return namedAction(act, button.dataset.id, button);
-  if (act.startsWith('group-')) return groupAction(act, button.dataset.name);
   if (act === 'metadata-add' || act === 'metadata-remove') {
     const entries = { ...(configGet(['model-capabilities']) || {}) };
     if (act === 'metadata-add') {

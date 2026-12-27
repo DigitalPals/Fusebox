@@ -551,10 +551,6 @@ function faultItems(list) {
   return items.map((f, i) => [f, i]).sort(([x, i], [y, j]) => rank(x) - rank(y) || i - j).map(([f]) => f);
 }
 
-// The app badge counts faults that ask for something to be done; a pace warning
-// (badge: false) only asks for attention.
-const badgeCount = (list) => list.filter((f) => f.badge !== false).length;
-
 // Puts the state of accounts whose load changed right, without re-rendering whole
 // sections (that would restart every pulse).
 function onLoad(load) {
@@ -669,6 +665,8 @@ function aggregateTokensHTML(c, field) {
   const title = coverage ? `Observed tokens only; request usage: ${coverage}. Total consumption is unknown.` : 'Reported provider tokens';
   return `<span title="${esc(title)}">${aggregateTokenText(c, field)}</span>`;
 }
+
+const tokRate = (output, ms) => (ms > 0 ? Math.round(output * 1000 / ms) : null);
 
 function seriesCounters(series) {
   return series.reduce((sum, b) => {
@@ -943,9 +941,6 @@ function acctState(a) {
 // Requests in flight on an account right now (0 while the live connection is down).
 const inFlight = (a) => (S.load && S.load[a.id] ? S.load[a.id].in_flight : 0);
 
-
-const modelScope = (m) => (m === '*' ? 'All models' : m);
-
 // Quota colours always describe how much is used, whichever percentage is displayed.
 function quotaOf(w, now = Date.now()) {
   if (!w || typeof w.used !== 'number' || !Number.isFinite(w.used)) return null;
@@ -962,13 +957,6 @@ function quotaPercent(value) {
   return `${rounded}%`;
 }
 
-function quotaView(q) {
-  const value = q.remaining;
-  const text = `${quotaPercent(value)} left`;
-  const status = q.exhausted ? 'Used up' : q.cls === 'err' ? 'Almost used up' : q.cls === 'warn' ? 'Running low' : 'Healthy';
-  return { value, text, status };
-}
-
 // Subscriptions that can report limits get meters (empty until they do); API keys have none.
 const metered = (a) => (a.kind === 'oauth' && ['claude', 'codex', 'meta'].includes(a.provider))
   || (a.quota?.windows || []).length > 0 || (a.quota?.limits || []).length > 0;
@@ -982,8 +970,6 @@ function windowOf(a, short) {
     .sort((x, y) => y.used - x.used)[0];
 }
 
-// Verified Claude Ultra and ChatGPT Pro accounts have no 5-hour limit; their usage says so.
-const NO_SHORT_LIMIT = 'This account has no five-hour limit; only the weekly limits apply.';
 const noShortLimit = (a) => !!a.quota?.no_five_hour_limit && !windowOf(a, true);
 
 // ---------------------------------------------------------------- model group windows
@@ -1368,9 +1354,6 @@ function firstRun() {
 }
 
 const copyBtn = (text, label, note) => `<button class="icon-btn copy" type="button" data-act="copy" data-text="${esc(text)}" data-toast="${note}" aria-label="${label}" title="${label}">${ICON.copy}</button>`;
-
-// The endpoint: the overview's main line and Config, Clients.
-const endpointItemHTML = () => `<div class="ml-item"><span class="k">Endpoint</span><span class="v" title="${esc(location.origin)}">${esc(location.origin)}</span>${copyBtn(location.origin, 'Copy endpoint', 'Endpoint copied')}</div>`;
 
 const SNIPPET_TABS = [['claude', 'Claude Code'], ['codex', 'Codex'], ['opencode', 'OpenCode'], ['sdk', 'OpenAI SDK'], ['curl', 'curl']];
 const SNIPPET_MORE = [['gemini', 'Gemini CLI'], ['aider', 'Aider'], ['continue', 'Continue'], ['zed', 'Zed'], ['cline', 'Cline & Roo Code'], ['cursor', 'Cursor']];
