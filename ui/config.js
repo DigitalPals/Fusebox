@@ -33,10 +33,28 @@ function configSet(path, value) {
   Object.defineProperty(parent, path[path.length - 1], { value, writable: true, enumerable: true, configurable: true });
 }
 
+const isMap = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+// A setting that isn't in the file is what it is by default: what the server says, else off,
+// empty or nothing. So a switch turned on and off again is no change.
+const unsetValue = (def, other) => (def !== undefined ? def : typeof other === 'boolean' ? false : Array.isArray(other) ? [] : null);
+function sameSetting(a, b, def) {
+  if (isMap(a) && isMap(b)) return [...new Set([...Object.keys(a), ...Object.keys(b)])].every((key) => sameSetting(a[key], b[key], isMap(def) ? def[key] : undefined));
+  // null is an answer of its own (management-allow-remote has three).
+  return configEqual(a === undefined ? unsetValue(def, b) : a, b === undefined ? unsetValue(def, a) : b);
+}
+// A value to save without the parts that only say the default and aren't in the file: older
+// releases refuse a file that names a setting they don't know, whatever it says.
+function onlyChanged(value, saved, def) {
+  if (!isMap(value) || !isMap(saved)) return value;
+  return Object.fromEntries(Object.entries(value).filter(([key, v]) => Object.hasOwn(saved, key) || !sameSetting(v, undefined, isMap(def) ? def[key] : undefined))
+    .map(([key, v]) => [key, onlyChanged(v, saved[key], isMap(def) ? def[key] : undefined)]));
+}
+const sameAsSaved = (path) => sameSetting(configGet(path), configGet(path, S.config.saved), configGet(path, S.config.defaults));
+
 function configChanges() {
   const c = S.config;
   if (!c.values || !c.saved) return {};
-  return Object.fromEntries(Object.entries(c.values).filter(([key, value]) => !configEqual(value, c.saved[key])));
+  return Object.fromEntries(Object.entries(c.values).filter(([key]) => !sameAsSaved([key])));
 }
 
 function configDirty() { return Object.keys(configChanges()).length > 0; }
@@ -391,6 +409,11 @@ function lookAction(act, value) {
   }
 }
 
+// Called as names and keys are hidden (applyPrivacy in app.js): what was searched for may be one.
+function settingsPrivacy() {
+  if (S.private) Object.assign(S.config, { q: '', reveal: false });
+}
+
 // ---------------------------------------------------------------- finding a setting
 
 // A text as the page shows it in another language, or nothing in English.
@@ -509,7 +532,6 @@ function configHTML() {
   if (!S.private) c.reveal = false; // the file is shown for as long as things are hidden, once asked
   const restart = { host: 'address', 'bind address': 'address', tls: 'HTTPS', debug: 'detailed logs', 'debug logging': 'detailed logs', 'usage storage': 'usage history' };
   return `<div class="page-head"><div><h1 class="h-page">Settings</h1><p class="lead">Settings for one account, client or model are on that account, client or model.</p></div></div>
-    ${c.reloadConfirm ? '<div class="notice" role="alert"><p class="grow">Reading the file again drops your unsaved changes.</p><div class="actions"><button class="btn ghost" type="button" data-config-act="cancel-reload">Keep editing</button><button class="btn" type="button" data-config-act="confirm-reload">Read it and drop them</button></div></div>' : ''}
     ${c.restart_fields.length ? `<div class="notice warn" role="status"><p>Restart Fusebox to apply changes to ${esc(c.restart_fields.map((f) => restart[f] || f).join(', '))}.</p></div>` : ''}
     <div class="searchbox set-find">${ICON.search}<label class="sr-only" for="settings-q">Find a setting</label><input id="settings-q" type="search" placeholder="Find a setting, by its new or old name" value="${esc(c.q || '')}" autocomplete="off" spellcheck="false"></div>
     <form id="config-form" aria-label="Settings" novalidate><fieldset id="settings-fields" ${c.busy ? 'disabled' : ''}><div class="settings" id="settings-list">${settingsListHTML()}</div></fieldset></form>
@@ -843,7 +865,17 @@ document.addEventListener('keydown', (e) => {
 
 // Repaints the page after something that took a while. By then another page may be open,
 // which only has the mark on the Settings tab to follow.
-function configRepaint() { if (CONFIG_PAGES.includes(S.route)) render(); else configMarks(); }
+function configRepaint() {
+  if (!CONFIG_PAGES.includes(S.route)) return configMarks();
+  // Someone may be typing by then: go on in the same field, at the same place.
+  const el = document.activeElement;
+  const at = el && typeof focusSelector === 'function' ? focusSelector(el) : null;
+  const caret = at && /^(INPUT|TEXTAREA)$/.test(el.tagName || '') && el.type !== 'number' ? [el.selectionStart, el.selectionEnd] : null;
+  render();
+  const now = at && (!document.activeElement || document.activeElement === document.body) ? $(at) : null;
+  now?.focus({ preventScroll: true });
+  if (now && caret?.[0] != null) try { now.setSelectionRange(...caret); } catch {}
+}
 
 async function saveRawConfig() {
   const c = S.config;
@@ -855,12 +887,12 @@ async function writeRawConfig() {
   const c = S.config;
   const ta = $('#cfg-yaml');
   const pos = ta ? [ta.selectionStart, ta.scrollTop] : null;
-  const [oldKey, text] = [c.saved['management-key'], c.raw.text];
+  const [oldKey, text, raw] = [c.saved['management-key'], c.raw.text, c.raw];
   c.busy = true; c.msg = null; render();
   try {
     const res = await api('/config', { method: 'PUT', body: JSON.stringify({ text, revision: c.raw.revision }) });
     acceptConfig(await api('/config/settings'));
-    Object.assign(c.raw, { text, saved: text, revision: res.revision });
+    Object.assign(c.raw, { text: raw.text, saved: text, revision: res.revision });
     keepDashboardKey(oldKey);
     configSaved(res);
     refreshAccounts();
@@ -875,13 +907,11 @@ async function writeRawConfig() {
 // Every changed setting: what it is called and the group it is in (none for those of the
 // Models page). A changed key nothing here describes goes by its own name.
 function changedSettings() {
-  const c = S.config;
   const changed = configChanges();
   if (!Object.keys(changed).length) return [];
   const out = [], seen = new Set();
-  const differs = (path) => !configEqual(configGet(path) ?? null, configGet(path, c.saved) ?? null);
   for (const g of SETTING_GROUPS) {
-    for (const r of g.rows()) if (r.kind !== 'local' && Object.hasOwn(changed, r.path[0]) && differs(r.path)) { out.push({ label: r.label, group: g.id, row: r }); seen.add(r.path[0]); }
+    for (const r of g.rows()) if (r.kind !== 'local' && Object.hasOwn(changed, r.path[0]) && !sameAsSaved(r.path)) { out.push({ label: r.label, group: g.id, row: r }); seen.add(r.path[0]); }
   }
   for (const [, name, field] of CONFIG_PROVIDERS) if (Object.hasOwn(changed, field)) { out.push({ label: `${name} keys`, group: 'keys' }); seen.add(field); }
   for (const key of Object.keys(changed)) if (!seen.has(key)) out.push({ label: MODEL_SETTINGS[key] || key, group: null });
@@ -902,10 +932,14 @@ function configFootState() {
 function configFootHTML() {
   const c = S.config;
   const f = configFootState();
+  const off = c.busy || c.reading ? ' disabled' : '';
+  if (c.reloadConfirm) {
+    return `<span class="msg" role="alert">Reading the file again drops your unsaved changes.</span><span class="grow"></span>
+      <button class="btn" type="button" data-config-act="cancel-reload">Keep editing</button><button class="btn danger" type="button" data-config-act="confirm-reload">Read it and drop them</button>`;
+  }
   if (!f.msg) return '';
-  const off = c.busy ? ' disabled' : '';
   return `<span class="msg ${f.msg.kind}" role="status">${f.msg.lines ? f.msg.lines.map((l) => `<span>${esc(l)}</span>`).join(' ') : esc(f.msg.server ? privateError(f.msg.text) : f.msg.text)}</span><span class="grow"></span>
-    ${f.msg.reload ? `<button type="button" class="btn" data-config-act="confirm-reload"${off}>Read the file again</button>` : ''}
+    ${f.msg.reload ? `<button type="button" class="btn" data-config-act="reload"${off}>Read the file again</button>` : ''}
     ${f.dirty ? `<button type="button" class="linkbtn" data-config-act="changes"${off}>See changes</button><button type="button" class="btn" data-config-act="discard"${off}>Undo</button>
     <button type="button" class="btn primary" data-config-act="save" title="${MOD}S"${off}>${c.busy ? 'Saving…' : 'Save'}</button>`
       : '<button type="button" class="btn" data-config-act="dismiss">OK</button>'}`;
@@ -914,7 +948,7 @@ function configFootHTML() {
 // The pages that hold settings. Each wraps its controls in `<form id="config-form">` and
 // ends with configEndHTML(): the save bar and the review sheet. render() binds the form.
 const CONFIG_PAGES = ['config', 'clients', 'models'];
-const configEndHTML = () => `<div class="cfg-foot" id="config-foot" aria-live="polite"${configFootState().msg ? '' : ' hidden'}>${configFootHTML()}</div>
+const configEndHTML = () => `<div class="cfg-foot" id="config-foot" aria-live="polite"${configFootState().msg || S.config.reloadConfirm ? '' : ' hidden'}>${configFootHTML()}</div>
     ${configReviewHTML()}`;
 
 function configSay(kind, text, more = {}) {
@@ -931,6 +965,7 @@ function configUpdateFoot() {
 }
 
 function configMarks() {
+  S.config.clash = clashes(); // one that was settled by hand is over
   const changed = changedSettings();
   const file = rawDirty();
   for (const el of $$('[data-unsaved-in]')) {
@@ -943,7 +978,9 @@ function configMarks() {
     el.inert = isFile ? false : file;
     if (isFile) { const ta = $('#cfg-yaml'), wait = $('#file-wait'); if (ta) ta.readOnly = changed.length > 0; if (wait) wait.hidden = !changed.length; }
   }
-  if (S.route === 'models') { const form = $('#config-form'); if (form) form.inert = file; }
+  // While the file is read again on request nothing can be typed that its answer would wipe.
+  const form = $('#config-form');
+  if (form) form.inert = !!S.config.reading || (S.route === 'models' && file);
   for (const tab of $$('.tabs [data-tab="config"], .mtabs [data-tab="config"]')) {
     const on = file || changed.length > 0;
     let mark = tab.querySelector('.unsaved-mark');
@@ -958,32 +995,45 @@ function acceptConfig(result) {
   Object.assign(c, { values: result.values, saved: configClone(result.values), defaults: result.defaults, revision: result.revision,
     path: result.path, ignored: result.ignored || [], restart_fields: result.restart_fields || [], errors: {}, secrets: {}, reloadConfirm: false,
     raw: { text: null, saved: null, revision: '', loading: false } });
-  // In place: a save's follow-up holds on to this object.
-  if (c.named) c.named.confirm = null;
 }
 
-// `quiet` keeps what is shown until the new settings are there. Whoever asks while they are
-// on their way waits for the same answer.
-let configLoading = null;
+// `quiet` keeps what is shown until the new settings are there, and every edit. Whoever asks
+// while they are on their way waits for the same answer; only a reload asked for by hand,
+// which drops the edits, comes after a quiet read.
+let configLoading = null, configQuiet = false;
 function loadConfig(quiet = false) {
-  if (configLoading) return configLoading;
+  if (configLoading) return configQuiet && !quiet ? configLoading.then(() => loadConfig()) : configLoading;
   if (S.config.loading || S.config.busy) return Promise.resolve();
+  configQuiet = quiet;
   return (configLoading = readConfig(quiet).finally(() => { configLoading = null; }));
 }
 async function readConfig(quiet) {
   const c = S.config;
   c.loading = true;
-  if (!quiet) c.msg = null;
+  if (!quiet) { Object.assign(c, { msg: null, reading: true, reloadConfirm: false }); configUpdateFoot(); }
   try {
     const now = await api('/config/settings');
-    // Nobody asked for a quiet read, so an edit made in the meantime stays.
     if (quiet) takeSettings(now); else { acceptConfig(now); c.clash = []; }
     if (c.opens['adv:reach']) loadClientIdentities();
   } catch (e) { if (!quiet) c.msg = { kind: 'err', text: e.message, server: true }; }
-  c.loading = false;
-  if (quiet && S.route === 'clients') clientsPaint(); else if (CONFIG_PAGES.includes(S.route)) render();
+  Object.assign(c, { loading: false, reading: false });
+  settleDrafts();
+  if (quiet && S.route === 'clients') clientsPaint(); else configRepaint();
   if (['client', 'new-client'].includes(S.side?.kind)) clientSidePaint();
-  configMarks();
+}
+
+// Reads the settings again if someone else saved them since, keeping every edit here. For
+// what shows saved settings while it stays open (loadClientUsage asks each time).
+async function refreshSettings() {
+  const c = S.config;
+  const at = c.revision;
+  const still = () => c.values && c.revision === at && !c.busy && !c.loading;
+  if (!still()) return;
+  const now = await api('/config/settings').catch(() => null);
+  if (!now || now.revision === at || !still()) return;
+  takeSettings(now);
+  settleDrafts();
+  if (S.route === 'config' || S.route === 'models') configRepaint(); else configMarks();
 }
 
 function configError(path, message) {
@@ -1104,7 +1154,6 @@ function configShowError(path) {
 // and what you changed is put on top part by part (mergeEdits). Where both changed the same
 // thing yours stays on the page, unsaved, and you are told (clash): saving again is a choice.
 
-const isMap = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 // `mine` and `theirs` both started as `base`. `clash` collects the places both changed.
 function mergeEdits(base, mine, theirs, path, clash) {
   if (configEqual(mine, base)) return theirs;
@@ -1121,17 +1170,19 @@ function mergeEdits(base, mine, theirs, path, clash) {
   return mine;
 }
 
-// Takes in newer settings and puts the edits that aren't saved yet back on top. `done` are
-// the settings this very answer is about.
-function takeSettings(result, done = []) {
+// Takes in newer settings and puts the edits that aren't saved yet back on top. For a save's
+// own answer `sent` holds what the settings it is about were here as it left: what was typed
+// since is a new edit on top of the saved one.
+function takeSettings(result, sent = {}) {
   const c = S.config;
   const { saved, values, secrets, errors } = c;
   const raw = rawDirty() ? c.raw : null;
-  const edits = Object.keys(configChanges()).filter((key) => !done.includes(key));
-  const clash = clashes().filter((path) => !done.includes(path[0]));
+  const clash = clashes().filter((path) => !Object.hasOwn(sent, path[0]));
+  const edits = [...new Set([...Object.keys(configChanges()), ...Object.keys(sent)])].filter((key) => !Object.hasOwn(sent, key) || !configEqual(values[key], sent[key]));
   acceptConfig(result);
   for (const key of edits) {
-    const value = mergeEdits(saved[key], values[key], result.values[key], [key], clash);
+    const own = Object.hasOwn(sent, key);
+    const value = mergeEdits(own ? sent[key] : saved[key], values[key], result.values[key], [key], own ? [] : clash);
     if (value === undefined) delete c.values[key]; else configSet([key], configClone(value));
   }
   c.clash = clash;
@@ -1140,7 +1191,7 @@ function takeSettings(result, done = []) {
 }
 
 // The places both sides changed that are still unsaved here, and what they are called.
-const clashes = () => { const changed = configChanges(); return (S.config.clash || []).filter((path) => Object.hasOwn(changed, path[0])); };
+const clashes = () => (S.config.clash || []).filter((path) => !sameAsSaved(path));
 function clashName(path) {
   const key = path.join('.');
   const row = SETTING_GROUPS.flatMap((g) => g.rows()).find((r) => key === r.key || key.startsWith(`${r.key}.`) || r.key.startsWith(`${key}.`));
@@ -1149,7 +1200,8 @@ function clashName(path) {
 }
 const clashLines = (paths) => [...new Set(paths.map(clashName))].map((name) => `“${name}” was changed somewhere else too.`);
 class ClashError extends Error {
-  constructor(lines) { super(lines.join(' ')); this.lines = lines; }
+  // A line is a text, or { field, now } for a value that hides with names (clientLine).
+  constructor(lines, other = false) { super(lines.filter((l) => typeof l === 'string').join(' ')); Object.assign(this, { lines, other }); }
 }
 
 // What a save of these settings sends: the edits as they are by then. A clash stops it once.
@@ -1161,7 +1213,7 @@ function editsOf(keys, told = false) {
       throw new ClashError([...clashLines(paths), 'Save again to use yours, or undo to keep theirs.']);
     }
     const changes = configChanges();
-    return Object.fromEntries(keys.filter((key) => Object.hasOwn(changes, key)).map((key) => [key, changes[key]]));
+    return Object.fromEntries(keys.filter((key) => Object.hasOwn(changes, key)).map((key) => [key, onlyChanged(changes[key], S.config.saved[key], S.config.defaults?.[key])]));
   };
 }
 
@@ -1179,8 +1231,12 @@ async function patchSettings(make, more = {}) {
 // Edits to other settings that aren't saved yet stay as they are.
 async function configPatch(make) {
   let sent = {};
-  const result = await patchSettings(() => (sent = make()));
-  takeSettings(result, Object.keys(sent));
+  const result = await patchSettings(() => {
+    const changes = make();
+    sent = configClone(Object.fromEntries(Object.keys(changes).map((key) => [key, S.config.values[key]])));
+    return changes;
+  });
+  takeSettings(result, sent);
   // The setup texts read the keys from the overview; keep them current until it refreshes.
   Object.assign(S.overview, { client_keys: result.values['api-keys'] || [], named_clients: (result.values['named-clients'] || []).length });
   return result;
@@ -1197,7 +1253,7 @@ function configFailed(e) { S.config.msg = { kind: 'err', text: e.message, lines:
 
 // A changed dashboard key must also open the dashboard for this browser's next request.
 function keepDashboardKey(old) {
-  const key = S.config.values['management-key'];
+  const key = S.config.saved['management-key'];
   if (old === key) return;
   S.key = key;
   if (key) store.set('key', key); else store.del('key');
@@ -1228,6 +1284,7 @@ function configConsequences(changes) {
 
 async function saveConfig() {
   const c = S.config;
+  if (c.reading) return;
   if (rawDirty()) return saveRawConfig();
   if (c.busy || c.review || !configDirty() || !configValidate()) return;
   const notes = configConsequences(configChanges());
@@ -1238,7 +1295,7 @@ async function saveConfig() {
 // The changes as lines of the file, before saving or just to see them.
 async function reviewConfig(notes = configConsequences(configChanges()), returnFocus = '[data-config-act="save"]') {
   const c = S.config;
-  if (c.busy || c.review) return;
+  if (c.busy || c.reading || c.review) return;
   if (rawDirty()) return openReview(c.raw.saved, c.raw.text, writeRawConfig, { returnFocus, title: 'Save the settings file?' });
   if (!configDirty() || !configValidate()) return;
   const keys = Object.keys(configChanges());
@@ -1248,9 +1305,13 @@ async function reviewConfig(notes = configConsequences(configChanges()), returnF
   const asked = ++reviewAsked;
   c.busy = true; c.msg = null; render();
   try {
-    const preview = await patchSettings(editsOf(keys, !!told.length), { dry_run: true });
+    let shown;
+    const make = editsOf(keys, !!told.length);
+    const preview = await patchSettings(() => { shown = JSON.stringify(configChanges()); return make(); }, { dry_run: true });
     c.busy = false;
     if (asked !== reviewAsked) return configRepaint();
+    // Something was typed meanwhile, so this isn't what a save would write any more.
+    if (shown !== JSON.stringify(configChanges())) return reviewConfig(undefined, returnFocus);
     openReview(preview.before, preview.after, () => commitConfig(keys), { returnFocus, notes: [...told, ...notes] });
   } catch (e) { c.busy = false; configFailed(e); configRepaint(); }
 }
@@ -1278,7 +1339,7 @@ async function commitConfig(keys) {
 
 function discardConfig() {
   const c = S.config;
-  if (c.busy) return;
+  if (c.busy || c.reading) return;
   if (rawDirty()) Object.assign(c.raw, { text: c.raw.saved });
   else Object.assign(c, { values: configClone(c.saved), secrets: {} });
   Object.assign(c, { errors: {}, msg: null, reloadConfirm: false, clash: [] });
@@ -1401,11 +1462,11 @@ document.addEventListener('click', (e) => {
   if (act === 'review-save') return confirmReview();
   if (act === 'review-cancel') return closeReview();
   if (act === 'reload') {
-    if (configDirty() || rawDirty()) { c.reloadConfirm = true; render(); scrollTo(0, 0); return $('[data-config-act="cancel-reload"]')?.focus(); }
+    if (configDirty() || rawDirty()) { c.reloadConfirm = true; configUpdateFoot(); return $('[data-config-act="cancel-reload"]')?.focus(); }
     return loadConfig();
   }
   if (act === 'confirm-reload') return loadConfig();
-  if (act === 'cancel-reload') { c.reloadConfirm = false; render(); return $('[data-config-act="reload"]')?.focus(); }
+  if (act === 'cancel-reload') { c.reloadConfirm = false; configUpdateFoot(); return $('#config-foot [data-config-act="reload"], [data-config-act="reload"], [data-config-act="save"]')?.focus(); }
   if (act === 'provider') { c.provider = button.dataset.provider; render(); $(`[data-config-act="provider"][data-provider="${c.provider}"]`)?.focus(); return; }
   if (act === 'oauth-provider') { c.oauthProvider = button.dataset.provider; render(); $(`[data-config-act="oauth-provider"][data-provider="${CSS.escape(c.oauthProvider)}"]`)?.focus(); return; }
   if (act === 'choice') {
@@ -1415,7 +1476,14 @@ document.addEventListener('click', (e) => {
   }
   if (act === 'switch') {
     // What the switch shows, which is "on" for a setting that is on unless the file says otherwise.
-    configSet(path, button.getAttribute('aria-checked') !== 'true'); c.msg = null; render(); document.getElementById(configId(path))?.focus(); return;
+    const on = button.getAttribute('aria-checked') !== 'true';
+    const was = configGet(path, c.saved);
+    const row = SETTING_GROUPS.flatMap((g) => g.rows()).find((r) => r.key === path.join('.'));
+    const shows = (v) => (row?.value ? row.value(v) : !!v);
+    // Back to what is saved, or off for one the file only names when it is on, is not writing it.
+    const value = shows(was) === on ? was : !on && isMap(configGet(path.slice(0, -1), c.defaults)) && configGet(path, c.defaults) === undefined ? undefined : on;
+    if (value === undefined) { const parent = configGet(path.slice(0, -1)); if (parent) delete parent[path.at(-1)]; } else configSet(path, value);
+    c.msg = null; render(); document.getElementById(configId(path))?.focus(); return;
   }
   if (act === 'window-account' || act === 'window-day') {
     const key = act === 'window-account' ? 'accounts' : 'weekdays';

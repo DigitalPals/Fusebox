@@ -108,14 +108,18 @@ test('every text of Clients and Settings is in the Chinese dictionary', () => {
   S.side.id = 'aa';
   run("setDraft('aa', 'usd-per-month', '20'); setDraft('aa', 'tokens-per-day', '7'); setDraft('aa', 'label', '新'); S.config.values['named-clients'][0]['usd-per-month'] = 50");
   see('clientsListHTML()');
-  const clash = (code) => JSON.parse(run(`(() => { try { ${code} } catch (e) { return JSON.stringify(e.lines); } return '[]'; })()`));
+  const clash = (code) => JSON.parse(run(`(() => { try { ${code} } catch (e) { return JSON.stringify(e.lines.map(clientLine)); } return '[]'; })()`));
   for (const line of clash("draftClash('aa', ['usd-per-month'])")) seen.add(line);
   run("delete S.config.values['named-clients'][0]['usd-per-month']; S.private = true; S.config.values['named-clients'][0].label = '辛'");
   for (const line of clash("draftClash('aa', ['usd-per-month', 'label'])")) seen.add(line);
   run("S.private = false; S.config.clash = [['port']]; S.config.saved = {}; S.config.values.port = 1");
   for (const line of clash("editsOf(['port'])()")) seen.add(line);
-  for (const line of clash("namedEdit('gone', {})")) seen.add(line);
-  for (const key of ['The settings are being changed somewhere else as well. Try again.', 'This key was just replaced somewhere else. Replace it again only if that wasn’t you.', 'Its monthly budget was taken off somewhere else.', 'This key changed in the file. Close this panel and try again.']) seen.add(key);
+  for (const line of clash("namedEdit('gone', {}, 'x')")) seen.add(line);
+  for (const line of clash("namedEdit('aa', {}, 'x')")) seen.add(line);
+  for (const line of clash("S.config.named.asked = { id: 'aa', key: 'old', label: '旧' }; sameAsAsked('aa')")) seen.add(line);
+  run("lostDrafts = [{ id: 'aa', name: '甲', gone: true }, { id: 'aa', name: '乙', gone: false }, { id: 'key:x', name: '', gone: true }]");
+  see('clientsNoteHTML()');
+  for (const key of ['The settings are being changed somewhere else as well. Try again.', 'Something you typed for a client was not saved. See Clients.', 'Its monthly budget was taken off somewhere else.', 'This key changed in the file. Close this panel and try again.']) seen.add(key);
   for (const key of ['Enter a name.', 'Another client already has this name.', 'Saved', 'Removed', 'Key replaced', 'Saved. The key keeps working.', 'Unsaved changes', 'Not saved', 'Used just now', 'just now']) seen.add(key);
 
   // Names of products and of things in the file, examples of values, and numbers.

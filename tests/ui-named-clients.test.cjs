@@ -61,6 +61,9 @@ function clients(values, { private: hidden = false, usage = null, forecast = nul
   };
 }
 
+// A forecast made today, by the calendar here.
+const localDay = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const today = () => ({ date: localDay() });
 const whombat = { id: 'whombat-cybex', label: 'Whombat · Cybex BV', key: 'wbgw_0123456789abcdefghij' };
 const laptop = { id: 'laptop', label: 'Laptop', key: 'fbx_abcdefghijklmnopqrstuvwx' };
 const shared = 'fbx_sharedkeysharedkey01';
@@ -132,9 +135,9 @@ test('removing the last key warns that keys turn off; replacing and removing alw
 
 test('removing takes out only that client or key', async () => {
   const page = clients({ 'api-keys': [shared, other], 'named-clients': [whombat, laptop] });
-  await page.run(`namedAction('named-remove-yes', 'laptop')`);
+  await page.run(`namedAction('named-remove', 'laptop'); namedAction('named-remove-yes', 'laptop')`);
   assert.deepEqual(page.saves[0], { 'named-clients': [whombat] });
-  await page.run(`namedAction('named-remove-yes', '~0')`);
+  await page.run(`namedAction('named-remove', '~0'); namedAction('named-remove-yes', '~0')`);
   assert.deepEqual(page.saves[1], { 'api-keys': [other] });
 });
 
@@ -202,7 +205,7 @@ test('a new client shows its key, its setup, and waits for its first request', a
 test('the last use of a removed client of the same name is not the new one’s first request', async () => {
   let used = '2026-12-01T10:00:00Z';
   const page = clients({ 'named-clients': [] });
-  page.d.context.api = async () => ({ clients: {}, last_used: { laptop: used } });
+  page.d.context.api = async (at) => (at === '/clients/usage' ? { clients: {}, last_used: { laptop: used } } : page.srv.answer());
   page.named.fresh = { id: 'laptop', state: 'waiting', error: '' };
   await page.run('loadClientUsage(true)');
   await page.run('loadClientUsage(true)');
@@ -418,7 +421,7 @@ test('the forecast says where a budget is heading', () => {
   const soon = new Date(Date.now() + 3 * 864e5);
   const client = { ...laptop, 'usd-per-month': 100 };
   const usage = { clients: { laptop: { tokens_today: 0, usd_month: 88, accounting: 'ready' }, 'whombat-cybex': { usd_month: 9, accounting: 'ready' } } };
-  const at = (f) => { const page = clients({ 'named-clients': [client, whombat] }, { usage, forecast: { ready: true, clients: { 'whombat-cybex': { so_far: 9 * n, likely: 11.4 * n }, laptop: { so_far: 88 * n, blocked: false, ...f } } } }); return [page.visible(page.list()), page.visible(page.panel('laptop'))]; };
+  const at = (f) => { const page = clients({ 'named-clients': [client, whombat] }, { usage, forecast: { ready: true, day: today(), clients: { 'whombat-cybex': { so_far: 9 * n, likely: 11.4 * n }, laptop: { so_far: 88 * n, blocked: false, ...f } } } }); return [page.visible(page.list()), page.visible(page.panel('laptop'))]; };
   const day = soon.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' });
   let [list, panel] = at({ likely: 100 * n, out_at: soon.toISOString() });
   assert.ok(list.includes(`Likely used up about ${day}`) && panel.includes(`Likely used up about ${day}`), list);
@@ -531,20 +534,11 @@ test('two tabs add, remove and replace: nothing comes back and nothing is lost',
   assert.equal(srv.values['named-clients'].filter((c) => c.label === 'Three').length, 1);
   assert.ok(b.visible(b.run('newClientHTML()')).includes('Another client already has this name.'));
   // A removed client doesn't return with someone's older edit of it.
-  await a.run("removeClient('laptop')");
+  await a.run("namedAction('named-remove', 'laptop'); namedAction('named-remove-yes', 'laptop')");
   await b.save('saveLimits', b.form('laptop', 'budget', { 'usd-per-month': '20' }));
   assert.ok(!srv.values['named-clients'].some((c) => c.id === 'laptop'));
-  // A key replaced there isn't replaced once more by a click that meant the old one.
-  await a.run("replaceNamedKey('whombat-cybex')");
-  const key = srv.values['named-clients'].find((c) => c.id === 'whombat-cybex').key;
-  await b.run("S.side = { kind: 'client', id: 'whombat-cybex' }, S.config.values['named-clients'].find((c) => c.id === 'whombat-cybex').key = 'wbgw_0123456789abcdefghij'");
-  b.config.revision = 'old';
-  await b.run("replaceNamedKey('whombat-cybex')");
-  assert.equal(srv.values['named-clients'].find((c) => c.id === 'whombat-cybex').key, key);
-  assert.ok(b.visible(b.panel('whombat-cybex')).includes('just replaced somewhere else'));
   // Naming one shared key in each tab.
   await a.save('nameSharedKey', a.form('~0', 'name', { label: 'Kitchen' }));
-  b.config.revision = 'old';
   await b.save('nameSharedKey', b.form('~1', 'name', { label: 'Attic' }));
   assert.deepEqual(srv.values['api-keys'], []);
   assert.deepEqual(srv.values['named-clients'].slice(-2).map((c) => [c.label, c.key]), [['Kitchen', shared], ['Attic', other]]);
@@ -606,14 +600,153 @@ test('the month is the budget’s; when that is another month than here, the pag
   let page = clients({ 'named-clients': [laptop] }, { usage: usage(month('2026-12-01T00:00', '2027-01-01T00:00', '2026-12-27')) });
   assert.ok(page.visible(page.list()).includes('December so far'));
   assert.ok(!page.visible(page.list()).includes('Activity goes by'), 'the same month: nothing to explain');
-  // A server 13 hours behind is still in December when it is January here.
-  const forecast = { ready: true, clients: { laptop: { so_far: 57.83e9, likely: 67.83e9 } } };
-  page = clients({ 'named-clients': [laptop] }, { forecast, usage: usage(month('2026-12-01T13:00', '2027-01-01T13:00', '2026-12-31')) });
-  const text = page.visible(page.list());
-  assert.ok(text.includes('December so far') && text.includes('$56.33'), text);
-  assert.ok(text.includes('likely $66'), 'what is still to come is added to what the budget counted');
-  assert.ok(text.includes('Activity goes by the clock of this one'));
-  assert.ok(page.visible(page.panel('laptop')).includes('Activity goes by the clock of this one'));
+  // The same month by another clock: what is still to come is added to what the budget counted.
+  const now = new Date(), first = (add) => new Date(now.getFullYear(), now.getMonth() + add, 1, 13);
+  const forecast = { ready: true, day: today(), clients: { laptop: { so_far: 57.83e9, likely: 67.83e9 } } };
+  const month13 = month(first(0), first(1), localDay());
+  page = clients({ 'named-clients': [laptop] }, { forecast, usage: usage(month13) });
+  let text = page.visible(page.list());
+  assert.ok(text.includes('$56.33') && text.includes('likely $66') && text.includes('and the likely total'), text);
+  assert.ok(text.includes('Activity goes by the clock of this one') && page.visible(page.panel('laptop')).includes('Activity goes by the clock of this one'));
+  // The hours in which those are two months: a January to come says nothing about December.
+  const before = new Date(now.getFullYear(), now.getMonth(), 0, 12);
+  page = clients({ 'named-clients': [{ ...laptop, 'usd-per-month': 100 }] }, { forecast: { ...forecast, clients: { laptop: { so_far: 0, likely: 100e9, out_at: new Date(Date.now() + 864e5).toISOString() } } }, usage: usage(month(first(-1), first(0), localDay(before))) });
+  text = page.visible(page.list());
+  assert.ok(text.includes(`${before.toLocaleDateString('en-GB', { month: 'long' })} so far`) && text.includes('$56.33'), text);
+  assert.ok(!/ikely/.test(text + page.visible(page.panel('laptop'))), text);
+});
+
+test('yesterday’s forecast says nothing about a client either', () => {
+  const usage = { clients: { laptop: { usd_month: 5, accounting: 'ready' } } };
+  const forecast = { ready: true, day: { date: localDay(new Date(Date.now() - 864e5)) }, clients: { laptop: { so_far: 5e9, likely: 50e9 } } };
+  const page = clients({ 'named-clients': [laptop] }, { usage, forecast });
+  assert.ok(page.visible(page.list()).includes('$5.00') && !/ikely/.test(page.visible(page.list())));
+});
+
+// ---- a question is about what was there when it was asked
+
+const desk = { id: 'desk', label: 'Desk', key: 'fbx_deskdeskdeskdeskdesk0001' };
+const ask = (page, what, id = 'desk') => { page.S.side = { kind: 'client', id }; page.run(`namedAction('named-${what}', '${id}')`); };
+const yes = (page, what, id = 'desk') => page.run(`namedAction('named-${what}-yes', '${id}')`);
+
+test('removing or replacing a client someone changed since the question does nothing and asks again', async () => {
+  for (const what of ['remove', 'replace']) {
+    const [a, b, srv] = two({ 'named-clients': [desk, whombat] });
+    ask(b, what);
+    await a.save('renameNamedClient', a.form('desk', 'name', { label: 'Front desk' }));
+    await a.save('saveLimits', a.form('desk', 'budget', { 'usd-per-month': '120' }));
+    const before = clone(srv.values);
+    await yes(b, what);
+    assert.deepEqual(srv.values, before, `${what}: nothing was written`);
+    const text = b.visible(b.panel('desk'));
+    assert.ok(text.includes('It was changed somewhere else after you were asked.') && text.includes('“Name” was changed to Front desk somewhere else.') && text.includes('“A month, in dollars” was changed to 120 somewhere else.'), text);
+    assert.ok(b.panel('desk').includes(`data-config-act="named-${what}-yes"`), 'and it is asked again');
+    assert.ok(b.panel('desk').indexOf('data-failed') < b.panel('desk').indexOf(`named-${what}-yes`), 'the reason comes before the question');
+    if (what === 'remove') assert.ok(text.includes('Remove Front desk?'));
+    b.S.private = true;
+    assert.ok(!b.visible(b.panel('desk')).includes('Front desk'), 'a name in it hides with the rest');
+    b.S.private = false;
+    await yes(b, what);
+    if (what === 'remove') assert.deepEqual(srv.values['named-clients'].map((c) => c.id), ['whombat-cybex']);
+    else assert.ok(srv.values['named-clients'][0].key !== desk.key && srv.values['named-clients'][0]['usd-per-month'] === 120);
+  }
+});
+
+test('an old question never reaches another client that got the same id, nor a key that took its place', async () => {
+  const other2 = { id: 'desk', label: 'Desk', key: 'fbx_anotheranotheranother01' };
+  for (const what of ['remove', 'replace']) {
+    const [, b, srv] = two({ 'named-clients': [desk] });
+    ask(b, what);
+    srv.save({ 'named-clients': [other2] });
+    await yes(b, what);
+    assert.deepEqual(srv.values['named-clients'], [other2]);
+    assert.ok(b.visible(b.panel('desk')).includes('It has another key now, so it may be another client.'));
+  }
+  // Also when the page took in the newer file by itself first.
+  const [, c, srv] = two({ 'api-keys': [shared, other], 'named-clients': [desk] });
+  ask(c, 'remove', '~0');
+  srv.save({ 'api-keys': [other] });
+  await c.run('refreshSettings()');
+  await yes(c, 'remove', '~0');
+  assert.deepEqual(srv.values['api-keys'], [other], 'the first key without a name is another one now');
+  // Gone already: nothing to do, and it says so.
+  const [, d, srv2] = two({ 'named-clients': [desk, whombat] });
+  ask(d, 'remove');
+  srv2.save({ 'named-clients': [whombat] });
+  await yes(d, 'remove');
+  assert.deepEqual(srv2.saves, []);
+  assert.ok(d.visible(d.run('clientsNoteHTML()')).includes('This client was removed somewhere else.'));
+  // A switch means the client on screen as well.
+  const [, e, srv3] = two({ 'named-clients': [desk] });
+  srv3.save({ 'named-clients': [other2] });
+  await e.run("namedAction('named-trust-identity', 'desk')");
+  assert.deepEqual(srv3.values['named-clients'], [other2]);
+});
+
+test('a draft belongs to one client: gone or replaced, it is dropped, said once, and never applied', async () => {
+  const replaced = { id: 'desk', label: 'Desk', key: 'fbx_anotheranotheranother01' };
+  for (const [theirs, words] of [[[whombat], 'was removed; what you typed for it was not saved.'], [[replaced, whombat], 'has another key now, so it may be another client; what you typed for it was not saved.']]) {
+    // Found out by a read, or by the save itself.
+    for (const save of [false, true]) {
+      const [, b, srv] = two({ 'named-clients': [desk, whombat] });
+      b.S.side = { kind: 'client', id: 'desk' };
+      b.type('desk', { 'usd-per-month': '25' });
+      srv.save({ 'named-clients': theirs });
+      if (save) await b.save('saveLimits', b.form('desk', 'budget', { 'usd-per-month': '25' })); else await b.run('loadClientUsage(true)');
+      assert.deepEqual(srv.values['named-clients'], theirs);
+      const note = b.visible(b.run('clientsNoteHTML()'));
+      assert.ok(note.includes(`Desk ${words}`), note);
+      assert.equal(note.split('not saved').length, 2, 'once');
+      assert.equal(b.run("hasDraft('desk')"), false);
+      assert.equal(b.run('draftsWaiting()'), false);
+      b.S.private = true;
+      assert.ok(!b.visible(b.run('clientsNoteHTML()')).includes('Desk'));
+      b.S.private = false;
+      b.run("namedAction('named-note-ok')");
+      assert.equal(b.run('clientsNoteHTML()'), '');
+      // Someone makes another Desk later: it starts clean.
+      srv.save({ 'named-clients': [replaced] });
+      await b.run('loadClientUsage(true)');
+      assert.ok(!b.panel('desk').includes('value="25"'));
+    }
+  }
+  // A key replaced here is still the same client: what is typed goes with it.
+  const page = clients({ 'named-clients': [desk] });
+  page.type('desk', { 'usd-per-month': '25' });
+  ask(page, 'replace');
+  await yes(page, 'replace');
+  assert.ok(page.panel('desk').includes('value="25"'));
+});
+
+// ---- caps for Home, and a conflict that is over
+
+test('reading the usage takes in a budget changed or removed elsewhere, and keeps what is typed and changed here', async () => {
+  const usage = { clients: { desk: { usd_month: 40, accounting: 'ready' } } };
+  const [, b, srv] = two({ routing: 'least-used', 'named-clients': [{ ...desk, 'usd-per-month': 40 }] }, { usage });
+  const blocked = () => b.run("!!namedBudgetState(S.config.values['named-clients'][0])?.blocked");
+  assert.equal(blocked(), true);
+  b.config.values.routing = 'round-robin';
+  b.type('desk', { 'tokens-per-day': '7' });
+  srv.save({ 'named-clients': [desk] });
+  await b.run('loadClientUsage(true)');
+  assert.equal(blocked(), false, 'Home has nothing to warn about any more');
+  assert.equal(b.run('JSON.stringify(configChanges())'), '{"routing":"round-robin"}');
+  assert.ok(b.panel('desk').includes('value="7"'));
+  // Nothing new: the settings stay the objects they are.
+  const values = b.config.values;
+  await b.run('loadClientUsage(true)');
+  assert.equal(b.config.values, values);
+});
+
+test('a conflict that is settled is over at once', async () => {
+  const [a, b] = two({ 'named-clients': [desk] });
+  await a.save('saveLimits', a.form('desk', 'budget', { 'usd-per-month': '50' }));
+  await b.save('saveLimits', b.form('desk', 'budget', { 'usd-per-month': '20' }));
+  assert.ok(b.panel('desk').includes('data-failed="budget"'));
+  // Their amount, typed here: there is nothing left to decide.
+  await b.save('saveLimits', b.form('desk', 'budget', { 'usd-per-month': '50' }));
+  assert.ok(!b.panel('desk').includes('data-failed'));
+  assert.ok(!b.list().includes('Not saved'));
 });
 
 test('See its requests asks for the client itself, not for its name, also while names are hidden', () => {
