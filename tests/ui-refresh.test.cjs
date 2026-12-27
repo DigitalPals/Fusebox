@@ -5,6 +5,8 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
+const shows = source.slice(source.indexOf('const showsRoutes ='), source.indexOf('let routesLoading ='));
+assert.ok(shows.startsWith('const showsRoutes ='));
 const start = source.indexOf('const refreshing =');
 const end = source.indexOf('// Activity outlives account changes', start);
 assert.ok(start >= 0 && end > start);
@@ -35,7 +37,7 @@ function dashboard(route = 'models', ignoreAbort = false) {
     refreshViews() { paints.push({ route: S.route, accounts: S.accounts, models: S.models }); },
   };
   vm.createContext(context);
-  vm.runInContext(source.slice(start, end), context);
+  vm.runInContext(shows + source.slice(start, end), context);
   return {
     S, calls, paints, timers,
     get outstanding() { return outstanding; }, get maximum() { return maximum; },
