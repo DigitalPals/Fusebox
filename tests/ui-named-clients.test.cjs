@@ -912,3 +912,33 @@ test('a name typed for a new client survives another page', () => {
   page.run('onRoute()');
   assert.equal(page.run('S.config.named.create.label'), 'Kitchen lap');
 });
+
+test('a save that fails after people went to another page or client still says why when it is opened', async () => {
+  const [a, b] = two({ 'named-clients': [{ ...desk, 'usd-per-month': 10 }, whombat] });
+  b.d.raw('render = () => {}');
+  b.S.side = { kind: 'client', id: 'desk' };
+  b.type('desk', { 'usd-per-month': '50' });
+  await a.save('saveLimits', a.form('desk', 'budget', { 'usd-per-month': '123' }));
+  b.d.context.__form = b.form('desk', 'budget', { 'usd-per-month': '50' });
+  const saving = b.run('saveLimits(__form)');
+  b.d.context.location.hash = '#/home';
+  b.run('S.side = null; onRoute()');
+  await saving;
+  b.run("SIDES.client.open('whombat-cybex'); SIDES.client.close('whombat-cybex'); S.side = { kind: 'client', id: 'desk' }; SIDES.client.open('desk')");
+  assert.ok(b.run("clientBodyHTML('desk')").includes('changed to 123'));
+});
+
+test('a new client that couldn’t be saved after its panel was closed is said, and its name kept', async () => {
+  const page = clients({ 'named-clients': [desk] }, { fail: 'disk full' });
+  page.S.side = { kind: 'new-client', id: '' };
+  page.named.create.label = 'Kitchen';
+  const saving = page.run('addNamedClient()');
+  page.S.side = null;
+  await saving;
+  assert.equal(page.toasts.at(-1), 'The new client was not saved. Open “Add a client” to see why.');
+  page.S.side = { kind: 'new-client', id: '' };
+  page.run("SIDES['new-client'].open()");
+  const html = page.run('newClientHTML()');
+  assert.ok(html.includes('disk full') && html.includes('value="Kitchen"'));
+  assert.equal(page.run('editsWaiting()'), true, 'loading the page again asks about the name');
+});

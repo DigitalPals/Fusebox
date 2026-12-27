@@ -101,12 +101,15 @@ function requestTokensHTML(r) {
 // A provider's or Fusebox's own message, without what privacy hides: emails, keys, links,
 // addresses, the names of clients and accounts, and paths on the server.
 const LINKS = /\b(https?|wss?):\/\/[^\s"'<>”)\]]+/gi;
-const KEY_TEXT = /\b(?:fbx_|sk-|xai-|AIza|eyJ|ya29\.)[\w.~+/=-]{8,}|(?<=\bBearer\s+)[^\s"',;]+/g;
-const IP_TEXT = /\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:\/\d+)?\b|(?<![\w:])(?:(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{0,4}|(?:[0-9a-f]{1,4}:)*:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?)(?![\w:])/gi;
+const KEY_TEXT = /\b(?:fbx_|sk-|xai-|AIza|eyJ|ya29\.)[\w.~+/=-]{8,}/g;
+const TOKEN_TEXT = /(?<=\bbearer\s+)[^\s"',;]{8,}/gi;
+const IP6_TEXT = /(?<![\w:])\[?(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::(?:(?:[0-9a-f]{1,4}:)*(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f]{1,4}))?)(?![\w:])(?:\](?::\d+)?)?/gi;
+const IP4_TEXT = /\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:\/\d+)?\b/g;
+const HOST_TEXT = /\b(?:[a-z0-9-]+\.)+[a-z]{2,}:\d{2,5}\b|[^\s"'<(]+@localhost\b/gi;
 function privateText(text) {
   if (!S.private) return String(text ?? '');
-  const names = [...(S.config?.values?.['named-clients'] || []).flatMap((c) => [c.label, c.id]), ...(S.requests || []).flatMap((r) => [r.key_label, r.account]), ...(S.accounts || []).map((a) => a.label)];
-  let out = String(text ?? '').replace(LINKS, (m, scheme) => `${scheme}://${HIDDEN}`).replace(KEY_TEXT, HIDDEN).replace(IP_TEXT, (m) => (m === ':' || m === '::' ? m : HIDDEN));
+  const names = [...(S.config?.values?.['named-clients'] || []).flatMap((c) => [c.label, c.id]), ...(S.requests || []).flatMap((r) => [r.key_label, r.account]), ...(S.accounts || []).flatMap((a) => [a.label, a.provider === 'openai-compat' ? a.group : null]), /^(?:localhost|127\.|\[?::1)/.test(location.hostname) ? null : location.hostname];
+  let out = String(text ?? '').replace(LINKS, (m, scheme) => `${scheme}://${HIDDEN}`).replace(KEY_TEXT, HIDDEN).replace(TOKEN_TEXT, HIDDEN).replace(IP6_TEXT, (m) => (m === '::' ? m : HIDDEN)).replace(IP4_TEXT, HIDDEN).replace(HOST_TEXT, HIDDEN);
   for (const name of [...new Set(names)].filter((n) => n?.length > 1).sort((a, b) => b.length - a.length)) {
     out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'giu'), HIDDEN);
   }

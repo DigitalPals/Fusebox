@@ -210,7 +210,8 @@ const ownAddress = () => (S.private ? HIDDEN : location.host);
 // Client keys keep their fbx_ prefix when hidden.
 const secret = (key) => (S.private ? (String(key).startsWith('fbx_') ? `fbx_${HIDDEN}` : HIDDEN) : key);
 // Signed-in accounts without an email (a Devin username, a file name) are hidden whole.
-const acctLabel = (a) => (S.private && a.kind !== 'api-key' && !a.label.includes('@') ? HIDDEN : who(a.label));
+// An API key's own name, and that of a provider someone added, are theirs too.
+const acctLabel = (a) => (S.private && (a.provider === 'openai-compat' || !(a.kind === 'api-key' ? a.label.includes('…') : a.label.includes('@'))) ? HIDDEN : who(a.label));
 // Home directories name the person: /Users/maya/... reads ~/...
 const home = (path) => String(path ?? '').replace(/^(\/Users|\/home)\/[^/]+/, '~').replace(/^\/root(?=\/|$)/, '~').replace(/^[A-Za-z]:\\Users\\[^\\]+/, '~');
 
@@ -319,10 +320,11 @@ async function api(path, opts = {}) {
 let toastTimer = 0;
 function toast(text) {
   const el = $('#toast');
-  el.textContent = text;
+  el.textContent = privateText(text);
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 1600);
+  // A longer one can be the only explanation there is: it stays long enough to read.
+  toastTimer = setTimeout(() => { el.hidden = true; }, Math.max(1600, Math.min(6000, String(text).length * 60)));
 }
 
 // ---------------------------------------------------------------- data
@@ -846,7 +848,7 @@ function skeletonHTML() {
 // ---------------------------------------------------------------- accounts: shared
 
 function provName(a) {
-  if (a.provider === 'openai-compat') return a.group || 'Compatible';
+  if (a.provider === 'openai-compat') return (!S.private && a.group) || 'Compatible';
   if (a.kind === 'api-key' && a.provider === 'xai') return 'xAI';
   if (a.kind === 'api-key' && a.provider === 'codex') return 'OpenAI';
   return PROVIDER[a.provider] || a.provider;
@@ -1435,7 +1437,7 @@ function accountErrorHTML(a) {
     ${billing ? '<a class="link" href="https://claude.ai/settings/usage" target="_blank" rel="noopener noreferrer">Manage extra usage</a>' : ''}` : ''}
     ${!a.last_error && a.google_hold ? holdHTML(a.google_hold) : ''}
     ${!a.last_error && a.account_on_hold ? '<p class="meta">Anthropic put this account on hold. Check claude.ai and reconnect once cleared.</p>' : ''}
-    ${local?.error ? `<p class="msg err" role="alert">${esc(local.error)}</p>` : ''}
+    ${local?.error ? `<p class="msg err" role="alert">${esc(privateText(local.error))}</p>` : ''}
   </section>`;
 }
 
@@ -1569,7 +1571,9 @@ function runPalette(i) {
     case 'privacy': return togglePrivacy();
     case 'copyurl': return copyText(location.origin).then(() => toast('Endpoint copied'));
     case 'theme': return cycleTheme();
-    case 'language': return window.fuseboxLanguage?.set(window.fuseboxLanguage.current === 'zh' ? 'en' : 'zh');
+    case 'language':
+      if (editsWaiting()) return toast('Save or undo your changes first; another language loads the page again.');
+      return window.fuseboxLanguage?.set(window.fuseboxLanguage.current === 'zh' ? 'en' : 'zh');
     case 'play': return openPlay();
     case 'clear': return accountAction('reset', it.id).then(() => toast('Pause ended'));
   }
@@ -1686,7 +1690,7 @@ function detLoadHTML() {
 
 function storedIn(a) {
   if (a.file) return S.private ? HIDDEN : `${home(S.overview.auth_dir)}/${a.file}`;
-  if (a.provider === 'openai-compat') return `config.yaml › openai-compatibility › ${a.group || ''}`;
+  if (a.provider === 'openai-compat') return `config.yaml › openai-compatibility${S.private ? '' : ` › ${a.group || ''}`}`;
   return `config.yaml › ${a.provider === 'codex' ? 'codex' : a.provider}-api-key`;
 }
 
@@ -1816,7 +1820,7 @@ function billingFormHTML(a) {
     <label class="field"><span>Billing day</span><input id="billing-date" type="date" name="date" value="${esc(B.date || '')}" max="${localDay(yearly ? 12 : 1)}" required ${B.busy ? 'disabled' : ''}></label>
     <div class="billing-segs">${yearlyBilling(a) ? `<div class="seg" role="group" aria-label="Billed">${seg('billing-period', 'monthly', 'Monthly', !yearly)}${seg('billing-period', 'yearly', 'Yearly', yearly)}</div>` : ''}<div class="seg" role="group" aria-label="Subscription">${seg('billing-ends', '0', 'Renews', !B.ends)}${seg('billing-ends', '1', 'Cancelled', !!B.ends)}</div></div>
     <small class="meta">${esc(note)}</small>${changed}
-    ${B.error ? `<small class="err" role="alert">${esc(B.error)}</small>` : ''}
+    ${B.error ? `<small class="err" role="alert">${esc(privateText(B.error))}</small>` : ''}
     <div class="billing-actions"><button class="btn sm primary" type="submit" ${B.busy ? 'disabled' : ''}>${B.busy ? 'Saving…' : 'Save'}</button><button class="btn sm" type="button" data-act="billing-cancel" data-id="${id}">Cancel</button>${a.billing ? `<button class="btn sm danger" type="button" data-act="billing-clear" data-id="${id}" ${B.busy ? 'disabled' : ''}>Remove date</button>` : ''}</div>
   </form>`;
 }
@@ -1891,7 +1895,7 @@ function detWatchHTML(a) {
     const stop = S.watchConfirm === a.id
       ? `<div class="u-confirm" role="alert" style="margin-top:10px"><span class="meta">Stop watching? The account stays switched off until someone signs in to it again.</span><div class="actions" style="margin-top:8px"><button class="btn ghost" type="button" data-act="watch-cancel">Keep</button><button class="btn danger" type="button" data-act="watch-unlink" data-id="${esc(a.id)}">Stop watching</button></div></div>`
       : `<button class="btn" type="button" data-act="watch-unlink-ask" data-id="${esc(a.id)}" style="margin-top:10px">Stop watching</button>`;
-    const inst = w.account_key && w.account_key !== 'antigravity' ? `<div class="kv"><span>Instance</span><span class="mono fg2">${esc(w.account_key)}</span></div>` : '';
+    const inst = w.account_key && w.account_key !== 'antigravity' ? `<div class="kv"><span>Instance</span><span class="mono fg2">${esc(S.private ? HIDDEN : w.account_key)}</span></div>` : '';
     return `<section class="block" aria-label="Where its limits come from"><h3>Where its limits come from</h3>
       <p class="meta" style="font-size:12.5px;margin:8px 0">Google's own agy CLI reads this account's quota on ${where}, and the collector sends it here. Fusebox has no sign-in for this account and never sends requests to it.</p>
       <div class="kv"><span>Collector</span><span>${where}</span></div>${inst}<div class="kv"><span>Last read</span><span>${read}</span></div>${old}
@@ -2046,7 +2050,7 @@ function loginPanelHTML() {
         <button class="btn" type="submit" ${L && L.state ? '' : 'disabled'}>Connect</button>
       </div>
       <small>After you approve, that localhost page won't load when the browser runs elsewhere. Copy its full address from the address bar.</small>
-      ${L && L.error ? `<p class="msg err" role="alert">${esc(L.error)}</p>` : ''}
+      ${L && L.error ? `<p class="msg err" role="alert">${esc(privateText(L.error))}</p>` : ''}
     </form>
     <div class="actions" style="margin-top:18px"><button class="btn ghost" type="button" data-act="open-panel" data-panel="connect">Choose another</button></div>
   </div>`;
@@ -2189,7 +2193,7 @@ function bankedResetsHTML(a) {
     }
   }
   return `<header class="reset-modal-head"><div><h2 id="reset-modal-title">${title}</h2><p id="reset-modal-account">${esc(acctLabel(a))} · ${esc(provName(a))}</p></div><button type="button" class="icon-btn reset-close" data-act="banked-close" data-id="${esc(a.id)}" aria-label="Close reset details">×</button></header>
-    <div class="reset-modal-body" aria-busy="${!!local.busy}">${content}${local.error || r?.error ? `<p class="err" role="alert">${esc(local.error || r.error)}</p>` : ''}</div>
+    <div class="reset-modal-body" aria-busy="${!!local.busy}">${content}${local.error || r?.error ? `<p class="err" role="alert">${esc(privateText(local.error || r.error))}</p>` : ''}</div>
     <footer class="reset-modal-footer">${!d && r ? `<span class="sub">Checked ${liveAgo(r.checked_at)}</span>` : ''}<div class="actions">${controls}</div></footer>`;
 }
 function syncResetModal() {
@@ -2345,7 +2349,7 @@ function pushAskHTML() {
   const off = p.busy ? 'disabled' : '';
   return `<section class="notice push-ask" aria-labelledby="push-ask-title"><div class="cell2"><h2 id="push-ask-title">Turn on notifications?</h2>
       <p>Fusebox can tell this device when something needs you, such as an expired sign-in, even when it isn\u2019t open.</p>
-      ${p.msg ? `<p class="err" role="alert">${esc(p.msg)}</p>` : ''}</div>
+      ${p.msg ? `<p class="err" role="alert">${esc(privateText(p.msg))}</p>` : ''}</div>
     <div class="push-actions"><button type="button" class="btn ghost" data-act="push-later" ${off}>Not now</button><button type="button" class="btn primary" data-act="push-on" ${off}>Turn on</button></div></section>`;
 }
 
@@ -2387,7 +2391,7 @@ function pushDeviceInner() {
   const day = (iso) => new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
   const others = (p.status?.subscriptions || []).filter((d) => d !== mine);
   return `<div class="cfg-list-head"><div class="cell2"><h3>This device</h3><p class="cfg-description">${esc(text)}</p></div>${actions ? `<div class="push-actions">${actions}</div>` : ''}</div>
-    ${p.msg ? `<p class="msg err" role="alert">${esc(p.msg)}</p>` : ''}
+    ${p.msg ? `<p class="msg err" role="alert">${esc(privateText(p.msg))}</p>` : ''}
     ${others.length ? `<div class="push-devices"><span class="label">Other devices</span>${others.map((d) => `<div class="push-device">
       <span class="dot s6 ok" aria-hidden="true"></span><span class="grow"><span>${esc(d.label)}</span><span class="meta">${esc(S.private ? HIDDEN : d.origin.replace(/^https?:\/\//, ''))} \u00b7 added ${esc(day(d.created_at))}</span></span>
       <button type="button" class="btn sm" data-act="push-remove" data-id="${esc(d.id)}" ${p.busy ? 'disabled' : ''} aria-label="Remove ${esc(d.label)}">Remove</button></div>`).join('')}</div>` : ''}`;
@@ -2541,7 +2545,7 @@ async function submitVertex(form) {
     refreshAccounts();
   } catch (e) {
     msg.className = 'msg err';
-    msg.textContent = e.message;
+    msg.textContent = privateText(e.message);
     btn.disabled = false;
     btn.textContent = 'Add service account';
   }
@@ -2560,7 +2564,7 @@ async function submitKey(form) {
     refreshAccounts();
   } catch (e) {
     msg.className = 'msg err';
-    msg.textContent = e.message;
+    msg.textContent = privateText(e.message);
     btn.disabled = false;
   }
 }
@@ -2963,7 +2967,7 @@ function confirmPageRefresh() {
 }
 
 // Anything typed on any page that loading the page again would lose.
-const editsWaiting = () => configDirty() || rawDirty() || draftsWaiting() || modelEditsWaiting();
+const editsWaiting = () => configDirty() || rawDirty() || draftsWaiting() || modelEditsWaiting() || !!S.config.webhooks?.draft?.trim();
 async function refreshPage(discard = false) {
   if (pageRefreshBusy || $('#page-refresh-modal').open) return;
   if (S.config.busy || S.play?.busy) {
@@ -3103,7 +3107,8 @@ function onRoute() {
     settingsGo(sub);
   } else if (from === 'config') Object.assign(S.config, { msg: null, reveal: false });
   // A name typed for a new client is still there when they come back.
-  if (route !== 'clients') S.config.named = { ...namedIdle(), create: S.config.named.create };
+  // The object stays the one a save that is still going writes to, and why one failed stays too.
+  if (route !== 'clients') Object.assign(S.config.named, namedIdle(), { create: S.config.named.create, failed: S.config.named.failed });
   if (route === 'models' && S.overview && (S.routesStale || !S.routes)) loadRoutes();
   render();
   if (S.overview && needsLog()) loadRequests();

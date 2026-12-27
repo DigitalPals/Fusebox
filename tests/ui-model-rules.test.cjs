@@ -600,3 +600,41 @@ test('a model isn’t changed while the settings file has edits of its own', asy
   assert.equal(file.saves.length, 0);
   assert.match(d.form(), /You changed the settings file and didn’t save it yet/);
 });
+
+test('going to another fallback through the search keeps what was changed in the first', () => {
+  const d = open(settingsFile({ 'model-groups': { aa: ['claude-opus-5-6'], bb: ['gpt-6.2-sol'] } }));
+  d.call('openFallback', 'aa');
+  d.raw('S.fallback.models.push("claude-haiku-5-5")');
+  d.raw("openSide('model', 'bb'); openFallback('bb')");
+  assert.equal(d.run('S.fallback.id'), 'bb');
+  assert.equal(d.run('modelEditsWaiting()'), true);
+  d.raw('backSide(); backSide()');
+  assert.deepEqual(d.run('[S.fallback.id, S.fallback.models]'), ['aa', ['claude-opus-5-6', 'claude-haiku-5-5']]);
+});
+
+test('a fallback changed here and removed somewhere else stays in the list to decide about', () => {
+  const d = open(settingsFile({ 'model-groups': { aa: ['claude-opus-5-6'] } }));
+  d.call('openFallback', 'aa');
+  d.raw('S.fallback.models.push("claude-haiku-5-5"); closeSide(); S.routes.groups = {}');
+  assert.match(text(d.run('groupsCardHTML()')), /^aa Removed somewhere else Not saved Edit$/);
+  assert.equal(d.run("!!SIDES.fallback.gone('aa')"), false, 'and it opens');
+});
+
+test('a correction for a model that left the list is over, and said once', () => {
+  const d = open(settingsFile({}));
+  d.raw("fixDrafts['old-model'] = { values: { context_window: '1' }, was: 'null' }; fixDrafts['claude-opus-5-6'] = { values: { context_window: '2' }, was: 'null' }; settleFixes(); settleFixes()");
+  assert.deepEqual(d.run('Object.keys(fixDrafts)'), ['claude-opus-5-6']);
+  assert.deepEqual(d.said, ['old-model is not offered any more, so your correction was not saved.']);
+});
+
+test('hiding names keeps a typed correction with what it was made over', () => {
+  const id = 'claude-opus-5-6';
+  const d = open(settingsFile({}));
+  const order = [];
+  d.context.__order = order;
+  d.raw(`S.side = { kind: 'model', id: '${id}' }; const el = $('#x'); SIDES.model.cover = () => __order.push('kept'); keepTyped = () => __order.push('drawn'); SIDES.model.drawn = () => __order.push('put back'); patchModelSide = () => {}`);
+  const slot = d.element('lay-drawer');
+  d.context.document.querySelector = (sel) => (sel === '#drawer' ? { dataset: { side: `model:${id}` } } : slot);
+  d.raw('renderSide({ force: true })');
+  assert.deepEqual(order, ['kept', 'drawn', 'put back']);
+});

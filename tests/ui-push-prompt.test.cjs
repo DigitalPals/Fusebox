@@ -42,6 +42,7 @@ function device({ saved = {}, permission = 'default', answer = 'granted', push =
     firstRun: () => context.first,
     esc: (s) => String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;'),
     patch: () => {},
+    privateText: (s) => String(s ?? ''),
     patchChanged: (id, fn) => { elements[id].innerHTML = fn(); },
     pushDeviceInner: () => '', deviceLabel: () => 'Phone', pushKey: () => new Uint8Array(1), sameBytes: () => true,
     toast: (s) => calls.push(s),

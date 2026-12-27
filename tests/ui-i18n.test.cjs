@@ -201,3 +201,14 @@ test('Activity reads in Chinese: the figure, its forecast, the bars and why a re
   assert.equal(tr('A new conversation. It went to the account with the most left. It stays there from now on. It took two tries.'), '一个新对话。交给了剩余最多的账号。此后一直留在那里。尝试了两次。');
   assert.equal(tr('Another conversation started this one, so it went to the same account.'), '它由另一个对话发起，所以交给了同一个账号。');
 });
+
+test('a day a week away is that day in Chinese too, never the hour beside it', () => {
+  const { tr } = load().FUSEBOX_I18N;
+  assert.equal(tr('resets Sun 3 Jan 16:14'), '1月3日 周日 16:14 重置');
+  assert.equal(tr('Runs out about Sun 3 Jan 16:14'), '大约 1月3日 周日 16:14 用完');
+  assert.equal(tr('runs out Sun 3 Jan'), '大约 1月3日 周日 用完');
+  assert.equal(tr('Paused until Sun 3 Jan 16:14'), '暂停至 1月3日 周日 16:14');
+  assert.equal(tr('about Sun 3 Jan'), '约 1月3日 周日');
+  assert.equal(tr('back Mon 02:00'), '周一 02:00 恢复');
+  assert.equal(tr('resets Thu'), '周四 重置');
+});

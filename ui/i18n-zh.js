@@ -11,11 +11,14 @@
   const WINDOW = { '5-hour': '5 小时', Weekly: '每周', weekly: '每周', Daily: '每日', daily: '每日', Week: '每周', Day: '每日' };
   const COUNT = { two: '两', three: '三', four: '四', five: '五' };
   // "Thu 12:39" → "周四 12:39"
-  const day = (s) => s.replace(/\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/g, (d) => DAYS[d]);
+  const day = (s) => md(s).replace(/\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/g, (d) => DAYS[d]);
   // "Wednesday, 14 October 2026 at 07:39:18 CEST" → "2026年10月14日 星期三 07:39:18 CEST"
   const full = (s) => s.replace(/^(\w+day), (\d{1,2}) (\w+) (\d{4}) at (.+)$/, (m, wd, d, mo, y, t) => `${y}年${MONTHS[mo]}月${d}日 ${LONG_DAYS[wd]} ${t}`);
   // "Tue Oct 13" → "10月13日 周二", "Dec 31, 2026" → "2026年12月31日"
-  const md = (s) => s.replace(/\b(?:(Mon|Tue|Wed|Thu|Fri|Sat|Sun) )?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2})(?:, (\d{4}))?/g,
+  const md = (s) => s
+    // "Sun 3 Jan 16:14" → "1月3日 周日 16:14"
+    .replace(/\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/g, (m, wd, d, mo) => `${MONTHS[mo]}月${d}日 ${DAYS[wd]}`)
+    .replace(/\b(?:(Mon|Tue|Wed|Thu|Fri|Sat|Sun) )?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2})(?![\d:])(?:, (\d{4}))?/g,
     (m, wd, mo, d, y) => `${y ? `${y}年` : ''}${MONTHS[mo]}月${d}日${wd ? ` ${DAYS[wd]}` : ''}`);
   const DATE = '(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) )?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \\d{1,2}(?:, \\d{4})?';
   const DATE_LINE = new RegExp(`^${DATE}(?: – ${DATE})?$`);
@@ -1950,6 +1953,13 @@
       "in": "输入",
       "no reading": "没有读数",
       "Anthropic, OpenAI, Gemini, OpenRouter and others": "Anthropic、OpenAI、Gemini、OpenRouter 等",
+      "The new client was not saved. Open “Add a client” to see why.": "新客户端未保存。打开“添加客户端”查看原因。",
+      "Removed somewhere else": "已在别处移除",
+      "a previous response ID": "之前的响应 ID",
+      "this WebSocket connection": "此 WebSocket 连接",
+      "a generated response ID": "生成的响应 ID",
+      "the prompt cache key": "提示缓存键",
+      "the conversation’s first message, as the client sent no session ID": "对话的第一条消息，因为客户端未发送会话 ID",
       "In the last hour.": "最近一小时。",
       "A key was not saved. Open it to see why.": "一个密钥未保存。打开它查看原因。",
       "Nothing can take work right now": "目前没有账号可以接受任务",
@@ -2058,8 +2068,9 @@
       [/^(\d+) failed requests( · .+)?$/, (m, n, of) => `${n} 个请求失败${of || ''}`],
       [/^Shared key (\S+)$/, '共享密钥 $1'],
       [/^(\d+) of (\d+) subscriptions? can take work$/, '$2 个订阅中有 $1 个可以接受任务'],
+      [/^(\S+) is not offered any more, so your correction was not saved\.$/, '$1 已不再提供，因此您的更正未保存。'],
       [/^(.+) was not saved\. Open it to see why\.$/, (m, a) => `${T(a)} 未保存。打开它查看原因。`],
-      [/^about ((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d+ [A-Z][a-z]{2})$/, '约 $1'],
+      [/^about ((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d+ [A-Z][a-z]{2})$/, (m, t) => `约 ${md(t)}`],
       [/^in (\d+d \d+h|\d+h \d+m|\d+m|\d+s)$/, '$1 后'],
       [/^Updated (\d\d:\d\d)$/, '$1 更新'],
       // Dates

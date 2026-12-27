@@ -536,7 +536,7 @@ function configWaitHTML(title) {
   if (c.values) return '';
   if (!c.loading && !c.msg) loadConfig();
   if (!c.msg) return skeletonHTML();
-  return `<div class="lock"><h1>${title}</h1><p class="err" role="alert">${esc(c.msg.text)}</p><button class="btn" type="button" data-config-act="reload">Try again</button></div>`;
+  return `<div class="lock"><h1>${title}</h1><p class="err" role="alert">${esc(privateError(c.msg.text))}</p><button class="btn" type="button" data-config-act="reload">Try again</button></div>`;
 }
 
 // Model groups: one name for several models. A group is a list (tried in order) or,

@@ -76,7 +76,7 @@ function renderSide({ force = false } = {}) {
   if ($('#drawer')?.dataset.side === sideKey(s)) {
     patchChanged('side-head', sideHeadHTML);
     if (!side.keep?.(s.id)) patchChanged('side-body', side.body, s.id);
-    else if (force) keepTyped($('#side-body'), () => patch('side-body', side.body, s.id));
+    else if (force) { side.cover?.(s.id); keepTyped($('#side-body'), () => patch('side-body', side.body, s.id)); }
     side.drawn?.(s.id);
     return;
   }
@@ -178,12 +178,13 @@ function forecastOf(a, w) {
 
 // A moment as people say it: the time today, and the day with it for any other day.
 // "19:09" today, "Fri 02:40" this week, "Sun 3 Jan 14:00" after that.
-const dayTime = (iso) => (new Date(iso).toDateString() === new Date().toDateString() ? hm(iso) : `${new Date(iso) - Date.now() < 6.5 * 86400e3 ? weekday(iso) : dayDate(iso)} ${hm(iso)}`);
+const dayTime = (iso) => (daysAhead(iso) === 0 ? hm(iso) : `${daysAhead(iso) < 6 ? weekday(iso) : dayDate(iso)} ${hm(iso)}`);
+// In days of the calendar: from the sixth on, a weekday alone could be read as an earlier one.
+const daysAhead = (iso) => Math.round((new Date(iso).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 86400e3);
 // Only the time within half a day, else only the day.
 function shortTime(iso) {
-  const ahead = new Date(iso) - Date.now();
-  if (ahead < 12 * 3600e3 || new Date(iso).toDateString() === new Date().toDateString()) return hm(iso);
-  return ahead < 6.5 * 86400e3 ? weekday(iso) : dayDate(iso);
+  if (new Date(iso) - Date.now() < 12 * 3600e3 || daysAhead(iso) === 0) return hm(iso);
+  return daysAhead(iso) < 6 ? weekday(iso) : dayDate(iso);
 }
 // "Claude Ultra", "ChatGPT Plus": the subscription by the name it is sold under.
 const serviceName = (a) => [a.provider === 'codex' && a.kind === 'oauth' ? 'ChatGPT' : provName(a), planName(a)].filter(Boolean).join(' ');
@@ -439,8 +440,10 @@ function homeHeadHTML() {
   const up = subs.filter(running).length;
   const first = subs.filter(running).map((a) => ({ a, at: firstOut(a) })).filter((x) => x.at).sort((x, y) => x.at - y.at)[0];
   const back = subs.length && !up ? nextBack(subs) : null;
+  const more = !subs.length ? '' : [/can take work$/.test(title) ? '' : `<span>${up} of ${plural(subs.length, 'subscription')} can take work.</span>`, back ? `<span>The first is back about ${esc(dayTime(back))}.</span>` : '',
+    first ? `<span>${esc(acctLabel(first.a))} will likely be the first to run out, about ${esc(dayTime(first.at))}.</span>` : ''].filter(Boolean).join(' ');
   const lead = S.live === 'offline' ? '<p class="lead">Trying to reach it again. What you see is from before.</p>'
-    : subs.length ? `<p class="lead${up === subs.length ? ' wide' : ''}">${/can take work$/.test(title) ? '' : `<span>${up} of ${plural(subs.length, 'subscription')} can take work.</span>`}${back ? ` <span>The first is back about ${esc(dayTime(back))}.</span>` : ''}${first ? ` <span>${esc(acctLabel(first.a))} will likely be the first to run out, about ${esc(dayTime(first.at))}.</span>` : ''}</p>` : '';
+    : more ? `<p class="lead${up === subs.length ? ' wide' : ''}">${more}</p>` : '';
   return `<div><h1 class="h-page">${esc(title)}</h1>${lead}<p class="live-line" id="home-live">${homeLiveHTML()}</p></div>`;
 }
 

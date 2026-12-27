@@ -36,7 +36,7 @@ const lastPart = (id) => id.slice(id.indexOf('/') + 1);
 function modelMaker(m) {
   if (m.provider === 'openai-compat') {
     const group = routeSteps(m.id).map((s) => accountById(s.account)).find(Boolean)?.group || 'Compatible';
-    return { key: `compat:${group}`, name: group, logoKey: ['openai-compat', group], compat: true };
+    return { key: `compat:${group}`, name: S.private ? 'Compatible' : group, logoKey: ['openai-compat', group], compat: true };
   }
   const f = FAMILIES.find(([, , , re]) => re.test(lastPart(m.id).toLowerCase()));
   return f ? { key: f[0], name: f[1], logoKey: [f[2], null], compat: false } : { key: 'other', name: 'Other', logoKey: ['compat', null], compat: false };
@@ -254,6 +254,7 @@ function modelsPrivacy() {
 }
 
 function patchModels() {
+  settleFixes();
   patchChanged('models-note', removedNoteHTML);
   patchChanged('models-groups', groupsCardHTML);
   patchChanged('fallback-new-mark', newFallbackMark);
@@ -282,9 +283,13 @@ const newFallbackMark = () => (fallbackDrafts[''] ? UNSAVED : '');
 function groupsCardHTML() {
   const q = S.modelFilter.trim().toLowerCase();
   const groups = Object.entries(fallbacks()).filter(([name, g]) => !q || 'fallbacks'.includes(q) || `${name} ${groupModels(g).join(' ')}`.toLowerCase().includes(q));
+  // Changed here and removed somewhere else: still there to decide about.
+  const lost = Object.keys(fallbackDrafts).filter((name) => name && !isFallback(name)).map((name) => `<div class="m-set"><div class="cell2"><span class="mono">${esc(name)}</span><span class="sub">Removed somewhere else</span>${UNSAVED}</div>
+    <button class="linkbtn" type="button" data-act="edit-fallback" data-id="${esc(name)}" aria-label="Edit ${esc(name)}">Edit</button></div>`).join('');
+  if (!groups.length && lost) return lost;
   if (!groups.length) return q ? '' : '<p class="m-set meta">Give several models one name, and the next one takes over when a model can’t answer.</p>';
   return groups.map(([name, g]) => `<div class="m-set"><div class="cell2"><button class="name-btn mono" type="button" data-act="open-side" data-kind="model" data-id="${esc(name)}">${esc(name)}</button><span class="sub">${fallbackHow(g)}</span>${fallbackDrafts[name] ? UNSAVED : ''}</div>
-    <button class="linkbtn" type="button" data-act="edit-fallback" data-id="${esc(name)}" aria-label="Edit ${esc(name)}">Edit</button>${chainHTML(g)}</div>`).join('');
+    <button class="linkbtn" type="button" data-act="edit-fallback" data-id="${esc(name)}" aria-label="Edit ${esc(name)}">Edit</button>${chainHTML(g)}</div>`).join('') + lost;
 }
 
 const modelOptions = (own = '') => [...new Set([...Object.keys(fallbacks()), ...S.models.map((m) => m.id)])].filter((id) => id !== own).map((id) => `<option value="${esc(id)}">`).join('');
@@ -495,11 +500,12 @@ class RuleConflict extends Error {
 // is given. `about` picks out the thing it changes and `was` is that thing as the person saw
 // it: when the file moved on, the change is made to the newer file only while that is still
 // what it was. Otherwise nothing is saved and RuleConflict says what it is now.
+const FILE_FIRST = 'You changed the settings file and didn’t save it yet. Save or undo that first, under Settings.';
 let ruleSaving = false;
 async function saveRule(edit, text, { about = null, was = null } = {}) {
   const c = S.config;
   if (ruleSaving || c.busy) throw new Error('Another change is being saved. Try again in a moment.');
-  if (rawDirty()) throw new Error('You changed the settings file and didn’t save it yet. Save or undo that first, under Settings.');
+  if (rawDirty()) throw new Error(FILE_FIRST);
   ruleSaving = true;
   const newest = (values) => { if (S.routes) S.routes.groups = configClone(values['model-groups'] || {}); };
   const read = async () => {
@@ -546,7 +552,7 @@ function modelRulesHTML() {
   const broken = Object.keys(c.errors).some((id) => /^setting-(oauth-|extra-models|model-capabilities)/.test(id));
   if (broken) lastOpen.add('models|rules');
   const body = c.values ? `<p class="meta">These rules are for the accounts you signed in to. An API key has its own, next to the key in <a class="linkbtn" href="#/settings/providers">Settings</a>.</p><div class="m-rules-body">${configModelsHTML()}</div>`
-    : c.msg ? `<p class="note err" role="alert">${esc(c.msg.text)}</p><div class="actions"><button class="btn" type="button" data-act="retry-model-rules">Try again</button></div>` : skeletonHTML();
+    : c.msg ? `<p class="note err" role="alert">${esc(privateError(c.msg.text))}</p><div class="actions"><button class="btn" type="button" data-act="retry-model-rules">Try again</button></div>` : skeletonHTML();
   return foldHTML('models|rules', 'Rules for all models of a provider', body);
 }
 
@@ -690,7 +696,7 @@ function addModelHTML() {
     <div class="block"><div class="field"><label for="add-model-id">Name</label><input id="add-model-id" type="text" name="model" value="${esc(m.model || '')}" placeholder="${esc(MODEL_EXAMPLE[p] || '')}" autocomplete="off" spellcheck="false" required${off}><small>Exactly as the provider writes it. Your tools ask for this name.</small></div>
       ${provs.length ? `<div class="field"><span>Provider</span><div class="seg" role="group" aria-label="Provider">${provs.map((id) => `<button type="button" data-act="add-model-provider" data-id="${id}" aria-pressed="${p === id}"${off}>${logo(id, null, null, 14)}${esc(PROVIDER[id])}</button>`).join('')}</div></div>` : '<p class="note err">Connect an account first.</p>'}
       <div class="actions"><button class="btn primary" type="submit"${provs.length ? off : ' disabled'}>Add model</button><button class="btn ghost" type="button" data-act="close-side">Cancel</button></div>
-      <p class="msg${m.err ? ' err' : ''}" id="add-model-msg" aria-live="polite">${esc(m.msg || '')}</p>
+      <p class="msg${m.err ? ' err' : ''}" id="add-model-msg" aria-live="polite">${esc(privateText(m.msg || ''))}</p>
       <p class="note">You can use it right away, on every account of that provider. Fusebox takes it off your list once it knows the model itself.</p></div>
     ${lists ? '<div class="block"><h3>Or look for new ones</h3><p class="note">Claude and ChatGPT accounts say which models they have. Fusebox asks them every few hours.</p><div class="actions"><button class="btn" type="button" data-act="check-models"${off}>Check Claude and Codex for new models</button></div></div>' : ''}
   </form>`;
@@ -708,6 +714,7 @@ function openAddModel(provider) {
 async function submitAddModel(form) {
   const m = S.addModel;
   if (!m || m.busy) return;
+  if (rawDirty()) { Object.assign(m, { model: form.elements.model.value, msg: FILE_FIRST, err: true }); return patchModelsPanel(); }
   const provider = addModelProviders().includes(m.provider) ? m.provider : addModelProviders()[0];
   const model = form.elements.model.value.trim();
   // Nothing in it can change until the answer is there, so nothing typed gets lost.
@@ -762,6 +769,7 @@ async function checkModels(btn) {
 }
 
 async function removeModel(id, provider) {
+  if (rawDirty()) return toast(FILE_FIRST);
   try {
     await api('/models/added', { method: 'DELETE', body: JSON.stringify({ provider, model: id }) });
     if (S.side?.kind === 'model' && S.side.id === id) { if (S.sideBack.length) backSide(); else closeSide(); }
@@ -788,17 +796,22 @@ const fallbackTouched = (f) => f.name !== f.id || !!f.add || !sameValue({ models
 // Changes to a fallback, by its name ('' for a new one), whose panel was closed before they
 // were saved: they are there when it is opened again. Cancel and Save end them.
 const fallbackDrafts = {};
+function keepFallback() {
+  const f = S.fallback;
+  if (f && !f.done && (f.busy || f.conflict || fallbackTouched(f))) fallbackDrafts[f.id] = f;
+}
 SIDES.fallback = {
   title: (id) => (id ? `Edit <span class="mono">${esc(id)}</span>` : 'New fallback'),
   sub: () => 'One name for several models',
   open: (id) => {
+    // Another one can still be open underneath (from the search): its changes are kept.
+    if (S.fallback && S.fallback.id !== id) keepFallback();
     if (S.fallback?.id !== id) S.fallback = fallbackDrafts[id] || fallbackDraft(id);
     delete fallbackDrafts[id];
     S.fallback.confirm = false;
   },
   close: () => {
-    const f = S.fallback;
-    if (f && !f.done && (f.busy || f.conflict || fallbackTouched(f))) fallbackDrafts[f.id] = f;
+    keepFallback();
     S.fallback = null;
     if (S.route === 'models') patchModels();
   },
@@ -852,7 +865,7 @@ function fallbackFormHTML() {
       <p class="note">${f.balance ? 'New conversations start on different models. Each one then stays on its model.' : 'The first model answers. When it can’t, the next one takes over.'}</p></div>
     <div class="block"><h3>Models</h3>${rows ? `<ol class="card m-order">${rows}</ol>` : '<p class="note">Add the first model below.</p>'}
       <div class="m-add"><div class="field"><label class="sr-only" for="fallback-add">Model to add</label><input id="fallback-add" type="text" list="fallback-models" value="${esc(f.add)}" placeholder="Name of a model" autocomplete="off" spellcheck="false"><datalist id="fallback-models">${S.models.filter((m) => !isFallback(m.id) && !f.models.includes(m.id)).map((m) => `<option value="${esc(m.id)}">`).join('')}</datalist></div><button class="btn" type="button" data-act="fallback-add">Add</button></div></div></fieldset>
-    <div class="block"><p class="msg err" role="alert">${esc(f.err)}</p><div class="actions"><button class="btn primary" type="submit"${f.busy ? ' disabled' : ''}>${f.busy ? 'Saving…' : 'Save'}</button><button class="btn ghost" type="button" data-act="fallback-cancel">Cancel</button><span class="grow"></span>${!f.id ? '' : f.confirm
+    <div class="block"><p class="msg err" role="alert">${esc(privateText(f.err))}</p><div class="actions"><button class="btn primary" type="submit"${f.busy ? ' disabled' : ''}>${f.busy ? 'Saving…' : 'Save'}</button><button class="btn ghost" type="button" data-act="fallback-cancel">Cancel</button><span class="grow"></span>${!f.id ? '' : f.confirm
       ? '<button class="btn ghost" type="button" data-act="fallback-keep">Keep</button><button class="btn danger" type="button" data-act="fallback-remove">Remove</button>' : '<button class="btn danger" type="button" data-act="fallback-ask">Remove fallback</button>'}</div></div>
   </form>`;
 }
@@ -1169,6 +1182,11 @@ function keepFix(id) {
   if (!form?.elements) return;
   if (!formTouched(form)) return void delete fixDrafts[id];
   fixDrafts[id] = { values: Object.fromEntries([...form.elements].filter((el) => el.name && fixTyped(el)).map((el) => [el.name, el.value])), was: form.dataset.was };
+}
+// A model that left the list has no panel to go on in, so what was typed for it is over.
+function settleFixes() {
+  if (!S.models.length || !S.routes) return;
+  for (const id of Object.keys(fixDrafts)) if (!canTry(id)) { delete fixDrafts[id]; toast(`${id} is not offered any more, so your correction was not saved.`); }
 }
 function restoreFix(id) {
   const draft = fixDrafts[id], form = draft && fixForm(id);

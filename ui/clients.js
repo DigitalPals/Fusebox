@@ -191,7 +191,7 @@ function markForm(form) {
 }
 
 // Closing the page would lose them (editsWaiting in app.js asks first).
-const draftsWaiting = () => Object.keys(clientDrafts).length > 0;
+const draftsWaiting = () => Object.keys(clientDrafts).length > 0 || !!S.config.named.create.label.trim();
 // Hiding names and keys in another tab hides them here too, also in an open panel. The other
 // listeners (app.js) take over the choice first.
 window.addEventListener?.('storage', (e) => { if (/\.private$/.test(e.key || '')) setTimeout(clientSidePaint, 0); });
@@ -432,16 +432,16 @@ SIDES.client = {
     const at = namedClient(id) ? u.last_used?.[id] || from?.last : u.shared_last_used?.[Number(id.slice(1))];
     return at ? `<span>Used ${liveAgo(at)}</span>${from ? ` <span>from <span class="mono">${esc(addrText(from.ip))}</span></span>` : ''}` : 'Not used yet';
   },
-  open: (id) => {
-    const { failed } = S.config.named;
-    Object.assign(S.config.named, { confirm: null, asked: null, failed: failed?.id === id ? failed : null });
+  // Why a save of this or another client failed stays, until that client's own panel is closed.
+  open: () => {
+    Object.assign(S.config.named, { confirm: null, asked: null });
     if (!S.config.values) loadConfig();
     loadClientUsage();
     loadForecast();
   },
   close: (id) => {
     const n = S.config.named;
-    Object.assign(n, { confirm: null, asked: null, failed: null, shown: {}, replaced: null, drawn: null });
+    Object.assign(n, { confirm: null, asked: null, failed: n.failed?.id === id ? null : n.failed, shown: {}, replaced: null, drawn: null });
     if (n.fresh?.id === id) n.fresh = null;
     if (S.setupOrigin) { setupFor(null); refreshSetups(); } // a setup on the page behind it has the usual address
     clientsChanged(); // what is typed and not saved shows in the list
@@ -458,7 +458,7 @@ SIDES.client = {
 
 function clientBodyHTML(id) {
   if (S.private) S.config.named.shown = {}; // a key shown before stays hidden afterwards too
-  if (!S.config.values) return S.config.msg ? `<p class="note err" role="alert">${esc(S.config.msg.text)}</p>` : skeletonHTML();
+  if (!S.config.values) return S.config.msg ? `<p class="note err" role="alert">${esc(privateError(S.config.msg.text))}</p>` : skeletonHTML();
   const client = namedClient(id);
   S.config.named.drawn = { id, key: whoOf(id) }; // whose panel this is: an id can become another client's
   if (!client) return sharedKeyOf(id) == null ? '' : sharedKeyBodyHTML(id, sharedKeyOf(id));
@@ -649,14 +649,14 @@ function sharedKeyBodyHTML(id, key) {
 SIDES['new-client'] = {
   title: () => 'Add a client',
   sub: () => 'A computer or tool that will use Fusebox',
-  open: () => { S.config.named.failed = null; if (!S.config.values) loadConfig(); },
-  close: () => { S.config.named.create.error = ''; }, // a name typed so far is still there the next time
+  open: () => { if (!S.config.values) loadConfig(); },
+  close: () => { const n = S.config.named; n.create.error = ''; if (n.failed?.part === 'new') n.failed = null; }, // a name typed so far is still there the next time
   keep: () => !!S.config.values && !!$('#client-new'), // it repaints itself, so what is typed stays
   body: newClientHTML,
 };
 
 function newClientHTML() {
-  if (!S.config.values) return S.config.msg ? `<p class="note err" role="alert">${esc(S.config.msg.text)}</p>` : skeletonHTML();
+  if (!S.config.values) return S.config.msg ? `<p class="note err" role="alert">${esc(privateError(S.config.msg.text))}</p>` : skeletonHTML();
   const n = S.config.named.create;
   const first = !sharedKeys().length && !namedClients().length;
   return `<form class="side-parts" id="client-new" novalidate><section class="block"><div class="field"><label for="client-new-name"><h3>Name</h3></label>
@@ -719,6 +719,7 @@ async function saveClients(make, said, part = '', then = () => {}, about = panel
     const typed = e.other && PART_FIELDS[part] && about && !hasDraft(about);
     if (e.other && about && whoOf(about) == null) { if (!typed) n.note = e.lines[0]; } else n.failed = typed ? null : { part, id: about, ...(e.lines ? { lines: e.lines } : e.status === 409 ? { lines: ['The settings are being changed somewhere else as well. Try again.'] } : { text: e.message }) };
     // Their panel was left before the answer came: said in passing, and in it when it is opened again.
+    if (n.failed && part === 'new' && S.side?.kind !== 'new-client') toast('The new client was not saved. Open “Add a client” to see why.');
     if (n.failed && about && about !== panelId()) toast(`${namedClient(about) ? namedName(namedClient(about)) : 'A key'} was not saved. Open it to see why.`);
   }
   settleDrafts();
