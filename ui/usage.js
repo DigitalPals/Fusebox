@@ -169,7 +169,7 @@ const Usage = {
   filters: { provider: '', model: '', account: '', client: '', entrypoint: '' },
   stack: 'provider', metric: 'cost', period: '', hoverDay: null, dim: 'model', showAll: false, clientsAll: false,
   customError: '', folds: new Set(), bars: [], barAt: null,
-  summary: null, status: null, entrypoints: null, speed: null,
+  summary: null, status: null, shown: null, entrypoints: null, speed: null,
   // While something is selected: the same period without it (the rest of each bar, and
   // the other rows to choose from).
   base: null, baseEntrypoints: null, baseSpeed: null,
@@ -1012,7 +1012,8 @@ function usageCollectionHTML() {
   return `<div class="side-parts u-history" data-usage-collection>${usageCollectionInner()}</div>`;
 }
 function usageCollectionInner() {
-  const status = Usage.status, health = status?.health || {};
+  // Its buttons point into the reading they were drawn from, also once a newer one is here.
+  const status = Usage.shown = Usage.status, health = status?.health || {};
   const word = { healthy: 'Everything is recorded', degraded: 'Not everything could be recorded', stopped: 'Stopped', disabled: 'Switched off', error: 'Unavailable' }[health.state] || 'Loading…';
   const gap = health.historical_gap || {}, gaps = Object.values(gap).some((n) => n > 0);
   const gapText = gaps ? `Earlier writer sessions recorded ${[['dropped', 'dropped'], ['rejected', 'rejected'], ['writer_errors', 'writer errors']].filter(([k]) => gap[k]).map(([k, l]) => `${usageCount(gap[k])} ${l}`).join(', ')}. Totals for those periods may be low.` : '';
@@ -1035,8 +1036,10 @@ function usageCollectionInner() {
 // something themselves.
 function usagePaintCollection(asked = false) {
   for (const el of document.querySelectorAll('[data-usage-collection]')) {
-    const html = usageCollectionInner(), active = document.activeElement;
-    if (usagePainted.get(el) === html || !asked && active?.matches('input') && el.contains(active)) continue;
+    const active = document.activeElement;
+    if (!asked && active?.matches('input') && el.contains(active)) continue;
+    const html = usageCollectionInner();
+    if (usagePainted.get(el) === html) continue;
     const selector = el.contains(active) ? usageFocusSelector(active) : null;
     el.innerHTML = html;
     usagePainted.set(el, html);
@@ -1486,17 +1489,17 @@ if (typeof document !== 'undefined') {
     if (act === 'open-collection') return usageOpenCollection();
     if (act === 'scan') return usageMutate('/usage/imports/scan', { source: el.dataset.source });
     if (act === 'toggle-import') {
-      const item = Usage.status?.imports?.[index];
+      const item = Usage.shown?.imports?.[index];
       if (item) return usageMutate('/usage/imports', { source: item.source, root: item.root, enabled: !item.enabled });
     }
     if (act === 'revoke' || act === 'rotate') {
       if (Usage.credential && act === 'rotate') { Usage.actionError = 'Save and dismiss the current credential before rotating another.'; return usageRender(); }
-      const collector = Usage.status?.collectors?.[index];
+      const collector = Usage.shown?.collectors?.[index];
       if (collector) Usage.confirm = { action: act, id: collector.id, label: collector.label || collector.id };
       return usageRender('[data-usage-act="confirm"]');
     }
     if (act === 'watch-account') {
-      const collector = Usage.status?.collectors?.[index];
+      const collector = Usage.shown?.collectors?.[index];
       const accountKey = el.dataset.accountKey || null;
       const body = accountKey ? { account_key: accountKey } : {};
       if (collector) return usageMutate(`/usage/collectors/${encodeURIComponent(collector.id)}/watch-account`, body, () => { toast('Added an Antigravity account'); if (typeof refreshAccounts === 'function') refreshAccounts(); });
