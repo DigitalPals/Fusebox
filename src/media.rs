@@ -283,6 +283,18 @@ pub(crate) async fn send(
     send_checked(app, acct, url, headers, body).await.map_err(MediaError::into_pair)
 }
 
+// The media operation chooses its URL inside the provider-specific code.
+// Keep the observed target local to that operation, including on failure.
+// Embedding callers of send_checked record their own per-account route.
+tokio::task_local! {
+    static MEDIA_TARGET: std::cell::Cell<Option<(&'static str, &'static str)>>;
+}
+
+fn media_target(url: &str, transport: &'static str) {
+    let _ =
+        MEDIA_TARGET.try_with(|target| target.set(Some((crate::state::RoutingAttempt::destination(url), transport))));
+}
+
 async fn send_checked(
     app: &App,
     acct: &Account,
@@ -290,17 +302,21 @@ async fn send_checked(
     headers: &[(String, String)],
     body: &Value,
 ) -> Result<reqwest::Response, MediaError> {
+    media_target(url, "http");
     let mut rb = app.http.for_account(acct).post(url);
     for (k, v) in headers {
         rb = rb.header(k.as_str(), v.as_str());
     }
-    let epoch = acct.quota_epoch();
+    let epoch = acct.attempt_epoch();
     let resp = rb
         .json(body)
         .send()
         .await
         .map_err(|e| MediaError::from(fail(502, format!("upstream connection failed: {e}"))))?;
-    crate::quota::observe(acct, resp.headers(), epoch);
+    let stream =
+        resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("event-stream"));
+    media_target(resp.url().as_str(), if stream { "sse" } else { "http" });
+    crate::quota::observe(acct, resp.headers(), epoch.quota);
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let response_headers = resp.headers().clone();
@@ -316,6 +332,7 @@ async fn send_checked(
         {
             crate::proxy::mark_quota_exhausted(
                 acct,
+                epoch,
                 body["model"].as_str().unwrap_or_default(),
                 &response_headers,
                 &text,
@@ -728,6 +745,7 @@ where
         let (acct, upstream_model) = (selected.account, selected.model);
         tried.push(acct.id.clone());
         if let Err(e) = crate::oauth::ensure_ready(app, &acct).await {
+            tracker.attempt_result(401, Some("credential_refresh"));
             last = Some(fail(401, format!("token refresh failed: {e}")));
             continue;
         }
@@ -735,10 +753,20 @@ where
             Credential::OAuth(o) => Some(o.access_token.clone()),
             _ => None,
         };
-        match op(acct.clone(), upstream_model.clone()).await {
+        tracker.epoch = acct.attempt_epoch();
+        let (result, target) = MEDIA_TARGET
+            .scope(std::cell::Cell::new(None), async {
+                let result = op(acct.clone(), upstream_model.clone()).await;
+                (result, MEDIA_TARGET.with(std::cell::Cell::get))
+            })
+            .await;
+        if let Some((destination, transport)) = target {
+            tracker.upstream(destination, transport);
+        }
+        match result {
             Ok(v) => {
                 tracker.observe_wire(&v);
-                acct.record_ok();
+                acct.record_ok_for(tracker.epoch);
                 let usage = Usage {
                     input: v["usage"]["input_tokens"].as_u64().unwrap_or(0),
                     output: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
@@ -748,6 +776,7 @@ where
                 return Ok(v);
             }
             Err(MediaError { status, body, request_fault }) => {
+                tracker.attempt_result(status, None);
                 tracker.observe_wire(&body);
                 if let Some(c) = tracker.usage_tap() {
                     c.headers(&HeaderMap::new(), status);
@@ -765,7 +794,7 @@ where
                         kind,
                         "upstream timed out with unknown outcome; answering without a retry"
                     );
-                    acct.state.lock().set_error(format!("{status}: {msg}"));
+                    acct.attempt_error(tracker.epoch, format!("{status}: {msg}"), None);
                     tracker.finish(status, &Usage::default(), Some(msg));
                     return Err((status, body));
                 }
@@ -777,6 +806,7 @@ where
                 if crate::proxy::quota_exhausted(&acct, &model, status, &body.to_string()) {
                     crate::proxy::mark_quota_exhausted(
                         &acct,
+                        tracker.epoch,
                         &model,
                         &reqwest::header::HeaderMap::new(),
                         &body.to_string(),
@@ -788,7 +818,12 @@ where
                     .then(|| crate::antigravity::hold_of(&body.to_string()))
                     .flatten();
                 match status {
-                    429 => acct.rate_limit(&model, Utc::now() + Duration::seconds(60), &format!("429: {msg}")),
+                    429 => acct.rate_limit_for(
+                        tracker.epoch,
+                        &model,
+                        Utc::now() + Duration::seconds(60),
+                        &format!("429: {msg}"),
+                    ),
                     // As for chat: Google holds the account out, or doesn't offer it this model.
                     403 if google_hold.is_some() => {
                         acct.hold_for_google(google_hold.expect("checked"));
@@ -797,6 +832,7 @@ where
                     404 if acct.provider == Provider::Antigravity => {
                         app.models.forget(&acct, &upstream_model);
                         acct.not_offered(
+                            tracker.epoch,
                             &upstream_model,
                             Utc::now() + Duration::hours(6),
                             &format!("{status}: {msg} (Google does not offer {upstream_model} to this account)"),
@@ -817,7 +853,7 @@ where
                         tracker.finish(status, &Usage::default(), Some(msg));
                         return Err((status, body));
                     }
-                    _ => acct.state.lock().set_error(format!("{status}: {msg}")),
+                    _ => acct.attempt_error(tracker.epoch, format!("{status}: {msg}"), None),
                 }
                 last = Some((status, body));
             }

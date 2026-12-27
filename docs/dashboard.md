@@ -59,7 +59,7 @@ A model's panel lets you try it, see who answers next and why an account is skip
 
 **Cost and speed** shows what your use would have cost at API prices, over today, 7 days, this month, 12 months or dates you choose, with the forecast striped. **Where it went** splits it by model, client, account, provider or entrypoint. Select a row to see only that; the choice stays when you split it another way. Tokens, speed by day, comparisons and what the numbers count are folded below. See [usage and costs](usage-costs.md).
 
-**Requests** shows the last 300 as they happen. Open one to read which account answered and why, what failed, and how it was sent.
+**Requests** shows the last 300 as they happen. Open one to read which account answered and why, what failed, and how it was sent. **How it was sent** lists each attempt in order, including a WebSocket that fell back to HTTP. Each row shows the transport, result and a public provider hostname when available. Other hosts appear as **Custom upstream**. When the model changes, the rows also show the model IDs if they are plain names. Private mode hides destinations and per-attempt model IDs. The attempt list stores no URL paths, ports, query strings or credentials.
 
 ## Settings
 

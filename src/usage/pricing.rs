@@ -1,8 +1,10 @@
 //! Versioned, integer-only price snapshots. Provider subscriptions are never prices.
-use super::types::Observation;
+use super::types::{Observation, Tokens};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+const ANTIGRAVITY_GEMINI_ALIAS: &str = "antigravity_gemini_price_alias";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -371,9 +373,8 @@ impl Catalogue {
         let Some(actual_model) = o.actual_model.as_ref() else {
             return snapshot;
         };
-        let (provider, actual_model, assumption) = rate_key(&o.provider, actual_model);
-        let actual_model = &actual_model;
-        let model = normalize_model(actual_model);
+        let (provider, mapped, assumption) = rate_key(&o.provider, actual_model);
+        let model = normalize_model(&mapped);
         let rebuilt;
         let index = match self.index() {
             Some(cached) => cached,
@@ -382,8 +383,19 @@ impl Catalogue {
                 &rebuilt
             }
         };
-        // Custom identifiers retain their exact match before display-only aliases are normalized.
-        let candidates = Index::get(&index.exact, provider, actual_model)
+        // A rate for the reported variant beats the alias, including
+        // normal display differences in case, whitespace or context suffix.
+        let direct = if assumption == Some(ANTIGRAVITY_GEMINI_ALIAS) {
+            let name = normalize_model(actual_model);
+            Index::get(&index.exact, &o.provider, actual_model)
+                .or_else(|| Index::get(&index.exact, provider, actual_model))
+                .or_else(|| Index::get(&index.normalized, &o.provider, &name))
+                .or_else(|| Index::get(&index.normalized, provider, &name))
+        } else {
+            None
+        };
+        let candidates = direct
+            .or_else(|| Index::get(&index.exact, provider, &mapped))
             .or_else(|| Index::get(&index.normalized, provider, &model))
             .unwrap_or(&[]);
         let Some(rate) = candidates
@@ -401,7 +413,7 @@ impl Catalogue {
         if keep_rate {
             snapshot.rate = Some(rate.clone());
         }
-        if let Some(assumption) = assumption {
+        if let Some(assumption) = assumption.filter(|_| direct.is_none()) {
             snapshot.assumptions.push(assumption.into());
             snapshot.partial = true;
         }
@@ -476,8 +488,7 @@ impl Catalogue {
             return snapshot;
         }
         let t = &o.tokens;
-        let (Some(input), Some(read), Some(write), Some(output)) = (t.input, t.cache_read, t.cache_write, t.output)
-        else {
+        let (Some(input), Some(read), Some(write), Some(_)) = (t.input, t.cache_read, t.cache_write, t.output) else {
             snapshot.basis = "missing_tokens".into();
             return snapshot;
         };
@@ -490,84 +501,20 @@ impl Catalogue {
             snapshot.basis = "unsupported_service_tier_context".into();
             return snapshot;
         }
-        let input_rate =
-            if above { rate.above_threshold_input_nanos_per_token.unwrap() } else { rate.input_nanos_per_token };
-        let output_rate =
-            if above { rate.above_threshold_output_nanos_per_token.unwrap() } else { rate.output_nanos_per_token };
-        let read_rate = if above { rate.above_threshold_read_nanos_per_token } else { rate.cache_read_nanos_per_token };
-        let write_rate =
-            if above { rate.above_threshold_write_nanos_per_token } else { rate.cache_write_nanos_per_token };
-        let lifetime_rates = [
-            (
-                t.write_5m,
-                if above { rate.above_threshold_write_5m_nanos_per_token } else { rate.cache_write_5m_nanos_per_token },
-            ),
-            (
-                t.write_1h,
-                if above { rate.above_threshold_write_1h_nanos_per_token } else { rate.cache_write_1h_nanos_per_token },
-            ),
-            (
-                t.write_30m,
-                if above {
-                    rate.above_threshold_write_30m_nanos_per_token
-                } else {
-                    rate.cache_write_30m_nanos_per_token
-                },
-            ),
-            (
-                t.write_12h,
-                if above {
-                    rate.above_threshold_write_12h_nanos_per_token
-                } else {
-                    rate.cache_write_12h_nanos_per_token
-                },
-            ),
-        ];
-        // Lifetime-specific rates take precedence over legacy generic write rates.
-        // Generic-only custom catalogues retain their historical interpretation.
-        let lifetime_pricing = rate.cache_write_30m_nanos_per_token.is_some()
-            || rate.cache_write_12h_nanos_per_token.is_some()
-            || rate.above_threshold_write_30m_nanos_per_token.is_some()
-            || rate.above_threshold_write_12h_nanos_per_token.is_some()
-            || write_rate.is_none();
-        let known_writes = lifetime_rates.iter().try_fold(0_u64, |n, (tokens, _)| n.checked_add(tokens.unwrap_or(0)));
-        let cost = (|| -> Option<i64> {
-            let mul = |n: u64, r: i64| i64::try_from(n).ok()?.checked_mul(r);
-            let mut sum = mul(input, input_rate)?.checked_add(mul(output, output_rate)?)?;
-            if read > 0 {
-                sum = sum.checked_add(mul(read, read_rate?)?)?;
-            }
-            if write > 0 && !lifetime_pricing && write_rate.is_some() {
-                sum = sum.checked_add(mul(write, write_rate?)?)?;
-            } else if write > 0 {
-                if known_writes != Some(write) {
-                    return None;
-                }
-                for (tokens, rate) in lifetime_rates {
-                    if let Some(tokens) = tokens.filter(|n| *n > 0) {
-                        sum = sum.checked_add(mul(tokens, rate?)?)?;
-                    }
-                }
-            }
-            let numerator = tier_n.checked_mul(if regional { 11 } else { 1 })?;
-            let denominator = tier_d.checked_mul(if regional { 10 } else { 1 })?;
-            sum.checked_mul(numerator)?.checked_add(denominator / 2)?.checked_div(denominator)
-        })();
-        snapshot.cost_nanos = cost;
+        let cost = provider_token_cost(rate, t, above, [tier_n, tier_d], regional);
+        snapshot.cost_nanos = cost.ok();
         // Today's rates applied to older usage: a labelled equivalent, never historical spend.
-        snapshot.backdated = cost.is_some()
+        snapshot.backdated = cost.is_ok()
             && rate.effective_from.is_none()
             && self
                 .index()
                 .and_then(|i| i.verified_at)
                 .or_else(|| date_ms(&self.verified_at).ok())
                 .is_some_and(|v| o.event_at_ms < v);
-        snapshot.basis = if snapshot.cost_nanos.is_some() {
-            if rate.effective_from.is_some() { "api_rate_estimate" } else { "current_rate_equivalent" }
-        } else if write > 0 && (lifetime_pricing || write_rate.is_none()) && known_writes != Some(write) {
-            "unknown_cache_write_ttl"
-        } else {
-            "unsupported_rate_or_overflow"
+        snapshot.basis = match cost {
+            Ok(_) if rate.effective_from.is_some() => "api_rate_estimate",
+            Ok(_) => "current_rate_equivalent",
+            Err(reason) => reason,
         }
         .into();
         add_server_tool_fees(o, &mut snapshot);
@@ -618,38 +565,17 @@ impl Catalogue {
             snapshot.basis = "unsupported_modality_or_tools".into();
             return snapshot;
         }
-        let (Some(input), Some(read), Some(write), Some(output)) =
-            (o.tokens.input, o.tokens.cache_read, o.tokens.cache_write, o.tokens.output)
-        else {
+        let Some(prompt) = o.tokens.input_total().filter(|_| o.tokens.output.is_some()) else {
             snapshot.basis = "missing_tokens".into();
             return snapshot;
         };
-        // A prompt above the threshold prices every category at the long-prompt
-        // rates. A speed listed in `long_context_excluded_tiers` has no long-prompt
-        // speed rate, so T3 uses the base speed rate for it.
-        let prompt = u128::from(input) + u128::from(read) + u128::from(write);
-        let above = rate.threshold_input_tokens.is_some_and(|n| prompt > u128::from(n))
+        // A speed without long-prompt pricing keeps its base rates.
+        let above = rate.threshold_input_tokens.is_some_and(|n| prompt > n)
             && !(speed_multiplier.is_some() && rate.long_context_excluded_tiers.iter().any(|t| t == speed.as_str()));
         if above {
             snapshot.assumptions.push("t3_long_prompt_rates".into());
         }
-        let rates = T3Rates::of(rate, above);
-        // Claude reports one-hour cache writes; T3 prices them at their own rate.
-        let one_hour = o.tokens.write_1h.unwrap_or(0).min(write);
-        let costs = [
-            (input, rates.input),
-            (read, rates.read),
-            (write - one_hour, rates.write),
-            (one_hour, rates.write_1h),
-            (output, rates.output),
-        ];
-        let sum = costs
-            .into_iter()
-            .try_fold(0_i128, |total, (tokens, price)| total.checked_add(i128::from(tokens).checked_mul(price)?));
-        let [n, d] = multiplier.map(i128::from);
-        snapshot.cost_nanos = sum
-            .and_then(|sum| sum.checked_mul(n)?.checked_add(d / 2)?.checked_div(d))
-            .and_then(|cost| i64::try_from(cost).ok());
+        snapshot.cost_nanos = T3Rates::of(rate, above).total(&o.tokens, multiplier);
         snapshot.partial |= !matches!(o.provider.as_str(), "anthropic" | "meta") && o.requested_speed().is_none();
         snapshot.backdated = snapshot.cost_nanos.is_some()
             && rate.effective_from.is_none()
@@ -677,6 +603,86 @@ impl Catalogue {
     }
 }
 
+/// The legacy provider calculation includes regional and lifetime-specific rates.
+/// Tool fees are independent of the tier, so keep them out of both comparisons.
+fn provider_token_cost(
+    rate: &Rate,
+    t: &Tokens,
+    above: bool,
+    multiplier: [i64; 2],
+    regional: bool,
+) -> Result<i64, &'static str> {
+    let [tier_n, tier_d] = multiplier;
+    let (Some(input), Some(read), Some(write), Some(output)) = (t.input, t.cache_read, t.cache_write, t.output) else {
+        return Err("missing_tokens");
+    };
+    let input_rate = if above {
+        rate.above_threshold_input_nanos_per_token.ok_or("unsupported_rate_or_overflow")?
+    } else {
+        rate.input_nanos_per_token
+    };
+    let output_rate = if above {
+        rate.above_threshold_output_nanos_per_token.ok_or("unsupported_rate_or_overflow")?
+    } else {
+        rate.output_nanos_per_token
+    };
+    let read_rate = if above { rate.above_threshold_read_nanos_per_token } else { rate.cache_read_nanos_per_token };
+    let write_rate = if above { rate.above_threshold_write_nanos_per_token } else { rate.cache_write_nanos_per_token };
+    let lifetime_rates = [
+        (
+            t.write_5m,
+            if above { rate.above_threshold_write_5m_nanos_per_token } else { rate.cache_write_5m_nanos_per_token },
+        ),
+        (
+            t.write_1h,
+            if above { rate.above_threshold_write_1h_nanos_per_token } else { rate.cache_write_1h_nanos_per_token },
+        ),
+        (
+            t.write_30m,
+            if above { rate.above_threshold_write_30m_nanos_per_token } else { rate.cache_write_30m_nanos_per_token },
+        ),
+        (
+            t.write_12h,
+            if above { rate.above_threshold_write_12h_nanos_per_token } else { rate.cache_write_12h_nanos_per_token },
+        ),
+    ];
+    // Lifetime-specific rates take precedence over legacy generic write rates.
+    // Generic-only custom catalogues retain their historical interpretation.
+    let lifetime_pricing = rate.cache_write_30m_nanos_per_token.is_some()
+        || rate.cache_write_12h_nanos_per_token.is_some()
+        || rate.above_threshold_write_30m_nanos_per_token.is_some()
+        || rate.above_threshold_write_12h_nanos_per_token.is_some()
+        || write_rate.is_none();
+    let known_writes = lifetime_rates.iter().try_fold(0_u64, |n, (tokens, _)| n.checked_add(tokens.unwrap_or(0)));
+    let cost = (|| -> Option<i64> {
+        let mul = |n: u64, r: i64| i64::try_from(n).ok()?.checked_mul(r);
+        let mut sum = mul(input, input_rate)?.checked_add(mul(output, output_rate)?)?;
+        if read > 0 {
+            sum = sum.checked_add(mul(read, read_rate?)?)?;
+        }
+        if write > 0 && !lifetime_pricing && write_rate.is_some() {
+            sum = sum.checked_add(mul(write, write_rate?)?)?;
+        } else if write > 0 {
+            if known_writes != Some(write) {
+                return None;
+            }
+            for (tokens, rate) in lifetime_rates {
+                if let Some(tokens) = tokens.filter(|n| *n > 0) {
+                    sum = sum.checked_add(mul(tokens, rate?)?)?;
+                }
+            }
+        }
+        let numerator = tier_n.checked_mul(if regional { 11 } else { 1 })?;
+        let denominator = tier_d.checked_mul(if regional { 10 } else { 1 })?;
+        sum.checked_mul(numerator)?.checked_add(denominator / 2)?.checked_div(denominator)
+    })();
+    cost.ok_or(if write > 0 && lifetime_pricing && known_writes != Some(write) {
+        "unknown_cache_write_ttl"
+    } else {
+        "unsupported_rate_or_overflow"
+    })
+}
+
 /// Per-token rates for one T3 estimate, with T3 Code 0.1.11's fallbacks: a missing
 /// cache rate is the input rate, a missing one-hour write rate is the write rate,
 /// and a missing long-prompt cache rate keeps the base rate's ratio to input.
@@ -688,6 +694,25 @@ struct T3Rates {
     output: i128,
 }
 impl T3Rates {
+    fn total(&self, tokens: &Tokens, multiplier: [i64; 2]) -> Option<i64> {
+        let (input, read, write, output) = (tokens.input?, tokens.cache_read?, tokens.cache_write?, tokens.output?);
+        // Claude reports one-hour cache writes; T3 prices them at their own rate.
+        let one_hour = tokens.write_1h.unwrap_or(0).min(write);
+        let costs = [
+            (input, self.input),
+            (read, self.read),
+            (write - one_hour, self.write),
+            (one_hour, self.write_1h),
+            (output, self.output),
+        ];
+        let sum = costs
+            .into_iter()
+            .try_fold(0_i128, |total, (tokens, price)| total.checked_add(i128::from(tokens).checked_mul(price)?));
+        let [n, d] = multiplier.map(i128::from);
+        sum.and_then(|sum| sum.checked_mul(n)?.checked_add(d / 2)?.checked_div(d))
+            .and_then(|cost| i64::try_from(cost).ok())
+    }
+
     fn of(rate: &Rate, above: bool) -> Self {
         let input = i128::from(rate.input_nanos_per_token);
         let read = rate.cache_read_nanos_per_token.map_or(input, i128::from);
@@ -722,6 +747,68 @@ impl T3Rates {
     }
 }
 
+/// Compare the same call using its saved rate card, even if the configured
+/// catalogue has since changed. Neither comparison alters the accounting total.
+#[derive(Default, Debug, PartialEq)]
+pub(super) struct Comparisons {
+    pub cache_savings: Option<i64>,
+    pub speed_premium: Option<i64>,
+}
+
+impl Snapshot {
+    pub(super) fn t3_rates(&self) -> bool {
+        self.assumptions.iter().any(|a| a == "t3_flat_category_rates")
+    }
+
+    pub(super) fn comparisons(&self, tokens: &Tokens, regional: bool) -> Comparisons {
+        let (Some(rate), Some(_), Some(prompt)) = (&self.rate, self.cost_nanos, tokens.input_total()) else {
+            return Comparisons::default();
+        };
+        let [n, d] = self.tier_multiplier;
+        if n <= 0 || d <= 0 || self.assumptions.iter().any(|a| a == "speed_rate_unavailable_standard_rate_used") {
+            return Comparisons::default();
+        }
+        let t3 = self.t3_rates();
+        let regional = regional && !t3;
+        let long = rate.threshold_input_tokens.is_some_and(|limit| prompt > limit);
+        // The standard comparison can cross the threshold even if the
+        // actual speed was excluded from long-context rates.
+        let above = if t3 { self.assumptions.iter().any(|a| a == "t3_long_prompt_rates") } else { long };
+        let actual = T3Rates::of(rate, above);
+        // Pricing falls back to the input rate when no read rate exists.
+        // That fallback is not evidence that reading the cache saved $0.
+        let read_known = (above && rate.above_threshold_read_nanos_per_token.is_some())
+            || ((!above || t3) && rate.cache_read_nanos_per_token.is_some());
+        let cache_savings = (|| {
+            if !read_known {
+                return None;
+            }
+            let diff = actual.input.checked_sub(actual.read)?;
+            let numerator = i128::from(n) * if regional { 11 } else { 1 };
+            let denominator = i128::from(d) * if regional { 10 } else { 1 };
+            let value = diff.checked_mul(i128::from(tokens.cache_read?))?.checked_mul(numerator)?;
+            let rounded = value.checked_abs()?.checked_add(denominator / 2)? / denominator;
+            i64::try_from(rounded * value.signum()).ok()
+        })();
+        let speed_premium = match self.service_tier.as_str() {
+            "standard" | "default" | "standard (assumed)" | "auto" => Some(0),
+            "fast" | "priority" | "ultrafast" if read_known || tokens.cache_read == Some(0) => (|| {
+                let (paid, standard) = if t3 {
+                    (actual.total(tokens, [n, d])?, T3Rates::of(rate, long).total(tokens, [1, 1])?)
+                } else {
+                    (
+                        provider_token_cost(rate, tokens, above, [n, d], regional).ok()?,
+                        provider_token_cost(rate, tokens, long, [1, 1], regional).ok()?,
+                    )
+                };
+                paid.checked_sub(standard)
+            })(),
+            _ => None,
+        };
+        Comparisons { cache_savings, speed_premium }
+    }
+}
+
 /// The rate card that prices a record: the model's maker and the name it sells it under.
 /// Google's models cost Google's list price whichever Google service ran them (AI Studio,
 /// Vertex or Antigravity). Antigravity also serves Anthropic's models, and names each
@@ -733,6 +820,17 @@ fn rate_key<'a>(provider: &'a str, model: &str) -> (&'a str, String, Option<&'st
         "gemini" | "vertex" => ("google", model.to_owned(), None),
         "antigravity" => {
             let name = normalize_model(model);
+            // T3's Antigravity reader uses these exact names as price aliases.
+            // Never strip effort suffixes to manufacture a match for another ID.
+            let alias = match name.as_ref() {
+                "gemini-4-neon-b" | "gemini-4-neon-h" | "gemini-pro-orchestrator-neon" => Some("gemini-4-neon"),
+                "gemini-pro-orchestrator-argon" => Some("gemini-4-argon"),
+                "gemini-pro-orchestrator" => Some("gemini-4-carbon"),
+                _ => None,
+            };
+            if let Some(alias) = alias {
+                return ("google", alias.into(), Some(ANTIGRAVITY_GEMINI_ALIAS));
+            }
             let base = ["-thinking", "-xhigh", "-high", "-medium", "-low", "-max"]
                 .iter()
                 .find_map(|effort| name.strip_suffix(effort))
@@ -948,6 +1046,72 @@ mod tier_tests {
         }
         o
     }
+    #[test]
+    fn savings_use_saved_rates_and_compare_each_speed_without_tool_fees() {
+        let c = Catalogue::load(None).unwrap();
+        let mut o = event("openai", "gpt-6.1-sol");
+        o.numeric_metadata.insert("web_search_requests".into(), 5);
+        o.service_tier = Some("default".into());
+        let base = 1000 * 2000 + 200 * 100 + 100 * 2500 + 100 * 10_000;
+        for (tier, factor) in [("standard", 1), ("priority", 2), ("ultrafast", 6)] {
+            o.set_requested_speed(Some(tier));
+            let saved = c.price(&o);
+            assert_eq!(saved.cost_nanos, Some(base * factor + 50_000_000));
+            let details = saved.comparisons(&o.tokens, false);
+            assert_eq!(details.cache_savings, Some(200 * 1900 * factor));
+            assert_eq!(details.speed_premium, Some(base * (factor - 1)));
+        }
+        // gpt-5.4 Fast uses base rates after 272k, while standard doubles
+        // its prompt rates and raises the output price by 50%.
+        o.actual_model = Some("gpt-5.4".into());
+        o.set_requested_speed(Some("fast"));
+        o.tokens.input = Some(271_701);
+        let details = c.price(&o).comparisons(&o.tokens, false);
+        assert_eq!(details.cache_savings, Some(200 * (2500 - 250) * 2));
+        assert_eq!(details.speed_premium, Some(100 * (30_000 - 22_500)));
+        o.set_requested_speed(Some("standard"));
+        assert_eq!(c.price(&o).comparisons(&o.tokens, false).cache_savings, Some(200 * (5000 - 500)));
+    }
+
+    #[test]
+    fn comparisons_respect_region_lifetime_and_missing_rates() {
+        let mut c = Catalogue::provider_fixture();
+        c.local_override = true;
+        let mut o = event("openai", "gpt-6.1-sol");
+        o.service_tier = Some("priority".into());
+        o.inference_geo = Some("us".into());
+        o.tokens.write_30m = Some(0);
+        o.tokens.write_12h = Some(100);
+        let saved = c.price(&o);
+        let details = saved.comparisons(&o.tokens, true);
+        assert_eq!(details.cache_savings, Some(200 * 1900 * 2 * 11 / 10));
+        assert_eq!(details.speed_premium, Some((1000 * 2000 + 200 * 100 + 100 * 5000 + 100 * 10_000) * 11 / 10));
+
+        for tier in [None, Some("auto".to_owned())] {
+            o.service_tier = tier;
+            let standard = c.price(&o);
+            assert_eq!(standard.comparisons(&o.tokens, true).speed_premium, Some(0));
+        }
+
+        let mut t3 = Catalogue::load(None).unwrap();
+        let rate = t3.rates.iter_mut().find(|r| r.models.iter().any(|m| m == "gpt-6.1-sol")).unwrap();
+        rate.cache_read_nanos_per_token = None;
+        o.set_requested_speed(Some("standard"));
+        let missing = t3.price(&o);
+        assert!(missing.cost_nanos.is_some());
+        assert_eq!(missing.comparisons(&o.tokens, false), Comparisons { cache_savings: None, speed_premium: Some(0) });
+        o.set_requested_speed(Some("ultrafast"));
+        o.actual_model = Some("gpt-6.3-astra".into());
+        assert_eq!(t3.price(&o).comparisons(&o.tokens, false), Comparisons::default());
+        o.numeric_metadata.insert("reported_cost_nanos".into(), 500);
+        assert_eq!(t3.price(&o).comparisons(&o.tokens, false), Comparisons::default());
+        // A cheap cache can make savings too large for a signed API amount.
+        let mut extreme = saved;
+        extreme.rate.as_mut().unwrap().input_nanos_per_token = i64::MAX;
+        assert_eq!(extreme.comparisons(&o.tokens, true).cache_savings, None);
+        assert_eq!(extreme.comparisons(&o.tokens, true).speed_premium, None);
+    }
+
     #[test]
     fn wonder_standard_prices_cache_reads_without_a_context_premium_and_full_as_an_estimate() {
         let c = Catalogue::provider_fixture();
@@ -1185,6 +1349,46 @@ mod tier_tests {
             Some(1000 * 10_000 + 200 * 250 + 50 * 12_500 + 50 * 20_000 + 100 * 50_000)
         );
     }
+    #[test]
+    fn antigravity_price_aliases_leave_history_and_custom_rates_intact() {
+        let c = Catalogue::load(None).unwrap();
+        let priced = |model: &str| {
+            let mut o = event("antigravity", model);
+            o.event_at_ms = date_ms("2026-12-15").unwrap();
+            o
+        };
+        for (alias, base) in [
+            ("gemini-4-neon-b", "gemini-4-neon"),
+            ("gemini-4-neon-h", "gemini-4-neon"),
+            ("gemini-pro-orchestrator-neon", "gemini-4-neon"),
+            ("gemini-pro-orchestrator-argon", "gemini-4-argon"),
+            ("gemini-pro-orchestrator", "gemini-4-carbon"),
+        ] {
+            let o = priced(alias);
+            let price = c.price(&o);
+            assert!(price.cost_nanos.is_some() && price.partial);
+            assert_eq!(price.cost_nanos, c.price(&priced(base)).cost_nanos);
+            assert!(price.assumptions.iter().any(|a| a == "antigravity_gemini_price_alias"));
+            assert_eq!(o.actual_model.as_deref(), Some(alias));
+        }
+        for provider in ["antigravity", "google"] {
+            let mut custom = c.clone();
+            custom.local_override = true;
+            let mut rate = c.price(&priced("gemini-4-neon")).rate.unwrap();
+            rate.provider = provider.into();
+            rate.models = vec!["gemini-4-neon-b".into()];
+            rate.input_nanos_per_token = 12345;
+            custom.rates.push(rate);
+            for id in ["gemini-4-neon-b", " Gemini-4-Neon-B ", "gemini-4-neon-b[1m]"] {
+                let price = custom.price(&priced(id));
+                assert_eq!(price.rate.unwrap().input_nanos_per_token, 12345);
+                assert!(!price.assumptions.iter().any(|a| a == "antigravity_gemini_price_alias"));
+            }
+        }
+        assert_eq!(c.price(&priced("gemini-4-neon-z")).basis, "unknown_model");
+        assert_eq!(c.price(&event("gemini", "gemini-4-neon-b")).basis, "unknown_model");
+    }
+
     /// Google's list price applies whichever Google service ran the model. Antigravity's
     /// effort-named variants cost what the model costs, and its Claude models are
     /// estimates at Anthropic's rates.
@@ -1253,9 +1457,11 @@ mod tier_tests {
             assert_eq!(t3.price(&o).cost_nanos, Some(above), "{name}");
         }
         // Claude on Antigravity is an estimate at Anthropic's price for the same model.
-        for (antigravity, anthropic) in
-            [("claude-opus-5-5-max", "claude-opus-5-5"), ("claude-opus-4-6-thinking", "claude-opus-4-6")]
-        {
+        for (antigravity, anthropic) in [
+            ("claude-opus-5-5", "claude-opus-5-5"),
+            ("claude-opus-5-5-max", "claude-opus-5-5"),
+            ("claude-opus-4-6-thinking", "claude-opus-4-6"),
+        ] {
             let resold = google("antigravity", antigravity, "2026-11-20");
             let direct = google("anthropic", anthropic, "2026-11-20");
             for catalogue in [&provider, &t3] {

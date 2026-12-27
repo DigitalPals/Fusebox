@@ -42,6 +42,7 @@ pub enum CollectorCommand {
         destination: String,
         #[arg(long)]
         credential_file: Option<PathBuf>,
+        /// One Codex history folder. Repeat for archived_sessions to include archived turns.
         #[arg(long)]
         codex_root: Vec<PathBuf>,
         #[arg(long)]

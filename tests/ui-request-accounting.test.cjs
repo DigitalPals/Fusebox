@@ -49,7 +49,7 @@ function dashboard() {
   };
   const context = {
     ROUTING_LABEL: { 'least-used': 'Most left first', 'smart-quota': 'Resets soonest first' }, // models.js
-    S, PHONE: { matches: false }, setTimeout() {}, renderFaults() {}, SIDES: {}, URLSearchParams,
+    S, HIDDEN: '••••••', PHONE: { matches: false }, setTimeout() {}, renderFaults() {}, SIDES: {}, URLSearchParams,
     fmt: (n) => String(n ?? 0),
     esc: (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
     plural: (n, label) => `${n} ${label}${n === 1 ? '' : 's'}`,
@@ -303,4 +303,22 @@ test('the filters are in the address and come back from it; what is typed is not
   const tools = d.run('reqToolsHTML([])').replace(/<[^>]*>/g, '');
   assert.match(tools, /Only maya@example\.com \(ChatGPT Pro\)/);
   assert.match(tools, /Only conversation abcdef12/);
+});
+
+test('retry details use the transport and result of each attempt and hide destinations in private mode', () => {
+  const d = dashboard();
+  Object.assign(d.record(200, 'complete', 12), { account: 'Work', attempts: 1, routing_attempts: [
+    { account: 'Personal', model: 'gpt-gone', destination: 'chatgpt.com', transport: 'ws', status: 429 },
+    { account: 'Work', model: 'gpt-up', destination: 'api.openai.com', transport: 'sse', status: 200 },
+  ] });
+  const html = d.panel();
+  assert.match(html, /gpt-gone.*WebSocket.*chatgpt\.com.*Failed.*429/);
+  assert.match(html, /gpt-up.*HTTP stream.*api\.openai\.com.*Done.*200/);
+  assert.match(html, /It took two tries/);
+  d.S.private = true;
+  assert.doesNotMatch(d.panel(), /gpt-gone|gpt-up|chatgpt\.com|api\.openai\.com/);
+  assert.match(d.panel(), /WebSocket.*429/);
+  d.S.private = false;
+  Object.assign(d.S.requests[0].routing_attempts[0], { destination: 'custom', status: 502, failure: 'upstream_connect' });
+  assert.match(d.panel(), /Custom upstream.*Connection failed.*502/);
 });

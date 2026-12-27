@@ -1640,12 +1640,7 @@ async fn test_account(
 
 async fn reset_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
-    let mut st = acct.state.lock();
-    st.cooldowns.clear();
-    st.quota_cooldowns.clear();
-    st.strikes = 0;
-    st.clear_error();
-    drop(st);
+    acct.state.lock().end_pause();
     app.broadcast("accounts", Value::Null);
     ok()
 }

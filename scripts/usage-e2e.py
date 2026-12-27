@@ -63,6 +63,11 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:list(pool.map(lambda s:cli('collector','run','--once','--state-dir',s),states))
         dashboard=request('/api/usage/dashboard?source=claude_code');assert dashboard['combined']['totals']['observations']==2,dashboard
         assert request('/api/usage/observations?source=proxy')['total']==0;checks.append('two isolated collector identities/processes durably synchronized without inventing proxy requests')
+        details=request('/api/usage/cost-details?source=claude_code')
+        assert details['calls']==details['cache_calls']==details['speed_calls']==2,details
+        assert details['cache_savings_nanos']>0 and details['speed_premium_nanos']==0,details
+        request('/api/usage/cost-details',key=tokens[0],expected=401)
+        checks.append('saved cache savings and a known zero speed premium require management access')
         filtered=request('/api/usage/dashboard?source=claude_code&client=collector:'+ids[0]);assert filtered['combined']['totals']['observations']==1,filtered
         assert filtered['combined']['breakdowns']['client'][0]['id']=='collector:'+ids[0]
         assert filtered['facets']['clients'][0]['label']=='Test collector 0 <safe>'

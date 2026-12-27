@@ -525,11 +525,12 @@ async fn run(
             Err(Failure { error: (status, err), completed: false })
                 if !crate::proxy::ambiguous_upstream_status(status) && (status == 429 || status >= 500) =>
             {
+                tracker.attempt_result(status, None);
                 let (until, reason) = (Utc::now() + chrono::Duration::seconds(30), format!("{status}: embeddings"));
                 if status == 429 {
-                    acct.rate_limit(&model, until, &reason);
+                    acct.rate_limit_for(tracker.epoch, &model, until, &reason);
                 } else {
-                    acct.cool(Some(&model), until, &reason);
+                    acct.cool_for(tracker.epoch, &model, until, &reason);
                 }
                 last = Some((status, err));
             }
@@ -546,7 +547,7 @@ async fn run(
                         failure_kind = failure.kind,
                         "upstream embeddings timed out with unknown outcome; answering without a retry"
                     );
-                    acct.state.lock().set_error(format!("{status}: {msg}"));
+                    acct.attempt_error(tracker.epoch, format!("{status}: {msg}"), None);
                 }
                 tracker.finish(status, &Usage::default(), Some(msg));
                 return Err((status, err));
@@ -640,6 +641,7 @@ async fn request(
     tracker: &mut Tracker,
 ) -> Result<Value, (u16, Value)> {
     tracker.attempt(acct);
+    tracker.embedding_route(acct, model, url);
     if let Some(c) = tracker.usage_tap() {
         c.model(model);
     }
@@ -701,6 +703,7 @@ async fn google(
     } else {
         5
     };
+    tracker.embedding_route(acct, model, &url);
     let mut jobs = texts.chunks(limit).enumerate().map(|(index, chunk)| {
         let mut req = if vertex {
             json!({"instances":chunk.iter().map(|t|json!({"content":t})).collect::<Vec<_>>(),"parameters":{"autoTruncate":false}})

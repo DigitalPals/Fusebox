@@ -877,7 +877,8 @@ fn a_reset_clears_exhaustion_the_proxy_detected() {
     let body =
         r#"{"error":{"type":"rate_limit_error","code":"usage_limit_reached","message":"You've hit your usage limit"}}"#;
     assert!(crate::proxy::quota_exhausted(&acct, "claude-sonnet-5-5", 429, body));
-    crate::proxy::mark_quota_exhausted(&acct, "claude-sonnet-5-5", &reqwest::header::HeaderMap::new(), body);
+    let before = acct.attempt_epoch();
+    crate::proxy::mark_quota_exhausted(&acct, before, "claude-sonnet-5-5", &reqwest::header::HeaderMap::new(), body);
     assert!(acct.exhausted_until("claude-sonnet-5-5").is_some());
     assert!(acct.cooling_until("claude-sonnet-5-5").is_some());
     assert!(acct.state.lock().last_error(Utc::now()).is_some());
@@ -889,14 +890,45 @@ fn a_reset_clears_exhaustion_the_proxy_detected() {
     reconcile(&app, &acct, "account-1", &usage);
     assert!(acct.exhausted_until("claude-sonnet-5-5").is_none());
     assert!(acct.cooling_until("claude-sonnet-5-5").is_none());
+    crate::proxy::mark_quota_exhausted(&acct, before, "claude-sonnet-5-5", &reqwest::header::HeaderMap::new(), body);
+    assert!(acct.cooling_until("claude-sonnet-5-5").is_none());
     assert_eq!(acct.state.lock().last_error(Utc::now()), None, "the reset ends the quota error");
+    crate::proxy::mark_quota_exhausted(
+        &acct,
+        acct.attempt_epoch(),
+        "claude-sonnet-5-5",
+        &reqwest::header::HeaderMap::new(),
+        body,
+    );
+    assert!(acct.exhausted_until("claude-sonnet-5-5").is_some());
+}
+
+#[test]
+fn a_banked_claim_keeps_new_nonquota_refusals_but_discards_pending_quota() {
+    let (_temp, app, acct) = fixture(Provider::Claude, 1);
+    let model = "claude-sonnet-5-5";
+    let until = Utc::now() + chrono::Duration::minutes(1);
+    let before = acct.attempt_epoch();
+    let guard = QuotaGuard::new(&app, &acct, "account-1");
+    let during = acct.attempt_epoch();
+    acct.rate_limit_for(before, model, until, "old rate limit");
+    assert!(acct.state.lock().cooldowns.is_empty());
+    acct.exhaust_for(during, model, until, "uncertain quota");
+    assert!(acct.state.lock().quota_cooldowns.is_empty());
+    acct.rate_limit_for(during, model, until, "new rate limit");
+    drop(guard);
+    acct.exhaust_for(during, model, until, "stale quota");
+    let st = acct.state.lock();
+    assert!(st.quota_cooldowns.is_empty());
+    assert_eq!(st.cooldowns.get(model), Some(&until));
+    assert_eq!(st.last_error(Utc::now()), Some("new rate limit"));
 }
 
 #[test]
 fn authoritative_refresh_recovers_routing_and_retains_overload() {
     let (_temp, app, acct) = fixture(Provider::Claude, 1);
     crate::quota::usage(&mut acct.state.lock(), Provider::Claude, &claude_usage());
-    acct.cool_quota("claude-sonnet-5-5", Utc::now() + chrono::Duration::hours(2), "quota", acct.quota_epoch());
+    acct.exhaust_for(acct.attempt_epoch(), "claude-sonnet-5-5", Utc::now() + chrono::Duration::hours(2), "quota");
     acct.cool(Some("claude-opus-5-5"), Utc::now() + chrono::Duration::minutes(1), "overloaded");
     let usage = json!({"five_hour":{"utilization":0,"resets_at":"2099-01-01T00:00:00Z"},"seven_day":{"utilization":10,"resets_at":"2099-01-01T00:00:00Z"}});
     reconcile(&app, &acct, "account-1", &usage);
@@ -1238,7 +1270,7 @@ fn partial_quota_refresh_preserves_missing_windows_and_scoped_limits() {
     usage["seven_day"]["utilization"] = json!(100);
     usage["seven_day_opus"] = json!({"utilization":100,"resets_at":"2099-01-01T00:00:00Z"});
     crate::quota::usage(&mut acct.state.lock(), Provider::Claude, &usage);
-    acct.cool_quota("claude-sonnet-5-5", Utc::now() + chrono::Duration::hours(1), "quota", acct.quota_epoch());
+    acct.exhaust_for(acct.attempt_epoch(), "claude-sonnet-5-5", Utc::now() + chrono::Duration::hours(1), "quota");
     crate::quota::usage(
         &mut acct.state.lock(),
         Provider::Claude,

@@ -912,6 +912,10 @@ impl Store {
     {
         self.read(move |conn| f(activity::spent(conn, start, end)?)).await
     }
+    /// Optional cost comparisons read the saved rate cards only on demand.
+    pub async fn cost_details(&self, q: Query) -> Result<Value> {
+        self.read(move |conn| dashboard::cost_details(conn, &q)).await
+    }
     /// Output speed per model and tier for the Usage page, read beside the dashboard.
     pub async fn speed(&self, q: Query) -> Result<Value> {
         let state = self.snapshot.clone();
@@ -1272,7 +1276,7 @@ pub fn reprice_all(conn: &mut Connection) -> Result<u64> {
 }
 
 /// Raise when `reprice_mode`'s choice of records or `Catalogue::price` changes.
-const REPRICE_RULES: &str = "1";
+const REPRICE_RULES: &str = "2";
 
 /// `reprice` at startup, without rereading records it already checked. A record
 /// checked once only changes its answer when the catalogue, the repair rules or the

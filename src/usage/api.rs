@@ -20,6 +20,7 @@ pub fn router() -> Router<Arc<App>> {
     Router::new()
         .route("/usage/summary", get(retired_summary))
         .route("/usage/dashboard", get(dashboard))
+        .route("/usage/cost-details", get(cost_details))
         .route("/usage/entrypoints", get(entrypoints))
         .route("/usage/speed", get(speed))
         .route("/usage/forecast", get(forecast))
@@ -123,6 +124,12 @@ async fn dashboard(State(app): State<Arc<App>>, Query(q): Query<UsageQuery>) -> 
             Json(v).into_response()
         }
         Err(e) => result(Err(e)),
+    }
+}
+async fn cost_details(State(app): State<Arc<App>>, Query(q): Query<UsageQuery>) -> Response {
+    match store(&app) {
+        Ok(s) => result(s.cost_details(q).await),
+        Err(r) => *r,
     }
 }
 /// Claude Code entrypoints: no client names or ids, only the labels clients sent.

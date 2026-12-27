@@ -177,6 +177,7 @@ const Usage = {
   stack: 'provider', metric: 'cost', period: '', hoverDay: null, dim: 'model', showAll: false, clientsAll: false,
   customError: '', folds: new Set(), bars: [], barAt: null,
   summary: null, status: null, shown: null, entrypoints: null, speed: null,
+  costDetails: null, costQuery: null, costUpdated: 0, costPending: false,
   // While something is selected: the same period without it (the rest of each bar, and
   // the other rows to choose from).
   base: null, baseEntrypoints: null, baseSpeed: null,
@@ -247,15 +248,16 @@ const USAGE_PARTS = {
   cost: () => (Usage.summary ? usageCostHTML() : Usage.loading || !Usage.loaded ? '<div class="u-wait" aria-busy="true" aria-label="Loading"><div class="skel"></div><div class="skel"></div></div>' : ''),
   where: () => (Usage.summary ? usageWhereHTML() : ''),
   tokens: () => (Usage.summary ? usageFold('tokens', 'Tokens and calls', usageTokensHTML) : ''),
+  costDetails: () => (Usage.summary ? usageFold('costDetails', 'Cache savings and speed premiums', usageCostDetailsHTML) : ''),
   speed: () => (Usage.summary && Usage.speed ? usageFold('speed', 'Speed and first token', usageSpeedHTML) : ''),
   days: () => (Usage.summary && !usageOneDay() ? usageFold('days', 'Compare providers or models over time', () => `<div id="usage-chart" class="u-chart">${usageChartHTML()}</div>`) : ''),
   clients: () => (Usage.summary ? usageFold('clients', 'Clients and the models they used', usageClientsHTML) : ''),
   entrypoints: () => (Usage.summary && usageEntrypointData() ? usageFold('entrypoints', 'How Claude Code was started', usageEntrypointsHTML) : ''),
   facts: () => (Usage.summary ? usageFold('facts', 'What these numbers count', usageFactsHTML) : ''),
 };
-// What each section can't be drawn without. While that is on its way, what was there stays
-// (dimmed) rather than making the page jump.
-const USAGE_NEEDS = { cost: 'summary', where: 'summary', tokens: 'summary', days: 'summary', clients: 'summary', facts: 'summary', speed: 'speed', entrypoints: 'entrypoints' };
+// Keep each section in place while the summary loads. Speed and entrypoints
+// also need their own reads, which may finish before or after the summary.
+const USAGE_NEEDS = { cost: 'summary', where: 'summary', tokens: 'summary', costDetails: 'summary', days: 'summary', clients: 'summary', facts: 'summary', speed: 'speed', entrypoints: 'entrypoints' };
 // The numbers behind the page, folded. What is folded isn't worked out until it opens.
 function usageFold(id, title, body) {
   const open = Usage.folds.has(id);
@@ -264,6 +266,11 @@ function usageFold(id, title, body) {
 function usageFoldOpen(id, open) {
   if (Usage.folds.has(id) === open) return;
   if (open) Usage.folds.add(id); else Usage.folds.delete(id);
+  if (id === 'costDetails') {
+    usageCancelRead(id);
+    Usage.costDetails = null; Usage.costQuery = null; Usage.costPending = open;
+    if (open && !Usage.loading) usageReadCosts(Usage.sequence);
+  }
   usageRender(undefined, [id]);
 }
 // What a full render drew in each section, handed to the patcher by bindUsage.
@@ -280,7 +287,7 @@ function usageHTML() {
     ${usagePart('head')}
     ${usagePart('notices')}
     <div id="usage-results" class="usage-results" aria-busy="${Usage.loading}">${usagePart('cost')}${usagePart('where')}
-      <div class="u-more-parts">${['tokens', 'speed', 'days', 'clients', 'entrypoints', 'facts'].map(usagePart).join('')}</div></div>
+      <div class="u-more-parts">${['tokens', 'costDetails', 'speed', 'days', 'clients', 'entrypoints', 'facts'].map(usagePart).join('')}</div></div>
   </div>`;
 }
 // What is wrong, and what makes the figures too low.
@@ -532,6 +539,28 @@ function usageBarAt(i) {
 }
 
 // ---------------------------------------------------------------- the numbers behind it
+
+function usageCostDetailsHTML() {
+  const d = Usage.costDetails;
+  const refresh = usageButton('refresh-costs', 'Refresh', '', Usage.costPending, 'btn sm');
+  // On return to Activity the first render precedes bindUsage's reload.
+  if (!d) return !Usage.loaded || Usage.costPending
+    ? '<p class="note" role="status">Comparing saved prices…</p>'
+    : `<p class="note" role="status">Couldn’t load cost details. Try a shorter date range or refresh.</p><div class="u-actions">${refresh}</div>`;
+  const total = d.calls;
+  const updated = Usage.costUpdated ? `<div class="u-actions"><span class="meta">Updated ${ux(usageClock(Usage.costUpdated).slice(0, 5))}</span>${refresh}</div>` : '';
+  if (!total) return `<p class="note">No records match these filters.</p>${updated}`;
+  const figure = (title, amount, calls, explanation) => {
+    const value = amount == null ? 'Unavailable' : amount > 0 && amount < 100000 ? '<$0.0001' : UsageTools.dollars(amount);
+    const coverage = amount != null && calls > 0 && calls < total ? `<span class="meta">${usageCount(calls)} of ${usageCount(total)} calls</span>` : '';
+    return `<div><dt>${title}</dt><dd><span>${ux(value)}</span>${coverage}</dd><dd class="meta">${explanation}</dd></div>`;
+  };
+  const partial = d.cache_calls < total || d.speed_calls < total;
+  return `<dl class="u-comparisons">
+    ${figure('Cache savings', d.cache_savings_nanos, d.cache_calls, 'Cache reads compared with fresh input. Excludes cache writes.')}
+    ${figure('Speed premium', d.speed_premium_nanos, d.speed_calls, 'Extra cost for Fast and Ultrafast compared with standard speed.')}
+  </dl>${partial ? '<p class="note">Estimates leave out calls without the required rates and calls kept only as totals.</p>' : ''}${updated}`;
+}
 
 function usageTokensHTML() {
   const t = usageCombined().totals || {}, tokens = t.tokens || {}, cost = t.estimated_cost_nanos, days = UsageTools.dates(Usage.range).length;
@@ -1108,15 +1137,45 @@ function usageImportHTML(source) {
   const roots = (Usage.status?.imports || []).map((item, index) => ({ item, index })).filter(({ item }) => item.source === source);
   const enabled = roots.some(({ item }) => item.enabled);
   const word = (item) => (!item.enabled ? 'Disabled' : item.state === 'attention' ? 'Needs attention' : item.last_scan_at_ms ? 'Enabled · up to date' : 'Enabled · scanning');
-  const list = roots.map(({ item, index }) => `<div class="u-import-root"><div class="statline"><span class="dot s7 ${item.enabled ? item.state === 'attention' ? 'warn' : 'ok' : 'idle'}"></span><span class="u-strong">${ux(usageSource(source))}</span><span class="grow"></span><span class="fg2">${ux(word(item))}</span></div>
+  const archived = (root) => source === 'codex' && /(?:^|[\\/])archived_sessions[\\/]?$/.test(root);
+  // Older setups sometimes enabled the entire Codex home. Its recursive
+  // scan already covers both folders, including a custom CODEX_HOME.
+  const codexCandidate = kind => Usage.status?.import_candidates?.find(c => c.source === 'codex' && c.kind === kind)?.root;
+  const cleanPath = root => (root || '').replace(/[\\/]+$/, '');
+  const codexHome = root => source === 'codex' && !!root && (
+    /(?:^|[\\/])\.codex$/.test(cleanPath(root)) ||
+    cleanPath(root) === codexCandidate('sessions')?.replace(/[\\/]sessions$/, ''));
+  const title = (root) => archived(root) ? 'Codex archive' : usageSource(source);
+  const list = roots.map(({ item, index }) => `<div class="u-import-root"><div class="statline"><span class="dot s7 ${item.enabled ? item.state === 'attention' ? 'warn' : 'ok' : 'idle'}"></span><span class="u-strong">${ux(title(item.root))}</span><span class="grow"></span><span class="fg2">${ux(word(item))}</span></div>
     <span class="mono fg2 u-path">${usageSensitive(item.root)}</span>
+    ${codexHome(item.root) ? '<span class="meta">This folder also includes archived sessions.</span>' : ''}
     <span class="meta">${item.imported ? `${usageCount(item.imported)} imported · ${usageCount(item.duplicate)} duplicates · ${usageCount(item.skipped)} skipped · ${usageCount(item.unsupported)} unsupported · ${usageCount(item.failed)} failed` : 'Nothing imported yet'} · last scan ${ux(usageTime(item.last_scan_at_ms))}</span>
     ${item.last_error ? `<span class="err meta">${S.private ? 'Import error; details hidden' : ux(item.last_error)}</span>` : ''}
     <div class="u-actions">${usageButton('scan', 'Scan now', `data-source="${source}"`, !item.enabled, 'btn sm')}${usageButton('toggle-import', item.enabled ? 'Disable' : 'Enable', `data-index="${index}"`, false, 'btn sm')}</div></div>`).join('');
-  const rootPlaceholder = { claude_code: '/path/to/.claude/projects', codex: '/path/to/.codex/sessions', antigravity: '/path/to/antigravity/brain' }[source] || '/path/to/history';
-  const form = `<form data-usage-import="${source}" class="u-inline"><input name="root" type="${S.private ? 'password' : 'text'}" autocomplete="off" spellcheck="false" aria-label="${ux(usageSource(source))} root on the server" placeholder="${S.private ? 'Path hidden · enter a root' : rootPlaceholder}" value="${S.private ? '' : ux(Usage.roots[source] || '')}"${Usage.busy ? ' disabled' : ''}><button class="btn" type="submit"${Usage.busy ? ' disabled' : ''}>Enable import</button></form>`;
-  if (!roots.length) return `<div class="u-import"><div class="statline"><span class="dot s7 idle"></span><span class="u-strong">${ux(usageSource(source))}</span><span class="grow"></span><span class="fg2">Not set up</span></div>${form}</div>`;
-  return `<div class="u-import">${list}${enabled ? '' : form}</div>`;
+  const form = (key, label, placeholder, suggested = '') => {
+    const value = S.private ? '' : Usage.roots[key] ?? suggested;
+    return `<form data-usage-import="${source}" data-root-key="${key}" class="u-inline"><input name="root" type="${S.private ? 'password' : 'text'}" autocomplete="off" spellcheck="false" aria-label="${ux(label)} root on the server" placeholder="${S.private ? 'Path hidden · enter a root' : placeholder}" value="${ux(value)}"${Usage.busy ? ' disabled' : ''}><button class="btn" type="submit"${Usage.busy ? ' disabled' : ''}>Enable import</button></form>`;
+  };
+  if (source === 'codex') {
+    // Each folder is submitted separately. A configured custom Codex home is
+    // a better suggestion for its sibling than the server's default home.
+    const active = roots.filter(({ item }) => item.enabled);
+    const options = ['sessions', 'archived_sessions'].map((kind) => {
+      const archive = kind === 'archived_sessions';
+      const same = roots.filter(({ item }) => archived(item.root) === archive);
+      if (active.some(({ item }) => codexHome(item.root) || archived(item.root) === archive)) return '';
+      const label = archive ? 'Codex archive' : 'Codex history';
+      const other = active.length === 1 && cleanPath(active[0].item.root);
+      const path = other && /[\\/](?:archived_)?sessions$/.test(other) ? other.replace(/(?:archived_)?sessions$/, kind) : codexCandidate(kind) || '';
+      return `<div class="u-import-root"><div class="statline"><span class="dot s7 idle"></span><span class="u-strong">${label}</span><span class="grow"></span><span class="fg2">${same.length ? 'Use another folder' : archive ? 'Optional' : 'Not set up'}</span></div>
+        ${archive ? '<p class="meta">Import usage from the entire archive. Past totals may rise. Each response counts once.</p>' : ''}
+        ${form(kind, label, '/path/to/.codex/' + kind, path)}</div>`;
+    }).join('');
+    return `<div class="u-import">${list}${options}</div>`;
+  }
+  const placeholder = { claude_code: '/path/to/.claude/projects', antigravity: '/path/to/antigravity/brain' }[source] || '/path/to/history';
+  const empty = !roots.length ? `<div class="statline"><span class="dot s7 idle"></span><span class="u-strong">${ux(usageSource(source))}</span><span class="grow"></span><span class="fg2">Not set up</span></div>` : '';
+  return `<div class="u-import">${list}${empty}${enabled ? '' : form(source, usageSource(source), placeholder)}</div>`;
 }
 // How a collector's last Antigravity quota reads went (`fusebox collector run --antigravity-quota`).
 const USAGE_QUOTA_STATE = { ok: 'read', signed_out: 'agy needs a sign-in', unavailable: 'no answer from agy' };
@@ -1169,7 +1228,7 @@ function usageFocusSelector(el) {
   const fold = el.matches?.('summary') && el.parentElement?.dataset.usageFold;
   if (fold) return `[data-usage-fold="${fold}"] > summary`;
   const form = el.closest('form');
-  if (form && el.name) return `${form.id ? `#${form.id}` : `[data-usage-import="${form.dataset.usageImport}"]`} [name="${el.name}"]`;
+  if (form && el.name) return `${form.id ? `#${form.id}` : `[data-root-key="${form.dataset.rootKey}"]`} [name="${el.name}"]`;
   return null;
 }
 // The markup each section last received; a section whose markup is unchanged is left alone.
@@ -1198,7 +1257,8 @@ function usageRender(focusSelector, parts) {
     // The forecast's explanation is inside the figure's section.
     const el = document.getElementById(`usage-part-${name === 'how' ? 'cost' : name}`), draw = USAGE_PARTS[name === 'how' ? 'cost' : name];
     if (!el || !draw) continue;
-    if (Usage.loading && USAGE_NEEDS[name] && !Usage[USAGE_NEEDS[name]] && usagePainted.get(el)) continue;
+    const need = USAGE_NEEDS[name];
+    if (Usage.loading && need && (!Usage.summary || !Usage[need]) && usagePainted.get(el)) continue;
     const html = draw();
     if (usagePainted.get(el) === html) continue;
     if (el.contains(active)) lost = true;
@@ -1255,10 +1315,11 @@ function usageForecastChanged() {
 }
 // What each read feeds.
 const USAGE_READ_PARTS = {
-  summary: ['head', 'notices', 'cost', 'where', 'tokens', 'speed', 'days', 'clients', 'entrypoints', 'facts'],
+  summary: ['head', 'notices', 'cost', 'where', 'tokens', 'costDetails', 'speed', 'days', 'clients', 'entrypoints', 'facts'],
   status: ['notices', 'facts', 'collection'],
   entrypoints: ['where', 'entrypoints'],
   speed: ['where', 'speed'],
+  costDetails: ['costDetails'],
   base: ['cost', 'where', 'tokens'], baseEntrypoints: ['where'], baseSpeed: ['where'],
 };
 const USAGE_LOAD_PARTS = USAGE_READ_PARTS.summary;
@@ -1283,7 +1344,7 @@ function usageCancelReads() {
 function usageSuspendReads() {
   ++Usage.sequence;
   usageCancelReads();
-  Usage.loading = false; Usage.loaded = false;
+  Usage.loading = false; Usage.loaded = false; Usage.costDetails = null; Usage.costPending = false;
 }
 async function usageRead(field, path, sequence) {
   usageCancelRead(field);
@@ -1293,7 +1354,9 @@ async function usageRead(field, path, sequence) {
   const current = () => !controller.signal.aborted && usageReads.get(field) === controller && sequence === Usage.sequence;
   try {
     const value = await api(path, { signal: controller.signal });
-    if (current()) Usage[field] = field === 'summary' ? usageSelectStack(value) : value;
+    if (current()) {
+      Usage[field] = field === 'summary' ? usageSelectStack(value) : value;
+    }
   } catch (e) {
     if (current() && e.name !== 'AbortError') {
       if (field !== 'status') Usage[field] = null;
@@ -1303,16 +1366,36 @@ async function usageRead(field, path, sequence) {
   } finally {
     const active = current();
     if (usageReads.get(field) === controller) usageReads.delete(field);
+    if (active && field === 'costDetails') {
+      Usage.costPending = false;
+      Usage.costUpdated = Date.now();
+    }
     if (active) usageRender(undefined, USAGE_READ_PARTS[field]);
   }
 }
-async function usageLoad() {
+// Read saved prices only while the section is open. Let the usual dashboard
+// reads finish first so this scan never occupies one of their reader slots.
+function usageReadCosts(sequence) {
+  Usage.costQuery = usageQuery();
+  Usage.costPending = true;
+  const read = Usage.loading ? null : usageRead('costDetails', `/usage/cost-details?${Usage.costQuery}`, sequence);
+  usageRender(undefined, ['costDetails']);
+  return read;
+}
+async function usageLoad(automatic = false) {
   const u = Usage, sequence = ++u.sequence, on = usageFilters();
   usageCancelReads();
   u.loading = true; u.error = ''; u.loaded = true;
-  usageRender(undefined, USAGE_LOAD_PARTS);
+  let query;
   try {
-    const query = usageQuery();
+    query = usageQuery();
+    if (query !== u.costQuery) u.costDetails = null;
+    // A month may contain hundreds of thousands of price snapshots. Refresh
+    // less often than the summary, but keep a requested comparison pending
+    // until it finishes, even if a timer interrupts it or the summary fails.
+    u.costPending = u.folds.has('costDetails') &&
+      (u.costPending || !automatic || query !== u.costQuery || Date.now() - u.costUpdated >= 5 * 60000);
+    usageRender(undefined, USAGE_LOAD_PARTS);
     // Each section renders as soon as its own read completes.
     await Promise.allSettled([
       usageRead('summary', `/usage/dashboard?${query}&stack=${u.stack}`, sequence),
@@ -1325,7 +1408,13 @@ async function usageLoad() {
       ...(on.join() === 'model' ? [usageRead('baseSpeed', `/usage/speed?${usageQuery({})}`, sequence)] : []),
     ]);
   } catch (e) { if (sequence === u.sequence) u.error = e.message === 'locked' ? 'Management authentication required.' : e.message; }
-  finally { if (sequence === u.sequence) { u.loading = false; usageRender(undefined, USAGE_LOAD_PARTS); } }
+  finally {
+    if (sequence === u.sequence) {
+      u.loading = false;
+      if (query && u.costPending && u.summary) usageReadCosts(sequence);
+      usageRender(undefined, USAGE_LOAD_PARTS);
+    }
+  }
   if (sequence === u.sequence && u.summary) await usageReadHours(sequence);
 }
 // One day's cost by the hour, when the forecast doesn't say: for another day than today,
@@ -1378,8 +1467,9 @@ function usageSetFilters(filters) {
   if (!usageFilters().length) Object.assign(u, { base: u.summary, baseEntrypoints: u.entrypoints, baseSpeed: u.speed });
   Object.assign(u.filters, filters);
   if (usageFilters().length || !u.base) return usageReload();
-  Object.assign(u, { summary: usageSelectStack(u.base), entrypoints: u.baseEntrypoints || u.entrypoints, speed: u.baseSpeed || u.speed, base: null, baseEntrypoints: null, baseSpeed: null, barAt: null });
-  usageRender();
+  Object.assign(u, { costDetails: null, summary: usageSelectStack(u.base), entrypoints: u.baseEntrypoints || u.entrypoints, speed: u.baseSpeed || u.speed, base: null, baseEntrypoints: null, baseSpeed: null, barAt: null });
+  // usageLoad renders immediately, with the comparison already marked as
+  // loading. An earlier render would announce an error to screen readers.
   return usageLoad();
 }
 async function usageMutate(path, body, after) {
@@ -1424,7 +1514,7 @@ function bindUsage() {
 if (typeof document !== 'undefined') {
   document.addEventListener('input', (event) => {
     const form = event.target.closest('[data-usage-import]');
-    if (form && event.target.name === 'root') Usage.roots[form.dataset.usageImport] = event.target.value;
+    if (form && event.target.name === 'root') Usage.roots[form.dataset.rootKey] = event.target.value;
     if (event.target.closest('#usage-enroll')) Usage.collectorDraft = event.target.value;
   });
   document.addEventListener('submit', (event) => {
@@ -1447,10 +1537,10 @@ if (typeof document !== 'undefined') {
       if (Usage.credential) { Usage.actionError = 'Save and dismiss the current credential before enrolling another collector.'; usageRender(); return; }
       usageMutate('/usage/collectors', { label }, (r) => { Usage.credential = r.credential || null; Usage.credentialFor = r.collector?.label || label; Usage.collectorDraft = ''; });
     } else {
-      const source = form.dataset.usageImport;
-      const root = String(values.get('root') || Usage.roots[source] || '').trim();
+      const source = form.dataset.usageImport, key = form.dataset.rootKey;
+      const root = String(values.get('root') || '').trim();
       if (!root) { Usage.actionError = 'Enter a history root on the server.'; usageRender(); return; }
-      usageMutate('/usage/imports', { source, root, enabled: true }, () => { delete Usage.roots[source]; });
+      usageMutate('/usage/imports', { source, root, enabled: true }, () => { delete Usage.roots[key]; });
     }
   });
   document.addEventListener('mouseover', (event) => {
@@ -1488,6 +1578,7 @@ if (typeof document !== 'undefined') {
     const el = event.target.closest('[data-usage-act]');
     if (!el || el.disabled) return;
     const act = el.dataset.usageAct, index = Number(el.dataset.index);
+    if (act === 'refresh-costs') return usageReadCosts(Usage.sequence);
     if (act === 'refresh') { if (Usage.preset !== 'custom') Usage.range = usagePresetRange(Usage.preset); return usageLoad(); }
     if (act === 'last-30') return usageSetRange(UsageTools.range(30));
     if (act === 'range') {
@@ -1593,5 +1684,5 @@ if (typeof document !== 'undefined') setInterval(() => {
   if (S.locked || Usage.loading || Usage.busy || document.hidden) return;
   if (S.route !== 'usage') { if (document.querySelector('[data-usage-collection]')) usageLoadStatus(); return; }
   if (Usage.preset !== 'custom') Usage.range = usagePresetRange(Usage.preset);
-  usageLoad();
+  usageLoad(true);
 }, 60000);

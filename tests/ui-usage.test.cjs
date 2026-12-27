@@ -611,9 +611,10 @@ test('the page is drawn once; a read or an account change repaints only the sect
   const d = dashboard({ document, addEventListener() {}, setInterval() {}, render: () => writes.push('render'), accountById: (id) => d.context.S.accounts.find((a) => a.id === id) });
   const clients = Array.from({ length: 9 }, (_, i) => ({ id: `client-${i}`, observations: 1, tokens: {}, models: [] }));
   d.seed({ loaded: true, dim: 'account', folds: new Set(['clients']), summary: { combined: { totals: { observations: 1 }, trend: [], breakdowns: { account: [{ id: 'a', observations: 1 }], client: clients } } }, status: { health: {} } });
+  d.seed({ speed: {}, entrypoints: { trend: [{ date: '2026-10-28', group: 'cli', observations: 1 }] } });
   d.run('S.route = "usage"; usageHTML()');
   element('usage-results');
-  for (const name of ['head', 'notices', 'cost', 'where', 'tokens', 'days', 'clients', 'facts']) element(`usage-part-${name}`);
+  for (const name of ['head', 'notices', 'cost', 'where', 'tokens', 'costDetails', 'speed', 'days', 'clients', 'entrypoints', 'facts']) element(`usage-part-${name}`);
   d.run('bindUsage()');
   d.run('usageRender()');
   assert.deepEqual(writes, [], 'nothing changed, nothing is written');
@@ -631,6 +632,12 @@ test('the page is drawn once; a read or an account change repaints only the sect
   d.run('usageFoldOpen("tokens", true)');
   assert.deepEqual(writes, ['usage-part-tokens'], 'a fold is worked out once it opens');
   assert.match(elements.get('usage-part-tokens').innerHTML, /Tokens in/);
+  writes.length = 0;
+  // A filter change clears the summary. Speed and entrypoints can arrive first.
+  d.run('Usage.summary = null; Usage.loading = true; usageRender(undefined, ["costDetails", "speed", "entrypoints"])');
+  assert.deepEqual(writes, [], 'the folds keep their place while the new summary loads');
+  d.run('Usage.loading = false; usageRender(undefined, ["costDetails", "speed", "entrypoints"])');
+  assert.deepEqual(writes, ['usage-part-costDetails', 'usage-part-speed', 'usage-part-entrypoints'], 'a failed summary clears old results');
   elements.delete('usage-results');
   writes.length = 0;
   d.run('usageRender()');
@@ -1141,4 +1148,219 @@ test('the usage history repaints itself wherever it is, but not under someone ty
   d.run('usagePaintCollection(true)');
   assert.equal(box.writes, 2, 'what they asked for does not');
   assert.match(box.html, /Not everything could be recorded/);
+});
+
+test('Codex active and archived folders have independent opt-ins, drafts and private fields', () => {
+  const d = dashboard();
+  d.seed({ status: { imports: [], import_candidates: ['sessions', 'archived_sessions'].map(kind => ({ source: 'codex', kind, root: '/home/me/.codex/' + kind })) } });
+  const html = () => d.run('usageImportHTML("codex")');
+  assert.equal((html().match(/data-usage-import="codex"/g) || []).length, 2);
+  assert.match(html(), /value="\/home\/me\/.codex\/sessions"/);
+  assert.match(html(), /value="\/home\/me\/.codex\/archived_sessions"/);
+  d.run('Usage.status.imports.push({source:"codex",root:"/other/sessions",enabled:true})');
+  assert.equal((html().match(/data-usage-import="codex"/g) || []).length, 1);
+  assert.match(html(), /value="\/other\/archived_sessions"/);
+  d.seed({ status: { imports: [{ source: 'codex', root: 'C:\\Users\\maya\\.codex\\sessions', enabled: true }] } });
+  assert.ok(html().includes('value="C:\\Users\\maya\\.codex\\archived_sessions"'));
+  d.run('Usage.roots.archived_sessions = "/draft/archive"');
+  assert.match(html(), /value="\/draft\/archive"/);
+  d.run('S.private = true');
+  assert.doesNotMatch(html(), /\/draft|\/other|\/home|maya/);
+  d.run('Usage.status.imports.push({source:"codex",root:"/other/archived_sessions",enabled:false})');
+  assert.match(html(), /Codex archive/);
+  assert.match(html(), /entire archive/);
+  assert.match(html(), /Use another folder/);
+  assert.match(html(), /data-root-key="archived_sessions"/);
+  assert.doesNotMatch(html(), /data-root-key="sessions"|maya|draft/);
+  d.run('Usage.status.imports[1].enabled = true');
+  assert.doesNotMatch(html(), /data-usage-import=/);
+  d.run('Usage.status.imports[0].enabled = false');
+  assert.match(html(), /data-root-key="sessions"/);
+  assert.doesNotMatch(html(), /data-root-key="archived_sessions"/);
+});
+
+test('a configured Codex home already covers the archive, including custom homes', () => {
+  const d = dashboard();
+  for (const root of ['/home/me/.codex/', '/custom/codex']) {
+    d.seed({ status: { imports: [{source: 'codex', root, enabled: true}], import_candidates: [{source: 'codex', kind: 'sessions', root: '/custom/codex/sessions'}] } });
+    const html = d.run('usageImportHTML("codex")');
+    assert.match(html, /also includes archived sessions/);
+    assert.doesNotMatch(html, /data-usage-import=/);
+    d.run('Usage.status.imports[0].enabled = false');
+    assert.equal((d.run('usageImportHTML("codex")').match(/data-usage-import=/g) || []).length, 2);
+  }
+});
+
+test('cost comparisons show priced zero, partial coverage and unavailable estimates separately', () => {
+  const d = dashboard();
+  d.seed({ summary: { combined: {} }, costDetails: { calls: 5, cache_savings_nanos: 8_500_000_000, cache_calls: 3, speed_premium_nanos: 0, speed_calls: 5 } });
+  assert.doesNotMatch(d.run('USAGE_PARTS.costDetails()'), /\$8\.50/);
+  d.run('Usage.folds.add("costDetails")');
+  let html = d.run('USAGE_PARTS.costDetails()');
+  assert.match(html, /Cache savings<.*\$8\.50.*3 of 5 calls/);
+  assert.match(html, /Speed premium<.*\$0\.00.*Fast and Ultrafast/);
+  assert.match(html, /kept only as totals/);
+  d.seed({ costDetails: { calls: 5, cache_savings_nanos: null, cache_calls: 0, speed_premium_nanos: null, speed_calls: 0 } });
+  html = d.run('USAGE_PARTS.costDetails()');
+  assert.equal((html.match(/Unavailable/g) || []).length, 2);
+  assert.doesNotMatch(html, /\$0\.00/);
+  d.seed({ costDetails: { calls: 0 } });
+  assert.match(d.run('USAGE_PARTS.costDetails()'), /No records match these filters/);
+});
+
+test('saved prices load on demand, follow filters and ignore a late answer after closing', async () => {
+  const pending = pendingApi(true);
+  const d = dashboard({ api: pending.api });
+  d.seed({ summary: { combined: {} } });
+  d.run('usageFoldOpen("costDetails", true)');
+  assert.equal(pending.calls.length, 1);
+  assert.match(pending.calls[0].endpoint, /^\/usage\/cost-details\?start=/);
+  assert.match(d.run('usageCostDetailsHTML()'), /Comparing saved prices/);
+  const update = d.run('usageSetFilters({model: "gpt-6.1-sol"})');
+  assert.ok(pending.calls[0].signal.aborted);
+  for (const call of pending.calls.slice(1)) call.resolve({ combined: {} });
+  await update;
+  const filtered = pending.calls.at(-1);
+  assert.match(filtered.endpoint, /^\/usage\/cost-details\?.*model=gpt-6.1-sol/);
+  filtered.resolve({ calls: 1, cache_savings_nanos: 2_000_000_000, cache_calls: 1, speed_premium_nanos: 0, speed_calls: 1 });
+  await new Promise(setImmediate);
+  pending.calls[0].resolve({ calls: 99 });
+  await new Promise(setImmediate);
+  assert.match(d.run('usageCostDetailsHTML()'), /\$2\.00/);
+  d.run('usageFoldOpen("costDetails", false); usageFoldOpen("costDetails", true); usageFoldOpen("costDetails", false)');
+  const closed = pending.calls.at(-1);
+  assert.ok(closed.signal.aborted);
+  closed.resolve({ calls: 4 });
+  await new Promise(setImmediate);
+  assert.equal(d.run('Usage.costDetails'), null);
+  d.run('usageFoldOpen("costDetails", true)');
+  pending.calls.at(-1).reject(new Error('private database details'));
+  await new Promise(setImmediate);
+  const error = d.run('usageCostDetailsHTML()');
+  assert.match(error, /Couldn’t load cost details/);
+  assert.match(error, /data-usage-act="refresh-costs"/);
+  assert.doesNotMatch(error, /private database details|\$2\.00/);
+});
+
+test('automatic refresh keeps cost figures in place and an open section scans at most every five minutes', async () => {
+  let scans = 0;
+  const d = dashboard({ api: async (url) => {
+    if (!url.startsWith('/usage/cost-details')) return { combined: {} };
+    scans++;
+    return { calls: 1, cache_savings_nanos: scans * 1e9, cache_calls: 1, speed_premium_nanos: 0, speed_calls: 1 };
+  } });
+  d.run('Usage.folds.add("costDetails")');
+  await d.run('usageLoad()');
+  assert.equal(scans, 1);
+  const automatic = d.run('usageLoad(true)');
+  assert.match(d.run('usageCostDetailsHTML()'), /\$1\.00/);
+  await automatic;
+  assert.equal(scans, 1);
+  d.run('Usage.costUpdated -= 301000');
+  const due = d.run('usageLoad(true)');
+  assert.match(d.run('usageCostDetailsHTML()'), /\$1\.00/);
+  await due;
+  assert.equal(scans, 2);
+  assert.match(d.run('usageCostDetailsHTML()'), /\$2\.00/);
+  await d.run('usageLoad()');
+  assert.equal(scans, 3);
+  const changed = d.run('Usage.range = UsageTools.range(7); usageLoad(true)');
+  assert.equal(d.run('Usage.costDetails'), null);
+  await changed;
+  assert.equal(scans, 4);
+});
+
+test('automatic refresh restarts an unfinished comparison even when the previous result was recent', async () => {
+  const pending = pendingApi(true);
+  const d = dashboard({ api: (url, opts) => url.startsWith('/usage/cost-details')
+    ? pending.api(url, opts) : Promise.resolve({ combined: {} }) });
+  d.run('Usage.folds.add("costDetails")');
+  await d.run('usageLoad()');
+  const data = { calls: 1, cache_savings_nanos: 1e9, cache_calls: 1, speed_premium_nanos: 0, speed_calls: 1 };
+  pending.calls[0].resolve(data);
+  await new Promise(setImmediate);
+  assert.match(d.run('usageCostDetailsHTML()'), /\$1\.00/);
+  await d.run('usageSetFilters({model: "gpt-6.1-sol"})');
+  const filtered = pending.calls[1];
+  assert.match(filtered.endpoint, /model=gpt-6.1-sol/);
+  await d.run('usageLoad(true)');
+  assert.ok(filtered.signal.aborted);
+  assert.match(d.run('usageCostDetailsHTML()'), /Comparing saved prices/);
+  assert.equal(pending.calls[2].endpoint, filtered.endpoint);
+  pending.calls[2].resolve({ ...data, cache_savings_nanos: 2e9 });
+  filtered.resolve(data);
+  await new Promise(setImmediate);
+  assert.match(d.run('usageCostDetailsHTML()'), /\$2\.00/);
+});
+
+test('clearing the last filter does not announce a comparison failure before loading', async () => {
+  const d = dashboard({ api: async url => url.startsWith('/usage/cost-details') ? { calls: 0 } : { combined: {} } });
+  d.run('Usage.folds.add("costDetails"); Usage.filters.model = "gpt-6.1-sol"; Usage.base = { combined: {} }');
+  d.run('const announcements = []; usageRender = () => announcements.push(USAGE_PARTS.costDetails())');
+  await d.run('usageSetFilters({model: ""})');
+  const rendered = d.run('announcements.join(" ")');
+  assert.match(rendered, /Comparing saved prices/);
+  assert.doesNotMatch(rendered, /Couldn’t load cost details/);
+});
+
+test('returning to Activity with the cost section open starts without a false failure', async () => {
+  const d = dashboard({ api: async url => url.startsWith('/usage/cost-details') ? { calls: 0 } : { combined: {} } });
+  d.run('Usage.folds.add("costDetails")');
+  await d.run('usageLoad()');
+  assert.match(d.run('usageHTML()'), /No records match/);
+  d.run('usageSuspendReads()');
+  // The page builds its initial markup before bindUsage starts the next read.
+  const returning = d.run('usageHTML()');
+  assert.doesNotMatch(returning, /Couldn’t load cost details/);
+  assert.match(returning, /Comparing saved prices/);
+  d.run('bindUsage()');
+  await new Promise(setImmediate);
+  assert.match(d.run('usageHTML()'), /No records match/);
+});
+
+test('after a failed comparison the timer announces loading only when a retry is due', async () => {
+  let scans = 0;
+  const d = dashboard({ api: async url => {
+    if (!url.startsWith('/usage/cost-details')) return { combined: {} };
+    if (++scans === 1) throw new Error('timeout');
+    return { calls: 0 };
+  } });
+  d.run('Usage.folds.add("costDetails")');
+  await d.run('usageLoad()');
+  const failed = d.run('usageCostDetailsHTML()');
+  assert.match(failed, /Couldn’t load cost details/);
+  const tick = d.run('usageLoad(true)');
+  assert.equal(d.run('usageCostDetailsHTML()'), failed, 'the timer leaves the live region alone');
+  await tick;
+  assert.equal(scans, 1);
+  d.run('Usage.costUpdated -= 301000');
+  const retry = d.run('usageLoad(true)');
+  assert.match(d.run('usageCostDetailsHTML()'), /Comparing saved prices/);
+  await retry;
+  assert.equal(scans, 2);
+  assert.match(d.run('usageCostDetailsHTML()'), /No records match/);
+});
+
+test('a summary outage does not lose an interrupted comparison', async () => {
+  let offline = false;
+  const pending = pendingApi();
+  const d = dashboard({ api: (url, opts) => {
+    if (url.startsWith('/usage/cost-details')) return pending.api(url, opts);
+    if (offline && url.startsWith('/usage/dashboard')) return Promise.reject(new Error('offline'));
+    return Promise.resolve({ combined: {} });
+  } });
+  d.run('Usage.folds.add("costDetails")');
+  await d.run('usageLoad()');
+  pending.calls[0].resolve({ calls: 0 });
+  await new Promise(setImmediate);
+  await d.run('usageSetFilters({model: "gpt-6.1-sol"})');
+  offline = true;
+  await d.run('usageLoad(true)');
+  assert.ok(pending.calls[1].signal.aborted);
+  assert.equal(pending.calls.length, 2);
+  offline = false;
+  await d.run('usageLoad(true)');
+  assert.equal(pending.calls.length, 3);
+  assert.equal(pending.calls[2].endpoint, pending.calls[1].endpoint);
+  pending.calls[2].resolve({ calls: 0 });
 });

@@ -689,3 +689,71 @@ async fn fast_responses_text_delta_marks_output_index_seen_for_private_filter() 
     assert!(!frames.iter().any(|f| f.event.as_deref() == Some("response.metadata")), "{frames:?}");
     assert_eq!(frames.len(), 3, "{frames:?}");
 }
+
+#[tokio::test]
+async fn a_reset_invalidates_pending_stream_observers_but_a_poll_allows_new_refusals() {
+    let (app, tracker) = tracker(Format::Responses);
+    let account = app.pool.all()[0].clone();
+    let model = "gpt-6.1-sol";
+    let stale = tracker.epoch;
+    account.state.lock().end_pause();
+    let failure = json!({"type":"response.failed","response":{"error":{"code":"usage_limit_reached","message":"usage limit reached"}}});
+    let body = futures::stream::once(async move { Ok(Bytes::from(format!("data: {failure}\n\n"))) });
+    let _ =
+        passthrough_stream(Box::pin(body), Format::Responses, tracker, false, 16 << 20, true).collect::<Vec<_>>().await;
+    assert!(account.cooling_until(model).is_none());
+    let fresh = account.attempt_epoch();
+    account.state.lock().quota_epoch += 1;
+    let later = Utc::now() + Duration::minutes(5);
+    account.cool_for(stale, model, later, "503: embeddings");
+    assert!(account.cooling_until(model).is_none());
+    account.cool_for(fresh, model, later, "503: embeddings");
+    assert_eq!(account.cooling_until(model), Some(later));
+    account.rate_limit_for(fresh, model, later, "new limit");
+    account.record_ok_for(stale);
+    account.attempt_error(stale, "upstream timeout", None);
+    account.attempt_error(stale, "old capacity error", Some(later));
+    account.rate_limit_for(stale, model, later + Duration::hours(1), "old limit");
+    assert_eq!(account.cooling_until(model), Some(later));
+    assert_eq!(account.state.lock().last_error(Utc::now()), Some("new limit"));
+}
+
+#[tokio::test]
+async fn public_sequence_skips_only_numbered_private_events_including_before_fast_deltas() {
+    let chunks = [
+        vec![
+            json!({"type":"response.created","sequence_number":0}),
+            json!({"type":"response.output_text.delta","sequence_number":1,"delta":"a"}),
+        ],
+        vec![
+            json!({"type":"response.metadata","sequence_number":2}),
+            json!({"type":"responsesapi.websocket_timing"}),
+            json!({"type":"response.output_text.delta","sequence_number":3,"delta":"b"}),
+            json!({"type":"codex.rate_limits","sequence_number":4}),
+            json!({"type":"response.completed","sequence_number":5,"response":{"status":"completed"}}),
+            json!({"type":"response.metadata","sequence_number":0}),
+            json!({"type":"response.created","sequence_number":1}),
+            json!({"type":"response.completed","sequence_number":2,"response":{"status":"completed"}}),
+            json!({"type":"response.created","sequence_number":0}),
+            json!({"type":"response.completed","sequence_number":2,"response":{"status":"completed"}}),
+        ],
+    ];
+    for filter in [true, false] {
+        let (_, tracker) = tracker(Format::Responses);
+        let wire: Vec<_> = chunks
+            .iter()
+            .map(|chunk| Ok(Bytes::from(chunk.iter().map(|v| format!("data: {v}\n\n")).collect::<String>())))
+            .collect();
+        let body = Box::pin(futures::stream::iter(wire));
+        let frames: Vec<_> =
+            passthrough_stream(body, Format::Responses, tracker, false, 16 << 20, filter).collect().await;
+        let values: Vec<Value> = frames.iter().map(|f| serde_json::from_slice(&f.data).unwrap()).collect();
+        if filter {
+            let numbers: Vec<_> = values.iter().map(|v| v["sequence_number"].as_u64().unwrap()).collect();
+            assert_eq!(numbers, [0, 1, 2, 3, 0, 1, 0, 2]);
+            assert_eq!(values[2]["delta"], "b");
+        } else {
+            assert_eq!(values, chunks.concat());
+        }
+    }
+}

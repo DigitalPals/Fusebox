@@ -327,6 +327,13 @@ async fn media_gateway_timeouts_do_not_repeat_work_on_another_account() {
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT, "{path}");
         assert_eq!(response.json::<Value>().await.unwrap()["error"]["message"], "generation still running");
         assert_eq!(*s.mock.calls.lock(), [("a".into(), model.into())], "{path} repeated an ambiguous generation");
+        let routes = last_request(&s).routing_attempts;
+        assert_eq!(routes.len(), 1, "{path}");
+        assert_eq!(
+            (routes[0].destination, routes[0].transport, routes[0].status),
+            (Some("custom"), Some("http"), Some(504)),
+            "{path}"
+        );
     }
 }
 
@@ -717,6 +724,19 @@ async fn model_groups_move_on_and_background_calls_go_elsewhere() {
     let (status, answer) = ask(&s, "client", "smart", &[]).await;
     assert_eq!(status, 200);
     assert!(answer.ends_with(":gpt-up"), "{answer}");
+    {
+        let recent = s.app.stats.recent.lock();
+        let routes = &recent.back().unwrap().routing_attempts;
+        assert_eq!(routes.first().unwrap().model.as_deref(), Some("gpt-gone"));
+        assert_eq!(routes.last().unwrap().model.as_deref(), Some("gpt-up"));
+        assert_eq!(routes.first().unwrap().status, Some(404));
+        assert_eq!(routes.last().unwrap().status, Some(200));
+        assert_eq!(routes.last().unwrap().transport, Some("sse"));
+    }
+    let acct = s.app.pool.all().remove(0);
+    for sensitive in ["projects/tenant/models/custom", "https://private.example/path", "other?key=secret"] {
+        assert!(crate::state::RoutingAttempt::new(&acct, sensitive).model.is_none());
+    }
     // The group is listed for clients.
     let models: Value = reqwest::Client::new()
         .get(format!("{}/v1/models", s.proxy.url))
@@ -2545,6 +2565,11 @@ async fn embedding_failover_to_google_records_each_attempt_once() {
     assert_eq!(status, 200);
     let log = last_request(&s);
     assert_eq!((log.attempts, log.chunks, log.input_tokens), (2, 1, 6));
+    let routes = &log.routing_attempts;
+    assert_eq!(routes.iter().map(|a| a.status).collect::<Vec<_>>(), [Some(503), Some(200)]);
+    assert!(routes.iter().all(|a| a.destination == Some("custom")
+        && a.transport == Some("http")
+        && a.model.as_deref() == Some("text-embedding-005")));
     let store = s.app.usage.as_ref().unwrap();
     store.flush().await.unwrap();
     // The failed OpenAI-shaped attempt keeps no usage; Vertex's chunk records its own.
@@ -3320,4 +3345,53 @@ async fn client_keys_auth_agrees_with_client_keys_open_across_modes() {
     assert_eq!(models(Some("shared-key")).await.unwrap().status(), 200);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ending_a_pause_outlives_pending_http_and_stream_refusals() {
+    for stream_error in [false, true] {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (entered, resume) = (started.clone(), release.clone());
+        let provider = serve(axum::Router::new().route(
+            "/responses",
+            post(move || {
+                let (entered, resume) = (entered.clone(), resume.clone());
+                async move {
+                    entered.notify_one();
+                    resume.notified().await;
+                    let error = json!({"code":"usage_limit_reached","message":"usage limit reached"});
+                    if stream_error {
+                        let event = json!({"type":"error","status":429,"error":error});
+                        ([("content-type", "text/event-stream")], format!("data: {event}\n\n")).into_response()
+                    } else {
+                        (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "300")], Json(json!({"error":error})))
+                            .into_response()
+                    }
+                }
+            }),
+        ))
+        .await;
+        let s = setup(|cfg, _| {
+            cfg.codex_api_key.truncate(1);
+            cfg.codex_api_key[0].base_url = Some(provider.url.clone());
+        })
+        .await;
+        let account = s.app.pool.all()[0].clone();
+        let model = "gpt-6.1-sol";
+        let reset = async {
+            tokio::time::timeout(Duration::from_secs(5), started.notified()).await.unwrap();
+            account.exhaust(model, chrono::Utc::now() + chrono::Duration::minutes(5), "spent");
+            let url = format!("{}/api/accounts/{}/reset", s.proxy.url, account.id);
+            reqwest::Client::new().post(url).send().await.unwrap().error_for_status().unwrap();
+            release.notify_one();
+        };
+        let ((status, text), ()) = tokio::join!(ask(&s, "client", model, &[]), reset);
+        assert_eq!(status, 429, "{text}");
+        assert!(account.cooling_until(model).is_none());
+        assert_eq!(s.app.stats.recent.lock().front().unwrap().status, 429);
+        release.notify_one();
+        assert_eq!(ask(&s, "client", model, &[]).await.0, 429);
+        assert!(account.cooling_until(model).is_some());
+    }
 }

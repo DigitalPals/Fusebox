@@ -37,6 +37,15 @@ Bundled rows have no historical start date. Earlier usage is labelled `t3_curren
 
 In particular, API-token estimates do not describe Claude Pro/Max/Ultra, ChatGPT Plus/Pro/Team, or other subscription-plan usage. API billing and subscription allowances are separate provider products. The quota meters and cooldowns on Accounts continue to represent provider-reported subscription limits; Activity does not combine those limits with API costs.
 
+### Cache savings and speed premiums
+
+Open **Cache savings and speed premiums** on Activity to compare calls in the selected range and filters. Both figures use the API rates saved with each call. They explain the estimate and do not change totals or budgets.
+
+- **Cache savings** compares the price of reading cached tokens with the price of the same number of fresh input tokens at the call's speed. It excludes cache writes.
+- **Speed premium** compares the token cost at Fast or Ultrafast with the price of the same tokens at standard speed. Each speed uses its own long-prompt rules. Older estimates that assumed the standard rate have zero speed premium. Server tool fees stay out of this comparison.
+
+Each figure shows its coverage when only some calls can be compared. A missing rate, a reported cost with no saved rates, or a call kept only as totals can leave a comparison unavailable. A known zero means the comparison was possible and the price difference was zero.
+
 ### Who used a subscription window
 
 Subscriptions run out in percent of a 5-hour or weekly window, and the providers report only the window's total. Fusebox estimates who used it. It reads the total after every Claude and ChatGPT response and from the usage endpoints, and it knows every attempt that finished on the account in between. When the reported use rises, the rise is split over the attempts that finished since the previous rise, weighted by their API list-price estimate (by weighted tokens when a model has no price). Whole-percent readings make attempts wait until the reported use actually moves; then they share it. A rise with no Fusebox attempt to explain it counts as **outside Fusebox**: claude.ai, the desktop app or another tool using the same subscription. Use already on a window when Fusebox began following it is kept apart as **before**.

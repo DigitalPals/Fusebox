@@ -545,6 +545,45 @@ fn codex_app_with(base: &str, change: impl FnOnce(&mut Config)) -> Arc<App> {
     app
 }
 
+async fn fallback_attempts(app: &App) -> Vec<crate::state::RoutingAttempt> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(log) =
+                app.stats.recent.lock().back().filter(|l| l.status == 200 && l.routing_attempts.len() > 1)
+            {
+                break log.routing_attempts.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("HTTP fallback records both attempts")
+}
+
+#[tokio::test]
+async fn rejected_socket_upgrade_keeps_its_status_beside_the_http_result() {
+    let upstream = serve(axum::Router::new().route("/responses",
+        axum::routing::get(|| async { axum::http::StatusCode::FORBIDDEN }).post(|| async {
+            let frame = json!({"type":"response.completed","response":{"id":"resp-http","status":"completed","output":[],
+                "usage":{"input_tokens":5,"output_tokens":1}}});
+            ([("content-type", "text/event-stream")], format!("data: {frame}\n\n"))
+        }))).await;
+    let app = codex_app(&upstream.url);
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let mut socket = client(&proxy).await;
+    create(&mut socket, true, "question").await;
+    assert_eq!(turn_events(&mut socket).await.last().unwrap()["type"], "response.completed");
+    let attempts = fallback_attempts(&app).await;
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(
+        (attempts[0].transport, attempts[0].status, attempts[0].failure),
+        (Some("ws"), Some(403), Some("upstream_connect"))
+    );
+    assert_eq!((attempts[1].transport, attempts[1].status), (Some("sse"), Some(200)));
+    assert!(attempts.iter().all(|a| a.destination == Some("custom")));
+    assert_eq!(app.stats.recent.lock().back().unwrap().attempts, 1);
+}
+
 #[tokio::test]
 async fn a_busy_first_frame_falls_back_to_http_but_never_after_output_or_on_a_bare_5xx() {
     let capacity = json!({"type":"error","status":429,"error":{"type":"server_error","code":"turn_rate_limit_exceeded",
@@ -599,6 +638,13 @@ async fn a_busy_first_frame_falls_back_to_http_but_never_after_output_or_on_a_ba
             let kinds: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
             assert_eq!(kinds, ["response.created", "response.output_text.delta", "response.completed"], "{name}");
             assert_eq!(http.len(), 1, "{name}");
+            let attempts = fallback_attempts(&app).await;
+            assert_eq!(attempts.len(), 2, "{name}");
+            assert_eq!(attempts[0].transport, Some("ws"));
+            assert!(attempts[0].status.is_some_and(|s| s >= 400));
+            assert_eq!(attempts[1].transport, Some("sse"));
+            assert_eq!(attempts[1].status, Some(200));
+            assert!(attempts.iter().all(|a| a.destination == Some("custom")));
             if name.starts_with("rate limit") {
                 assert_ne!(http[0], websocket[0], "{name}: a rate limit moves the turn to another account");
             }
@@ -1070,6 +1116,13 @@ async fn a_full_account_moves_a_socket_turn_or_answers_429_by_the_deadline() {
             assert_eq!(events.last().unwrap()["type"], "response.completed", "{name}: {events:?}");
             assert_eq!(http.len(), 1, "{name}");
             assert_ne!(http[0], bound, "{name}: the turn went to the account with a free slot");
+            let attempts = fallback_attempts(&app).await;
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[0].account, bound);
+            assert_eq!((attempts[0].status, attempts[0].failure), (Some(429), Some("account_busy")));
+            assert_eq!((attempts[0].destination, attempts[0].transport), (None, None));
+            assert_eq!(attempts[1].account, http[0]);
+            assert_eq!((attempts[1].transport, attempts[1].status), (Some("sse"), Some(200)));
         } else {
             let last = events.last().unwrap();
             assert_eq!((last["type"].as_str(), last["status"].as_u64()), (Some("error"), Some(429)), "{name}: {last}");
@@ -1083,4 +1136,68 @@ async fn a_full_account_moves_a_socket_turn_or_answers_429_by_the_deadline() {
         assert_eq!(turns.websocket.lock().len(), 1, "{name}: the full account took no second turn");
         drop(held);
     }
+}
+
+#[tokio::test]
+async fn a_native_turn_cannot_restore_a_pause_cleared_after_it_started() {
+    // A real permission block still applies even across a pause reset.
+    for (status, reset, paused) in [(429, true, false), (429, false, true), (403, true, true)] {
+        let release = Arc::new(Notify::new());
+        let resume = release.clone();
+        let upstream = serve(axum::Router::new().route(
+            "/responses",
+            axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| async move {
+                upgrade.on_upgrade(move |mut socket| async move {
+                    socket.next().await.unwrap().unwrap();
+                    let delta = json!({"type":"response.output_text.delta","delta":"start"});
+                    socket.send(axum::extract::ws::Message::Text(delta.to_string().into())).await.unwrap();
+                    resume.notified().await;
+                    let error = if status == 403 {
+                        json!({"code":"permission_denied","message":"not available in your region"})
+                    } else {
+                        json!({"code":"usage_limit_reached","message":"usage limit reached"})
+                    };
+                    let frame = json!({"type":"error","status":status,"error":error});
+                    socket.send(axum::extract::ws::Message::Text(frame.to_string().into())).await.unwrap();
+                })
+            }),
+        ))
+        .await;
+        let app = app(&upstream.url, true);
+        let account = app.pool.all()[0].clone();
+        let proxy = serve(crate::server::router(app.clone())).await;
+        let mut socket = client(&proxy).await;
+        create(&mut socket, true, "question").await;
+        until_event(&mut socket, "response.output_text.delta").await;
+        if reset {
+            account.state.lock().end_pause();
+        }
+        release.notify_one();
+        assert_eq!(until_event(&mut socket, "error").await["status"], status);
+        assert_eq!(account.cooling_until("gpt-6.1-sol").is_some(), paused, "{status} reset={reset}");
+    }
+}
+
+#[tokio::test]
+async fn public_socket_numbers_restart_for_each_turn_and_include_the_terminal_frame() {
+    let frames = vec![
+        json!({"type":"response.created","sequence_number":0,"response":{"id":"resp-num","status":"in_progress"}}),
+        json!({"type":"response.output_text.delta","sequence_number":1,"delta":"a"}),
+        json!({"type":"response.metadata","sequence_number":2}),
+        json!({"type":"responsesapi.websocket_timing"}),
+        json!({"type":"response.output_text.delta","sequence_number":3,"delta":"b"}),
+        json!({"type":"response.completed","sequence_number":4,"response":{"id":"resp-num","status":"completed","output":[]}}),
+    ];
+    let (upstream, _) = codex_upstream(frames.clone()).await;
+    let proxy = serve(crate::server::router(codex_app(&upstream.url))).await;
+    let mut socket = client(&proxy).await;
+    for input in ["one", "two"] {
+        create(&mut socket, true, input).await;
+        let events = turn_events(&mut socket).await;
+        assert_eq!(events.iter().map(|e| e["sequence_number"].as_u64().unwrap()).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(events[2]["delta"], "b");
+    }
+    let mut native = client_with(&proxy, &[("originator", "T3 Code")]).await;
+    create(&mut native, true, "native").await;
+    assert_eq!(turn_events(&mut native).await, frames);
 }
