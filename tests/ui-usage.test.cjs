@@ -1231,6 +1231,7 @@ test('saved prices load on demand, follow filters and ignore a late answer after
   await new Promise(setImmediate);
   const error = d.run('usageCostDetailsHTML()');
   assert.match(error, /Couldn’t load cost details/);
+  assert.match(error, /data-usage-act="refresh-costs"/);
   assert.doesNotMatch(error, /private database details|\$2\.00/);
 });
 
@@ -1293,4 +1294,51 @@ test('clearing the last filter does not announce a comparison failure before loa
   const rendered = d.run('announcements.join(" ")');
   assert.match(rendered, /Comparing saved prices/);
   assert.doesNotMatch(rendered, /Couldn’t load cost details/);
+});
+
+test('after a failed comparison the timer announces loading only when a retry is due', async () => {
+  let scans = 0;
+  const d = dashboard({ api: async url => {
+    if (!url.startsWith('/usage/cost-details')) return { combined: {} };
+    if (++scans === 1) throw new Error('timeout');
+    return { calls: 0 };
+  } });
+  d.run('Usage.folds.add("costDetails")');
+  await d.run('usageLoad()');
+  const failed = d.run('usageCostDetailsHTML()');
+  assert.match(failed, /Couldn’t load cost details/);
+  const tick = d.run('usageLoad(true)');
+  assert.equal(d.run('usageCostDetailsHTML()'), failed, 'the timer leaves the live region alone');
+  await tick;
+  assert.equal(scans, 1);
+  d.run('Usage.costUpdated -= 301000');
+  const retry = d.run('usageLoad(true)');
+  assert.match(d.run('usageCostDetailsHTML()'), /Comparing saved prices/);
+  await retry;
+  assert.equal(scans, 2);
+  assert.match(d.run('usageCostDetailsHTML()'), /No records match/);
+});
+
+test('a summary outage does not lose an interrupted comparison', async () => {
+  let offline = false;
+  const pending = pendingApi();
+  const d = dashboard({ api: (url, opts) => {
+    if (url.startsWith('/usage/cost-details')) return pending.api(url, opts);
+    if (offline && url.startsWith('/usage/dashboard')) return Promise.reject(new Error('offline'));
+    return Promise.resolve({ combined: {} });
+  } });
+  d.run('Usage.folds.add("costDetails")');
+  await d.run('usageLoad()');
+  pending.calls[0].resolve({ calls: 0 });
+  await new Promise(setImmediate);
+  await d.run('usageSetFilters({model: "gpt-6.1-sol"})');
+  offline = true;
+  await d.run('usageLoad(true)');
+  assert.ok(pending.calls[1].signal.aborted);
+  assert.equal(pending.calls.length, 2);
+  offline = false;
+  await d.run('usageLoad(true)');
+  assert.equal(pending.calls.length, 3);
+  assert.equal(pending.calls[2].endpoint, pending.calls[1].endpoint);
+  pending.calls[2].resolve({ calls: 0 });
 });

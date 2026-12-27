@@ -176,7 +176,8 @@ const Usage = {
   filters: { provider: '', model: '', account: '', client: '', entrypoint: '' },
   stack: 'provider', metric: 'cost', period: '', hoverDay: null, dim: 'model', showAll: false, clientsAll: false,
   customError: '', folds: new Set(), bars: [], barAt: null,
-  summary: null, status: null, shown: null, entrypoints: null, speed: null, costDetails: null, costQuery: null, costUpdated: 0,
+  summary: null, status: null, shown: null, entrypoints: null, speed: null,
+  costDetails: null, costQuery: null, costUpdated: 0, costPending: false,
   // While something is selected: the same period without it (the rest of each bar, and
   // the other rows to choose from).
   base: null, baseEntrypoints: null, baseSpeed: null,
@@ -267,7 +268,7 @@ function usageFoldOpen(id, open) {
   if (open) Usage.folds.add(id); else Usage.folds.delete(id);
   if (id === 'costDetails') {
     usageCancelRead(id);
-    Usage.costDetails = null; Usage.costQuery = null;
+    Usage.costDetails = null; Usage.costQuery = null; Usage.costPending = open;
     if (open && !Usage.loading) usageReadCosts(Usage.sequence);
   }
   usageRender(undefined, [id]);
@@ -541,11 +542,12 @@ function usageBarAt(i) {
 
 function usageCostDetailsHTML() {
   const d = Usage.costDetails;
-  if (!d) return Usage.loading || usageReads.has('costDetails')
+  const refresh = usageButton('refresh-costs', 'Refresh', '', Usage.costPending, 'btn sm');
+  if (!d) return Usage.costPending
     ? '<p class="note" role="status">Comparing saved prices…</p>'
-    : '<p class="note" role="status">Couldn’t load cost details. Try a shorter date range or refresh.</p>';
+    : `<p class="note" role="status">Couldn’t load cost details. Try a shorter date range or refresh.</p>${refresh}`;
   const total = d.calls;
-  const updated = Usage.costUpdated ? `<div class="u-actions"><span class="meta">Updated ${ux(usageClock(Usage.costUpdated).slice(0, 5))}</span>${usageButton('refresh-costs', 'Refresh', '', Usage.loading || usageReads.has('costDetails'), 'btn sm')}</div>` : '';
+  const updated = Usage.costUpdated ? `<div class="u-actions"><span class="meta">Updated ${ux(usageClock(Usage.costUpdated).slice(0, 5))}</span>${refresh}</div>` : '';
   if (!total) return `<p class="note">No records match these filters.</p>${updated}`;
   const figure = (title, amount, calls, explanation) => {
     const value = amount == null ? 'Unavailable' : amount > 0 && amount < 100000 ? '<$0.0001' : UsageTools.dollars(amount);
@@ -1340,7 +1342,7 @@ function usageCancelReads() {
 function usageSuspendReads() {
   ++Usage.sequence;
   usageCancelReads();
-  Usage.loading = false; Usage.loaded = false; Usage.costDetails = null;
+  Usage.loading = false; Usage.loaded = false; Usage.costDetails = null; Usage.costPending = false;
 }
 async function usageRead(field, path, sequence) {
   usageCancelRead(field);
@@ -1362,7 +1364,10 @@ async function usageRead(field, path, sequence) {
   } finally {
     const active = current();
     if (usageReads.get(field) === controller) usageReads.delete(field);
-    if (active && field === 'costDetails') Usage.costUpdated = Date.now();
+    if (active && field === 'costDetails') {
+      Usage.costPending = false;
+      Usage.costUpdated = Date.now();
+    }
     if (active) usageRender(undefined, USAGE_READ_PARTS[field]);
   }
 }
@@ -1370,20 +1375,24 @@ async function usageRead(field, path, sequence) {
 // reads finish first so this scan never occupies one of their reader slots.
 function usageReadCosts(sequence) {
   Usage.costQuery = usageQuery();
-  const read = usageRead('costDetails', `/usage/cost-details?${Usage.costQuery}`, sequence);
+  Usage.costPending = true;
+  const read = Usage.loading ? null : usageRead('costDetails', `/usage/cost-details?${Usage.costQuery}`, sequence);
   usageRender(undefined, ['costDetails']);
   return read;
 }
 async function usageLoad(automatic = false) {
   const u = Usage, sequence = ++u.sequence, on = usageFilters();
-  // A timer tick can interrupt a just-opened or manually refreshed comparison.
-  const interruptedCosts = usageReads.has('costDetails');
   usageCancelReads();
   u.loading = true; u.error = ''; u.loaded = true;
   let query;
   try {
     query = usageQuery();
     if (query !== u.costQuery) u.costDetails = null;
+    // A month may contain hundreds of thousands of price snapshots. Refresh
+    // less often than the summary, but keep a requested comparison pending
+    // until it finishes, even if a timer interrupts it or the summary fails.
+    u.costPending = u.folds.has('costDetails') &&
+      (u.costPending || !automatic || query !== u.costQuery || Date.now() - u.costUpdated >= 5 * 60000);
     usageRender(undefined, USAGE_LOAD_PARTS);
     // Each section renders as soon as its own read completes.
     await Promise.allSettled([
@@ -1400,10 +1409,7 @@ async function usageLoad(automatic = false) {
   finally {
     if (sequence === u.sequence) {
       u.loading = false;
-      // A month can have hundreds of thousands of price snapshots. Keep the
-      // last result visible and refresh it less often than the summary.
-      const due = !automatic || interruptedCosts || query !== u.costQuery || Date.now() - u.costUpdated >= 5 * 60000;
-      if (query && due && u.summary && u.folds.has('costDetails')) usageReadCosts(sequence);
+      if (query && u.costPending && u.summary) usageReadCosts(sequence);
       usageRender(undefined, USAGE_LOAD_PARTS);
     }
   }
