@@ -1207,3 +1207,40 @@ async fn malformed_and_settled_histories_count_alike_through_a_scan() {
     assert_eq!(count(&store).await, 2);
     store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn codex_archive_is_opt_in_and_counts_only_new_responses_after_a_move() {
+    let dir = TestDir::new();
+    let (active, archive) = (dir.0.join("sessions"), dir.0.join("archived_sessions"));
+    for root in [&active, &archive] {
+        fs::create_dir(root).unwrap();
+    }
+    let store = dir.store();
+    let status = status(&store).await.unwrap();
+    let candidates: Vec<_> =
+        status["candidates"].as_array().unwrap().iter().filter(|v| v["source"] == "codex").collect();
+    assert_eq!(candidates.len(), 2);
+    for (candidate, kind) in candidates.iter().zip(["sessions", "archived_sessions"]) {
+        assert_eq!(candidate["kind"], kind);
+        assert_eq!(candidate["scanned"], false);
+        if let Some(path) = candidate["root"].as_str() {
+            assert!(Path::new(path).ends_with(kind));
+        }
+    }
+    let file = active.join("rollout.jsonl");
+    write_rows(&file, &[meta("openai"), context(), modern()]);
+    configure(&store, "codex", active.to_str().unwrap(), true).await.unwrap();
+    scan(&store, None).await.unwrap();
+    assert_eq!(count(&store).await, 1);
+    let mut second = modern();
+    second["payload"]["response_id"] = "resp-two".into();
+    writeln!(fs::OpenOptions::new().append(true).open(&file).unwrap(), "{second}").unwrap();
+    fs::rename(&file, archive.join("rollout.jsonl")).unwrap();
+    scan(&store, None).await.unwrap();
+    assert_eq!(count(&store).await, 1);
+    configure(&store, "codex", archive.to_str().unwrap(), true).await.unwrap();
+    for _ in 0..2 {
+        scan(&store, None).await.unwrap();
+        assert_eq!(count(&store).await, 2);
+    }
+}

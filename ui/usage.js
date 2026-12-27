@@ -1108,15 +1108,36 @@ function usageImportHTML(source) {
   const roots = (Usage.status?.imports || []).map((item, index) => ({ item, index })).filter(({ item }) => item.source === source);
   const enabled = roots.some(({ item }) => item.enabled);
   const word = (item) => (!item.enabled ? 'Disabled' : item.state === 'attention' ? 'Needs attention' : item.last_scan_at_ms ? 'Enabled · up to date' : 'Enabled · scanning');
-  const list = roots.map(({ item, index }) => `<div class="u-import-root"><div class="statline"><span class="dot s7 ${item.enabled ? item.state === 'attention' ? 'warn' : 'ok' : 'idle'}"></span><span class="u-strong">${ux(usageSource(source))}</span><span class="grow"></span><span class="fg2">${ux(word(item))}</span></div>
+  const archived = (root) => source === 'codex' && /(?:^|[\\/])archived_sessions[\\/]?$/.test(root);
+  const title = (root) => archived(root) ? 'Codex archive' : usageSource(source);
+  const list = roots.map(({ item, index }) => `<div class="u-import-root"><div class="statline"><span class="dot s7 ${item.enabled ? item.state === 'attention' ? 'warn' : 'ok' : 'idle'}"></span><span class="u-strong">${ux(title(item.root))}</span><span class="grow"></span><span class="fg2">${ux(word(item))}</span></div>
     <span class="mono fg2 u-path">${usageSensitive(item.root)}</span>
     <span class="meta">${item.imported ? `${usageCount(item.imported)} imported · ${usageCount(item.duplicate)} duplicates · ${usageCount(item.skipped)} skipped · ${usageCount(item.unsupported)} unsupported · ${usageCount(item.failed)} failed` : 'Nothing imported yet'} · last scan ${ux(usageTime(item.last_scan_at_ms))}</span>
     ${item.last_error ? `<span class="err meta">${S.private ? 'Import error; details hidden' : ux(item.last_error)}</span>` : ''}
     <div class="u-actions">${usageButton('scan', 'Scan now', `data-source="${source}"`, !item.enabled, 'btn sm')}${usageButton('toggle-import', item.enabled ? 'Disable' : 'Enable', `data-index="${index}"`, false, 'btn sm')}</div></div>`).join('');
-  const rootPlaceholder = { claude_code: '/path/to/.claude/projects', codex: '/path/to/.codex/sessions', antigravity: '/path/to/antigravity/brain' }[source] || '/path/to/history';
-  const form = `<form data-usage-import="${source}" class="u-inline"><input name="root" type="${S.private ? 'password' : 'text'}" autocomplete="off" spellcheck="false" aria-label="${ux(usageSource(source))} root on the server" placeholder="${S.private ? 'Path hidden · enter a root' : rootPlaceholder}" value="${S.private ? '' : ux(Usage.roots[source] || '')}"${Usage.busy ? ' disabled' : ''}><button class="btn" type="submit"${Usage.busy ? ' disabled' : ''}>Enable import</button></form>`;
-  if (!roots.length) return `<div class="u-import"><div class="statline"><span class="dot s7 idle"></span><span class="u-strong">${ux(usageSource(source))}</span><span class="grow"></span><span class="fg2">Not set up</span></div>${form}</div>`;
-  return `<div class="u-import">${list}${enabled ? '' : form}</div>`;
+  const form = (key, label, placeholder, suggested = '') => {
+    const value = S.private ? '' : Usage.roots[key] ?? suggested;
+    return `<form data-usage-import="${source}" data-root-key="${key}" class="u-inline"><input name="root" type="${S.private ? 'password' : 'text'}" autocomplete="off" spellcheck="false" aria-label="${ux(label)} root on the server" placeholder="${S.private ? 'Path hidden · enter a root' : placeholder}" value="${ux(value)}"${Usage.busy ? ' disabled' : ''}><button class="btn" type="submit"${Usage.busy ? ' disabled' : ''}>Enable import</button></form>`;
+  };
+  if (source === 'codex') {
+    // Each folder is submitted separately. A configured custom Codex home is
+    // a better suggestion for its sibling than the server's default home.
+    const options = ['sessions', 'archived_sessions'].map((kind) => {
+      const archive = kind === 'archived_sessions';
+      if (roots.some(({ item }) => archived(item.root) === archive)) return '';
+      const label = archive ? 'Codex archive' : 'Codex history';
+      const other = roots.length === 1 && roots[0].item.root;
+      const candidate = Usage.status?.import_candidates?.find((c) => c.source === 'codex' && c.kind === kind);
+      const path = other && /[\\/](?:archived_)?sessions$/.test(other) ? other.replace(/(?:archived_)?sessions$/, kind) : candidate?.root || '';
+      return `<div class="u-import-root"><div class="statline"><span class="dot s7 idle"></span><span class="u-strong">${label}</span><span class="grow"></span><span class="fg2">${archive ? 'Optional' : 'Not set up'}</span></div>
+        ${archive ? '<p class="meta">Include turns saved just before a session moved to the archive. Each response counts once.</p>' : ''}
+        ${form(kind, label, '/path/to/.codex/' + kind, path)}</div>`;
+    }).join('');
+    return `<div class="u-import">${list}${options}</div>`;
+  }
+  const placeholder = { claude_code: '/path/to/.claude/projects', antigravity: '/path/to/antigravity/brain' }[source] || '/path/to/history';
+  const empty = !roots.length ? `<div class="statline"><span class="dot s7 idle"></span><span class="u-strong">${ux(usageSource(source))}</span><span class="grow"></span><span class="fg2">Not set up</span></div>` : '';
+  return `<div class="u-import">${list}${empty}${enabled ? '' : form(source, usageSource(source), placeholder)}</div>`;
 }
 // How a collector's last Antigravity quota reads went (`fusebox collector run --antigravity-quota`).
 const USAGE_QUOTA_STATE = { ok: 'read', signed_out: 'agy needs a sign-in', unavailable: 'no answer from agy' };
@@ -1169,7 +1190,7 @@ function usageFocusSelector(el) {
   const fold = el.matches?.('summary') && el.parentElement?.dataset.usageFold;
   if (fold) return `[data-usage-fold="${fold}"] > summary`;
   const form = el.closest('form');
-  if (form && el.name) return `${form.id ? `#${form.id}` : `[data-usage-import="${form.dataset.usageImport}"]`} [name="${el.name}"]`;
+  if (form && el.name) return `${form.id ? `#${form.id}` : `[data-root-key="${form.dataset.rootKey}"]`} [name="${el.name}"]`;
   return null;
 }
 // The markup each section last received; a section whose markup is unchanged is left alone.
@@ -1424,7 +1445,7 @@ function bindUsage() {
 if (typeof document !== 'undefined') {
   document.addEventListener('input', (event) => {
     const form = event.target.closest('[data-usage-import]');
-    if (form && event.target.name === 'root') Usage.roots[form.dataset.usageImport] = event.target.value;
+    if (form && event.target.name === 'root') Usage.roots[form.dataset.rootKey] = event.target.value;
     if (event.target.closest('#usage-enroll')) Usage.collectorDraft = event.target.value;
   });
   document.addEventListener('submit', (event) => {
@@ -1447,10 +1468,10 @@ if (typeof document !== 'undefined') {
       if (Usage.credential) { Usage.actionError = 'Save and dismiss the current credential before enrolling another collector.'; usageRender(); return; }
       usageMutate('/usage/collectors', { label }, (r) => { Usage.credential = r.credential || null; Usage.credentialFor = r.collector?.label || label; Usage.collectorDraft = ''; });
     } else {
-      const source = form.dataset.usageImport;
-      const root = String(values.get('root') || Usage.roots[source] || '').trim();
+      const source = form.dataset.usageImport, key = form.dataset.rootKey;
+      const root = String(values.get('root') || '').trim();
       if (!root) { Usage.actionError = 'Enter a history root on the server.'; usageRender(); return; }
-      usageMutate('/usage/imports', { source, root, enabled: true }, () => { delete Usage.roots[source]; });
+      usageMutate('/usage/imports', { source, root, enabled: true }, () => { delete Usage.roots[key]; });
     }
   });
   document.addEventListener('mouseover', (event) => {

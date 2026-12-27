@@ -301,9 +301,12 @@ pub async fn status(store: &Store) -> Result<Value> {
     let antigravity = std::env::var_os("ANTIGRAVITY_HOME")
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|p| p.join(".gemini").join("antigravity-cli").join("brain")));
-    Ok(
-        json!({"imports":imports,"candidates":[{"source":"codex","root":codex,"scanned":false},{"source":"claude_code","root":claude,"scanned":false},{"source":"antigravity","root":antigravity,"scanned":false}]}),
-    )
+    Ok(json!({"imports":imports,"candidates":[
+        {"source":"codex","kind":"sessions","root":codex.as_ref().map(|p| p.join("sessions")),"scanned":false},
+        {"source":"codex","kind":"archived_sessions","root":codex.as_ref().map(|p| p.join("archived_sessions")),"scanned":false},
+        {"source":"claude_code","root":claude,"scanned":false},
+        {"source":"antigravity","root":antigravity,"scanned":false}
+    ]}))
 }
 #[derive(Clone)]
 struct Root {

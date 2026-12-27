@@ -1142,3 +1142,22 @@ test('the usage history repaints itself wherever it is, but not under someone ty
   assert.equal(box.writes, 2, 'what they asked for does not');
   assert.match(box.html, /Not everything could be recorded/);
 });
+
+test('Codex active and archived folders have independent opt-ins, drafts and private fields', () => {
+  const d = dashboard();
+  d.seed({ status: { imports: [], import_candidates: ['sessions', 'archived_sessions'].map(kind => ({ source: 'codex', kind, root: '/home/me/.codex/' + kind })) } });
+  const html = () => d.run('usageImportHTML("codex")');
+  assert.equal((html().match(/data-usage-import="codex"/g) || []).length, 2);
+  assert.match(html(), /value="\/home\/me\/.codex\/sessions"/);
+  assert.match(html(), /value="\/home\/me\/.codex\/archived_sessions"/);
+  d.run('Usage.status.imports.push({source:"codex",root:"/other/sessions",enabled:true})');
+  assert.equal((html().match(/data-usage-import="codex"/g) || []).length, 1);
+  assert.match(html(), /value="\/other\/archived_sessions"/);
+  d.run('Usage.roots.archived_sessions = "/draft/archive"');
+  assert.match(html(), /value="\/draft\/archive"/);
+  d.run('S.private = true');
+  assert.doesNotMatch(html(), /\/draft|\/other|\/home/);
+  d.run('Usage.status.imports.push({source:"codex",root:"/other/archived_sessions",enabled:false})');
+  assert.doesNotMatch(html(), /data-usage-import=/);
+  assert.match(html(), /Codex archive/);
+});
