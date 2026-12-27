@@ -1025,8 +1025,8 @@ function configValidate() {
     if (r.kind === 'number' && !r.disabled && r.path[0] in changed && !configEqual(configGet(r.path), configGet(r.path, c.saved))) {
       const n = configGet(r.path);
       const [min, max] = [r.min || 0, r.max ?? Infinity].map((x) => (r.scale ? Number((x / r.scale).toPrecision(3)) : x));
-      const least = min > 0 && min < 0.01 ? 'above 0' : `from ${min}`;
-      if (!Number.isInteger(n) || n < (r.min || 0) || n > (r.max ?? Infinity)) invalid(r.path, max === Infinity ? `Enter ${min === 0 ? 'a number, 0 or more' : `${min} or more`}.` : `Enter a number ${least} to ${max}.`);
+      const range = min > 0 && min < 0.01 ? `Enter a number above 0, at most ${max}.` : `Enter a number from ${min} to ${max}.`;
+      if (!Number.isInteger(n) || n < (r.min || 0) || n > (r.max ?? Infinity)) invalid(r.path, max === Infinity ? `Enter ${min === 0 ? 'a number, 0 or more' : `${min} or more`}.` : range);
     } else if (r.kind === 'text' && r.required && r.path[0] in changed && r.path[0] !== 'window-starter' && !String(configGet(r.path) ?? '').trim()) invalid(r.path, 'Fill this in.');
   }
   if ('host' in changed && v.host) {

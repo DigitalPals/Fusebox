@@ -630,7 +630,7 @@ function flushRequests() {
     patchModelFailures();
   }
   if (on(S.drawer)) loadActivity(S.drawer);
-  clientsRequests(logs);
+  if (typeof clientsRequests === 'function') clientsRequests(logs);
 }
 
 function usageState(r) {
