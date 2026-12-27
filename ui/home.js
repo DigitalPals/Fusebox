@@ -231,8 +231,8 @@ function limitBarHTML(s, label, resetsAt = '') {
   const left = s.spent ? 0 : s.left;
   // One that runs out is all in one colour: that nothing stays is said beside it.
   const stays = s.likely == null || s.out ? left : Math.min(left, s.likely);
-  // Without a forecast the colour goes by what is left; with one, by whether it lasts.
-  const cls = s.spent ? 'err' : s.out ? 'warn' : s.f ? '' : s.q.cls;
+  // Bars turn orange only when under 15% is left (red when used up).
+  const cls = s.spent ? 'err' : left < 15 ? 'warn' : '';
   const text = `${quotaPercent(left)} left${s.out ? ', likely to run out before it resets' : s.f ? `, likely ${quotaPercent(s.likely)} when it resets` : ''}`;
   return `<span class="lbar ${cls}" role="meter" aria-label="${esc(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(left)}" aria-valuetext="${esc(text)}"${resetsAt ? ` data-quota-reset="${esc(resetsAt)}"` : ''}>${blocksHTML(left, left - stays)}</span>`;
 }
