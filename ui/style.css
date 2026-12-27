@@ -1232,7 +1232,6 @@ button.u-sp-row:hover { background: var(--row-hover); }
   .bar .search-text { display: none; }
 }
 @media (max-width: 759px) {
-  .mtabs { grid-template-columns: repeat(6, 1fr); }
   .usage-page, .usage-results { gap: 20px; }
   .u-head { gap: 10px; }
   .u-range { display: flex; width: 100%; border-radius: 8px; }
@@ -1440,6 +1439,7 @@ button.u-sp-row:hover { background: var(--row-hover); }
 .acc-state.warn { color: var(--warn); } .acc-state.err { color: var(--err); } .acc-state.dim { color: var(--fg-3); }
 .c-five, .c-week { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .acc-row .none { font-size: 13px; }
+.acc-row .on-phone { display: none; }
 
 /* one limit: what is left, when it resets, and what is likely to happen before then */
 .lim { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 13px; }
@@ -1531,6 +1531,10 @@ button.u-sp-row:hover { background: var(--row-hover); }
   .acc-row .c-five { grid-column: 1; } .acc-row .c-week { grid-column: 2 / 4; } .acc-row .c-both { grid-column: 1 / 4; }
   .acc-row .c-five > .lim:first-child .nm, .acc-row .c-week > .lim:first-child .nm { position: static; width: auto; height: auto; clip-path: none; }
   .acc-row .lim-top { flex-wrap: wrap; gap: 0 6px; } .acc-row .lim-top .nm { flex-basis: 100%; } .acc-row .lim-top .rs { flex-basis: 100%; margin: 0; }
+  /* Without a 5-hour limit the week gets the whole width, and the plan's line says why. */
+  .acc-row .on-phone { display: inline; }
+  .acc-row.solo .c-five { display: none; } .acc-row.solo .c-week { grid-column: 1 / 4; }
+  .acc-row.solo .lim-top { flex-wrap: nowrap; } .acc-row.solo .lim-top .nm, .acc-row.solo .lim-top .rs { flex-basis: auto; } .acc-row.solo .lim-top .rs { margin-left: auto; }
   .today { grid-template-columns: minmax(0, 1fr); padding: 14px; }
   .btn { height: 42px; } .btn.sm { min-height: 38px; }
   .seg button { min-height: 38px; }

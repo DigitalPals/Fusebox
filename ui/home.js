@@ -247,7 +247,7 @@ function accountWhoHTML(a, detail) {
 }
 
 function subRowHTML(a) {
-  const name = `${esc(serviceName(a))}${a.quota?.subscription_inactive ? ' · subscription inactive' : ''}${a.watch ? ` · ${esc(watchReadText(a))}` : ''}`;
+  const name = `${esc(serviceName(a))}${a.quota?.subscription_inactive ? ' · subscription inactive' : ''}${a.watch ? ` · ${esc(watchReadText(a))}` : ''}${noShortLimit(a) ? '<span class="on-phone"> · no 5-hour limit</span>' : ''}`;
   const short = windowOf(a, true);
   const long = windowOf(a, false);
   const limitsOnly = !a.quota?.windows?.length && a.quota?.limits?.length;
@@ -257,7 +257,7 @@ function subRowHTML(a) {
   const five = short ? limitHTML(a, short, windowTitle(short)) : noShortLimit(a) ? '<span class="dim none">No 5-hour limit</span>' : limitHTML(a, null, '5-hour');
   const cells = limitsOnly ? `<div class="c-both">${quotaLimitsHTML(a, true)}</div>`
     : `<div class="c-five">${five}${extra('five')}</div><div class="c-week">${long ? limitHTML(a, long, windowTitle(long)) : limitHTML(a, null, 'Weekly')}${extra('week')}</div>`;
-  return `<div class="acc-row click${a.disabled ? ' off' : ''}" role="listitem" data-open="${esc(a.id)}">${accountWhoHTML(a, name)}${cells}<span class="chev" aria-hidden="true">${ICON.chev}</span></div>`;
+  return `<div class="acc-row click${a.disabled ? ' off' : ''}${!limitsOnly && !short && noShortLimit(a) && !extra('five') ? ' solo' : ''}" role="listitem" data-open="${esc(a.id)}">${accountWhoHTML(a, name)}${cells}<span class="chev" aria-hidden="true">${ICON.chev}</span></div>`;
 }
 
 function otherRowHTML(a) {
