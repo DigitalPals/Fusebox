@@ -606,6 +606,7 @@ impl Drop for QuotaGuard {
             }
             let mut st = a.state.lock();
             st.quota_epoch += 1;
+            st.reset_epoch += 1;
             st.quota_refreshing = false;
         }
     }

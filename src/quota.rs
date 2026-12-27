@@ -1112,12 +1112,17 @@ pub fn usage(st: &mut crate::accounts::AccountState, provider: Provider, value: 
 /// Meta streams report subscription use as a `response.subscription_usage`
 /// frame: a partial observation like Claude's headers, so it updates the
 /// windows without claiming a usage-endpoint refresh.
+#[cfg(test)]
 pub fn observe_meta_frame(acct: &Account, v: &Value) {
+    observe_meta_frame_for(acct, v, acct.attempt_epoch());
+}
+
+pub fn observe_meta_frame_for(acct: &Account, v: &Value, epoch: crate::accounts::AttemptEpoch) {
     if v["type"] != "response.subscription_usage" {
         return;
     }
     let reading = readings::meta(v);
-    let mut st = acct.state.lock();
+    let Some(mut st) = acct.attempt_state(epoch) else { return };
     if reading.tier.is_some() {
         st.quota.meta_tier = reading.tier;
     }

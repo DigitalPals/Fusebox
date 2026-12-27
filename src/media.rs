@@ -294,13 +294,13 @@ async fn send_checked(
     for (k, v) in headers {
         rb = rb.header(k.as_str(), v.as_str());
     }
-    let epoch = acct.quota_epoch();
+    let epoch = acct.attempt_epoch();
     let resp = rb
         .json(body)
         .send()
         .await
         .map_err(|e| MediaError::from(fail(502, format!("upstream connection failed: {e}"))))?;
-    crate::quota::observe(acct, resp.headers(), epoch);
+    crate::quota::observe(acct, resp.headers(), epoch.quota);
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let response_headers = resp.headers().clone();
@@ -316,6 +316,7 @@ async fn send_checked(
         {
             crate::proxy::mark_quota_exhausted(
                 acct,
+                epoch,
                 body["model"].as_str().unwrap_or_default(),
                 &response_headers,
                 &text,
@@ -738,7 +739,7 @@ where
         match op(acct.clone(), upstream_model.clone()).await {
             Ok(v) => {
                 tracker.observe_wire(&v);
-                acct.record_ok();
+                acct.record_ok_for(tracker.epoch);
                 let usage = Usage {
                     input: v["usage"]["input_tokens"].as_u64().unwrap_or(0),
                     output: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
@@ -777,6 +778,7 @@ where
                 if crate::proxy::quota_exhausted(&acct, &model, status, &body.to_string()) {
                     crate::proxy::mark_quota_exhausted(
                         &acct,
+                        tracker.epoch,
                         &model,
                         &reqwest::header::HeaderMap::new(),
                         &body.to_string(),
@@ -788,7 +790,12 @@ where
                     .then(|| crate::antigravity::hold_of(&body.to_string()))
                     .flatten();
                 match status {
-                    429 => acct.rate_limit(&model, Utc::now() + Duration::seconds(60), &format!("429: {msg}")),
+                    429 => acct.rate_limit_for(
+                        tracker.epoch,
+                        &model,
+                        Utc::now() + Duration::seconds(60),
+                        &format!("429: {msg}"),
+                    ),
                     // As for chat: Google holds the account out, or doesn't offer it this model.
                     403 if google_hold.is_some() => {
                         acct.hold_for_google(google_hold.expect("checked"));

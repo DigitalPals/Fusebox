@@ -1084,3 +1084,33 @@ async fn a_full_account_moves_a_socket_turn_or_answers_429_by_the_deadline() {
         drop(held);
     }
 }
+
+#[tokio::test]
+async fn a_native_turn_cannot_restore_a_pause_cleared_after_it_started() {
+    let release = Arc::new(Notify::new());
+    let resume = release.clone();
+    let upstream = serve(axum::Router::new().route("/responses",
+        axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| async move {
+            upgrade.on_upgrade(move |mut socket| async move {
+                socket.next().await.unwrap().unwrap();
+                for frame in [
+                    json!({"type":"response.output_text.delta","delta":"start"}),
+                    json!({"type":"error","status":429,"error":{"code":"usage_limit_reached","message":"usage limit reached"}}),
+                ] {
+                    if frame["type"] == "error" { resume.notified().await; }
+                    socket.send(axum::extract::ws::Message::Text(frame.to_string().into())).await.unwrap();
+                }
+            })
+        })
+    )).await;
+    let app = app(&upstream.url, true);
+    let account = app.pool.all()[0].clone();
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let mut socket = client(&proxy).await;
+    create(&mut socket, true, "question").await;
+    until_event(&mut socket, "response.output_text.delta").await;
+    account.state.lock().end_pause();
+    release.notify_one();
+    assert_eq!(until_event(&mut socket, "error").await["status"], 429);
+    assert!(account.cooling_until("gpt-6.1-sol").is_none());
+}

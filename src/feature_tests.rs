@@ -3321,3 +3321,52 @@ async fn client_keys_auth_agrees_with_client_keys_open_across_modes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ending_a_pause_outlives_pending_http_and_stream_refusals() {
+    for stream_error in [false, true] {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (entered, resume) = (started.clone(), release.clone());
+        let provider = serve(axum::Router::new().route(
+            "/responses",
+            post(move || {
+                let (entered, resume) = (entered.clone(), resume.clone());
+                async move {
+                    entered.notify_one();
+                    resume.notified().await;
+                    let error = json!({"code":"usage_limit_reached","message":"usage limit reached"});
+                    if stream_error {
+                        let event = json!({"type":"error","status":429,"error":error});
+                        ([("content-type", "text/event-stream")], format!("data: {event}\n\n")).into_response()
+                    } else {
+                        (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "300")], Json(json!({"error":error})))
+                            .into_response()
+                    }
+                }
+            }),
+        ))
+        .await;
+        let s = setup(|cfg, _| {
+            cfg.codex_api_key.truncate(1);
+            cfg.codex_api_key[0].base_url = Some(provider.url.clone());
+        })
+        .await;
+        let account = s.app.pool.all()[0].clone();
+        let model = "gpt-6.1-sol";
+        let reset = async {
+            tokio::time::timeout(Duration::from_secs(5), started.notified()).await.unwrap();
+            account.exhaust(model, chrono::Utc::now() + chrono::Duration::minutes(5), "spent");
+            let url = format!("{}/api/accounts/{}/reset", s.proxy.url, account.id);
+            reqwest::Client::new().post(url).send().await.unwrap().error_for_status().unwrap();
+            release.notify_one();
+        };
+        let ((status, text), ()) = tokio::join!(ask(&s, "client", model, &[]), reset);
+        assert_eq!(status, 429, "{text}");
+        assert!(account.cooling_until(model).is_none());
+        assert_eq!(s.app.stats.recent.lock().front().unwrap().status, 429);
+        release.notify_one();
+        assert_eq!(ask(&s, "client", model, &[]).await.0, 429);
+        assert!(account.cooling_until(model).is_some());
+    }
+}

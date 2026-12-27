@@ -11,7 +11,7 @@ use chrono::{Duration, Utc};
 use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
 
-use crate::accounts::{Account, Pick, Provider};
+use crate::accounts::{Account, AttemptEpoch, Pick, Provider};
 use crate::formats::{self, WireFrame as Frame};
 use crate::ir::{self, Aggregate, Event, Format, Reasoning, Request, Usage};
 use crate::lazy_json::LazyBody;
@@ -527,6 +527,7 @@ fn observe_advisor((owners, account): &AdvisorTap, value: &Value) {
 /// The same upstream value feeds accounting and sanitized cache diagnostics.
 #[derive(Clone)]
 struct WireTap {
+    epoch: AttemptEpoch,
     usage: Option<crate::usage::capture::Capture>,
     diagnostics: crate::cache::DiagnosticObserver,
     advisor: Option<AdvisorTap>,
@@ -560,6 +561,7 @@ impl WireTap {
 
 /// Records the request in stats when finished (or dropped mid-stream).
 pub struct Tracker {
+    pub(crate) epoch: AttemptEpoch,
     app: Arc<App>,
     log: RequestLog,
     started: Instant,
@@ -621,6 +623,7 @@ impl Tracker {
         app.stats.active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             app: app.clone(),
+            epoch: AttemptEpoch::default(),
             analytics: Some(crate::usage::capture::RequestUsage::new(app.usage.clone(), model)),
             downstream: crate::diagnostics::Downstream::current(),
             logical_final: true,
@@ -712,6 +715,7 @@ impl Tracker {
         self.account_attempt(acct);
     }
     fn account_attempt(&mut self, acct: &Arc<Account>) {
+        self.epoch = acct.attempt_epoch();
         self.suppress_account_effects = false;
         self.cache_diagnostics.reset();
         self.load = Some(crate::accounts::RequestLoad::new(acct));
@@ -866,6 +870,7 @@ impl Tracker {
     }
     fn wire_tap(&self) -> WireTap {
         WireTap {
+            epoch: self.epoch,
             usage: self.usage_tap(),
             diagnostics: self.cache_diagnostics.clone(),
             advisor: self.advisor.clone(),
@@ -961,7 +966,7 @@ impl Tracker {
 
     fn observe_quota_value(&self, value: &Value) {
         if let Some(acct) = &self.acct {
-            observe_quota_value(acct, &self.log.model, value);
+            observe_quota_value(acct, self.epoch, &self.log.model, value);
         }
     }
 
@@ -1037,7 +1042,7 @@ impl Tracker {
             if let Some(message) = &self.log.error
                 && quota_exhausted(a, &self.log.model, status, message)
             {
-                mark_quota_exhausted(a, &self.log.model, &reqwest::header::HeaderMap::new(), message);
+                mark_quota_exhausted(a, self.epoch, &self.log.model, &reqwest::header::HeaderMap::new(), message);
             }
             let mut st = a.state.lock();
             if status < 400
@@ -1927,19 +1932,22 @@ const LONE_STALL_FACTOR: u32 = 2;
 /// account may well answer them, so the stall is just shown on the account. True if paused.
 fn bench_stalled(
     app: &App,
-    acct: &Account,
+    attempt: (&Account, AttemptEpoch),
     model: &str,
     only: Option<&crate::accounts::Only>,
     unreachable: &[String],
     message: &str,
     codex_client: bool,
 ) -> bool {
+    let (acct, epoch) = attempt;
     let exclude: Vec<String> = std::iter::once(acct.id.clone()).chain(unreachable.iter().cloned()).collect();
     if another_account_free(app, model, only, &exclude, codex_client) {
-        acct.stall(model, Utc::now() + Duration::minutes(STALL_PAUSE_MINUTES), message);
+        acct.stall_for(epoch, model, Utc::now() + Duration::minutes(STALL_PAUSE_MINUTES), message);
         true
     } else {
-        acct.state.lock().set_error(message);
+        if let Some(mut st) = acct.attempt_state(epoch) {
+            st.set_error(message);
+        }
         false
     }
 }
@@ -2056,7 +2064,13 @@ fn xai_free_usage_reset_after(headers: &reqwest::header::HeaderMap, body: &str) 
     reset_after(headers, body)
 }
 
-pub fn mark_quota_exhausted(acct: &Account, model: &str, headers: &reqwest::header::HeaderMap, body: &str) {
+pub fn mark_quota_exhausted(
+    acct: &Account,
+    epoch: AttemptEpoch,
+    model: &str,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) {
     let xai_free = xai_free_usage_exhausted(acct.provider, body);
     let default_wait = if xai_free { Duration::hours(24) } else { Duration::minutes(5) };
     let until = acct
@@ -2068,27 +2082,27 @@ pub fn mark_quota_exhausted(acct: &Account, model: &str, headers: &reqwest::head
         && acct.watch.is_none()
         && body.to_ascii_lowercase().contains("quota_exhausted")
     {
-        acct.exhaust_antigravity_family(model, until, &reason);
+        acct.exhaust_antigravity_family(epoch, model, until, &reason);
     } else {
-        acct.exhaust(model, until, &reason);
+        acct.exhaust_for(epoch, model, until, &reason);
     }
 }
 
-fn observe_quota_value(acct: &Account, model: &str, v: &Value) {
+fn observe_quota_value(acct: &Account, epoch: AttemptEpoch, model: &str, v: &Value) {
     if let Value::Array(items) = v {
         for item in items {
-            observe_quota_value(acct, model, item);
+            observe_quota_value(acct, epoch, model, item);
         }
         return;
     }
     if acct.provider == Provider::Meta {
-        crate::quota::observe_meta_frame(acct, v);
+        crate::quota::observe_meta_frame_for(acct, v, epoch);
     }
     let error = if v["response"]["error"].is_object() { &v["response"]["error"] } else { &v["error"] };
     if error.is_object() {
         let status = v["status"].as_u64().unwrap_or(429) as u16;
         if quota_exhausted(acct, model, status, &error.to_string()) {
-            mark_quota_exhausted(acct, model, &reqwest::header::HeaderMap::new(), &error.to_string());
+            mark_quota_exhausted(acct, epoch, model, &reqwest::header::HeaderMap::new(), &error.to_string());
         }
     }
 }
@@ -2279,8 +2293,8 @@ fn bearer(headers: &[(String, String)]) -> Option<&str> {
     value.strip_prefix("Bearer ")
 }
 
-fn backoff(acct: &Account) -> chrono::DateTime<Utc> {
-    let mut st = acct.state.lock();
+fn backoff(acct: &Account, epoch: AttemptEpoch) -> chrono::DateTime<Utc> {
+    let Some(mut st) = acct.attempt_state(epoch) else { return Utc::now() };
     st.strikes = st.strikes.saturating_add(1);
     let secs = (30u64 << (st.strikes - 1).min(6)).min(30 * 60);
     Utc::now() + Duration::seconds(secs as i64)
@@ -3866,7 +3880,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         let (acct, upstream_model) = (selected.account, selected.model);
         // Consumed on this attempt only so refresh/connect/timeout failovers never leak it.
         let compression_latch = pending_compression_latch.take().filter(|(id, _)| id == &acct.id);
-        let quota_epoch = acct.quota_epoch();
+        tracker.epoch = acct.attempt_epoch();
+        let epoch = tracker.epoch;
         let provider = acct.provider;
         // An API-key dashboard probe is pinned and cannot retry. OAuth probes
         // still need the original body if refreshing a refused token succeeds.
@@ -4048,7 +4063,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             }
             let msg = stalled_message(first_token);
             tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_stalled"));
-            let benched = bench_stalled(&app, &acct, &model, only.as_ref(), &residency_excluded, &msg, codex_client);
+            let benched =
+                bench_stalled(&app, (&acct, epoch), &model, only.as_ref(), &residency_excluded, &msg, codex_client);
             tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                 benched, "upstream sent nothing before the first-token deadline; trying another account");
             app.broadcast("accounts", Value::Null);
@@ -4096,7 +4112,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         if let Some(c) = tracker.usage_tap() {
             c.headers(resp.headers(), status);
         }
-        crate::quota::observe(&acct, resp.headers(), quota_epoch);
+        crate::quota::observe(&acct, resp.headers(), epoch.quota);
         if !resp.status().is_success() {
             let headers = resp.headers().clone();
             let text = match read_bounded_error_body(resp).await {
@@ -4227,8 +4243,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             if status == 429
                 && let Some(until) = claude_fable_weekly_until(&acct, &headers)
             {
-                acct.exhaust(&model, until, &format!("Fable weekly limit reached: {msg}"));
-                acct.name_limit(&model, until, "seven_day_overage_included", until);
+                acct.exhaust_for(epoch, &model, until, &format!("Fable weekly limit reached: {msg}"));
+                acct.name_limit_for(epoch, &model, until, "seven_day_overage_included", until);
                 app.broadcast("accounts", Value::Null);
                 tried.push(acct.id.clone());
                 last_error = Some((status, client_body));
@@ -4271,11 +4287,11 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 return Reply::Error(status, body);
             }
             if quota_exhausted(&acct, &model, status, &text) {
-                mark_quota_exhausted(&acct, &model, &headers, &text);
+                mark_quota_exhausted(&acct, epoch, &model, &headers, &text);
                 if let (Some((claim, resets)), Some(until)) =
                     (claimed_limit(&acct, &headers), acct.cooling_until(&model))
                 {
-                    acct.name_limit(&model, until, claim, resets);
+                    acct.name_limit_for(epoch, &model, until, claim, resets);
                 }
                 app.broadcast("accounts", Value::Null);
                 tried.push(acct.id.clone());
@@ -4284,7 +4300,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             }
             if credit_exhausted(&acct, status, &msg) {
                 let reason = format!("API credit balance too low: {msg}");
-                acct.refuse(Utc::now() + Duration::minutes(30), &reason, status, &msg);
+                acct.refuse_for(epoch, Utc::now() + Duration::minutes(30), &reason, status, &msg);
                 app.broadcast("accounts", Value::Null);
                 tried.push(acct.id.clone());
                 last_error = Some((status, client_body));
@@ -4335,7 +4351,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 // Still busy: step aside briefly, without the escalating backoff. A capacity
                 // shortage only fails this request; the account's other sessions carry on.
                 if status == 429 && !at_capacity(status, &text) {
-                    acct.rate_limit(&model, Utc::now() + Duration::seconds(15), &format!("429: {msg}"));
+                    acct.rate_limit_for(epoch, &model, Utc::now() + Duration::seconds(15), &format!("429: {msg}"));
                 } else {
                     acct.state
                         .lock()
@@ -4354,12 +4370,13 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     // Quota exhaustion was handled above; this is a rate limit. A per-minute
                     // limit waits its own short Retry-After and names no subscription window.
                     let per_minute = claude_per_minute_until(provider, &headers, &text);
-                    let until = per_minute.or_else(|| reset_after(&headers, &text)).unwrap_or_else(|| backoff(&acct));
-                    acct.rate_limit(&model, until, &format!("429: {msg}"));
+                    let until =
+                        per_minute.or_else(|| reset_after(&headers, &text)).unwrap_or_else(|| backoff(&acct, epoch));
+                    acct.rate_limit_for(epoch, &model, until, &format!("429: {msg}"));
                     if per_minute.is_none()
                         && let Some((claim, resets)) = claimed_limit(&acct, &headers)
                     {
-                        acct.name_limit(&model, until, claim, resets);
+                        acct.name_limit_for(epoch, &model, until, claim, resets);
                     }
                     app.broadcast("accounts", Value::Null);
                 }
@@ -4591,7 +4608,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     for sse in &events {
                         if let Ok(value) = serde_json::from_slice::<Value>(&sse.data) {
                             if provider == Provider::Meta {
-                                crate::quota::observe_meta_frame(&acct, &value);
+                                crate::quota::observe_meta_frame_for(&acct, &value, epoch);
                             }
                             tap.wire(&value);
                         }
@@ -4677,12 +4694,18 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     {
                         mark_quota_exhausted(
                             &acct,
+                            epoch,
                             &model,
                             &stream_headers,
                             first_error.as_ref().map_or(message.as_str(), |e| e.raw.as_str()),
                         );
                     } else if status == 429 && !capacity {
-                        acct.rate_limit(&model, Utc::now() + Duration::seconds(30), &format!("429: {message}"));
+                        acct.rate_limit_for(
+                            epoch,
+                            &model,
+                            Utc::now() + Duration::seconds(30),
+                            &format!("429: {message}"),
+                        );
                     } else if matches!(status, 429 | 500 | 502 | 503 | 529) {
                         acct.state
                             .lock()
@@ -4766,7 +4789,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             }
             let msg = stalled_message(first_token);
             tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_stalled"));
-            let benched = bench_stalled(&app, &acct, &model, only.as_ref(), &residency_excluded, &msg, codex_client);
+            let benched =
+                bench_stalled(&app, (&acct, epoch), &model, only.as_ref(), &residency_excluded, &msg, codex_client);
             tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                         benched, "upstream stream stayed silent past the first-token deadline; trying another account");
             if let Some(c) = tracker.usage_tap() {
@@ -4777,7 +4801,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             last_error = Some((504, formats::error_body(call.format, 504, &msg)));
             continue;
         }
-        acct.record_ok();
+        acct.record_ok_for(epoch);
         let account = acct.label.clone();
         let req = Arc::new(memo.parsed.take().unwrap_or_default());
 
@@ -5262,7 +5286,7 @@ fn full_events(
         let reject_empty_incomplete = acct.provider == Provider::Codex && acct.is_oauth();
         let evs = match json_or_text(body) {
             Ok(v) => {
-                observe_quota_value(&acct, &model, &v);
+                observe_quota_value(&acct, usage_tap.epoch, &model, &v);
                 usage_tap.wire(&v);
                 checked_full_events(native, &v, reject_empty_incomplete)
             }
@@ -5398,7 +5422,7 @@ fn sse_events(
 /// Quota, usage and the stream parser all read the event's JSON: parse it once, here.
 fn observe_sse(acct: &Account, model: &str, usage_tap: &WireTap, sse: &crate::sse::ByteEvent) -> Option<Value> {
     let v = serde_json::from_slice::<Value>(&sse.data).ok()?;
-    observe_quota_value(acct, model, &v);
+    observe_quota_value(acct, usage_tap.epoch, model, &v);
     usage_tap.wire(&v);
     Some(v)
 }
@@ -6043,7 +6067,7 @@ mod tests {
         let acct = pool.all().remove(0);
         let refusal = r#"{"type":"error","error":{"type":"rate_limit_error","message":"weekly limit"}}"#;
         assert!(quota_exhausted(&acct, "claude-opus-5-5", 429, refusal));
-        mark_quota_exhausted(&acct, "claude-opus-5-5", &overage, refusal);
+        mark_quota_exhausted(&acct, acct.attempt_epoch(), "claude-opus-5-5", &overage, refusal);
         let until = acct.exhausted_until("claude-opus-5-5").unwrap();
         assert!(until <= Utc::now() + Duration::minutes(5), "{until}");
     }
@@ -7812,14 +7836,14 @@ mod fast_relay_tests {
         // Honors upstream Retry-After when present.
         let mut with_retry = reqwest::header::HeaderMap::new();
         with_retry.insert("retry-after", "3600".parse().unwrap());
-        mark_quota_exhausted(&acct, "grok-4.7", &with_retry, body_code);
+        mark_quota_exhausted(&acct, acct.attempt_epoch(), "grok-4.7", &with_retry, body_code);
         let until = acct.exhausted_until("grok-4.7").unwrap();
         let secs = (until - Utc::now()).num_seconds();
         assert!((3500..=3610).contains(&secs), "expected ~3600s, got {secs}s");
 
         // Falls back to 24 hours when no upstream reset timestamp is given.
         acct.state.lock().quota_cooldowns.clear();
-        mark_quota_exhausted(&acct, "grok-4.7", &reqwest::header::HeaderMap::new(), body_phrase);
+        mark_quota_exhausted(&acct, acct.attempt_epoch(), "grok-4.7", &reqwest::header::HeaderMap::new(), body_phrase);
         let until = acct.exhausted_until("grok-4.7").unwrap();
         let secs = (until - Utc::now()).num_seconds();
         assert!((86_300..=86_410).contains(&secs), "expected ~24h (86400s), got {secs}s");
@@ -7848,7 +7872,13 @@ mod fast_relay_tests {
 
         let body = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"QUOTA_EXHAUSTED"}}"#;
         assert!(quota_exhausted(&acct, "gemini-4-neon-high", 429, body));
-        mark_quota_exhausted(&acct, "gemini-4-neon-high", &reqwest::header::HeaderMap::new(), body);
+        mark_quota_exhausted(
+            &acct,
+            acct.attempt_epoch(),
+            "gemini-4-neon-high",
+            &reqwest::header::HeaderMap::new(),
+            body,
+        );
 
         // Every sibling in GeminiOther is cooled, while Argon, Carbon, and 3p Claude/GPT stay free.
         assert!(acct.cooling_until("gemini-4-neon-high").is_some());
@@ -7861,13 +7891,19 @@ mod fast_relay_tests {
         assert!(acct.cooling_until("claude-opus-5-5").is_none());
 
         // Cooling Argon cools sibling Argon models without cooling Carbon or 3p.
-        mark_quota_exhausted(&acct, "gemini-4-argon-high", &reqwest::header::HeaderMap::new(), body);
+        mark_quota_exhausted(
+            &acct,
+            acct.attempt_epoch(),
+            "gemini-4-argon-high",
+            &reqwest::header::HeaderMap::new(),
+            body,
+        );
         assert!(acct.cooling_until("gemini-4-argon-low").is_some());
         assert!(acct.cooling_until("gemini-4-carbon-high").is_none());
         assert!(acct.cooling_until("claude-opus-5-5").is_none());
 
         // Cooling 3p Claude cools sibling Claude & GPT models without cooling Carbon.
-        mark_quota_exhausted(&acct, "claude-opus-5-5", &reqwest::header::HeaderMap::new(), body);
+        mark_quota_exhausted(&acct, acct.attempt_epoch(), "claude-opus-5-5", &reqwest::header::HeaderMap::new(), body);
         assert!(acct.cooling_until("claude-sonnet-5-5").is_some());
         assert!(acct.cooling_until("gpt-oss-120b-medium").is_some());
         assert!(acct.cooling_until("gemini-4-carbon-high").is_none());
@@ -8227,6 +8263,7 @@ mod fast_relay_tests {
         // signatures are remembered for account isolation.
         let owners = Arc::new(crate::state::SignatureOwners::default());
         let tap = WireTap {
+            epoch: AttemptEpoch::default(),
             usage: None,
             diagnostics: crate::cache::DiagnosticObserver::default(),
             advisor: None,

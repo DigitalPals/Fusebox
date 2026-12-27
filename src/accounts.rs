@@ -641,6 +641,14 @@ pub struct LimitClaim {
     resets: DateTime<Utc>,
 }
 
+/// Captured once per upstream attempt. Polls supersede readings, but only
+/// a reset or a different credential supersedes an explicit refusal.
+#[derive(Clone, Copy, Default)]
+pub struct AttemptEpoch {
+    pub quota: u64,
+    reset: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct AccountState {
     pub latency: HashMap<(String, crate::latency::Context), crate::latency::Sample>,
@@ -669,6 +677,7 @@ pub struct AccountState {
     /// banked reset or a fresh usage poll clears it; sessions move off it.
     pub quota_cooldowns: HashMap<String, DateTime<Utc>>,
     pub quota_epoch: u64,
+    pub reset_epoch: u64,
     /// Fingerprint bound to the quota and attribution under this same lock.
     pub credential_identity: String,
     /// Changes only when the credential's identity changes, so old attempts and
@@ -714,6 +723,19 @@ pub struct AccountState {
 }
 
 impl AccountState {
+    pub fn end_pause(&mut self) {
+        self.quota_epoch += 1;
+        self.reset_epoch += 1;
+        self.cooldowns.clear();
+        self.quota_cooldowns.clear();
+        self.limit_pauses.clear();
+        self.limit_claims.clear();
+        self.stall_pauses.clear();
+        self.refusal = None;
+        self.strikes = 0;
+        self.clear_error();
+    }
+
     /// Invalidate subscription-specific observations while keeping lifetime
     /// counters and in-flight accounting attached to this configured slot.
     pub(crate) fn update_identity(&mut self, identity: String) -> bool {
@@ -721,6 +743,7 @@ impl AccountState {
             return false;
         }
         self.quota_epoch += 1;
+        self.reset_epoch += 1;
         self.identity_epoch += 1;
         self.credential_identity = identity;
         self.quota_refreshing = false;
@@ -1419,8 +1442,15 @@ impl Account {
 
     /// Remembers the limit Anthropic named, and its reset, when it refused `model` and that
     /// paused it until `until`.
-    pub fn name_limit(&self, model: &str, until: DateTime<Utc>, claim: &'static str, resets: DateTime<Utc>) {
-        let mut st = self.state.lock();
+    pub fn name_limit_for(
+        &self,
+        epoch: AttemptEpoch,
+        model: &str,
+        until: DateTime<Utc>,
+        claim: &'static str,
+        resets: DateTime<Utc>,
+    ) {
+        let Some(mut st) = self.attempt_state(epoch) else { return };
         let now = Utc::now();
         st.limit_claims.retain(|_, named| named.until > now);
         st.limit_claims.insert(model.to_string(), LimitClaim { until, claim, resets });
@@ -1445,22 +1475,65 @@ impl Account {
         self.state.lock().quota.spent_window(&quota_model).filter(|(_, resets)| *resets >= until)
     }
 
-    /// Records confirmed quota exhaustion, unless a banked reset is being applied.
+    #[cfg(test)]
     pub fn exhaust(&self, model: &str, until: DateTime<Utc>, reason: &str) {
-        let epoch = self.quota_epoch();
-        self.cool_quota(model, until, reason, epoch);
+        self.exhaust_for(self.attempt_epoch(), model, until, reason);
+    }
+
+    #[cfg(test)]
+    pub fn record_ok(&self) {
+        self.record_ok_for(self.attempt_epoch());
+    }
+
+    #[cfg(test)]
+    pub fn name_limit(&self, model: &str, until: DateTime<Utc>, claim: &'static str, resets: DateTime<Utc>) {
+        self.name_limit_for(self.attempt_epoch(), model, until, claim, resets);
+    }
+
+    #[cfg(test)]
+    pub fn rate_limit(&self, model: &str, until: DateTime<Utc>, reason: &str) {
+        self.rate_limit_for(self.attempt_epoch(), model, until, reason);
+    }
+
+    #[cfg(test)]
+    pub fn stall(&self, model: &str, until: DateTime<Utc>, reason: &str) {
+        self.stall_for(self.attempt_epoch(), model, until, reason);
+    }
+
+    #[cfg(test)]
+    pub fn refuse(&self, until: DateTime<Utc>, reason: &str, status: u16, message: &str) {
+        self.refuse_for(self.attempt_epoch(), until, reason, status, message);
+    }
+
+    pub fn attempt_epoch(&self) -> AttemptEpoch {
+        let st = self.state.lock();
+        AttemptEpoch { quota: st.quota_epoch, reset: st.reset_epoch }
+    }
+
+    /// Check and write under the same lock as the reset. This does not gate
+    /// usage accounting or credential rejection, both of which must still run.
+    pub fn attempt_state(&self, epoch: AttemptEpoch) -> Option<parking_lot::MutexGuard<'_, AccountState>> {
+        let st = self.state.lock();
+        (st.reset_epoch == epoch.reset && !st.quota_refreshing).then_some(st)
+    }
+
+    pub fn exhaust_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
+        let Some(mut st) = self.attempt_state(epoch) else { return };
+        if !self.account_on_hold_locked(&st) {
+            st.quota_cooldowns.insert(model.to_string(), until);
+            st.pause_error(reason, true, model, until);
+        }
     }
 
     /// Cools `model` and every sibling model sharing its Antigravity quota family on this
     /// direct-proxy account (`gemini-*argon*`, `gemini-*carbon*`, other `gemini-*`, or `3p-*`
     /// Claude/GPT). Falls back to cooling only `model` when no family applies.
-    pub fn exhaust_antigravity_family(&self, model: &str, until: DateTime<Utc>, reason: &str) {
-        let epoch = self.quota_epoch();
+    pub fn exhaust_antigravity_family(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
         if self.provider != Provider::Antigravity
             || self.watch.is_some()
             || crate::antigravity::quota_family(model).is_none()
         {
-            self.cool_quota(model, until, reason, epoch);
+            self.exhaust_for(epoch, model, until, reason);
             return;
         }
         let mut siblings: Vec<String> = vec![model.to_string()];
@@ -1481,11 +1554,8 @@ impl Account {
                 siblings.push(candidate);
             }
         }
-        let mut st = self.state.lock();
-        if self.account_on_hold_locked(&st) {
-            return;
-        }
-        if st.quota_epoch == epoch && !st.quota_refreshing {
+        let Some(mut st) = self.attempt_state(epoch) else { return };
+        if !self.account_on_hold_locked(&st) {
             for sibling in siblings {
                 let slot = st.quota_cooldowns.entry(sibling).or_insert(until);
                 *slot = (*slot).max(until);
@@ -1527,8 +1597,8 @@ impl Account {
 
     /// Pauses a model whose upstream sent nothing before the first-token deadline, so its
     /// next requests go to another account. The error stays until a request succeeds.
-    pub fn stall(&self, model: &str, until: DateTime<Utc>, reason: &str) {
-        let mut st = self.state.lock();
+    pub fn stall_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
+        let Some(mut st) = self.attempt_state(epoch) else { return };
         if self.account_on_hold_locked(&st) {
             return;
         }
@@ -1541,8 +1611,8 @@ impl Account {
     }
 
     /// Pauses a model for a rate limit; the error ends with the pause.
-    pub fn rate_limit(&self, model: &str, until: DateTime<Utc>, reason: &str) {
-        let mut st = self.state.lock();
+    pub fn rate_limit_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
+        let Some(mut st) = self.attempt_state(epoch) else { return };
         if self.account_on_hold_locked(&st) {
             return;
         }
@@ -1557,8 +1627,8 @@ impl Account {
     /// Pauses the whole account for a refusal only its owner can fix, such as a used-up
     /// API credit balance. Requests meanwhile get the provider's answer (`refusal`); the
     /// error ends with the pause.
-    pub fn refuse(&self, until: DateTime<Utc>, reason: &str, status: u16, message: &str) {
-        let mut st = self.state.lock();
+    pub fn refuse_for(&self, epoch: AttemptEpoch, until: DateTime<Utc>, reason: &str, status: u16, message: &str) {
+        let Some(mut st) = self.attempt_state(epoch) else { return };
         if self.account_on_hold_locked(&st) {
             return;
         }
@@ -1608,19 +1678,8 @@ impl Account {
         self.state.lock().quota_epoch
     }
 
-    pub fn cool_quota(&self, model: &str, until: DateTime<Utc>, reason: &str, epoch: u64) {
-        let mut st = self.state.lock();
-        if self.account_on_hold_locked(&st) {
-            return;
-        }
-        if st.quota_epoch == epoch && !st.quota_refreshing {
-            st.quota_cooldowns.insert(model.to_string(), until);
-            st.pause_error(reason, true, model, until);
-        }
-    }
-
-    pub fn record_ok(&self) {
-        let mut st = self.state.lock();
+    pub fn record_ok_for(&self, epoch: AttemptEpoch) {
+        let Some(mut st) = self.attempt_state(epoch) else { return };
         st.strikes = 0;
         // Serving on until the access token expires doesn't end the need to sign in again.
         let holding = st.refresh_hold.as_ref().filter(|hold| match &*self.cred.read() {
@@ -2702,6 +2761,7 @@ impl Pool {
                         cooldowns: st.cooldowns.clone(),
                         quota_cooldowns: st.quota_cooldowns.clone(),
                         quota_epoch: st.quota_epoch,
+                        reset_epoch: st.reset_epoch,
                         identity_epoch: st.identity_epoch,
                         models_etag: st.models_etag.clone(),
                         quota_refreshing: st.quota_refreshing,
@@ -5005,7 +5065,7 @@ claude-api-key:
         let ag = pool.get("file:antigravity-a.json").unwrap();
         *ag.discovered.write() = vec!["gemini-4-neon-high".into(), "gemini-4-neon-low".into()];
         assert!(ag.availability() == Availability::Ready);
-        ag.exhaust_antigravity_family("gemini-4-neon-high", until, "quota spent");
+        ag.exhaust_antigravity_family(ag.attempt_epoch(), "gemini-4-neon-high", until, "quota spent");
         assert!(ag.availability() != Availability::Ready, "family quota cooldown covers sibling gemini-4-neon-low");
         // Adding a model in another quota family makes the account routable again.
         ag.discovered.write().push("claude-opus-5-5-high".into());

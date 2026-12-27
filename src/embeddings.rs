@@ -527,7 +527,7 @@ async fn run(
             {
                 let (until, reason) = (Utc::now() + chrono::Duration::seconds(30), format!("{status}: embeddings"));
                 if status == 429 {
-                    acct.rate_limit(&model, until, &reason);
+                    acct.rate_limit_for(tracker.epoch, &model, until, &reason);
                 } else {
                     acct.cool(Some(&model), until, &reason);
                 }

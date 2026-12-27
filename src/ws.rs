@@ -1059,8 +1059,6 @@ async fn native_turn(
         crate::upstream::order_codex_body(&mut payload);
     }
 
-    let quota_epoch = acct.quota_epoch();
-    sess.upstream_quota_epoch = quota_epoch;
     let mut tracker = Tracker::new(app, Format::Responses, true, "ws", &model);
     tracker.client_app(headers);
     // Codex preparation preserves both requested-speed fields.
@@ -1068,6 +1066,8 @@ async fn native_turn(
     tracker.session(sess.key.as_deref(), sess.source, &cfg);
     tracker.latency_context(latency_context);
     tracker.selected(&selected);
+    let quota_epoch = tracker.epoch.quota;
+    sess.upstream_quota_epoch = quota_epoch;
     tracker.slot = Some(slot);
     tracker.cache_policy(crate::cache::Policy::for_request(
         &cache_request,
@@ -1366,7 +1366,7 @@ async fn native_turn(
                     fallback = Some("upstream_closed");
                 }
             } else if matches!(status, 402 | 429) && proxy::quota_exhausted(&acct, &model, status, &text) {
-                proxy::mark_quota_exhausted(&acct, &model, &err_headers, &text);
+                proxy::mark_quota_exhausted(&acct, tracker.epoch, &model, &err_headers, &text);
                 app.broadcast("accounts", Value::Null);
                 if !kept {
                     fallback = Some("upstream_failed");
@@ -1450,7 +1450,7 @@ async fn native_turn(
             } else if status == 429 {
                 let until = proxy::reset_after(&err_headers, &text)
                     .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::seconds(60));
-                acct.rate_limit(&model, until, &format!("429: {msg}"));
+                acct.rate_limit_for(tracker.epoch, &model, until, &format!("429: {msg}"));
                 app.broadcast("accounts", Value::Null);
                 if elsewhere() {
                     fallback = Some("upstream_busy");
@@ -1502,7 +1502,7 @@ async fn native_turn(
     match error {
         Some((s, m)) => tracker.finish(s, &usage, Some(m)),
         None => {
-            acct.record_ok();
+            acct.record_ok_for(tracker.epoch);
             tracker.finish(200, &usage, None)
         }
     }
