@@ -1284,3 +1284,13 @@ test('automatic refresh restarts an unfinished comparison even when the previous
   await new Promise(setImmediate);
   assert.match(d.run('usageCostDetailsHTML()'), /\$2\.00/);
 });
+
+test('clearing the last filter does not announce a comparison failure before loading', async () => {
+  const d = dashboard({ api: async url => url.startsWith('/usage/cost-details') ? { calls: 0 } : { combined: {} } });
+  d.run('Usage.folds.add("costDetails"); Usage.filters.model = "gpt-6.1-sol"; Usage.base = { combined: {} }');
+  d.run('const announcements = []; usageRender = () => announcements.push(USAGE_PARTS.costDetails())');
+  await d.run('usageSetFilters({model: ""})');
+  const rendered = d.run('announcements.join(" ")');
+  assert.match(rendered, /Comparing saved prices/);
+  assert.doesNotMatch(rendered, /Couldn’t load cost details/);
+});

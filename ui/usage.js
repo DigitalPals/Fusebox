@@ -1460,7 +1460,8 @@ function usageSetFilters(filters) {
   Object.assign(u.filters, filters);
   if (usageFilters().length || !u.base) return usageReload();
   Object.assign(u, { costDetails: null, summary: usageSelectStack(u.base), entrypoints: u.baseEntrypoints || u.entrypoints, speed: u.baseSpeed || u.speed, base: null, baseEntrypoints: null, baseSpeed: null, barAt: null });
-  usageRender();
+  // usageLoad renders immediately, with the comparison already marked as
+  // loading. An earlier render would announce an error to screen readers.
   return usageLoad();
 }
 async function usageMutate(path, body, after) {
