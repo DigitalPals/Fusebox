@@ -1376,6 +1376,8 @@ function usageReadCosts(sequence) {
 }
 async function usageLoad(automatic = false) {
   const u = Usage, sequence = ++u.sequence, on = usageFilters();
+  // A timer tick can interrupt a just-opened or manually refreshed comparison.
+  const interruptedCosts = usageReads.has('costDetails');
   usageCancelReads();
   u.loading = true; u.error = ''; u.loaded = true;
   let query;
@@ -1400,7 +1402,7 @@ async function usageLoad(automatic = false) {
       u.loading = false;
       // A month can have hundreds of thousands of price snapshots. Keep the
       // last result visible and refresh it less often than the summary.
-      const due = !automatic || query !== u.costQuery || Date.now() - u.costUpdated >= 5 * 60000;
+      const due = !automatic || interruptedCosts || query !== u.costQuery || Date.now() - u.costUpdated >= 5 * 60000;
       if (query && due && u.summary && u.folds.has('costDetails')) usageReadCosts(sequence);
       usageRender(undefined, USAGE_LOAD_PARTS);
     }

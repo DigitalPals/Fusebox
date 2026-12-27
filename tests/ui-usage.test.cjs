@@ -1261,3 +1261,26 @@ test('automatic refresh keeps cost figures in place and an open section scans at
   await changed;
   assert.equal(scans, 4);
 });
+
+test('automatic refresh restarts an unfinished comparison even when the previous result was recent', async () => {
+  const pending = pendingApi(true);
+  const d = dashboard({ api: (url, opts) => url.startsWith('/usage/cost-details')
+    ? pending.api(url, opts) : Promise.resolve({ combined: {} }) });
+  d.run('Usage.folds.add("costDetails")');
+  await d.run('usageLoad()');
+  const data = { calls: 1, cache_savings_nanos: 1e9, cache_calls: 1, speed_premium_nanos: 0, speed_calls: 1 };
+  pending.calls[0].resolve(data);
+  await new Promise(setImmediate);
+  assert.match(d.run('usageCostDetailsHTML()'), /\$1\.00/);
+  await d.run('usageSetFilters({model: "gpt-6.1-sol"})');
+  const filtered = pending.calls[1];
+  assert.match(filtered.endpoint, /model=gpt-6.1-sol/);
+  await d.run('usageLoad(true)');
+  assert.ok(filtered.signal.aborted);
+  assert.match(d.run('usageCostDetailsHTML()'), /Comparing saved prices/);
+  assert.equal(pending.calls[2].endpoint, filtered.endpoint);
+  pending.calls[2].resolve({ ...data, cache_savings_nanos: 2e9 });
+  filtered.resolve(data);
+  await new Promise(setImmediate);
+  assert.match(d.run('usageCostDetailsHTML()'), /\$2\.00/);
+});

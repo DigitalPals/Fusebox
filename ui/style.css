@@ -975,7 +975,7 @@ button.u-sp-row:hover { background: var(--row-hover); }
 .u-inline { display: flex; gap: 6px; }
 .u-inline input { flex: 1; }
 .u-inline input[name="label"] { font: 400 13px var(--sans); }
-.u-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.u-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .u-collectors { display: flex; flex-direction: column; }
 .u-collector { display: flex; flex-direction: column; gap: 5px; padding: 12px 0; border-top: 1px solid var(--line); }
 .u-collector.faded { opacity: 1; }
