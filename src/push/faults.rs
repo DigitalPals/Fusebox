@@ -67,8 +67,10 @@ pub struct Fault {
 /// writing when the disk fills, and usage recording with it.
 const LOW_DISK: u64 = 1 << 30;
 
-/// The usage database growing past `warn_mb`, or the disk under it filling up.
+/// The usage database growing past `warn_mb`, failing to meet `max-database-mb`,
+/// or the disk under it filling up.
 pub fn storage(stats: Option<&crate::usage::store::DatabaseStats>, warn_mb: u64) -> Option<Fault> {
+    use crate::usage::store::TrimBlocked;
     let stats = stats?;
     let mb = |b: u64| format!("{} MB", b / 1_000_000);
     let fault = |level, summary: &str, detail: String| Fault {
@@ -92,7 +94,54 @@ pub fn storage(stats: Option<&crate::usage::store::DatabaseStats>, warn_mb: u64)
             format!("{} left where the usage database is; usage recording stops when the disk is full.", mb(free)),
         ));
     }
-    (warn_mb > 0 && stats.bytes > warn_mb << 20).then(|| {
+    // When a size cap is enabled, alerts follow the trimmer's state instead of raw
+    // file size (which fluctuates with WAL frames and free pages).
+    if stats.max_bytes > 0 {
+        if stats.trimming {
+            return None;
+        }
+        return match stats.trim_blocked {
+            Some(TrimBlocked::AtRetentionFloor) => {
+                let days = stats.min_retention_days;
+                let day_word = if days == 1 { "day" } else { "days" };
+                let setting = if stats.retention_days > 0 && days >= stats.retention_days {
+                    "usage.retention-days"
+                } else {
+                    "usage.min-retention-days"
+                };
+                Some(fault(
+                    "warn",
+                    "Usage database is large",
+                    format!(
+                        "It is {} live ({} on disk); keeping the last {days} {day_word} of records exceeds the {} cap. Lower {setting}, or raise usage.max-database-mb.",
+                        mb(stats.live_bytes),
+                        mb(stats.bytes),
+                        mb(stats.max_bytes),
+                    ),
+                ))
+            }
+            Some(TrimBlocked::NeedsVacuum) => Some(fault(
+                "warn",
+                "Usage database cannot shrink on disk",
+                format!(
+                    "It is {} on disk ({} live); growth has stopped, but free space cannot be returned without a one-time vacuum. Free disk space or run fusebox usage compact.",
+                    mb(stats.bytes),
+                    mb(stats.live_bytes),
+                ),
+            )),
+            Some(TrimBlocked::Failed) => Some(fault(
+                "warn",
+                "Usage database trimming stalled",
+                format!(
+                    "It is {}; automatic trimming to the {} cap has not made progress. Check server logs and disk space.",
+                    mb(stats.bytes),
+                    mb(stats.max_bytes),
+                ),
+            )),
+            None => None,
+        };
+    }
+    (warn_mb > 0 && stats.bytes > warn_mb.saturating_mul(1_000_000)).then(|| {
         // Where it levels off says more than daily growth: retention deletes as much.
         let outlook = if stats.retention_days > 0 && stats.settles_near_bytes > 0 {
             format!(
@@ -107,7 +156,7 @@ pub fn storage(stats: Option<&crate::usage::store::DatabaseStats>, warn_mb: u64)
             "warn",
             "Usage database is large",
             format!(
-                "It is {}; {outlook}. Lower usage.retention-days (costs and tokens stay, kept as totals), or raise usage.warn-database-mb.",
+                "It is {}; {outlook}. Set usage.max-database-mb, lower usage.retention-days (costs and tokens stay, kept as totals), or raise usage.warn-database-mb.",
                 mb(stats.bytes),
             ),
         )

@@ -22,37 +22,52 @@ const REFRESH_EVERY: Duration = Duration::from_secs(30);
 const MAX_AGE: Duration = Duration::from_secs(90);
 const NANOS_PER_USD: u128 = 1_000_000_000;
 
-/// Whole UTC hours come from transactionally maintained raw-observation totals.
-/// At fractional-hour local midnights, scan only the two short boundary fragments.
+/// Whole UTC hours come from transactionally maintained raw-observation totals,
+/// plus 15-minute buckets preserved across retention deletes. At fractional-hour
+/// local midnights, scan only the two short boundary fragments of live records.
 /// The day fragment excludes the month fragment so a month's first day counts once.
 /// Naming the raw time index also avoids the historical source-index planner trap.
 const RECONCILE_TOTALS: &str = "WITH bounds AS (
-    SELECT (?1+3599999)/3600000*3600000 AS day_ceil,(?2+3599999)/3600000*3600000 AS month_ceil
+    SELECT (?1+3599999)/3600000*3600000 AS day_ceil,
+           (?2+3599999)/3600000*3600000 AS month_ceil,
+           (?1+899999)/900000 AS day_bucket,
+           (?2+899999)/900000 AS month_bucket
   ), fragments AS (
     SELECT client_id,
        CASE WHEN bucket_ms >= day_ceil THEN tokens ELSE 0 END AS tokens_today,
        cost_nanos,
        CASE WHEN bucket_ms >= day_ceil THEN unknown_tokens ELSE 0 END AS unknown_tokens,
-       unpriced
+       unpriced,
+       0 AS unpriced_summarized
     FROM usage_client_totals,bounds WHERE bucket_ms >= month_ceil
+    UNION ALL
+    SELECT client_id,
+       CASE WHEN bucket >= day_bucket THEN tokens ELSE 0 END AS tokens_today,
+       cost_nanos,
+       CASE WHEN bucket >= day_bucket THEN unknown_tokens ELSE 0 END AS unknown_tokens,
+       unpriced,
+       unpriced AS unpriced_summarized
+    FROM usage_history_client_totals,bounds WHERE bucket >= month_bucket
     UNION ALL
     SELECT client_id,
        CASE WHEN event_at_ms >= ?1 THEN COALESCE(input,0)+COALESCE(cache_write,0)+COALESCE(output,0) ELSE 0 END,
        COALESCE(cost_nanos,0),
        CASE WHEN event_at_ms >= ?1 AND (input IS NULL OR cache_write IS NULL OR output IS NULL)
            AND (COALESCE(input,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)+COALESCE(output,0)>0 OR json_extract(usage_document(payload),'$.status') < 400) THEN 1 ELSE 0 END,
-       CASE WHEN cost_nanos IS NULL AND (COALESCE(input,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)+COALESCE(output,0)>0 OR json_extract(usage_document(payload),'$.status') < 400) THEN 1 ELSE 0 END
+       CASE WHEN cost_nanos IS NULL AND (COALESCE(input,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)+COALESCE(output,0)>0 OR json_extract(usage_document(payload),'$.status') < 400) THEN 1 ELSE 0 END,
+       0
     FROM usage_observations INDEXED BY usage_event_time
     WHERE source='proxy' AND client_id IS NOT NULL AND event_at_ms >= ?2 AND event_at_ms < (SELECT month_ceil FROM bounds)
     UNION ALL
     SELECT client_id,COALESCE(input,0)+COALESCE(cache_write,0)+COALESCE(output,0),0,
        CASE WHEN (input IS NULL OR cache_write IS NULL OR output IS NULL)
            AND (COALESCE(input,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)+COALESCE(output,0)>0 OR json_extract(usage_document(payload),'$.status') < 400) THEN 1 ELSE 0 END,
+       0,
        0
     FROM usage_observations INDEXED BY usage_event_time
     WHERE source='proxy' AND client_id IS NOT NULL
        AND event_at_ms >= MAX(?1,(SELECT month_ceil FROM bounds)) AND event_at_ms < (SELECT day_ceil FROM bounds)
-  ) SELECT client_id,SUM(tokens_today),SUM(cost_nanos),SUM(unknown_tokens),SUM(unpriced) FROM fragments GROUP BY client_id";
+  ) SELECT client_id,SUM(tokens_today),SUM(cost_nanos),SUM(unknown_tokens),SUM(unpriced),SUM(unpriced_summarized) FROM fragments GROUP BY client_id";
 
 #[cfg(test)]
 const RAW_RECONCILE_TOTALS: &str = "SELECT client_id,
@@ -89,6 +104,10 @@ struct Spends {
     disabled: bool,
     /// True when opening the usage database or refreshing totals failed.
     failed: bool,
+    /// True when earlier records from the current month were purged by a version
+    /// without `usage_history_client_totals`. Monthly USD budgets fail closed until
+    /// next month, while daily token limits remain unaffected.
+    monthly_history_incomplete: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -97,6 +116,7 @@ struct Totals {
     cost_nanos: u64,
     unknown_tokens: u64,
     unpriced: u64,
+    unpriced_summarized: u64,
 }
 
 impl Totals {
@@ -105,18 +125,21 @@ impl Totals {
         self.cost_nanos = self.cost_nanos.saturating_add(other.cost_nanos);
         self.unknown_tokens = self.unknown_tokens.saturating_add(other.unknown_tokens);
         self.unpriced = self.unpriced.saturating_add(other.unpriced);
+        self.unpriced_summarized = self.unpriced_summarized.saturating_add(other.unpriced_summarized);
     }
 
     fn spend(self) -> Spend {
         Spend { tokens_today: self.tokens_today, usd_month: self.cost_nanos as f64 / 1e9 }
     }
 
-    fn usage(self, accounting: AccountingState) -> ClientUsage {
+    fn usage(self, accounting: AccountingState, monthly_history_incomplete: bool) -> ClientUsage {
         ClientUsage {
             tokens_today: self.tokens_today,
             usd_month: self.cost_nanos as f64 / 1e9,
             unpriced_month: self.unpriced,
+            unpriced_summarized_month: self.unpriced_summarized,
             unknown_tokens_today: self.unknown_tokens,
+            monthly_history_incomplete,
             accounting,
         }
     }
@@ -146,7 +169,11 @@ impl Spends {
                     if new_month {
                         v.cost_nanos = 0;
                         v.unpriced = 0;
+                        v.unpriced_summarized = 0;
                     }
+                }
+                if new_month {
+                    self.monthly_history_incomplete = false;
                 }
                 self.day = Some(today);
                 self.available = false;
@@ -174,6 +201,10 @@ pub struct Spend {
     pub usd_month: f64,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Client budget totals plus incomplete-attempt counts and accounting freshness,
 /// shared by `/api/clients/usage` and budget admission.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -181,7 +212,11 @@ pub struct ClientUsage {
     pub tokens_today: u64,
     pub usd_month: f64,
     pub unpriced_month: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub unpriced_summarized_month: u64,
     pub unknown_tokens_today: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub monthly_history_incomplete: bool,
     pub accounting: AccountingState,
 }
 
@@ -253,13 +288,26 @@ fn accounting_denied(state: AccountingState) -> Denied {
     }
 }
 
+fn monthly_history_incomplete_denied() -> Denied {
+    Denied {
+        status: 503,
+        message: "monthly budget is unavailable: records from earlier this month were summarized by an older version; this budget resumes next month".into(),
+        retry_after: None,
+    }
+}
+
 /// Distinct actionable 503 errors for incomplete token or pricing records.
 /// Waiting will not repair missing prices or missing token counts, so no `Retry-After`.
-fn incomplete_budget_denied(unknown_tokens: u64, unpriced: u64) -> Denied {
+fn incomplete_budget_denied(unknown_tokens: u64, unpriced: u64, unpriced_summarized: u64) -> Denied {
+    let reprice_hint = if unpriced_summarized > 0 {
+        "older unpriced records were already summarized and cannot be repriced; this budget resets next month"
+    } else {
+        "add a model price and reprice usage"
+    };
     let message = match (unknown_tokens > 0, unpriced > 0) {
         (false, true) => {
             let req = if unpriced == 1 { "1 unpriced request".into() } else { format!("{unpriced} unpriced requests") };
-            format!("monthly budget is blocked: {req} this month; add a model price and reprice usage")
+            format!("monthly budget is blocked: {req} this month; {reprice_hint}")
         }
         (true, false) => {
             if unknown_tokens == 1 {
@@ -276,7 +324,7 @@ fn incomplete_budget_denied(unknown_tokens: u64, unpriced: u64) -> Denied {
             };
             let price =
                 if unpriced == 1 { "1 unpriced request".into() } else { format!("{unpriced} unpriced requests") };
-            format!("budgets are blocked: {tok} and {price} this month; add a model price and reprice usage")
+            format!("budgets are blocked: {tok} and {price} this month; {reprice_hint}")
         }
         (false, false) => unreachable!("complete budget is not denied"),
     };
@@ -473,20 +521,24 @@ impl Clients {
             }
         }
         if client.tokens_per_day.is_some() || client.usd_per_month.is_some() {
-            let (totals, accounting) = {
+            let (totals, accounting, monthly_incomplete) = {
                 let mut s = self.spend.lock();
                 s.roll();
                 let accounting = self.accounting_state_locked(&s);
                 let totals = s.by_client.get(&client.id).copied().unwrap_or_default();
-                (totals, accounting)
+                (totals, accounting, s.monthly_history_incomplete)
             };
             if accounting != AccountingState::Ready {
                 return Err(accounting_denied(accounting));
             }
+            if client.usd_per_month.is_some() && monthly_incomplete {
+                return Err(monthly_history_incomplete_denied());
+            }
             let unknown_tokens = if client.tokens_per_day.is_some() { totals.unknown_tokens } else { 0 };
             let unpriced = if client.usd_per_month.is_some() { totals.unpriced } else { 0 };
+            let unpriced_summarized = if client.usd_per_month.is_some() { totals.unpriced_summarized } else { 0 };
             if unknown_tokens > 0 || unpriced > 0 {
-                return Err(incomplete_budget_denied(unknown_tokens, unpriced));
+                return Err(incomplete_budget_denied(unknown_tokens, unpriced, unpriced_summarized));
             }
             if let Some(limit) = client.tokens_per_day
                 && totals.tokens_today >= limit
@@ -530,7 +582,8 @@ impl Clients {
         let mut s = self.spend.lock();
         s.roll();
         let accounting = self.accounting_state_locked(&s);
-        s.by_client.get(id).copied().unwrap_or_default().usage(accounting)
+        let monthly_incomplete = s.monthly_history_incomplete;
+        s.by_client.get(id).copied().unwrap_or_default().usage(accounting, monthly_incomplete)
     }
 
     /// Atomic snapshot for every listed named client under one lock and period roll.
@@ -538,9 +591,15 @@ impl Clients {
         let mut s = self.spend.lock();
         s.roll();
         let accounting = self.accounting_state_locked(&s);
+        let monthly_incomplete = s.monthly_history_incomplete;
         clients
             .iter()
-            .map(|c| (c.id.clone(), s.by_client.get(&c.id).copied().unwrap_or_default().usage(accounting)))
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    s.by_client.get(&c.id).copied().unwrap_or_default().usage(accounting, monthly_incomplete),
+                )
+            })
             .collect()
     }
 
@@ -559,18 +618,25 @@ impl Clients {
     ) -> Result<MonthlyUsageResponse, MonthlyUsageError> {
         let limit_nanos = usd_limit_to_nanos(limit).ok_or(MonthlyUsageError::UnrepresentableLimit)?;
         let limit_amount = format_usd_nanos(limit_nanos).ok_or(MonthlyUsageError::UnrepresentableLimit)?;
-        let (totals, accounting) = {
+        let (totals, accounting, monthly_incomplete) = {
             let mut s = self.spend.lock();
             s.roll_at(today);
             let accounting = self.accounting_state_locked(&s);
             let totals = s.by_client.get(&client.id).copied().unwrap_or_default();
-            (totals, accounting)
+            (totals, accounting, s.monthly_history_incomplete)
         };
         if accounting != AccountingState::Ready {
             return Err(MonthlyUsageError::Accounting(accounting_denied(accounting)));
         }
+        if monthly_incomplete {
+            return Err(MonthlyUsageError::Accounting(monthly_history_incomplete_denied()));
+        }
         if totals.unpriced > 0 {
-            return Err(MonthlyUsageError::Accounting(incomplete_budget_denied(0, totals.unpriced)));
+            return Err(MonthlyUsageError::Accounting(incomplete_budget_denied(
+                0,
+                totals.unpriced,
+                totals.unpriced_summarized,
+            )));
         }
         let current_amount =
             format_usd_nanos(u128::from(totals.cost_nanos)).ok_or(MonthlyUsageError::UnrepresentableLimit)?;
@@ -632,6 +698,7 @@ impl Clients {
                     && (t.input.is_none() || t.cache_write.is_none() || t.output.is_none()),
             ),
             unpriced: u64::from(chargeable && price.is_none()),
+            unpriced_summarized: 0,
         };
         s.roll_at(now.date_naive());
         s.by_client.entry(id.clone()).or_default().add(totals);
@@ -672,7 +739,8 @@ impl Clients {
         s.available = true;
         s.disabled = false;
         s.failed = false;
-        s.by_client.insert(id.into(), Totals { tokens_today, cost_nanos, unknown_tokens, unpriced });
+        s.by_client
+            .insert(id.into(), Totals { tokens_today, cost_nanos, unknown_tokens, unpriced, unpriced_summarized: 0 });
     }
 
     #[cfg(test)]
@@ -733,6 +801,11 @@ impl Clients {
         // month before it as if it were empty.
         let from = crate::usage::store::client_totals_start(&tx)?;
         anyhow::ensure!(month_ms >= from, "client usage totals start after this month began");
+        // Keep reconciliation working for daily-token budgets even if an older release
+        // purged part of the current month without `usage_history_client_totals`; only
+        // monthly USD budgets fail closed until next month.
+        let history_from = crate::usage::store::client_totals_history_start(&tx)?;
+        let monthly_incomplete = month_ms < history_from;
         let mut totals = {
             let mut stmt = tx.prepare(RECONCILE_TOTALS)?;
             let rows = stmt.query_map([day_ms, month_ms], |r| {
@@ -743,6 +816,7 @@ impl Clients {
                         cost_nanos: r.get::<_, i64>(2)?.max(0) as u64,
                         unknown_tokens: r.get::<_, i64>(3)?.max(0) as u64,
                         unpriced: r.get::<_, i64>(4)?.max(0) as u64,
+                        unpriced_summarized: r.get::<_, i64>(5)?.max(0) as u64,
                     },
                 ))
             })?;
@@ -794,6 +868,7 @@ impl Clients {
         s.available = true;
         s.disabled = false;
         s.failed = false;
+        s.monthly_history_incomplete = monthly_incomplete;
         Ok(())
     }
 }
@@ -1170,6 +1245,7 @@ mod tests {
             .await
             .unwrap();
         assert!(plan.contains("USING PRIMARY KEY (bucket_ms>?)"), "{plan}");
+        assert!(plan.contains("USING PRIMARY KEY (bucket>?)"), "{plan}");
         assert!(plan.contains("USING INDEX usage_event_time (event_at_ms>? AND event_at_ms<?)"), "{plan}");
         store.shutdown().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();

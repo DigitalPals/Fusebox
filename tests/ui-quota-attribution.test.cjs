@@ -133,6 +133,17 @@ test('the usage history shows the usage database\'s size, growth and free disk',
   assert.doesNotMatch(html, /Levels off/, 'only once the server reports it');
   html = run(`usageDatabaseHTML(${JSON.stringify({ ...db, retention_days: 45, settles_near_bytes: 1.52e9 })})`);
   assert.match(html, /1\.5 GB<\/b><span>Levels off, 45 days/);
+  // Low traffic under a cap still shows where age retention levels off.
+  html = run(`usageDatabaseHTML(${JSON.stringify({ ...db, retention_days: 90, min_retention_days: 14, max_bytes: 4.096e9, settles_near_bytes: 1.52e9 })})`);
+  assert.match(html, /1\.5 GB<\/b><span>Levels off, 90 days/);
+  // High traffic bound by a cap shows the cap and retention window, plus trimming status.
+  html = run(`usageDatabaseHTML(${JSON.stringify({ ...db, compressing: false, trimming: true, retention_days: 90, min_retention_days: 14, max_bytes: 4.096e9, settles_near_bytes: 7.635e9 })})`);
+  assert.match(html, /4\.1 GB<\/b><span>Cap \(keeps 14–90 days\)/);
+  assert.match(html, /Trimming older records to stay under cap…/);
+  assert.doesNotMatch(html, /Levels off/);
+  // Keep showing the cap when trimming or blocked even if recent traffic dipped below the cap.
+  html = run(`usageDatabaseHTML(${JSON.stringify({ ...db, compressing: false, trimming: false, trim_blocked: 'failed', retention_days: 90, min_retention_days: 14, max_bytes: 4.096e9, settles_near_bytes: 1.52e9 })})`);
+  assert.match(html, /4\.1 GB<\/b><span>Cap \(keeps 14–90 days\)/);
   run(`Usage.status = { health: {}, database: ${JSON.stringify(db)} }`);
   assert.match(run('usageCollectionInner()'), /Growth a day/);
 });

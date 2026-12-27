@@ -151,7 +151,9 @@ fn distinct_actionable_503_errors_and_retry_after_contract() {
             tokens_today: 14,
             usd_month: 0.0,
             unpriced_month: 1,
+            unpriced_summarized_month: 0,
             unknown_tokens_today: 0,
+            monthly_history_incomplete: false,
             accounting: AccountingState::Ready,
         }
     );

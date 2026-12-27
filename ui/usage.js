@@ -1083,14 +1083,26 @@ if (typeof SIDES !== 'undefined') SIDES.collection = {
 };
 const usageOpenCollection = () => openSide('collection');
 
-// The usage database on disk (null while it is off): its size, how fast it grows, the
-// disk space left under it, and whether older records are being compressed.
+// The usage database on disk (null while it is off): its size, how fast it grows, its
+// size cap or steady-state size, the disk space left under it, and background upkeep.
 function usageDatabaseHTML(db) {
   if (!db) return '';
   const figs = [[UsageTools.bytes(db.bytes), 'Database'], [UsageTools.bytes(db.growth_bytes_per_day), 'Growth a day'], [db.disk_free_bytes == null ? 'Unknown' : UsageTools.bytes(db.disk_free_bytes), 'Free disk']];
-  // Retention deletes as much as arrives: where the file levels off with this many days of records.
-  if (db.settles_near_bytes && db.retention_days) figs.splice(2, 0, [UsageTools.bytes(db.settles_near_bytes), `Levels off, ${db.retention_days} days`]);
-  return `<div class="figs u-figs u-db">${figs.map(([v, l]) => `<div><b>${ux(v)}</b><span>${l}</span></div>`).join('')}</div>${db.compressing ? '<p class="meta" role="status">Compressing older records…</p>' : ''}`;
+  // Show the cap when it binds traffic (or while trimming/blocked), or where age retention levels off.
+  if (db.max_bytes && (db.trimming || db.trim_blocked || !db.settles_near_bytes || db.settles_near_bytes > db.max_bytes)) {
+    const dayWord = (n) => n === 1 ? 'day' : 'days';
+    const span = db.min_retention_days && db.retention_days && db.min_retention_days < db.retention_days
+      ? `${db.min_retention_days}–${db.retention_days} days`
+      : db.retention_days ? `${db.retention_days} ${dayWord(db.retention_days)}` : '';
+    figs.splice(2, 0, [UsageTools.bytes(db.max_bytes), span ? `Cap (keeps ${span})` : 'Database cap']);
+  } else if (db.settles_near_bytes && db.retention_days) {
+    figs.splice(2, 0, [UsageTools.bytes(db.settles_near_bytes), `Levels off, ${db.retention_days} days`]);
+  }
+  const notes = [
+    db.compressing ? 'Compressing older records…' : '',
+    db.trimming ? 'Trimming older records to stay under cap…' : '',
+  ].filter(Boolean);
+  return `<div class="figs u-figs u-db">${figs.map(([v, l]) => `<div><b>${ux(v)}</b><span>${l}</span></div>`).join('')}</div>${notes.map((n) => `<p class="meta" role="status">${ux(n)}</p>`).join('')}`;
 }
 function usageImportHTML(source) {
   const roots = (Usage.status?.imports || []).map((item, index) => ({ item, index })).filter(({ item }) => item.source === source);

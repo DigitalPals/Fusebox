@@ -12,6 +12,20 @@ use std::time::{Duration, Instant};
 const STEP_ROWS: i64 = 2_000;
 pub(super) const STEP_INTERVAL: Duration = Duration::from_millis(250);
 const RECHECK: Duration = Duration::from_secs(3600);
+/// Pages returned per incremental vacuum step (~8 MiB at 4 KiB page size).
+pub(super) const VACUUM_STEP_PAGES: u64 = 2_000;
+
+/// Why automatic size-based trimming cannot bring the database under `max_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrimBlocked {
+    /// Records are already trimmed down to `min_retention_days` and live data still exceeds the cap.
+    AtRetentionFloor,
+    /// Live data is under the cap, but `auto_vacuum` is `NONE` so freed pages cannot shrink the file on disk.
+    NeedsVacuum,
+    /// Trimming failed or could not make progress (e.g. persistent lock, WAL hold, or low disk).
+    Failed,
+}
 
 /// The compactor's progress and the database's size, shared with status and faults.
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -28,8 +42,14 @@ pub struct DatabaseStats {
     pub growth_bytes_per_day: u64,
     /// The totals kept after retention deleted their records (see `history`).
     pub kept_bytes: u64,
-    /// How many days of records retention keeps.
+    /// Maximum days of records age-retention keeps.
     pub retention_days: u32,
+    /// Minimum days of records kept when trimming to `max_bytes`.
+    pub min_retention_days: u32,
+    /// Target maximum live database size in bytes; 0 when uncapped.
+    pub max_bytes: u64,
+    /// Timestamp of the oldest stored observation, if any.
+    pub oldest_observation_at_ms: Option<i64>,
     /// Where the database levels off at the last week's traffic: that many days of
     /// records, plus the totals kept so far.
     pub settles_near_bytes: u64,
@@ -38,6 +58,8 @@ pub struct DatabaseStats {
     /// Rows still stored as uncompressed text; zero once compaction has finished.
     pub uncompressed_rows: i64,
     pub compressing: bool,
+    pub trimming: bool,
+    pub trim_blocked: Option<TrimBlocked>,
     pub incremental_vacuum: bool,
     pub updated_at_ms: i64,
 }
@@ -122,11 +144,11 @@ impl Compactor {
     }
 
     /// Once compression is done: switch an older database to incremental vacuum with
-    /// one full vacuum (needs free disk for a copy), or hand free pages back.
-    fn reclaim(&mut self, conn: &mut Connection) -> Result<()> {
+    /// one full vacuum (needs free disk for a copy), or hand free pages back in one step.
+    pub(super) fn reclaim(&mut self, conn: &mut Connection) -> Result<()> {
         let incremental: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
         if incremental == 2 {
-            release_free_pages(conn)?;
+            release_free_pages_step(conn, VACUUM_STEP_PAGES)?;
             return Ok(());
         }
         let (page_size, pages, free): (u64, u64, u64) = conn.query_row(
@@ -213,30 +235,62 @@ pub(super) fn compress_step(conn: &mut Connection, cursor: &mut i64, limit: i64)
     Ok(rows.len())
 }
 
-/// After a purge: return free pages to the filesystem when the database allows it.
-pub(super) fn release_free_pages(conn: &Connection) -> Result<()> {
+/// Runs a non-blocking passive WAL checkpoint. Returns `true` when uncheckpointed
+/// frames remain (e.g. a concurrent reader pins an older snapshot of the WAL).
+pub(super) fn wal_checkpoint_passive(conn: &Connection) -> Result<bool> {
+    let (busy, log, checkpointed): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(busy != 0 || (log >= 0 && checkpointed < log))
+}
+
+/// Reclaims up to `max_pages` free pages when the database uses incremental vacuum.
+/// Returns `(freed_pages, wal_held)`.
+pub(super) fn release_free_pages_step(conn: &Connection, max_pages: u64) -> Result<(u64, bool)> {
     let incremental: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
-    let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-    if incremental == 2 && free > 0 {
-        conn.execute_batch("PRAGMA incremental_vacuum;")?;
-        // The file shrinks at the next checkpoint. PASSIVE never waits for (or blocks)
-        // other connections; the writer's journal_size_limit trims the WAL afterwards.
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    let before: u64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    if incremental != 2 || before == 0 || max_pages == 0 {
+        return Ok((0, false));
     }
-    Ok(())
+    // PRAGMA incremental_vacuum(N) yields one row per freed page; stepping it once
+    // via execute_batch frees at most one page. Exhaust all rows instead.
+    {
+        let mut stmt = conn.prepare(&format!("PRAGMA incremental_vacuum({max_pages})"))?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+    }
+    let after: u64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    // The file shrinks at the next checkpoint. PASSIVE never waits for (or blocks)
+    // other connections; the writer's journal_size_limit trims the WAL afterwards.
+    let wal_held = wal_checkpoint_passive(conn).unwrap_or(false);
+    Ok((before.saturating_sub(after), wal_held))
 }
 
-fn file_bytes(path: &Path) -> u64 {
+pub(super) fn wal_bytes(path: &Path) -> u64 {
     let wal = PathBuf::from(format!("{}-wal", path.display()));
-    [path, wal.as_path()].iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+    std::fs::metadata(wal).map(|m| m.len()).unwrap_or(0)
 }
 
-fn disk_free(path: &Path) -> Option<u64> {
+pub(super) fn main_file_bytes(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+pub(super) fn file_bytes(path: &Path) -> u64 {
+    main_file_bytes(path).saturating_add(wal_bytes(path))
+}
+
+pub(super) fn disk_free(path: &Path) -> Option<u64> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs2::available_space(dir).ok()
 }
 
-pub(super) fn stats(conn: &Connection, path: &Path, compressing: bool, retention_days: u32) -> Result<DatabaseStats> {
+pub(super) fn stats(
+    conn: &Connection,
+    path: &Path,
+    compressing: bool,
+    policy: trim::RetentionPolicy,
+    trimming: bool,
+    trim_blocked: Option<TrimBlocked>,
+) -> Result<DatabaseStats> {
     let (page_size, pages, free, incremental): (u64, u64, u64, i64) = conn.query_row(
         "SELECT page_size,page_count,freelist_count,auto_vacuum FROM pragma_page_size(),pragma_page_count(),pragma_freelist_count(),pragma_auto_vacuum()",
         [],
@@ -244,11 +298,15 @@ pub(super) fn stats(conn: &Connection, path: &Path, compressing: bool, retention
     )?;
     let now = Utc::now().timestamp_millis();
     let observations: i64 = conn.query_row("SELECT COUNT(*) FROM usage_observations", [], |r| r.get(0))?;
+    let week_start = now - 7 * 86_400_000;
+    let floor = history::floor(conn)?.clamp(week_start, now);
+    let span_ms = (now - floor).max(3_600_000) as u64;
     let week: i64 = conn.query_row(
         "SELECT COUNT(*) FROM usage_observations INDEXED BY usage_event_time WHERE event_at_ms>=?1",
-        [now - 7 * 86_400_000],
+        [floor],
         |r| r.get(0),
     )?;
+    let oldest_observation_at_ms = trim::oldest_observation(conn)?;
     // Only rows past the compactor's cursor can still be text: a range, not a scan.
     let uncompressed: i64 = if compressing {
         conn.query_row(
@@ -274,7 +332,7 @@ pub(super) fn stats(conn: &Connection, path: &Path, compressing: bool, retention
         }
     }
     let per = if observations > 0 { live.saturating_sub(kept) / observations as u64 } else { 0 };
-    let growth = (week as u64 * per) / 7;
+    let growth = (u128::from(week as u64) * u128::from(per) * 86_400_000 / u128::from(span_ms)) as u64;
     Ok(DatabaseStats {
         bytes: file_bytes(path),
         live_bytes: live,
@@ -283,11 +341,16 @@ pub(super) fn stats(conn: &Connection, path: &Path, compressing: bool, retention
         bytes_per_observation: per,
         growth_bytes_per_day: growth,
         kept_bytes: kept,
-        retention_days,
-        settles_near_bytes: growth.saturating_mul(u64::from(retention_days)) + kept,
+        retention_days: policy.retention_days,
+        min_retention_days: policy.effective_min_days(),
+        max_bytes: policy.max_bytes,
+        oldest_observation_at_ms,
+        settles_near_bytes: growth.saturating_mul(u64::from(policy.retention_days)).saturating_add(kept),
         disk_free_bytes: disk_free(path),
         uncompressed_rows: uncompressed,
         compressing,
+        trimming,
+        trim_blocked,
         incremental_vacuum: incremental == 2,
         updated_at_ms: now,
     })

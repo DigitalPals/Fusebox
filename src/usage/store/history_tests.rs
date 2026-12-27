@@ -180,7 +180,10 @@ async fn past_days_and_months_read_the_same_after_their_records_are_deleted() {
     assert_eq!(all["combined"]["summarized_before_ms"], cutoff);
     // Status measures the kept totals apart from the records it projects.
     let path = p.to_path_buf();
-    let stats = store.call(move |c| compact::stats(c, &path, false, 45)).await.unwrap();
+    let stats = store
+        .call(move |c| compact::stats(c, &path, false, RetentionPolicy::age_only(45, 0), false, None))
+        .await
+        .unwrap();
     assert!(stats.kept_bytes > 0);
     assert_eq!(stats.retention_days, 45);
     assert_eq!(stats.settles_near_bytes, stats.growth_bytes_per_day * 45 + stats.kept_bytes);

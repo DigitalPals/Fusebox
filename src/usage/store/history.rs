@@ -52,15 +52,19 @@ const FACTS: [&str; 5] = [
     "usage_history_responses",
 ];
 /// Every table and index the kept totals use, for measuring them.
-pub(super) const OBJECTS: [&str; 7] = [
+pub(super) const OBJECTS: [&str; 8] = [
     "usage_history",
     "usage_history_entrypoints",
     "usage_history_facets",
     "usage_history_matches",
     "usage_history_responses",
+    "usage_history_client_totals",
     "usage_history_dims",
     "sqlite_autoindex_usage_history_dims_1",
 ];
+/// Summarized client budget totals are only needed for the current month; drop
+/// buckets older than 35 days before the cutoff (never governed by `totals-retention-days`).
+const CLIENT_HISTORY_DAYS: i64 = 35;
 /// How far apart in time two records of one response can be: a proxy call and its
 /// imported copy, or a retry recorded again. A long streamed response ends minutes
 /// after it starts; six hours leaves room for clocks and slow writers.
@@ -94,25 +98,77 @@ fn numbers() -> String {
 }
 
 /// Creates the tables when a database lacks them; an existing one is left as is.
+/// Also maintains `client_totals_history_from` / `client_totals_history_through`
+/// atomically so both pre-upgrade purges and rollback-then-reupgrade gaps are detected.
 pub(super) fn ensure(conn: &Connection) -> Result<()> {
     let numbers = numbers();
-    conn.execute_batch(&format!(
-        "CREATE TABLE IF NOT EXISTS usage_history_dims(id INTEGER PRIMARY KEY,dims TEXT NOT NULL UNIQUE,provider TEXT,
-           model TEXT,account_id TEXT,client TEXT,source TEXT NOT NULL,entrypoint TEXT,last_bucket INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS usage_history(bucket INTEGER NOT NULL,dim INTEGER NOT NULL,observations INTEGER NOT NULL,
-           partial INTEGER NOT NULL,missing INTEGER NOT NULL,pricing_partial INTEGER NOT NULL,matched INTEGER NOT NULL,
-           weak INTEGER NOT NULL,{numbers},PRIMARY KEY(bucket,dim)) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS usage_history_entrypoints(bucket INTEGER NOT NULL,dim INTEGER NOT NULL,
-           observations INTEGER NOT NULL,partial INTEGER NOT NULL,missing INTEGER NOT NULL,pricing_partial INTEGER NOT NULL,
-           {numbers},PRIMARY KEY(bucket,dim)) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS usage_history_facets(bucket INTEGER NOT NULL,dim INTEGER NOT NULL,
-           observations INTEGER NOT NULL,PRIMARY KEY(bucket,dim)) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS usage_history_matches(association_key TEXT PRIMARY KEY,bucket INTEGER NOT NULL)
-           WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS usage_history_responses(canonical_key TEXT PRIMARY KEY,bucket INTEGER NOT NULL)
-           WITHOUT ROWID;"
-    ))?;
-    Ok(())
+    conn.execute_batch("SAVEPOINT usage_history_ensure;")?;
+    let result = (|| -> Result<()> {
+        let had_client_history = table(conn, "usage_history_client_totals")?;
+        conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS usage_history_dims(id INTEGER PRIMARY KEY,dims TEXT NOT NULL UNIQUE,provider TEXT,
+               model TEXT,account_id TEXT,client TEXT,source TEXT NOT NULL,entrypoint TEXT,last_bucket INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS usage_history(bucket INTEGER NOT NULL,dim INTEGER NOT NULL,observations INTEGER NOT NULL,
+               partial INTEGER NOT NULL,missing INTEGER NOT NULL,pricing_partial INTEGER NOT NULL,matched INTEGER NOT NULL,
+               weak INTEGER NOT NULL,{numbers},PRIMARY KEY(bucket,dim)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS usage_history_entrypoints(bucket INTEGER NOT NULL,dim INTEGER NOT NULL,
+               observations INTEGER NOT NULL,partial INTEGER NOT NULL,missing INTEGER NOT NULL,pricing_partial INTEGER NOT NULL,
+               {numbers},PRIMARY KEY(bucket,dim)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS usage_history_facets(bucket INTEGER NOT NULL,dim INTEGER NOT NULL,
+               observations INTEGER NOT NULL,PRIMARY KEY(bucket,dim)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS usage_history_matches(association_key TEXT PRIMARY KEY,bucket INTEGER NOT NULL)
+               WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS usage_history_responses(canonical_key TEXT PRIMARY KEY,bucket INTEGER NOT NULL)
+               WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS usage_history_client_totals(bucket INTEGER NOT NULL,client_id TEXT NOT NULL,
+               observations INTEGER NOT NULL,tokens INTEGER NOT NULL,cost_nanos INTEGER NOT NULL,
+               unknown_tokens INTEGER NOT NULL,unpriced INTEGER NOT NULL,PRIMARY KEY(bucket,client_id)) WITHOUT ROWID;"
+        ))?;
+        let floor_now = floor(conn)?;
+        if !had_client_history {
+            // Pre-upgrade DBs that already purged into the current month (whether into
+            // kept totals or before kept totals existed) fail closed on monthly budgets
+            // until next month instead of silently under-counting.
+            conn.execute(
+                "INSERT OR IGNORE INTO usage_meta(key,value) VALUES(?1,?2)",
+                params![client_totals::HISTORY_FROM_KEY, floor_now.to_string()],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO usage_meta(key,value) VALUES(?1,?2)",
+                params![client_totals::HISTORY_THROUGH_KEY, floor_now.to_string()],
+            )?;
+        } else {
+            // If an older release ran in between and purged past the last cutoff staged
+            // into `usage_history_client_totals`, advance `history_from` to cover the gap.
+            let through: i64 = conn
+                .query_row(
+                    "SELECT CAST(value AS INTEGER) FROM usage_meta WHERE key=?1",
+                    [client_totals::HISTORY_THROUGH_KEY],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if floor_now > through {
+                conn.execute(
+                    "INSERT INTO usage_meta(key,value) VALUES(?1,?2) ON CONFLICT(key)
+                     DO UPDATE SET value=CAST(MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)",
+                    params![client_totals::HISTORY_FROM_KEY, floor_now.to_string()],
+                )?;
+                conn.execute(
+                    "INSERT INTO usage_meta(key,value) VALUES(?1,?2) ON CONFLICT(key)
+                     DO UPDATE SET value=CAST(MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)",
+                    params![client_totals::HISTORY_THROUGH_KEY, floor_now.to_string()],
+                )?;
+            }
+        }
+        Ok(())
+    })();
+    conn.execute_batch(if result.is_ok() {
+        "RELEASE usage_history_ensure;"
+    } else {
+        "ROLLBACK TO usage_history_ensure; RELEASE usage_history_ensure;"
+    })?;
+    result
 }
 
 /// Collector outboxes keep no totals: they only forward records.
@@ -234,6 +290,66 @@ pub(super) fn stage(tx: &Connection, before: i64) -> Result<bool> {
         ),
         [before],
     )?;
+    // Preserve raw proxy spend for named clients across retention deletes so monthly
+    // budgets and `/api/clients/usage` stay exact even when raw retention drops below
+    // a month. Aggregate in i128 to preserve overflow as REAL (matching client_totals).
+    let client_floor_ms = before.saturating_sub(CLIENT_HISTORY_DAYS * 86_400_000).max(0);
+    let client_prune_bucket = client_floor_ms.div_euclid(BUCKET_MS);
+    let mut client_rows: BTreeMap<(i64, String), [i128; 5]> = BTreeMap::new();
+    {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT o.event_at_ms/{BUCKET_MS},o.client_id,{}
+             FROM usage_observations o INDEXED BY usage_event_time
+             WHERE o.event_at_ms>=?1 AND o.event_at_ms<?2 AND o.source='proxy' AND o.client_id IS NOT NULL",
+            client_totals::amounts("o").join(",")
+        ))?;
+        let mut rows = stmt.query(params![client_floor_ms, before])?;
+        while let Some(r) = rows.next()? {
+            let entry = client_rows.entry((r.get(0)?, r.get(1)?)).or_default();
+            entry[0] += 1;
+            for (i, value) in entry[1..].iter_mut().enumerate() {
+                *value += i128::from(r.get::<_, i64>(i + 2)?);
+            }
+        }
+    }
+    let mut recent_unpriced_clients = 0_i128;
+    let recent_month_bucket = (Utc::now().timestamp_millis() - 32 * 86_400_000).max(0).div_euclid(BUCKET_MS);
+    if !client_rows.is_empty() {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO usage_history_client_totals(bucket,client_id,observations,tokens,cost_nanos,unknown_tokens,unpriced)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(bucket,client_id) DO UPDATE SET
+               observations=observations+excluded.observations,
+               tokens=tokens+excluded.tokens,
+               cost_nanos=cost_nanos+excluded.cost_nanos,
+               unknown_tokens=unknown_tokens+excluded.unknown_tokens,
+               unpriced=unpriced+excluded.unpriced",
+        )?;
+        for ((bucket, client), values) in client_rows {
+            if bucket >= recent_month_bucket {
+                recent_unpriced_clients += values[4];
+            }
+            let mut params: Vec<SqlValue> = vec![bucket.into(), client.into()];
+            params.extend(
+                values
+                    .into_iter()
+                    .map(|n| i64::try_from(n).map_or_else(|_| SqlValue::Real(n as f64), SqlValue::Integer)),
+            );
+            insert.execute(rusqlite::params_from_iter(params))?;
+        }
+    }
+    if recent_unpriced_clients > 0 {
+        tracing::warn!(
+            unpriced = recent_unpriced_clients,
+            "summarized recent unpriced proxy observations for named clients; affected monthly budgets stay blocked until next month"
+        );
+    }
+    tx.execute("DELETE FROM usage_history_client_totals WHERE bucket<?1", [client_prune_bucket])?;
+    tx.execute(
+        "INSERT INTO usage_meta(key,value) VALUES(?1,?2) ON CONFLICT(key)
+         DO UPDATE SET value=CAST(MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)",
+        params![client_totals::HISTORY_THROUGH_KEY, before.to_string()],
+    )?;
     Ok(true)
 }
 
@@ -243,6 +359,14 @@ pub(super) fn forget(tx: &Connection, before: i64) -> Result<bool> {
     if exists(tx)? {
         let (end, _) = buckets(before, before);
         drop_before(tx, end)?;
+        if table(tx, "usage_history_client_totals")? {
+            tx.execute("DELETE FROM usage_history_client_totals WHERE bucket<?1", [end])?;
+            tx.execute(
+                "INSERT INTO usage_meta(key,value) VALUES(?1,?2) ON CONFLICT(key)
+                 DO UPDATE SET value=CAST(MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)",
+                params![client_totals::HISTORY_THROUGH_KEY, before.to_string()],
+            )?;
+        }
     }
     Ok(false)
 }

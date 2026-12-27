@@ -672,8 +672,10 @@ debug: false
 # Persistent proxy usage; imports/collectors are opt-in. Storage changes need a restart.
 usage:
   enabled: true
-  retention-days: 90          # each request's record; budgets need 32 or more
+  retention-days: 90          # maximum age of each request's record
+  min-retention-days: 14      # floor when trimming to max-database-mb (costs and tokens stay as totals)
   totals-retention-days: 0    # 15-minute cost and token totals after that; 0 keeps them for good
+  max-database-mb: 4096       # trim oldest records into totals above this size (MB); 0 disables
   queue-capacity: 1024
   # database: /path/to/usage.sqlite3  # default: beside config.yaml
   # pricing-overrides: /path/to/rates.json
@@ -960,9 +962,15 @@ impl Config {
             || cfg.usage.queue_capacity > 65536
             || cfg.usage.retention_days == 0
             || cfg.usage.retention_days > 36500
+            || cfg.usage.min_retention_days == 0
+            || cfg.usage.min_retention_days > 36500
         {
             anyhow::bail!("invalid usage queue capacity or retention");
         }
+        anyhow::ensure!(
+            cfg.usage.max_database_mb == 0 || (64..=1_048_576).contains(&cfg.usage.max_database_mb),
+            "usage.max-database-mb must be 0 (no size cap) or from 64 to 1048576"
+        );
         anyhow::ensure!(
             cfg.usage.totals_retention_days == 0
                 || (cfg.usage.retention_days..=36500).contains(&cfg.usage.totals_retention_days),
@@ -1072,13 +1080,32 @@ mod tests {
 
     #[test]
     fn usage_totals_are_kept_for_good_unless_bounded_past_the_records() {
-        assert_eq!(Config::parse("port: 8317\n").unwrap().usage.totals_retention_days, 0);
+        let defaults = Config::parse("port: 8317\n").unwrap();
+        assert_eq!(defaults.usage.totals_retention_days, 0);
+        assert_eq!(defaults.usage.max_database_mb, 4096);
+        assert_eq!(defaults.usage.min_retention_days, 14);
         for (records, totals, ok) in
             [(45, 0, true), (45, 45, true), (45, 3650, true), (45, 30, false), (45, 36501, false)]
         {
             let parsed =
                 Config::parse(&format!("usage:\n  retention-days: {records}\n  totals-retention-days: {totals}\n"));
             assert_eq!(parsed.is_ok(), ok, "{records} days of records, {totals} of totals");
+        }
+        // Small existing retention-days (< default min-retention-days) still parses cleanly.
+        assert!(Config::parse("usage:\n  retention-days: 5\n").is_ok());
+        for (max_mb, ok) in [(0, true), (63, false), (64, true), (4096, true), (1_048_576, true), (1_048_577, false)] {
+            assert_eq!(
+                Config::parse(&format!("usage:\n  max-database-mb: {max_mb}\n")).is_ok(),
+                ok,
+                "max-database-mb: {max_mb}"
+            );
+        }
+        for (min_days, ok) in [(0, false), (1, true), (14, true), (36500, true), (36501, false)] {
+            assert_eq!(
+                Config::parse(&format!("usage:\n  min-retention-days: {min_days}\n")).is_ok(),
+                ok,
+                "min-retention-days: {min_days}"
+            );
         }
     }
 

@@ -321,13 +321,19 @@ pub fn valid_label(s: &str) -> Result<(), String> {
 pub struct UsageConfig {
     pub enabled: bool,
     pub database: Option<String>,
-    /// How long each request's record is kept.
+    /// Maximum age of each request's record, in days.
     pub retention_days: u32,
+    /// Minimum days of request records to keep when trimming to `max_database_mb`.
+    /// Clamped to `retention_days` when `retention_days` is smaller.
+    pub min_retention_days: u32,
     /// How long the 15-minute totals of deleted records are kept; 0 keeps them for good.
     pub totals_retention_days: u32,
+    /// Target maximum live database size in decimal MB; 0 disables size-based trimming.
+    pub max_database_mb: u64,
     pub queue_capacity: usize,
     pub pricing_overrides: Option<String>,
-    /// A fault says so when the database grows past this many MiB; 0 turns it off.
+    /// A fault says so when an uncapped database (`max_database_mb: 0`) grows past
+    /// this many decimal MB; 0 turns it off.
     pub warn_database_mb: u64,
 }
 impl Default for UsageConfig {
@@ -336,7 +342,9 @@ impl Default for UsageConfig {
             enabled: true,
             database: None,
             retention_days: 90,
+            min_retention_days: 14,
             totals_retention_days: 0,
+            max_database_mb: 4096,
             queue_capacity: 1024,
             pricing_overrides: None,
             warn_database_mb: 2048,

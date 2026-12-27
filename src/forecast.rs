@@ -90,14 +90,15 @@ fn budgets(app: &App) -> Vec<Budget> {
         .zip(app.clients.usages(clients))
         .map(|(client, (_, usage))| {
             let ready = usage.accounting == AccountingState::Ready;
-            // A request without a known price also closes a budget, until it gets one.
-            let blocked = client
-                .usd_per_month
-                .is_some_and(|limit| ready && (usage.unpriced_month > 0 || usage.usd_month >= limit));
+            // A request without a known price, or incomplete pre-upgrade monthly history,
+            // also closes a monthly budget.
+            let blocked = client.usd_per_month.is_some_and(|limit| {
+                ready && (usage.monthly_history_incomplete || usage.unpriced_month > 0 || usage.usd_month >= limit)
+            });
             Budget {
                 client: client.id.clone(),
                 limit: client.usd_per_month.map(|usd| usd * 1e9),
-                counted: ready.then_some(usage.usd_month * 1e9),
+                counted: (ready && !usage.monthly_history_incomplete).then_some(usage.usd_month * 1e9),
                 blocked,
                 renews,
             }
