@@ -187,7 +187,7 @@ pub(super) fn expired(app: &Arc<App>, acct: &Account, view: &View, gone: &[Watch
             format!(" The last automatic try was refused: {}.", o.message.trim_end_matches('.'))
         }
         _ if !automation::enabled(&cfg) => {
-            " Turn on Automatically use expiring resets under Config, Routing to use them before they expire.".into()
+            " Turn on “Use saved resets automatically” in Settings to use them before they expire.".into()
         }
         _ => String::new(),
     };

@@ -267,7 +267,7 @@ async fn devices_subscribe_and_receive_encrypted_notifications() {
     let message: Value = serde_json::from_slice(&crypto::decrypt(ua, &auth, &got.body).unwrap()).unwrap();
     assert_eq!(message["web_push"], 8030);
     assert_eq!(message["notification"]["title"], "Notifications are on");
-    assert_eq!(message["notification"]["navigate"], "https://box.example.ts.net/#/config/notifications");
+    assert_eq!(message["notification"]["navigate"], "https://box.example.ts.net/#/settings/notifications");
     assert_eq!(message["notification"]["app_badge"], "0");
 
     // The push service forgot the device: it is removed.

@@ -427,14 +427,14 @@ pub fn client_address(
         (
             format!("{name}'s key refused"),
             format!(
-                "A request with {name}'s key came from {at}, which its address list doesn't allow. If that wasn't you, replace the key under Config, Clients."
+                "A request with {name}'s key came from {at}, which its address list doesn't allow. If that wasn't you, replace the key on the Clients page."
             ),
         )
     } else {
         (
             format!("{name} used from a new address"),
             format!(
-                "{name}'s key was used from {at} for the first time. If that isn't one of your machines, replace the key under Config, Clients."
+                "{name}'s key was used from {at} for the first time. If that isn't one of your machines, replace the key on the Clients page."
             ),
         )
     };
@@ -443,7 +443,7 @@ pub fn client_address(
         event: Event::ClientAddress,
         title,
         body,
-        path: "#/config/clients".into(),
+        path: "#/clients".into(),
         kind: "client_address",
         level: if refused { "err" } else { "warn" },
         ..Default::default()
@@ -895,7 +895,7 @@ async fn test(State(app): State<Arc<App>>, Json(req): Json<TestRequest>) -> Resp
         provider: String::new(),
         title: "Notifications are on".into(),
         body: format!("Fusebox will tell {} when something trips.", sub.label),
-        path: "#/config/notifications".into(),
+        path: "#/settings/notifications".into(),
         ..Default::default()
     };
     let badge = badge(&app);

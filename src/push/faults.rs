@@ -114,13 +114,18 @@ pub fn storage(stats: Option<&crate::usage::store::DatabaseStats>, warn_mb: u64)
     })
 }
 
-/// The app badge's count. A pace warning is not counted: it can hold for days and
-/// asks for no action, only attention.
+/// The app badge's count: what waits for a person, as Home counts it.
 pub fn badge(faults: &[Fault]) -> usize {
-    faults.iter().filter(|f| f.kind != "pace").count()
+    faults.iter().filter(|f| f.needs_someone()).count()
 }
 
 impl Fault {
+    /// Waits for a person, rather than ending by itself as a used-up limit, a rate limit and
+    /// a pace warning do. The dashboard's Home lists the same (`WAITS_ITSELF` in ui/home.js).
+    pub fn needs_someone(&self) -> bool {
+        !matches!(self.kind, "pace" | "quota" | "rate_limit" | "provider")
+    }
+
     /// The management API's form. It has no countdown text, so it only changes when the
     /// fault does: clients count down to `until` themselves.
     pub fn json(&self) -> Value {
@@ -136,7 +141,7 @@ impl Fault {
             "detail": self.detail,
             "until": self.until.map(|t| t.to_rfc3339()),
             "path": self.path,
-            "badge": self.kind != "pace",
+            "badge": self.needs_someone(),
         })
     }
 }

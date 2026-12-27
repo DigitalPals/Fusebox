@@ -1650,7 +1650,7 @@ async fn reset_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> R
     ok()
 }
 
-const RESETS_OFF: &str = "Banked resets are turned off. Turn them on under Config, Connections.";
+const RESETS_OFF: &str = "Banked resets are turned off. Turn them on in Settings.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

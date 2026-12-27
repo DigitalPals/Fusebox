@@ -189,7 +189,7 @@ pub async fn metrics(State(app): State<Arc<App>>) -> Response {
     metric(
         "fusebox_faults",
         "gauge",
-        "What has tripped, as the dashboard's faults button lists it, dismissed or not.",
+        "What has tripped, dismissed or not.",
         kinds.into_iter().map(|(k, n)| (format!("kind=\"{}\"", label(&k)), n as f64)).collect(),
     );
     let cfg = app.cfg();

@@ -703,7 +703,7 @@ usage:
 # background-model: gemini-3.8-flash  # Claude Code's quick Haiku calls (titles, summaries)
 
 # A key for each machine or tool, so the Usage page shows each by name and limits can
-# apply. The dashboard's Config, Clients adds them.
+# apply. The dashboard's Clients page adds them.
 named-clients: []
 #  - id: desktop
 #    label: Work desktop
