@@ -195,6 +195,8 @@ function failureMarks(fails) {
 function modelsHTML() {
   loadModelUse();
   loadModelRules();
+  // The save bar speaks for the settings here, not for the file view someone left open.
+  if (S.config.section === 'yaml' && !rawDirty()) S.config.section = CONFIG_SECTIONS.find(([id]) => id !== 'yaml')[0];
   return `<form id="config-form" class="models-page" novalidate aria-label="Models">
     <div class="page-head"><div><h1 class="h-page">Models</h1><p class="lead">Every model your accounts can use. Open one to try it, hide it, or see which account answers next.</p></div><span class="grow"></span><button class="btn" type="button" data-act="add-model">Add a model</button></div>
     <div id="models-note">${removedNoteHTML()}</div>

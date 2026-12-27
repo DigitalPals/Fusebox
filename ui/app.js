@@ -3030,7 +3030,6 @@ document.addEventListener('click', (e) => {
     case 'confirm-page-refresh': $('#page-refresh-modal').close(); return refreshPage(true);
     case 'cancel-page-refresh': return $('#page-refresh-modal').close();
     case 'copy': return copy(el);
-    case 'copy-model': return copyText(id).then(() => toast(`Copied ${id}`));
     case 'privacy': return togglePrivacy();
     case 'push-later': return pushLater();
     case 'push-on': case 'push-off': case 'push-test': case 'push-remove': return pushAction(act, id);
