@@ -56,7 +56,7 @@ function whySentence(r) {
   const pick = STRATEGY_PICK[r.routing_strategy] || 'the account your rule picked';
   const base = isErr(r) && !r.account ? 'No account could take this request.' : {
     expiring_reset: 'A new conversation. It went to an account with a saved reset that ends soon, so that its limit is used first. The conversation stays there.',
-    new_session: `A new conversation. It went to ${pick}, and stays there from now on.`,
+    new_session: `A new conversation. It went to ${pick}. It stays there from now on.`,
     session_reused: 'The same conversation, so it stayed on its account. That keeps the provider’s cache working.',
     parent_session: 'Another conversation started this one, so it went to the same account. That keeps the provider’s cache working.',
     temporary_detour: 'The conversation’s own account was busy, so another one took this request. The conversation itself stays where it was.',

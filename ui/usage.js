@@ -1311,7 +1311,7 @@ async function usageReadHours(sequence) {
       if (!current()) return;
       h.at.set(at, { cost: Number(t.estimated_cost_nanos || 0), calls: Number(t.observations || 0), unpriced: Number(t.unpriced || 0) });
     }
-    h.done = true;
+    h.done = true; h.failed = false;
   } catch { if (current() && !h.done) h.failed = true; } finally {
     if (usageReads.get('hours') === controller) usageReads.delete('hours');
   }

@@ -258,7 +258,7 @@ test('the panel gives common things first, the account with its service, and wha
     routing_attempts: [{ account_id: 'a1', account: 'maya@example.com', reason: 'new_session' }, { account_id: 'a1', account: 'maya@example.com', reason: 'retry_same' }], routing_warning: 'connection_only' });
   const html = d.panel();
   assert.match(html, /Answered by<\/span> <span data-no-i18n>maya@example\.com/);
-  assert.match(html, /A new conversation\. It went to the account with the most left, and stays there from now on\. It took two tries\. It was split into 3 parts\./);
+  assert.match(html, /A new conversation\. It went to the account with the most left\. It stays there from now on\. It took two tries\. It was split into 3 parts\./);
   assert.match(html, /Claude Ultra/);
   for (const act of ['open-acc" data-id="a1"', 'open-client" data-id="ci"', 'filter-session" data-id="abcdef1234567890"']) assert.ok(html.includes(`data-act="${act}`), act);
   const [open, folded] = [html.slice(0, html.indexOf('<details>')), html.slice(html.indexOf('<details>'))];
