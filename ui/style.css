@@ -1225,6 +1225,8 @@ button.u-row:not(:disabled):hover, .u-row.on { background: var(--row-hover); }
 .m-hidden li { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 40px; }
 
 /* one model's panel */
+.m-veiled { padding: 9px 12px; border: 1px dashed var(--line-strong); border-radius: 6px; }
+fieldset.side-parts { min-width: 0; margin: 0; padding: 0; border: 0; } fieldset.side-parts:disabled { opacity: .6; }
 .m-conflict { flex-direction: column; align-items: stretch; } .m-conflict .cell2 { gap: 5px; }
 #fallback-conflict:empty, #md-fix-conflict:empty { display: none; }
 .note.warn { color: var(--warn); }

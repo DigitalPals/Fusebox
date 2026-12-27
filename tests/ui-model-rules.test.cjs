@@ -191,18 +191,126 @@ test('hiding a model that was hidden in part somewhere else shows how it is inst
   assert.deepEqual(file.values['oauth-excluded-models'], {}, 'having seen it, it goes through');
 });
 
-test('a correction someone else made first is shown, with the choice between the two', async () => {
+// The correction's form as it is on screen.
+function fixFormOf(d, id, values) {
+  const form = { dataset: { id, was: '' }, values, reportValidity: () => form.valid !== false };
+  d.context.FormData = class { constructor(f) { return Object.entries(f.values); } };
+  d.context.document.querySelector = (sel) => (sel === '#md-fix form' ? form : null);
+  return form;
+}
+const EMPTY = { context_window: '', max_output_tokens: '', images: '', tools: '' };
+
+test('“Save mine over it” saves the correction as the form shows it by then, and a third change asks again', async () => {
   const id = 'claude-opus-5-6';
   const file = settingsFile({ 'model-capabilities': { [id]: { context_window: 1000 } } });
   const d = open(file);
-  const fields = { context_window: '2000', max_output_tokens: '', images: '', tools: '' };
-  file.change((v) => { v['model-capabilities'][id] = { context_window: 5000, tool_calling: true }; });
-  await d.raw(`saveModelFix(${JSON.stringify(id)}, ${JSON.stringify(fields)}, { context_window: 1000 })`);
+  const form = fixFormOf(d, id, { ...EMPTY, context_window: '222222' });
+  file.change((v) => { v['model-capabilities'][id] = { context_window: 111111, tool_calling: true }; });
+  await d.raw(`saveModelFix(${JSON.stringify(id)}, ${JSON.stringify(form.values)}, { context_window: 1000 })`);
   assert.equal(file.saves.length, 0);
-  assert.match(text(d.call('fixConflictHTML', id)), /changed somewhere else in the meantime.*5,000 tokens of room , uses tools|5,000 tokens of room, uses tools/);
+  assert.match(text(d.call('fixConflictHTML', id)), /changed somewhere else in the meantime.*111,111 tokens of room ?, uses tools/);
+
+  form.values = { ...EMPTY, context_window: '333333' };
+  form.valid = false;
   await d.act('fix-mine');
-  assert.deepEqual(file.values['model-capabilities'][id], { context_window: 2000 });
+  assert.equal(file.saves.length, 0, 'a form that isn’t right is not saved');
+  form.valid = true;
+  file.change((v) => { v['model-capabilities'][id] = { context_window: 444444 }; });
+  await d.act('fix-mine');
+  assert.deepEqual(file.values['model-capabilities'][id], { context_window: 444444 }, 'not over what nobody here saw');
+  assert.match(text(d.call('fixConflictHTML', id)), /444,444 tokens of room/);
+  await d.act('fix-mine');
+  assert.deepEqual(file.values['model-capabilities'][id], { context_window: 333333 });
   assert.equal(d.call('fixConflictHTML', id), '');
+});
+
+test('taking a correction away that someone else changed takes it away once that was seen', async () => {
+  const id = 'claude-opus-5-6';
+  const file = settingsFile({ 'model-capabilities': { [id]: { context_window: 1000 } } });
+  const d = open(file);
+  fixFormOf(d, id, { ...EMPTY, context_window: '1000' });
+  file.change((v) => { v['model-capabilities'][id] = { context_window: 2000 }; });
+  await d.raw(`saveModelFix(${JSON.stringify(id)}, null, { context_window: 1000 })`);
+  assert.match(text(d.call('fixConflictHTML', id)), /Nothing was saved\. Now it says: 2,000.*Use what the provider says/);
+  await d.act('fix-mine');
+  assert.deepEqual(file.values['model-capabilities'], {});
+});
+
+test('what is filled in while a correction is being saved stays, on top of the one saved', async () => {
+  const id = 'claude-opus-5-6';
+  const file = settingsFile({});
+  const d = open(file);
+  const form = fixFormOf(d, id, { ...EMPTY, context_window: '1000' });
+  const drawn = d.element('md-fix');
+  const saving = d.raw(`saveModelFix(${JSON.stringify(id)}, ${JSON.stringify(form.values)}, null)`);
+  form.values = { ...EMPTY, context_window: '1500' };
+  await saving;
+  assert.deepEqual(file.values['model-capabilities'][id], { context_window: 1000 });
+  assert.equal(drawn.innerHTML, '', 'the form is left as it is');
+  assert.deepEqual(JSON.parse(form.dataset.was), { context_window: 1000 });
+  await d.raw(`saveModelFix(${JSON.stringify(id)}, fixFields(fixForm(${JSON.stringify(id)})), JSON.parse(fixForm(${JSON.stringify(id)}).dataset.was))`);
+  assert.deepEqual(file.values['model-capabilities'][id], { context_window: 1500 }, 'and saves next, without a conflict');
+});
+
+test('“Save mine over it” saves the fallback as the form shows it by then', async () => {
+  const file = settingsFile({ 'model-groups': { best: ['claude-opus-5-6'] } });
+  const d = open(file);
+  d.call('openFallback', 'best');
+  file.change((v) => { v['model-groups'].best = ['gpt-6.2-sol']; });
+  d.raw('S.fallback.add = "claude-haiku-5-5"; saveFallback()');
+  await settle();
+  assert.match(d.form(), /Save mine over it/);
+  // Changed on: another model, spread out, one more typed but not added yet. First with a mistake.
+  d.raw('S.fallback.models = ["claude-sonnet-5-6"]; S.fallback.balance = true; S.fallback.add = "claude-opus-5-6"; S.fallback.name = "two words"');
+  await d.act('fallback-mine');
+  assert.deepEqual(file.values['model-groups'], { best: ['gpt-6.2-sol'] });
+  assert.match(d.form(), /Give it a name without spaces/);
+  d.raw('S.fallback.name = "best"');
+  await d.act('fallback-mine');
+  assert.deepEqual(file.values['model-groups'], { best: { models: ['claude-sonnet-5-6', 'claude-opus-5-6'], balance: true } });
+});
+
+test('the form of a fallback is locked while it is being saved', () => {
+  const d = open(settingsFile({ 'model-groups': { best: ['claude-opus-5-6'] } }));
+  d.call('openFallback', 'best');
+  assert.doesNotMatch(d.run('fallbackFormHTML()'), /<fieldset[^>]*disabled/);
+  d.raw('S.fallback.busy = true');
+  assert.match(d.run('fallbackFormHTML()'), /<fieldset[^>]*disabled/);
+});
+
+test('the background model is never drawn again under someone typing in it, and follows once they leave', () => {
+  const file = settingsFile({ 'background-model': 'claude-haiku-5-5' });
+  const d = open(file);
+  const id = d.run('configId(["background-model"])');
+  const row = d.element('models-background'), field = d.element(id);
+  field.id = id;
+  d.context.document.activeElement = field;
+  row.innerHTML = 'as it is';
+  d.raw('S.config.values["background-model"] = "gemini-4-ne"; modelRulesChanged(); patchModels()');
+  assert.equal(row.innerHTML, 'as it is');
+  d.context.document.activeElement = null;
+  d.raw('modelRulesChanged()');
+  assert.match(row.innerHTML, /value="gemini-4-ne"/, 'what was typed, not what is saved');
+});
+
+test('drawing the page again, as a save does, gives the cursor back where it was', () => {
+  const d = open(settingsFile({}));
+  const old = { id: 'field', selectionStart: 3, selectionEnd: 5 };
+  d.context.document.activeElement = old;
+  d.raw('back = keepCursor()');
+  const now = d.element('field');
+  const did = [];
+  now.focus = () => did.push('focus');
+  now.setSelectionRange = (...at) => did.push(at);
+  d.context.document.activeElement = null;
+  d.raw('back()');
+  assert.deepEqual(did, ['focus', [3, 5]]);
+  // Someone who moved on is left alone.
+  d.context.document.activeElement = old;
+  d.raw('back = keepCursor()');
+  d.context.document.activeElement = { id: 'other' };
+  d.raw('back()');
+  assert.equal(did.length, 2);
 });
 
 test('adding and removing a model leave the rest of the list, and unsaved rows, alone', async () => {
@@ -274,4 +382,48 @@ test('a model’s failures open as exactly those', () => {
   d.raw('openRequests = (f) => { asked = f; }');
   d.raw('MODEL_ACTS["view-model"]("team/claude-opus-5-6")');
   assert.deepEqual(d.run('asked'), { show: 'errors', model: 'team/claude-opus-5-6' });
+});
+
+test('what people typed or pasted goes out of sight with privacy, is kept, and comes back', async () => {
+  const d = open(settingsFile({ 'named-clients': [{ id: 'studio', label: 'Studio Mac' }] }));
+  const search = d.element('models-search'), play = d.element('models-play');
+  d.raw('newPlay("claude-opus-5-6"); S.side = { kind: "model", id: "claude-opus-5-6" }; S.modelFilter = "maya@quietloop.dev"');
+  d.raw('Object.assign(S.play, { headers: "authorization: Bearer fbx_v90p6xqz3q4uoij9", request: JSON.stringify({ model: "m", user: "theo@quietloop.dev" }), prompt: "Write to maya@quietloop.dev from Studio Mac", model: "claude-opus-5-6(high)" })');
+  d.context.document.querySelector = (sel) => (sel === '#models-search' ? search : null);
+  const shown = () => `${search.innerHTML}\n${play.innerHTML}`;
+  d.raw('S.private = true; modelsPrivacy()');
+  assert.doesNotMatch(shown(), /quietloop|fbx_v90|Studio|<textarea/);
+  assert.equal(d.run('S.modelFilter'), '', 'and the list isn’t filtered by it');
+  assert.equal(text(shown()).match(/Hidden while names are hidden/g).length, 3, 'the question, the request and the headers');
+  assert.match(search.innerHTML, /placeholder="Hidden while names are hidden"/);
+  assert.match(play.innerHTML, /claude-opus-5-6\(high\)/, 'a model’s name is no secret');
+
+  // Checking it still works on what is kept; the request itself, as text, stays hidden.
+  const asked = [];
+  d.context.fetch = async (url, options) => { asked.push(JSON.parse(options.body)); return { ok: true, json: async () => ({ request: { url: 'https://x', headers: [], body: { user: 'theo@quietloop.dev' }, bytes: 1 } }) }; };
+  await d.raw('runInspect(true)');
+  assert.equal(asked[0].body.user, 'theo@quietloop.dev');
+  assert.doesNotMatch(d.run('playResultHTML()'), /quietloop/);
+
+  d.raw('S.private = false; modelsPrivacy()');
+  assert.match(search.innerHTML, /value="maya@quietloop\.dev"/);
+  assert.match(play.innerHTML, /theo@quietloop[\s\S]*fbx_v90/);
+  assert.match(play.innerHTML, /Write to maya@quietloop\.dev from Studio Mac<\/textarea>/);
+});
+
+test('a plain question and an untouched request stay while names are hidden, and a new search counts', () => {
+  const d = open(settingsFile({}));
+  const play = d.element('models-play');
+  d.context.document.querySelector = () => null;
+  d.raw('newPlay("claude-opus-5-6"); S.play.prompt = "half a questi"; S.modelFilter = "opus"; S.private = true; modelsPrivacy()');
+  assert.match(play.innerHTML, />half a questi<\/textarea>/);
+  assert.match(play.innerHTML, /id="play-request"/);
+  d.raw('S.modelFilter = "sonnet"; S.private = false; modelsPrivacy()');
+  assert.equal(d.run('S.modelFilter'), 'sonnet');
+});
+
+test('an answer that names an account or client doesn’t while names are hidden', () => {
+  const d = open(settingsFile({ 'named-clients': [{ id: 'studio', label: 'Studio Mac' }] }));
+  d.raw('newPlay("claude-opus-5-6"); Object.assign(S.play, { out: "Dear maya@quietloop.dev at Studio Mac, sk-ant-api03-abcdefgh", busy: "send" }); S.private = true');
+  assert.doesNotMatch(d.run('playResultHTML()'), /quietloop|Studio|abcdefgh/);
 });
