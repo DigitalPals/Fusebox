@@ -49,8 +49,30 @@ test('a forecast says what is likely left, or when a limit runs out', () => {
   const panel = d.call('limitHTML', d.run('S.accounts[0]'), week(82, FRI));
   assert.match(text(panel), /18% left resets Fri 02:40 Runs out about Mon 14:00/, 'its panel says it in full');
   assert.match(row, /<span class="lbar "[^>]*aria-valuetext="56% left, likely 31% when it resets"[^>]*>(<i class="on"><\/i>){6}(<i class="go"><\/i>){5}(<i><\/i>){9}<\/span>/, 'twenty blocks: 31% stays, up to 56% likely goes');
-  assert.match(row, /<span class="lbar warn"[^>]*>(<i class="on"><\/i>){4}(<i><\/i>){16}<\/span>/, 'one that runs out is all in one colour');
+  assert.match(row, /<span class="lbar "[^>]*>(<i class="on"><\/i>){4}(<i><\/i>){16}<\/span>/, 'one that runs out stays solid and neutral at 15% or more');
   assert.match(row, /Between 23% and 39% left is possible/);
+});
+
+test('a limit bar turns orange only when under 15% is left', () => {
+  const d = home([sub('at15', [week(85, FRI)]), sub('under15', [week(86, FRI)]), sub('plenty', [week(21, FRI)])]);
+  d.set({
+    forecast: {
+      ready: true,
+      clients: {},
+      limits: {
+        at15: [limit('week', FRI, 0, { out_at: '2026-12-28T13:00:00Z' })],
+        under15: [limit('week', FRI, 10)],
+        plenty: [limit('week', FRI, 0, { out_at: '2026-12-31T12:00:00Z' })],
+      },
+    },
+  });
+  assert.match(d.run('subRowHTML(S.accounts[0])'), /<span class="lbar "[^>]*aria-valuenow="15"/, '15% left is not orange even when running out');
+  assert.match(d.run('subRowHTML(S.accounts[1])'), /<span class="lbar warn"[^>]*aria-valuenow="14"/, '14% left is orange even when forecast lasts');
+  assert.match(d.run('subRowHTML(S.accounts[2])'), /<span class="lbar "[^>]*aria-valuenow="79"/, '79% left is not orange even when running out');
+  // Without a forecast, the same under-15% rule holds.
+  const plain = home([sub('at15', [week(85, FRI)]), sub('under15', [week(86, FRI)])]);
+  assert.match(plain.run('subRowHTML(S.accounts[0])'), /<span class="lbar "[^>]*aria-valuenow="15"/);
+  assert.match(plain.run('subRowHTML(S.accounts[1])'), /<span class="lbar warn"[^>]*aria-valuenow="14"/);
 });
 
 test('a bar of twenty blocks shows at least one for anything above nothing', () => {

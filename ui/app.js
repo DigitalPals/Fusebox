@@ -961,7 +961,8 @@ function quotaOf(w, now = Date.now()) {
   if (!w || typeof w.used !== 'number' || !Number.isFinite(w.used)) return null;
   if (w.resets_at && !(Date.parse(w.resets_at) > now)) return null;
   const used = Math.max(0, Math.min(100, w.used));
-  return { used, remaining: 100 - used, cls: used >= 95 ? 'err' : used >= 75 ? 'warn' : '', exhausted: used === 100 };
+  const remaining = 100 - used;
+  return { used, remaining, cls: used >= 95 ? 'err' : remaining < 15 ? 'warn' : '', exhausted: used === 100 };
 }
 
 // Whole percentages; the ends never round onto 0% or 100% unless they are.
