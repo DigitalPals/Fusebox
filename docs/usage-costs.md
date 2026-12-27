@@ -56,7 +56,7 @@ A client is its key: a named client by its name, a shared key from `api-keys` as
 - **Change** compares each model's speed with the equally long period just before the range.
 - **History.** Calls stored before this release are counted under **Not timed** by a background pass after the first start, newest first; the card says so while it runs. They are not timed because those releases recorded only when the first visible content arrived: hidden reasoning ran before that start while its tokens counted as output, so their speed would read too high. Speeds cover the records kept (`retention-days`), not the 15-minute totals kept after records are deleted.
 
-The Overview's **Output speed** figure is the same measure over the last 60 minutes, from the live request log; its hover lists the busiest models. `GET /api/usage/speed` returns the sums per provider, model and tier, per local day, and for the period before, with the usual range and filter parameters.
+**Last hour** on Activity, Requests, has the same measure over the last 60 minutes, per model. `GET /api/usage/speed` returns the sums per provider, model and tier, per local day, and for the period before, with the usual range and filter parameters.
 
 ## Local setup and configuration
 

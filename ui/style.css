@@ -1564,3 +1564,5 @@ button.u-row:not(:disabled):hover, .u-row.on { background: var(--row-hover); }
   .set-find { height: 44px; }
 }
 @media (max-width: 759px) { .page-head > .grow { display: none; } }
+/* Pasted secrets are dots while names are hidden; the text itself stays as it was typed. */
+[data-private] .veil { -webkit-text-security: disc; }
