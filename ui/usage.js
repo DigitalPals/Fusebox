@@ -580,7 +580,7 @@ function usageChartHTML() {
     const p = UsageTools.parts(months ? `${d.date}-01` : d.date);
     // A month names its year at the first bar and every January.
     const text = months ? (i === 0 || p.m === 'Jan' ? `${p.m} '${String(p.y).slice(2)}` : p.m) : days.length <= 10 ? (phone ? p.w.slice(0, 2) : `${p.w} ${p.d}`) : p.monday ? `${p.m} ${p.d}` : '';
-    return `<span${d.date === current ? ' class="today"' : ''}>${ux(text)}</span>`;
+    return `<span${d.date === current ? ' class="now"' : ''}>${ux(text)}</span>`;
   }).join('');
   const period = UsageTools.dates(u.range).length > 31 ? `<div class="seg u-seg" role="group" aria-label="Bar per">${[['day', 'Day'], ['month', 'Month']].map(([v, l]) => `<button type="button" data-usage-act="period" data-value="${v}" aria-pressed="${c.period === v}">${l}</button>`).join('')}</div>` : '';
   return `<div class="u-chart-head"><h3>By ${months ? 'month' : 'day'}</h3>${calls ? '' : '<span class="meta u-chart-scope">Priced calls only</span>'}<span class="grow"></span>${period}${seg('stack', [['provider', 'Provider'], ['model', 'Model']], 'stack', 'Stack bars by')}${seg('metric', [['cost', 'Cost'], ['calls', 'Calls']], 'metric', 'Bar value')}</div>
@@ -644,7 +644,7 @@ function usageEntrypointsHTML() {
   const labels = days.length > 1 ? c.series.map((d) => {
     const p = UsageTools.parts(d.date);
     const text = days.length <= 10 ? (phone ? p.w.slice(0, 2) : `${p.w} ${p.d}`) : p.monday ? `${p.m} ${p.d}` : '';
-    return `<span${d.date === today ? ' class="today"' : ''}>${ux(text)}</span>`;
+    return `<span${d.date === today ? ' class="now"' : ''}>${ux(text)}</span>`;
   }).join('') : '';
   return `<div class="u-ep">
     <div class="u-chart-head">${legend}</div>
@@ -788,7 +788,7 @@ function usageSpeedPlotHTML(c) {
   const xlabels = keys.map((k, i) => {
     if (i % every && i !== keys.length - 1) return '';
     const text = chart.period === 'month' ? UsageTools.monthLabel(k) : (() => { const p = UsageTools.parts(k); return keys.length <= 10 ? (phone ? p.w.slice(0, 2) : `${p.w} ${p.d}`) : `${p.m} ${p.d}`; })();
-    return `<span style="left:${(x(i) / 10).toFixed(2)}%"${k === today || k === today.slice(0, 7) && chart.period === 'month' ? ' class="today"' : ''}>${ux(text)}</span>`;
+    return `<span style="left:${(x(i) / 10).toFixed(2)}%"${k === today || k === today.slice(0, 7) && chart.period === 'month' ? ' class="now"' : ''}>${ux(text)}</span>`;
   }).join('');
   const legend = `<div class="u-legend u-sp-legend">${series.map((l) => `<span>${l.speed === 'standard' ? `<i style="background:${l.color}"></i>` : `<svg viewBox="0 0 16 8" aria-hidden="true"><line x1="0" x2="16" y1="4" y2="4" stroke="${l.color}" stroke-width="2" stroke-dasharray="${l.speed === 'fast' ? '4 3' : '1.5 2.5'}"/></svg>`}<span class="mono">${ux(l.model || 'Unknown model')}</span>${l.speed === 'standard' ? '' : ` ${ux(USAGE_SPEED_TIERS[l.speed])}`}</span>`).join('')}</div>`;
   const what = metric === 'rate' ? 'Output tokens a second' : 'Seconds to first token';
@@ -920,7 +920,7 @@ function usageCoverage(r) {
   if (r.unpriced) return [`${usageCount(r.unpriced)} unpriced`, 'warn'];
   if (r.partial) return [`${usageCount(r.partial)} partial`, 'warn'];
   if (r.missing_usage) return [`${usageCount(r.missing_usage)} no usage`, 'warn'];
-  return ['Full', 'dim'];
+  return ['All', 'dim'];
 }
 // A row's share of the range's estimated cost: the bar's fraction and its label.
 function usageCostShare(r, total) {
@@ -1016,7 +1016,8 @@ function usageCollectionInner() {
   const word = { healthy: 'Everything is recorded', degraded: 'Not everything could be recorded', stopped: 'Stopped', disabled: 'Switched off', error: 'Unavailable' }[health.state] || 'Loading…';
   const gap = health.historical_gap || {}, gaps = Object.values(gap).some((n) => n > 0);
   const gapText = gaps ? `Earlier writer sessions recorded ${[['dropped', 'dropped'], ['rejected', 'rejected'], ['writer_errors', 'writer errors']].filter(([k]) => gap[k]).map(([k, l]) => `${usageCount(gap[k])} ${l}`).join(', ')}. Totals for those periods may be low.` : '';
-  return `${Usage.actionError ? `<p class="notice usage-message err" role="alert">${S.private ? 'The action failed. Retry or check server logs.' : ux(Usage.actionError)}</p>` : ''}
+  const trouble = Usage.actionError || (!status && Usage.error);
+  return `${trouble ? `<p class="notice usage-message err" role="alert">${S.private ? 'The action failed. Retry or check server logs.' : ux(trouble)}</p>` : ''}
     <section class="block u-health"><h3>Recording</h3>
       <div class="statline"><span class="dot ${usageHealthDot()}"></span><span>${ux(word)}</span>${health.last_commit_at_ms ? `<span class="dim">· last saved ${ux(usageClock(health.last_commit_at_ms))}</span>` : ''}</div>
       ${health.message ? `<p class="meta">${S.private ? 'See server status for details' : ux(health.message)}</p>` : ''}
@@ -1042,7 +1043,10 @@ function usagePaintCollection(asked = false) {
     if (selector) el.querySelector(selector)?.focus({ preventScroll: true });
   }
 }
-const usageLoadStatus = () => usageRead('status', '/usage/status', Usage.sequence);
+function usageLoadStatus() {
+  if (S.route !== 'usage') Usage.error = '';
+  return usageRead('status', '/usage/status', Usage.sequence);
+}
 if (typeof SIDES !== 'undefined') SIDES.collection = {
   title: () => 'Usage history',
   sub: () => '<span>Where usage comes from, and how fresh it is</span>',
@@ -1256,7 +1260,7 @@ async function usageRead(field, path, sequence) {
     if (current() && e.name !== 'AbortError') {
       if (field !== 'status') Usage[field] = null;
       // Without the others the page only lacks what they add.
-      if (field === 'summary' || field === 'status' && S.route === 'usage') Usage.error = e.message === 'locked' ? 'Management authentication required.' : e.message;
+      if (field === 'summary' || field === 'status') Usage.error = e.message === 'locked' ? 'Management authentication required.' : e.message;
     }
   } finally {
     const active = current();

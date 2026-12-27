@@ -11,10 +11,12 @@ const ROUTING_REASON = {
   expiring_reset: 'Saved reset ends soon',
   new_session: 'New conversation',
   session_reused: 'Same conversation',
+  parent_session: 'Stayed with the conversation it came from',
   observed_via_collector: 'Direct',
   quota_exhausted: 'Moved: limit used up',
   account_disabled: 'Moved: account switched off',
   account_removed: 'Moved: account removed',
+  account_unavailable: 'Moved: account not available',
   model_unavailable: 'Moved: account doesn’t have this model',
   temporary_detour: 'Moved this once: account busy',
   missing_session: 'No conversation id',
@@ -52,20 +54,22 @@ const isRerouted = (r) => MOVED.test(r.routing_reason || '');
 // Why a request went where it did, in a sentence or two, from its routing record.
 function whySentence(r) {
   const pick = STRATEGY_PICK[r.routing_strategy] || 'the account your rule picked';
-  const base = {
+  const base = isErr(r) && !r.account ? 'No account could take this request.' : {
     expiring_reset: 'A new conversation. It went to an account with a saved reset that ends soon, so that its limit is used first. The conversation stays there.',
     new_session: `A new conversation. It went to ${pick}, and stays there from now on.`,
     session_reused: 'The same conversation, so it stayed on its account. That keeps the provider’s cache working.',
+    parent_session: 'Another conversation started this one, so it went to the same account. That keeps the provider’s cache working.',
     temporary_detour: 'The conversation’s own account was busy, so another one took this request. The conversation itself stays where it was.',
     quota_exhausted: 'The conversation’s account ran out, so the conversation moved here and stays here. The provider’s cache starts empty.',
     account_disabled: 'The conversation’s account was switched off, so the conversation moved here and stays here. The provider’s cache starts empty.',
     account_removed: 'The conversation’s account was removed, so the conversation moved here and stays here. The provider’s cache starts empty.',
+    account_unavailable: 'The conversation’s account wasn’t available, so the conversation moved here and stays here. The provider’s cache starts empty.',
     model_unavailable: 'The conversation’s account doesn’t have this model, so the conversation moved here and stays here.',
     missing_session: `The tool didn’t say which conversation this belongs to. It went to ${pick}.`,
     affinity_disabled: `Conversations don’t stay on one account now. It went to ${pick}.`,
     retry_same: 'It was tried again on the same account.',
     observed_via_collector: 'T3 Code ran this by itself and a collector reported it. Fusebox didn’t send it.',
-  }[r.routing_reason] || (r.account ? `It went to ${pick}.` : 'No account could take this request.');
+  }[r.routing_reason] || (r.account ? `It went to ${pick}.` : '');
   const tries = r.attempts > 1 ? ` It took ${COUNT[r.attempts] || r.attempts} tries.` : '';
   let end = '';
   if (r.status === 499) end = ` ${cancellationText(r)}`;

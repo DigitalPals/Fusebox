@@ -954,7 +954,7 @@ details[open] > summary .cfg-chevron { transform: rotate(90deg); }
 .u-bar-s i { min-height: 0; border-radius: 1px; }
 .u-days { display: flex; gap: 10px; font-size: 12px; color: var(--fg-3); }
 .u-days span { flex: 1; min-width: 0; display: flex; justify-content: center; white-space: nowrap; }
-.u-days .today { color: var(--brand); }
+.u-days .now { color: var(--brand); }
 .u-readout { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; min-height: 22px; font-size: 13px; }
 .u-rp { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; max-width: 100%; color: var(--fg-2); }
 .u-rp-name { overflow-wrap: anywhere; }
@@ -1062,7 +1062,7 @@ button.u-sp-row:hover { background: var(--row-hover); }
 .u-sp-y span { position: absolute; right: 0; transform: translateY(-50%); font: 400 11px var(--mono); color: var(--fg-3); }
 .u-sp-x { top: 186px; height: 16px; }
 .u-sp-x span { position: absolute; transform: translateX(-50%); font-size: 12px; color: var(--fg-3); white-space: nowrap; }
-.u-sp-x .today { color: var(--brand); }
+.u-sp-x .now { color: var(--brand); }
 .u-sp-ends { position: absolute; right: 0; top: 8px; width: 158px; height: 170px; }
 .u-sp-ends span { position: absolute; left: 0; max-width: 158px; transform: translateY(-50%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 11px var(--mono); color: var(--fg-3); }
 .u-sp-ends b { font-weight: 400; color: var(--fg-2); }
@@ -1273,7 +1273,7 @@ button.u-row:not(:disabled):hover, .u-row.on { background: var(--row-hover); }
 .u-scroll { overflow-x: auto; }
 .u-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .u-table th, .u-table td { padding: 7px 0 7px 16px; border-top: 1px solid var(--line); text-align: right; font-weight: 400; white-space: nowrap; }
-.u-table th:first-child { padding-left: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.u-table th:first-child { min-width: 150px; padding-left: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .u-table thead th { border: 0; font-size: 12.5px; color: var(--fg-3); }
 
 @media (max-width: 759px) {
