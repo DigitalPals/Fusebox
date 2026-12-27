@@ -430,12 +430,17 @@ test('the first subscription back is a subscription, not an API key', () => {
   assert.equal(d.run('nextBack(S.accounts.filter((a) => a.kind === "oauth"))'), '2026-12-27T17:05:00Z');
 });
 
-test('the last client’s removal is read once, so what it needed goes away', () => {
-  const d = dashboard({ now: '2026-12-27T15:14:00Z' });
-  d.set({ overview: { named_clients: 0 } });
-  d.raw("asked = []; loadClientUsage = (force) => { asked.push(force); S.config.values['named-clients'] = []; }; S.config.values = { 'named-clients': [{ id: 'ci' }] }; S.config.clientUsage = {}");
-  d.raw('renderFaults = () => {}');
-  return d.raw('loadHomeClients(); homeClients').then(() => { d.raw('loadHomeClients()'); assert.deepEqual(d.run('asked'), [true]); });
+test('the last client’s removal is read once, so what it needed goes away', async () => {
+  let reads = 0;
+  const gone = { values: { 'named-clients': [] }, defaults: {}, revision: 'r2', path: '' };
+  const d = dashboard({ now: '2026-12-27T15:14:00Z', api: { '/api/config/settings': () => { reads++; return gone; }, '/api/clients/usage': { clients: {}, last_used: {} } } });
+  d.set({ route: 'overview', overview: { named_clients: 0, series: [], totals: {} }, accounts: [], faultList: [] });
+  d.raw("acceptConfig({ values: { 'named-clients': [{ id: 'ci', label: 'CI', key: 'k', 'usd-per-month': 5 }] }, defaults: {}, revision: 'r1', path: '' }); S.config.clientUsage = { clients: { ci: { usd_month: 9, accounting: 'ready' } } }; S.config.clientUsageAt = Date.now()");
+  assert.equal(d.run('clientNeeds().length'), 1);
+  await d.raw('loadHomeClients(); homeClients');
+  assert.equal(d.run('clientNeeds().length'), 0);
+  d.raw('loadHomeClients()');
+  assert.equal(reads, 1, 'and not again after that');
 });
 
 test('while names are hidden an old link’s address goes, also when its panel is already open or nothing answers', async () => {
