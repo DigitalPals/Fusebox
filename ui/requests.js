@@ -218,14 +218,16 @@ function insertRequests(logs) {
   if (!rows.length) return;
   $('#req-empty')?.remove();
   const first = body.firstElementChild;
-  const at = first?.getBoundingClientRect().top;
+  const box = first?.getBoundingClientRect();
   body.insertAdjacentHTML('afterbegin', rows.reverse().map(reqRowHTML).join(''));
   while (body.children.length > 300) body.lastElementChild.remove();
   // Only once the top of the list has scrolled off: at the top, new rows push down.
   // Screens scroll by whole pixels; what is left over goes with the next one.
-  if (!(at < 0)) { scrollRest = 0; return; }
-  window.scrollBy(0, first.getBoundingClientRect().top - at + scrollRest);
-  scrollRest = Math.max(-1, Math.min(1, first.getBoundingClientRect().top - at + scrollRest));
+  if (!(box?.top < 0)) { scrollRest = 0; return; }
+  // By its lower edge: a first row has no line above it, and gets one now.
+  const moved = () => first.getBoundingClientRect().bottom - box.bottom + scrollRest;
+  window.scrollBy(0, moved());
+  scrollRest = Math.max(-1, Math.min(1, moved()));
 }
 
 function refreshRequests() {
