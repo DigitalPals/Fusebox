@@ -5604,8 +5604,8 @@ pub(crate) struct PublicSequence {
 
 impl PublicSequence {
     pub fn omit(&mut self, data: Option<&Value>) {
-        if data.is_some_and(|v| v["sequence_number"].is_u64()) {
-            self.dropped += 1;
+        if let Some(number) = data.and_then(|v| v["sequence_number"].as_u64()) {
+            self.dropped = if number == 0 { 1 } else { self.dropped + 1 };
         }
     }
 
@@ -5614,7 +5614,11 @@ impl PublicSequence {
     }
 
     pub fn adjust(&mut self, event: Option<&str>, data: &mut Value) -> bool {
-        if event == Some("response.created") || data["type"] == "response.created" {
+        // Numbered private metadata can precede response.created. In that
+        // case the first public frame still needs its offset.
+        if (event == Some("response.created") || data["type"] == "response.created")
+            && data["sequence_number"].as_u64().is_none_or(|n| n == 0)
+        {
             self.dropped = 0;
         }
         if self.shifted()

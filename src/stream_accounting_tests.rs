@@ -731,6 +731,9 @@ async fn public_sequence_skips_only_numbered_private_events_including_before_fas
             json!({"type":"response.output_text.delta","sequence_number":3,"delta":"b"}),
             json!({"type":"codex.rate_limits","sequence_number":4}),
             json!({"type":"response.completed","sequence_number":5,"response":{"status":"completed"}}),
+            json!({"type":"response.metadata","sequence_number":0}),
+            json!({"type":"response.created","sequence_number":1}),
+            json!({"type":"response.completed","sequence_number":2,"response":{"status":"completed"}}),
             json!({"type":"response.created","sequence_number":0}),
             json!({"type":"response.completed","sequence_number":2,"response":{"status":"completed"}}),
         ],
@@ -747,7 +750,7 @@ async fn public_sequence_skips_only_numbered_private_events_including_before_fas
         let values: Vec<Value> = frames.iter().map(|f| serde_json::from_slice(&f.data).unwrap()).collect();
         if filter {
             let numbers: Vec<_> = values.iter().map(|v| v["sequence_number"].as_u64().unwrap()).collect();
-            assert_eq!(numbers, [0, 1, 2, 3, 0, 2]);
+            assert_eq!(numbers, [0, 1, 2, 3, 0, 1, 0, 2]);
             assert_eq!(values[2]["delta"], "b");
         } else {
             assert_eq!(values, chunks.concat());
