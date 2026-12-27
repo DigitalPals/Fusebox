@@ -1019,6 +1019,8 @@ button.u-sp-row:hover { background: var(--row-hover); }
   .u-figs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .u-figs.u-db { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .u-inline input { min-height: 44px; }
+  .u-inline[data-usage-import="codex"] { flex-direction: column; align-items: flex-start; }
+  .u-inline[data-usage-import="codex"] input { width: 100%; }
 }
 
 /* ---------------------------------------------------------------- activity */

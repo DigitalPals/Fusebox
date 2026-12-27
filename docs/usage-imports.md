@@ -2,7 +2,7 @@
 
 Local history import is opt-in. `usage status` reports configured roots and the current CLI's `CODEX_HOME`/`CLAUDE_CONFIG_DIR`/`ANTIGRAVITY_HOME` candidates (defaulting to `~/.codex`/`~/.claude`/`~/.gemini/antigravity-cli/brain`) without reading those histories or provider configuration. An enabled root is explicit consent to read histories below that directory and retain the configured root path for management. Transcript text, tool payloads, cwd/project metadata, filenames, instructions, provider credentials and account files are never retained as observations or sent by collectors. Checkpoints use hashed file identities and bounded usage-only parser state.
 
-In **Usage history**, Codex offers `sessions` and `archived_sessions` separately under `CODEX_HOME` (normally `~/.codex`). Check the path on the server and enable each folder you want. Enabling only active sessions leaves the archive unread. Enabling both picks up the last turns when Codex moves a session between scans. A response already counted in the active file counts once. You can disable either folder independently.
+In **Usage history**, Codex offers `sessions` and `archived_sessions` separately under `CODEX_HOME` (normally `~/.codex`). Check the path on the server and enable each folder you want. Enabling the archive reads usage from the entire folder, so older totals may rise. Disable a folder to enter a replacement path. Enabling only active sessions leaves the archive unread. Enabling both picks up the last turns when Codex moves a session between scans. A response already counted in the active file counts once. You can disable either folder independently.
 
 Examples (the database must match the service's usage database):
 

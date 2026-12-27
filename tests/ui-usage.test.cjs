@@ -1160,8 +1160,16 @@ test('Codex active and archived folders have independent opt-ins, drafts and pri
   d.run('S.private = true');
   assert.doesNotMatch(html(), /\/draft|\/other|\/home|maya/);
   d.run('Usage.status.imports.push({source:"codex",root:"/other/archived_sessions",enabled:false})');
-  assert.doesNotMatch(html(), /data-usage-import=/);
   assert.match(html(), /Codex archive/);
+  assert.match(html(), /entire archive/);
+  assert.match(html(), /Use another folder/);
+  assert.match(html(), /data-root-key="archived_sessions"/);
+  assert.doesNotMatch(html(), /data-root-key="sessions"|maya|draft/);
+  d.run('Usage.status.imports[1].enabled = true');
+  assert.doesNotMatch(html(), /data-usage-import=/);
+  d.run('Usage.status.imports[0].enabled = false');
+  assert.match(html(), /data-root-key="sessions"/);
+  assert.doesNotMatch(html(), /data-root-key="archived_sessions"/);
 });
 
 test('cost comparisons show priced zero, partial coverage and unavailable estimates separately', () => {
@@ -1210,4 +1218,32 @@ test('saved prices load on demand, follow filters and ignore a late answer after
   const error = d.run('usageCostDetailsHTML()');
   assert.match(error, /Couldn’t load cost details/);
   assert.doesNotMatch(error, /private database details|\$2\.00/);
+});
+
+test('automatic refresh keeps cost figures in place and an open section scans at most every five minutes', async () => {
+  let scans = 0;
+  const d = dashboard({ api: async (url) => {
+    if (!url.startsWith('/usage/cost-details')) return { combined: {} };
+    scans++;
+    return { calls: 1, cache_savings_nanos: scans * 1e9, cache_calls: 1, speed_premium_nanos: 0, speed_calls: 1 };
+  } });
+  d.run('Usage.folds.add("costDetails")');
+  await d.run('usageLoad()');
+  assert.equal(scans, 1);
+  const automatic = d.run('usageLoad(true)');
+  assert.match(d.run('usageCostDetailsHTML()'), /\$1\.00/);
+  await automatic;
+  assert.equal(scans, 1);
+  d.run('Usage.costUpdated -= 301000');
+  const due = d.run('usageLoad(true)');
+  assert.match(d.run('usageCostDetailsHTML()'), /\$1\.00/);
+  await due;
+  assert.equal(scans, 2);
+  assert.match(d.run('usageCostDetailsHTML()'), /\$2\.00/);
+  await d.run('usageLoad()');
+  assert.equal(scans, 3);
+  const changed = d.run('Usage.range = UsageTools.range(7); usageLoad(true)');
+  assert.equal(d.run('Usage.costDetails'), null);
+  await changed;
+  assert.equal(scans, 4);
 });

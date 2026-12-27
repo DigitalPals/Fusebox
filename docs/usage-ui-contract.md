@@ -228,7 +228,7 @@ Activity reads this only while **Cache savings and speed premiums** is open. It 
 - `cache_savings_nanos` and `speed_premium_nanos` sum the comparisons made using saved rates. A missing comparison or an amount outside signed 64-bit range returns `null`.
 - `cache_calls` and `speed_calls` count calls included in each figure. A known standard-speed call contributes zero to the premium.
 
-Closing the section cancels its read. The usual dashboard refresh can still finish if this query times out. See [the calculation](usage-costs.md#cache-savings-and-speed-premiums).
+The open section refreshes every five minutes and shows its last update time. Changing the range or filters or choosing **Refresh** loads fresh comparisons immediately. Closing the section cancels its read. The usual dashboard refresh can still finish if this query times out. See [the calculation](usage-costs.md#cache-savings-and-speed-premiums).
 
 ## GET /api/usage/summary — retired
 

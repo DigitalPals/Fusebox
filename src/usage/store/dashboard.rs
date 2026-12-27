@@ -669,8 +669,9 @@ pub(super) fn cost_details(conn: &Connection, q: &Query) -> Result<Value> {
     let mut calls = kept.totals.observations;
     let (mut cache, mut speed) = (Estimate::default(), Estimate::default());
     let mut decoder = codec::Decoder::new(conn);
+    let mut legacy = conn.prepare("SELECT payload FROM usage_observations WHERE id=?1")?;
     let mut statement = conn.prepare(&format!(
-        "SELECT o.cost_nanos,x.snapshot_json,o.input,o.cache_read,o.cache_write,o.write_1h,o.output,x.payload
+        "SELECT o.cost_nanos,x.snapshot_json,o.input,o.cache_read,o.cache_write,o.write_1h,o.output,o.id
          FROM usage_entries o INDEXED BY usage_entries_event_time JOIN usage_observations x ON x.id=o.id
          WHERE {where_sql}"
     ))?;
@@ -697,7 +698,9 @@ pub(super) fn cost_details(conn: &Connection, q: &Query) -> Result<Value> {
             snapshot.comparisons(&tokens, false)
         } else {
             // Legacy provider pricing also needs region and all write lifetimes.
-            let o: Observation = serde_json::from_str(&decoder.decode(row.get_ref(7)?)?)?;
+            let mut payload = legacy.query([row.get::<_, i64>(7)?])?;
+            let payload = payload.next()?.context("missing usage observation")?;
+            let o: Observation = serde_json::from_str(&decoder.decode(payload.get_ref(0)?)?)?;
             snapshot.comparisons(&o.tokens, matches!(o.inference_geo.as_deref(), Some("us" | "us-only")))
         };
         cache.add(details.cache_savings);
