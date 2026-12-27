@@ -284,7 +284,7 @@ function windowAccountsHTML() {
   const missing = chosen.filter((id) => !accounts.some((a) => a.id === id));
   const pick = (id, name) => `<label class="cfg-starter-account"><input type="checkbox" data-config-act="window-account" data-id="${esc(id)}" ${chosen.includes(id) ? 'checked' : ''}><span>${name}</span></label>`;
   return `<h3>Accounts to start</h3>
-    ${accounts.length ? accounts.map((a) => pick(a.id, `<span>${esc(acctLabel(a))}</span>${a.disabled ? ' <span class="dim">switched off</span>' : ''}${noShortLimit(a) ? ' <span class="dim">no 5-hour limit</span>' : ''}`)).join('') : '<p class="note">Connect a Claude subscription to choose it here.</p>'}
+    ${accounts.length ? accounts.map((a) => pick(a.id, `<span>${esc(acctLabel(a))}</span>${a.disabled ? ' <span class="dim">switched off</span>' : ''}${noShortLimit(a) ? ' <span class="dim">no 5-hour limit</span>' : ''}`)).join('') : '<p class="note">No connected account can be chosen. This works for Claude subscriptions.</p>'}
     ${missing.map((id) => pick(id, `<span class="dim">Not connected any more</span> <span class="mono">${esc(S.private ? HIDDEN : id)}</span>`)).join('')}
     <p class="note">Nothing is sent for an account you don’t choose, or one that is busy, used up or switched off.</p>`;
 }
@@ -1173,7 +1173,7 @@ function configConsequences(changes) {
   const away = !dashboardIsLocal();
   const notes = [];
   if (moved) notes.push('After a restart, this dashboard and all your tools need the new address.');
-  if (moved || 'tls' in changes || 'debug' in changes || 'log-format' in changes) notes.push('It takes effect after you restart Fusebox.');
+  else if ('tls' in changes || 'debug' in changes || 'log-format' in changes) notes.push('It takes effect after you restart Fusebox.');
   if ('management-key' in changes) {
     notes.push(v['management-key'] ? 'Other browsers and tools that use the dashboard have to enter the new key. This browser stays signed in.'
       : 'Without a dashboard key, the dashboard only opens on the computer Fusebox runs on.');
