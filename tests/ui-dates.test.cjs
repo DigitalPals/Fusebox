@@ -40,7 +40,8 @@ test('shared local date formats retain native output across locales, DST and inv
     }
   `;
   for (const locale of ['en_US.UTF-8', 'en_GB.UTF-8', 'nl_NL.UTF-8', 'zh_CN.UTF-8']) {
-    execFileSync(process.execPath, ['-e', script], { env: { ...process.env, LANG: locale, LC_ALL: locale, TZ: 'UTC' }, encoding: 'utf8' });
+    // The full dashboard fixture can exceed the OS limit for a single argument.
+    execFileSync(process.execPath, ['-'], { input: script, env: { ...process.env, LANG: locale, LC_ALL: locale, TZ: 'UTC' }, encoding: 'utf8' });
   }
 });
 
