@@ -34,7 +34,7 @@ function openSide(kind, id = '', { route = false } = {}) {
   if (S.side) S.sideBack.push(S.side);
   else { sideOpener = document.activeElement; S.sideBack = []; }
   showSide(next);
-  if (!route && !S.sideBack.length && side.hash && S.route === side.page) history.pushState(null, '', side.hash(id));
+  if (!route && !privateId() && !S.sideBack.length && side.hash && S.route === side.page) history.pushState(null, '', side.hash(id));
 }
 
 function showSide(next) {
@@ -65,7 +65,8 @@ function closeSide({ route = false } = {}) {
 
 // Draws the open panel. While the same one stays open only its heading and content are
 // repainted, so it keeps its place and focus.
-function renderSide() {
+// `force` repaints it even while a form in it is being filled in, putting back what was typed.
+function renderSide({ force = false } = {}) {
   const slot = $('#lay-drawer');
   if (!slot) return;
   const s = S.side;
@@ -73,9 +74,9 @@ function renderSide() {
   if (s && side.gone?.(s.id)) return S.sideBack.length ? backSide() : closeSide();
   if (!s) { slot.innerHTML = ''; return; }
   if ($('#drawer')?.dataset.side === sideKey(s)) {
-    if (side.keep?.(s.id)) return;
     patchChanged('side-head', sideHeadHTML);
-    patchChanged('side-body', side.body, s.id);
+    if (!side.keep?.(s.id)) patchChanged('side-body', side.body, s.id);
+    else if (force) keepTyped($('#side-body'), () => patch('side-body', side.body, s.id));
     return;
   }
   slot.innerHTML = `<div class="scrim" data-act="close-side"></div>
@@ -85,6 +86,14 @@ function renderSide() {
     </aside>`;
   writeHTML($('#side-head'), sideHeadHTML());
   writeHTML($('#side-body'), side.body(s.id));
+}
+
+// Runs `repaint` and puts back what was typed in the element's fields.
+function keepTyped(el, repaint) {
+  const field = (f) => (f.id ? `#${CSS.escape(f.id)}` : f.name ? `[name="${CSS.escape(f.name)}"]` : null);
+  const typed = $$('input:not([type="checkbox"]):not([type="radio"]), textarea, select', el).map((f) => [field(f), f.value]).filter(([sel]) => sel);
+  repaint();
+  for (const [sel, value] of typed) { const f = $(sel, el); if (f && f.value !== value) f.value = value; }
 }
 
 function sideHeadHTML() {
@@ -111,12 +120,13 @@ const FORECAST_EVERY = 60000;
 let forecastLoading = null;
 function loadForecast(force = false) {
   if (S.locked || forecastLoading) return forecastLoading;
-  if (!force && S.forecast && Date.now() - S.forecastAt < FORECAST_EVERY) return null;
+  if (!force && Date.now() - S.forecastTried < FORECAST_EVERY) return null;
+  S.forecastTried = Date.now();
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   forecastLoading = api(`/usage/forecast?timezone=${encodeURIComponent(zone)}`).catch(() => null).then((f) => {
-    // A failed read keeps the last forecast for a while rather than blinking away.
-    if (f || !S.forecast || Date.now() - S.forecastAt > 10 * FORECAST_EVERY) S.forecast = f || { ready: false, reason: 'unavailable', limits: {}, clients: {} };
-    S.forecastAt = Date.now();
+    // A failed read keeps the last forecast for ten minutes rather than blinking away.
+    if (f) S.forecastAt = Date.now();
+    if (f || Date.now() - S.forecastAt > 10 * FORECAST_EVERY) S.forecast = f || { ready: false, reason: 'unavailable', limits: {}, clients: {} };
     forecastShown();
   }).finally(() => { forecastLoading = null; });
   return forecastLoading;
@@ -137,11 +147,22 @@ const usdAbout = (nano) => {
   return v >= 10 ? `$${Math.round(v).toLocaleString('en-US')}` : `$${v.toFixed(2)}`;
 };
 
-// The forecast for one of an account's windows, while it is about the same window.
+// Today's forecast, while it is about today: not yesterday's just after midnight.
+function dayForecast() {
+  const d = S.forecast?.ready && S.forecast.day;
+  const now = new Date();
+  return d && d.date === `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}` ? d : null;
+}
+
+// The forecast for one of an account's windows, while it is about the same window and as
+// much of it was used then as now. A few points further on, a new one is asked for.
 function forecastOf(a, w) {
   if (!w?.resets_at || a.disabled || a.watch) return null;
   const f = (S.forecast?.limits?.[a.id] || []).find((x) => x.name === w.name && (x.model || null) === (w.model || null));
-  return f && Math.abs(Date.parse(f.resets_at) - Date.parse(w.resets_at)) <= 600e3 ? f : null;
+  if (!f || Math.abs(Date.parse(f.resets_at) - Date.parse(w.resets_at)) > 600e3) return null;
+  if (Math.abs(Number(w.used) - Number(f.used)) <= 3) return f;
+  if (Date.now() - S.forecastTried > 10000) setTimeout(() => loadForecast(true));
+  return null;
 }
 
 // ---------------------------------------------------------------- limits
@@ -190,7 +211,11 @@ function limitBarHTML(s, label, resetsAt = '') {
 
 // Limits for one model (Claude's Fable weekly, Antigravity's Claude & GPT group) show on
 // Home when asked for, and by themselves once they run low.
-const modelLimits = (a) => scopedWindows(a);
+const modelLimits = (a) => {
+  const main = [windowOf(a, true), windowOf(a, false)];
+  return [...(a.quota?.windows || []).filter((w) => !w.model && quotaOf(w) && !main.includes(w)), ...scopedWindows(a)];
+};
+const limitName = (w) => (w.model ? scopedTitle(w) : plainTitle(w).replace(/^Weekly · /, 'Weekly, '));
 const lowLimit = (a, w) => { const s = limitState(a, w); return !!s && (s.spent || !!s.out || s.left <= 25); };
 
 // ---------------------------------------------------------------- account rows
@@ -220,9 +245,10 @@ function accountStateHTML(a) {
 const paused = (a) => { const st = acctState(a); return st.cls === 'cooling' && st.model === '*'; };
 const running = (a) => { const st = acctState(a); return st.cls === 'ready' || (st.cls === 'cooling' && st.model !== '*'); };
 
-// When the first of an account's limits likely runs out, in milliseconds; null when all last.
+// When the account itself likely runs out: its own 5-hour or weekly limit, whichever is
+// first, in milliseconds; null when both last. A limit for one model leaves it working.
 function firstOut(a) {
-  const outs = (a.quota?.windows || []).map((w) => limitState(a, w)?.out).filter(Boolean).map((t) => Date.parse(t));
+  const outs = [windowOf(a, true), windowOf(a, false)].map((w) => limitState(a, w)?.out).filter(Boolean).map((t) => Date.parse(t));
   return outs.length ? Math.min(...outs) : null;
 }
 
@@ -256,7 +282,7 @@ function subRowHTML(a) {
   const limitsOnly = !a.quota?.windows?.length && a.quota?.limits?.length;
   const models = modelLimits(a).filter((w) => S.homeModels || lowLimit(a, w));
   const of = (w) => (/^\d+h$/.test(w.name) ? 'five' : 'week');
-  const extra = (kind) => models.filter((w) => of(w) === kind).map((w) => limitHTML(a, w, cap(w.model))).join('');
+  const extra = (kind) => models.filter((w) => of(w) === kind).map((w) => limitHTML(a, w, w.model ? cap(w.model) : limitName(w))).join('');
   const five = short ? limitHTML(a, short, windowTitle(short)) : noShortLimit(a) ? '<span class="dim none">No 5-hour limit</span>' : limitHTML(a, null, '5-hour');
   const cells = limitsOnly ? `<div class="c-both">${quotaLimitsHTML(a, true)}</div>`
     : `<div class="c-five">${five}${extra('five')}</div><div class="c-week">${long ? limitHTML(a, long, windowTitle(long)) : limitHTML(a, null, 'Weekly')}${extra('week')}</div>`;
@@ -275,6 +301,9 @@ function otherRowHTML(a) {
 // will run out, aren't among them: the account's own row says so.
 const WAITS_ITSELF = new Set(['quota', 'rate_limit', 'pace', 'provider']);
 function needsList() {
+  return allNeeds().filter((x) => !x.hidden);
+}
+function allNeeds() {
   const list = faultsList().filter((f) => !WAITS_ITSELF.has(f.kind)).map((f) => {
     const a = f.id ? accountById(f.id) : null;
     const name = a ? acctLabel(a) : f.label ? who(f.label) : '';
@@ -289,33 +318,55 @@ function needsList() {
     if (f.kind === 'storage') return { ...base, title: f.title, act: 'go', id: '#/settings/usage', button: 'Open settings' };
     return base;
   });
-  // A client whose budget is spent is refused until the month ends or the budget grows.
-  for (const [id, c] of Object.entries(S.forecast?.clients || {})) {
-    if (!c?.blocked) continue;
-    const client = (S.config.values?.['named-clients'] || []).find((x) => x.id === id);
-    if (!S.config.values) { homeClientNames(); continue; }
-    if (!client) continue;
-    // A request without a known price closes a budget too: its use can't be counted.
-    const spent = Number(c.so_far || 0) >= Number(client['usd-per-month'] || 0) * 1e9 * 0.995;
-    list.push({ key: '', title: spent ? `${namedName(client)} has used its budget for this month` : `${namedName(client)} is refused: its budget can’t be counted`,
-      detail: spent ? 'Its requests are refused until next month, unless you raise the budget.' : 'It used a model without a known price. See its spending for which one.', act: 'open-client', id, button: 'Change budget', act2: 'client-spending', button2: 'See spending' });
-  }
-  return list;
+  return [...list, ...clientNeeds()];
 }
-// Client names come with the configuration, which Home otherwise doesn't need.
-let homeNames = false;
-function homeClientNames() {
-  if (homeNames || typeof loadConfig !== 'function') return;
-  homeNames = true;
-  loadConfig().then(() => { if (S.route === 'overview') patchHome(); }).catch(() => {});
+
+// Clients Fusebox refuses now, and why: the same state and words as on Clients. It comes from
+// the running totals, so it doesn't wait for a forecast.
+function clientNeeds() {
+  if (!S.config.values || !S.config.clientUsage || typeof namedBudgetState !== 'function') return [];
+  const hidden = hiddenNeeds();
+  return (S.config.values['named-clients'] || []).map((client) => {
+    const b = namedBudgetState(client);
+    if (!b?.blocked || b.kind === 'refreshing') return null;
+    const name = namedName(client);
+    const spent = b.kind === 'cap_reached';
+    const title = !spent ? `${name} is refused: its budget can’t be counted` : b.action?.scope === 'day' ? `${name} has used its tokens for today` : `${name} has used its budget for this month`;
+    const more = b.action?.kind === 'collection' ? { act2: 'usage-history', button2: 'Open usage history' } : { act2: 'client-spending', button2: 'See spending', scope: b.action?.scope || 'month' };
+    const key = `budget:${client.id}:${b.kind}:${b.action?.scope || ''}`;
+    return { key, local: true, hidden: hidden.includes(key), title, detail: spent ? b.detail : [b.reasons.join('. '), b.detail].filter(Boolean).join('. '), act: 'open-client', id: client.id, button: spent ? 'Change budget' : 'Open the client', ...more };
+  }).filter(Boolean);
+}
+// Hiding one of these is this browser's own, and ends when the client is let through again.
+const hiddenNeeds = () => { try { return JSON.parse(store.get('hidden-needs') || '[]'); } catch { return []; } };
+function hideNeed(key) {
+  store.set('hidden-needs', JSON.stringify([...new Set([...hiddenNeeds(), key])]));
+  renderFaults();
+  $('#home-needs button')?.focus();
+}
+function showNeeds() {
+  store.del('hidden-needs');
+  if (S.dismissedFaults) return restoreFaults();
+  renderFaults();
+}
+
+// Clients' budgets need the settings and the running totals; read while Home shows them.
+let homeClients = null;
+function loadHomeClients() {
+  if (homeClients || !S.overview?.named_clients || S.locked || typeof loadClientUsage !== 'function') return;
+  homeClients = Promise.resolve(S.config.values ? null : loadConfig()).then(() => loadClientUsage()).then(() => {
+    const keys = clientNeeds().map((x) => x.key), hidden = hiddenNeeds(), still = hidden.filter((k) => keys.includes(k));
+    if (still.length !== hidden.length) store.set('hidden-needs', JSON.stringify(still));
+    renderFaults();
+  }).catch(() => {}).finally(() => { homeClients = null; });
 }
 
 function needsHTML() {
   if (!S.overview) return '';
   const list = needsList();
-  const n = S.faultList ? S.dismissedFaults : 0;
+  const n = (S.faultList ? S.dismissedFaults : 0) + allNeeds().filter((x) => x.hidden).length;
   const rows = list.map((x) => `<li class="need"><div class="cell2"><h3>${esc(x.title)}</h3>${x.detail ? `<p>${esc(x.detail)}</p>` : ''}</div>
-      <span class="need-acts">${x.act2 ? `<button class="btn" type="button" data-act="${x.act2}" data-id="${esc(x.id)}">${x.button2}</button>` : ''}<button class="btn" type="button" data-act="${x.act}" data-id="${esc(x.id)}">${x.button}</button>${x.key ? `<button class="icon-btn" type="button" data-act="fault-dismiss" data-id="${esc(x.key)}" aria-label="Hide “${esc(x.title)}” until it is solved" title="Hide until it is solved">${ICON.x}</button>` : ''}</span></li>`).join('');
+      <span class="need-acts">${x.act2 ? `<button class="btn" type="button" data-act="${x.act2}" data-id="${esc(x.id)}"${x.scope ? ` data-scope="${x.scope}"` : ''}>${x.button2}</button>` : ''}<button class="btn" type="button" data-act="${x.act}" data-id="${esc(x.id)}">${x.button}</button>${x.key ? `<button class="icon-btn" type="button" data-act="${x.local ? 'need-hide' : 'fault-dismiss'}" data-id="${esc(x.key)}" aria-label="Hide “${esc(x.title)}” until it is solved" title="Hide until it is solved">${ICON.x}</button>` : ''}</span></li>`).join('');
   const hidden = n ? `<p class="meta">${plural(n, 'message')} hidden until solved. <button class="linkbtn" type="button" data-act="faults-restore">Show again</button></p>` : '';
   return `${rows ? `<ul class="card needs" aria-label="Needs you">${rows}</ul>` : ''}${hidden}`;
 }
@@ -344,8 +395,9 @@ function homeLiveHTML() {
   const o = S.overview;
   const c = seriesCounters(o.series);
   const down = S.live === 'offline';
-  const day = S.forecast?.ready && S.forecast.day;
-  return `<span class="fg2"><span class="dot s7 ${down ? 'err' : 'ok'}"></span>${down ? 'Not connected' : 'Connected'}</span>
+  const day = dayForecast();
+  const word = down ? 'Not connected' : S.live === 'live' ? 'Connected' : 'Connecting…';
+  return `<span class="fg2"><span class="dot s7 ${down ? 'err' : S.live === 'live' ? 'ok' : 'idle'}"></span>${word}</span>
     ${day ? `<span class="fg2">${usd(day.so_far)} today, likely ${usdAbout(day.likely)} by midnight</span>` : ''}
     <span>${plural(o.active || 0, 'request')} now</span><span>${fmt(c.requests || 0)} in the last hour</span>
     ${c.failed ? `<button class="linkbtn" type="button" data-act="show-failed">${fmt(c.failed)} failed</button>` : ''}`;
@@ -376,10 +428,10 @@ function homeOtherHTML() {
 function homeTodayHTML() {
   const f = S.forecast;
   if (!f) return '';
-  if (!f.ready || !f.day) {
+  const d = dayForecast();
+  if (!d) {
     return f.reason === 'history' ? '<p class="meta">Forecasts start after three full days of use.</p>' : '';
   }
-  const d = f.day;
   const more = d.usual > 0 ? d.likely / d.usual : 1;
   // Compared with days of the same kind: work days with work days, weekends with weekends.
   const kind = d.kind === 'weekend' ? 'weekend day' : 'work day';
@@ -387,48 +439,52 @@ function homeTodayHTML() {
   return `<section class="card today" aria-labelledby="today-title"><div class="today-text"><h2 class="h-sec" id="today-title">Today</h2>
       <p class="fig">${usd(d.so_far)}</p><p>Likely about ${usdAbout(d.likely)} by midnight.</p>
       <p class="meta">${more > 1.15 ? `${usual}, so today is busier.` : more < 0.85 ? `${usual}, so today is quieter.` : `${usual}.`} Counted at API prices.</p>
-      <a class="link" href="#/activity">See where it went</a></div>
+      <button class="linkbtn" type="button" data-act="spend-today">See where it went</button></div>
     <div class="today-chart"><div class="lg"><i class="l1"></i>today<i class="l2"></i>forecast<i class="l3"></i>usual day</div>${dayChartHTML(d)}</div></section>`;
 }
 
 function homeHTML() {
   if (firstRun()) return firstDayHTML();
   loadForecast();
+  loadHomeClients();
   return `<div class="page-head" id="home-head">${homeHeadHTML()}</div>
     <div id="ov-push">${pushAskHTML()}</div>
     <section class="sec" id="home-needs">${needsHTML()}</section>
+    <div id="home-start">${homeStartHTML()}</div>
     <section class="sec" id="home-subs" aria-label="Subscriptions">${homeSubsHTML()}</section>
     <div id="home-today">${homeTodayHTML()}</div>
     <section class="sec" id="home-other" aria-label="API keys and other accounts">${homeOtherHTML()}</section>`;
 }
 
-// The first day: connect something, then point a tool at Fusebox. It makes way for Home
-// when the first request arrives.
-function firstDayHTML() {
-  const has = (S.accounts || []).some((a) => !a.disabled);
+// The first day: connect something. The second step waits until there is something to use.
+const START_STEP = () => {
   const keyed = S.overview.client_keys.length > 0 || S.overview.named_clients > 0;
-  return `<div class="page-head" id="home-first"><div><h1 class="h-page">${has ? 'One more step and you’re running' : 'Two steps and you’re running'}</h1><p class="lead">Fusebox puts your AI subscriptions behind one address. Connect one, then point a tool at it.</p></div></div>
-    <div id="ov-push">${pushAskHTML()}</div>
-    <ol class="card first-steps">
-      <li><span class="no${has ? ' done' : ''}">${has ? ICON.check : '1'}</span><div><h2 class="h-sec">Connect a subscription or an API key</h2>
-        <p class="meta">${has ? `${plural((S.accounts || []).length, 'account')} connected.` : 'Claude, ChatGPT, Gemini, Grok, Kimi, Meta and more. In a terminal: <code>fusebox login claude</code>'}</p>
-        <div class="actions"><button class="btn${has ? '' : ' primary'}" type="button" data-act="open-panel" data-panel="connect">${has ? 'Connect another' : 'Connect an account'}</button></div></div></li>
-      <li><span class="no">2</span><div><h2 class="h-sec">Point a tool at Fusebox</h2>
+  return `<h2 class="h-sec">Point a tool at Fusebox</h2>
         <p class="meta">${keyed ? 'Each computer or tool has its own key. <a class="linkbtn" href="#/clients">Get one on Clients</a>, or use these settings with a key you have.' : 'Pick your tool and use these settings. No key is needed yet.'}</p>
-        <div class="setup" data-setup="">${setupHTML()}</div><p class="meta">This page changes as soon as the first request arrives.</p></div></li></ol>`;
+        <div class="setup" data-setup="">${setupHTML()}</div><p class="meta">This makes way as soon as the first request arrives.</p>`;
+};
+function firstDayHTML() {
+  return `<div class="page-head" id="home-first"><div><h1 class="h-page">Two steps and you’re running</h1><p class="lead">Fusebox puts your AI subscriptions behind one address. Connect one, then point a tool at it.</p></div></div>
+    <ol class="card first-steps">
+      <li><span class="no">1</span><div><h2 class="h-sec">Connect a subscription or an API key</h2>
+        <p class="meta">Claude, ChatGPT, Gemini, Grok, Kimi, Meta and more. In a terminal: <code>fusebox login claude</code></p>
+        <div class="actions"><button class="btn primary" type="button" data-act="open-panel" data-panel="connect">Connect an account</button></div></div></li>
+      <li><span class="no">2</span><div>${START_STEP()}</div></li></ol>`;
 }
+// With accounts connected and nothing gone through yet: the step that is left, over Home.
+const homeStartHTML = () => (neverServed() ? `<ol class="card first-steps"><li><span class="no">2</span><div>${START_STEP()}</div></li></ol>` : '');
 
-const homeParts = () => [['home-head', homeHeadHTML], ['ov-push', pushAskHTML], ['home-needs', needsHTML], ['home-subs', homeSubsHTML], ['home-today', homeTodayHTML], ['home-other', homeOtherHTML]];
+const homeParts = () => [['home-head', homeHeadHTML], ['ov-push', pushAskHTML], ['home-needs', needsHTML], ['home-start', homeStartHTML], ['home-subs', homeSubsHTML], ['home-today', homeTodayHTML], ['home-other', homeOtherHTML]];
 function patchHome() {
   if (S.route !== 'overview' || S.locked || !S.overview) return;
   const first = !!$('#home-first');
   if (first !== firstRun()) return render();
-  if (first) return patchChanged('ov-push', pushAskHTML);
+  if (first) return;
   for (const [id, fn] of homeParts()) patchChanged(id, fn);
 }
-// A request or a tick changes only the live line (and ends the first day).
+// A request or a tick changes only the live line (and the first one ends the start).
 function patchHomeLive() {
-  if ($('#home-first') && !firstRun()) return render();
+  if ($('#home-start')?.firstElementChild && !neverServed()) patchChanged('home-start', homeStartHTML);
   patchChanged('home-live', homeLiveHTML);
 }
 
@@ -438,6 +494,7 @@ function patchHomeLive() {
 // numbers live beside it (CHARTS) for the pointer and the arrow keys to read out.
 const CHARTS = {};
 function pointAt(points, x) {
+  if (points.length && x <= points[0][0]) return points[0][1];
   for (let i = 1; i < points.length; i++) {
     if (x > points[i][0]) continue;
     const [p, q] = [points[i - 1], points[i]];
@@ -510,14 +567,15 @@ function dollarLines(max) {
 
 // Today's cost adding up over the day, beside a usual day's.
 function dayChartHTML(d) {
-  const hour = 3600e3;
-  const start = d.hours[0].at_ms, end = d.hours.at(-1).at_ms + hour;
+  // An hour ends where the next one starts, and the last at midnight: clock changes can make
+  // one half as long or twice.
+  const start = d.hours[0].at_ms, end = new Date(d.hours.at(-1).at_ms).setHours(24, 0, 0, 0);
   const now = Math.min(end, Math.max(start, Date.now()));
   const n = (v) => Number(v || 0) / 1e9;
   const known = [[start, 0]], usual = [[start, 0]], ahead = [[now, n(d.so_far)]];
   let used = 0, norm = 0, left = 0;
-  for (const h of d.hours) {
-    const to = h.at_ms + hour;
+  for (const [i, h] of d.hours.entries()) {
+    const to = d.hours[i + 1]?.at_ms ?? end;
     used += n(h.used); norm += n(h.usual);
     usual.push([to, norm]);
     if (to <= now) known.push([to, used]);
@@ -537,7 +595,7 @@ function dayChartHTML(d) {
 
 // What is left of an account's weekly limit since it began, and where that is heading.
 function windowChartHTML(a, w) {
-  const f = forecastOf(a, w);
+  const { f, out } = limitState(a, w) || {};
   const len = windowSeconds(w);
   if (!f || !len || !f.ahead?.length) return '';
   const to = Date.parse(w.resets_at), from = to - len * 1000, now = Math.min(to, Math.max(from, Date.now()));
@@ -545,12 +603,12 @@ function windowChartHTML(a, w) {
   const q = quotaOf(w);
   const known = [...left((f.readings || []).filter(([t]) => t >= from && t < now)), [now, q ? q.remaining : 100 - f.used]];
   const ahead = [known.at(-1), ...left(f.ahead.filter(([t]) => t > now))];
-  if (f.out_at && ahead.at(-1)[0] < to) ahead.push([to, 0]);
+  if (out && ahead.at(-1)[0] < to) ahead.push([to, 0]);
   const spread = (end) => {
     const last = ahead.at(-1)[1];
     return ahead.map(([t, v]) => [t, Math.max(0, Math.min(100, v + (end - last) * ((t - now) / ((to - now) || 1))))]);
   };
-  const ranged = !f.out_at && f.low != null && f.high != null;
+  const ranged = !out && f.low != null && f.high != null;
   const xs = [];
   const day = new Date(from); day.setHours(24, 0, 0, 0);
   for (; day.getTime() < to; day.setDate(day.getDate() + 1)) {
@@ -558,9 +616,10 @@ function windowChartHTML(a, w) {
     if ((at - from) / (to - from) > 0.03 && (to - at) / (to - from) > 0.03) xs.push([at, weekday(new Date(at).toISOString())]);
   }
   return timeChartHTML({ id: `limit-${a.id}`, from, to, now, max: 100, ys: [[0, '0%'], [50, '50%'], [100, '100%']], xs, known, ahead, usual: null,
-    low: ranged ? spread(f.low) : null, high: ranged ? spread(f.high) : null, bad: !!f.out_at,
-    label: `${windowTitle(w)} limit: ${quotaPercent(known.at(-1)[1])} left now, ${f.out_at ? `likely to run out ${dayTime(f.out_at)}` : `likely ${quotaPercent(f.left_at_reset)} left at the reset`}.`,
-    tip: (t) => `${weekday(new Date(t).toISOString())} ${hm(t)} · ${t <= now ? '' : 'likely '}${quotaPercent(pointAt(t <= now ? known : ahead, t))} left` });
+    low: ranged ? spread(f.low) : null, high: ranged ? spread(f.high) : null, bad: !!out,
+    label: `${windowTitle(w)} limit: ${quotaPercent(known.at(-1)[1])} left now, ${out ? `likely to run out ${dayTime(out)}` : `likely ${quotaPercent(f.left_at_reset)} left at the reset`}.`,
+    // Fusebox may have started following the window after it began.
+    tip: (t) => (t < known[0][0] ? `${weekday(new Date(t).toISOString())} ${hm(t)} · no reading` : `${weekday(new Date(t).toISOString())} ${hm(t)} · ${t <= now ? '' : 'likely '}${quotaPercent(pointAt(t <= now ? known : ahead, t))} left`) });
 }
 
 // ---------------------------------------------------------------- an account's panel
@@ -594,7 +653,7 @@ function detailBodyHTML() {
   const onOff = a.watch ? '' : `<div class="line"><div class="cell2"><span>${a.disabled ? 'Switched off' : 'In use'}</span><span class="note">${a.disabled ? 'It gets no work until you switch it on.' : 'Switch off to send it no more work.'}</span></div>
       <button class="switch" type="button" role="switch" aria-checked="${!a.disabled}" data-act="toggle" data-id="${esc(a.id)}" aria-label="Use ${esc(acctLabel(a))}"></button></div>`;
   const limits = metered(a) ? `<section class="block" aria-label="What’s left"><h3>What’s left</h3>
-      ${windows.length ? `<div class="lims named">${windows.map((w) => limitHTML(a, w, w.model ? scopedTitle(w) : windowTitle(w))).join('')}</div>` : a.quota?.limits?.length ? '' : '<p class="note">The provider hasn’t reported any limits yet.</p>'}
+      ${windows.length ? `<div class="lims named">${windows.map((w) => limitHTML(a, w, w.group && !w.model ? windowTitle(w) : limitName(w))).join('')}</div>` : a.quota?.limits?.length ? '' : '<p class="note">The provider hasn’t reported any limits yet.</p>'}
       ${noShortLimit(a) ? '<p class="note">This plan has no 5-hour limit.</p>' : ''}
       ${a.quota?.limits?.length ? `<div class="quota-limits">${quotaLimitsHTML(a)}</div>` : ''}
       ${detBankedHTML(a)}${windowStarterHTML(a)}</section>` : '';
@@ -604,12 +663,18 @@ function detailBodyHTML() {
       <p class="note">${s?.out ? `At the usual pace for these days it runs out about ${esc(dayTime(s.out))}, before it resets ${esc(dayTime(long.resets_at))}.` : `At the usual pace for these days about ${quotaPercent(s?.likely ?? 0)} is left when it resets ${esc(dayTime(long.resets_at))}.`}</p></section>` : '';
   return `${accountErrorHTML(a)}${accountPauseHTML(a, st)}${detWatchHTML(a)}${onOff}${limits}${heading}${accountUsersHTML(a, windows)}${a.watch ? '' : detPriorityHTML(a)}
     ${a.watch ? '' : foldHTML(`${a.id}|fix`, 'Fix a problem', accountFixHTML(a))}
-    ${foldHTML(`${a.id}|hour`, 'Last hour', `<div class="load" id="det-load">${detLoadHTML()}</div>`)}
+    ${foldHTML(`${a.id}|hour`, 'Last hour', `<div class="load" id="det-load">${detLoadHTML()}</div>${sinceStartHTML(a)}`)}
     ${foldHTML(`${a.id}|sessions`, 'Conversations on this account', `<div id="det-sess">${detSessionsHTML()}</div>`)}
     ${foldHTML(`${a.id}|signin`, 'Sign-in and details', detSigninHTML(a))}
-    <div class="line"><a class="link" href="#/requests?acc=${encodeURIComponent(a.id)}">See its requests</a><span class="grow"></span>${S.confirm === a.id
+    <div class="line"><button class="linkbtn" type="button" data-act="account-requests" data-id="${esc(a.id)}">See its requests</button><span class="grow"></span>${S.confirm === a.id
       ? `<button class="btn ghost" type="button" data-act="cancel-delete">Keep</button><button class="btn danger" type="button" data-act="delete" data-id="${esc(a.id)}">Remove</button>`
       : `<button class="btn danger" type="button" data-act="confirm-delete" data-id="${esc(a.id)}">Remove account</button>`}</div>`;
+}
+
+function sinceStartHTML(a) {
+  const c = a.counters || {};
+  const parts = [plural(c.requests || 0, 'request'), c.failures ? `${fmt(c.failures)} failed` : '', c.cancelled ? `${fmt(c.cancelled)} cancelled` : ''].filter(Boolean);
+  return `<p class="note"><span>Since Fusebox started:</span> <span>${parts.join(' · ')}</span> · ${aggregateTokensHTML(c, 'input_tokens')} <span>in</span> · ${aggregateTokensHTML(c, 'output_tokens')} <span>out</span> · ${aggregateTokensHTML(c, 'cache_tokens')} <span>cached</span></p>`;
 }
 
 // What is paused on the account and until when, with a way to end it.

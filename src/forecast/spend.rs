@@ -61,9 +61,12 @@ pub struct Outlook {
     pub clients: BTreeMap<String, ClientAhead>,
 }
 
-/// An hour still to come, or the rest of the current one.
+/// An hour still to come, the rest of the current one, or a part of one that a budget
+/// renews in.
 struct Ahead {
     day: usize,
+    /// Which of the day's hours.
+    slot: usize,
     kind: Kind,
     hour: usize,
     from: i64,
@@ -117,11 +120,20 @@ pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], no
     for (day, d) in date.iter_days().take_while(|d| *d < month_end(date)).enumerate() {
         dates.push(d);
         let of_day = if day == 0 { hours.clone() } else { place.hours(d) };
-        ahead.extend(of_day.iter().filter(|h| h.end > now).map(|h| {
-            let from = h.at.max(now);
-            let length = (h.end - from) as f64 / 3_600_000.0;
-            Ahead { day, kind: Kind::of(d), hour: h.hour, from, until: h.end, length }
-        }));
+        for (slot, h) in of_day.iter().enumerate().filter(|(_, h)| h.end > now) {
+            // The server's month can end within an hour of another time zone.
+            let mut ends: Vec<i64> = budgets.iter().map(|b| b.renews).filter(|r| h.at.max(now) < *r).collect();
+            ends.retain(|r| *r < h.end);
+            ends.push(h.end);
+            ends.sort_unstable();
+            ends.dedup();
+            let mut from = h.at.max(now);
+            for until in ends {
+                let length = (until - from) as f64 / 3_600_000.0;
+                ahead.push(Ahead { day, slot, kind: Kind::of(d), hour: h.hour, from, until, length });
+                from = until;
+            }
+        }
     }
 
     // Each client by its own habits, up to its budget.
@@ -133,7 +145,11 @@ pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], no
         let so_far = past.month_clients.get(&b.client).copied().unwrap_or(0).saturating_add(used_today);
         let usual = past.clients.get(&b.client).map_or(&nothing, |s| &s.usual);
         let usual_day = sum_usual(usual, today_is, &hours, end);
-        let level = level(used_today as f64, sum_usual(usual, today_is, &hours, now), usual_day);
+        // A quiet day because it was refused says nothing about its pace once it isn't.
+        let level = match b.blocked {
+            true => 1.0,
+            false => level(used_today as f64, sum_usual(usual, today_is, &hours, now), usual_day),
+        };
         let limit = b.limit.filter(|l| l.is_finite() && *l > 0.0);
         let mut left = match (b.blocked, limit) {
             (true, _) => Some(0.0),
@@ -206,12 +222,11 @@ pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], no
         })
         .collect();
     let mut days: Vec<(NaiveDate, f64)> = dates.into_iter().map(|d| (d, 0.0)).collect();
-    let passed = hourly.len() - ahead.iter().filter(|h| h.day == 0).count();
     let mut rest_today = 0_i64;
-    for (i, h) in ahead.iter().enumerate() {
+    for h in &ahead {
         if h.day == 0 {
             let more = (expected(h) * level).round() as i64;
-            hourly[passed + i].ahead = more;
+            hourly[h.slot].ahead += more;
             rest_today = rest_today.saturating_add(more);
         } else {
             days[h.day].1 += expected(h);

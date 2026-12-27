@@ -202,6 +202,15 @@ pub fn length(name: &str) -> Option<Duration> {
     }
 }
 
+/// Whether a window counts a model: by the families it covers, else by its own model, else
+/// every one.
+pub fn counts(scope: Option<&str>, covers: &[String], model: Option<&str>) -> bool {
+    match covers.is_empty() {
+        true => in_scope(scope, model),
+        false => model.is_some_and(|m| crate::quota::in_families(covers, m)),
+    }
+}
+
 /// Whether a model counts toward a window scoped to models containing `scope`.
 fn in_scope(scope: Option<&str>, model: Option<&str>) -> bool {
     match scope {
@@ -312,10 +321,7 @@ impl Attribution {
     fn attribute(&mut self, i: usize, rise: f64, now: DateTime<Utc>) {
         let (cursor, scope) = (self.current[i].cursor, self.current[i].model.clone());
         let covers = self.current[i].covers.clone();
-        let counts = |model: Option<&str>| match covers.is_empty() {
-            true => in_scope(scope.as_deref(), model),
-            false => model.is_some_and(|m| crate::quota::in_families(&covers, m)),
-        };
+        let counts = |model: Option<&str>| counts(scope.as_deref(), &covers, model);
         let pending: Vec<&Use> =
             self.uses.iter().filter(|u| u.at > cursor && u.at <= now && counts(u.model.as_deref())).collect();
         let share = &mut self.current[i];

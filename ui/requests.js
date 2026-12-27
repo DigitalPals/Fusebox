@@ -98,10 +98,22 @@ function requestTokensHTML(r) {
   return `${tokensText(r, 'input_tokens')} in · ${tokensText(r, 'output_tokens')} out · ${tokensText(r, 'cache_tokens')} cached${usageState(r) === 'partial' ? ' · partial usage' : ''}`;
 }
 
+// A provider's or Fusebox's own message, without what privacy hides: emails, keys, the
+// names of clients and accounts, and paths on the server.
+function privateText(text) {
+  if (!S.private) return String(text);
+  const names = [...(S.config?.values?.['named-clients'] || []).flatMap((c) => [c.label, c.id]), ...S.requests.flatMap((r) => [r.key_label, r.account]), ...(S.accounts || []).map((a) => a.label)];
+  let out = String(text);
+  for (const name of [...new Set(names)].filter((n) => n?.length > 1).sort((a, b) => b.length - a.length)) {
+    out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'giu'), HIDDEN);
+  }
+  return who(out).replace(/(?:~|\/(?:home|Users|root|var|etc|opt|srv|data|mnt|tmp|private)|[A-Za-z]:\\)[^\s"'`<>,;)]*/g, HIDDEN);
+}
+
 // Why it failed or stopped, or that it moved: the line under a row that isn't plain.
 function errLineText(r) {
   if (r.status === 499) return cancellationText(r);
-  return r.error && r.status >= 400 ? String(hideEmails(r.error)) : '';
+  return r.error && r.status >= 400 ? privateText(r.error) : '';
 }
 const statusText = (r) => (isErr(r) ? 'Failed' : r.status === 499 ? 'Cancelled' : 'Done');
 const statusCls = (r) => (isErr(r) ? 'err' : r.status === 499 ? 'dim' : '');
@@ -110,7 +122,9 @@ const statusCell = (r) => `<span class="${statusCls(r)}"${r.status === 499 ? ` t
 // Who sent it: the client by its name, or the program when its key has none.
 const reqClientName = (r) => (r.key_label ? keyText(r.key_label) : r.client_app || CLIENT[r.client] || r.client || '');
 const reqClient = (r) => (S.config?.values?.['named-clients'] || []).find((c) => c.id === r.key) || null;
-const reqAcctName = (r) => (accountOf(r) ? acctLabel(accountOf(r)) : who(r.account)) || '';
+// An account that is gone is known only by the label the log kept.
+const goneAccount = (label) => (S.private && label && !/[@…]/.test(label) ? HIDDEN : who(label)) || '';
+const reqAcctName = (r) => (accountOf(r) ? acctLabel(accountOf(r)) : goneAccount(r.account));
 const reqEndpoint = (r) => (r.transport === 'images' ? '/v1/images' : r.transport === 'video' ? '/v1/videos' : ENDPOINT[r.client] || '') + (r.transport === 'ws' ? ' (websocket)' : '');
 // The time today, with the day before it for any other day.
 const reqTime = (r) => (new Date(r.ts).toDateString() === new Date().toDateString() ? clock(r.ts) : `${weekday(r.ts)} ${hm(r.ts)}`);
@@ -129,12 +143,18 @@ function textMatches(r) {
   ].some((s) => s != null && String(s).toLowerCase().includes(q));
 }
 
-// The account, session and text filters (the chips come on top).
-const requestFilter = (r) => (!S.reqAcc || r.account_id === S.reqAcc || accountOf(r)?.id === S.reqAcc)
+// What the list is narrowed down to, each by its exact id (failed or not comes on top).
+// Entries from before accounts had ids are matched by the account they are shown with.
+const requestFilter = (r) => (!S.reqAcc || (r.account_id || accountOf(r)?.id) === S.reqAcc)
   && (!S.reqSess || r.session_id === S.reqSess)
+  && (!S.reqClient || r.key === S.reqClient)
+  && (!S.reqModel || r.model === S.reqModel)
   && textMatches(r);
-// Requests on screen: newest first, minus any that arrived while paused.
-const visibleRequests = () => S.requests.slice(S.paused ? S.pending : 0).filter(requestFilter);
+// Requests on screen, newest first. Paused, they are the ones that were there then: they
+// stay, and can be opened, however many come after them.
+let pausedRequests = null;
+const heldRequests = () => (S.paused && pausedRequests) || S.requests;
+const visibleRequests = () => (S.paused && !pausedRequests ? S.requests.slice(S.pending) : heldRequests()).filter(requestFilter);
 const CHIPS = { all: () => true, errors: isErr, cancelled: (r) => r.status === 499, rerouted: isRerouted };
 const chipFilter = () => CHIPS[S.reqChip] || CHIPS.all;
 const shownRequests = (base = visibleRequests()) => base.filter(chipFilter());
@@ -156,25 +176,38 @@ function pauseHTML() {
   return `<button class="btn" type="button" data-act="pause" aria-pressed="${S.paused}"><span class="dot s7 ${S.paused ? 'warn' : 'ok'}"></span>${label}</button>`;
 }
 
+// A client's name now, or else the one the log last knew it by.
+const clientNameOf = (key) => { const c = reqClient({ key }); return (c && (c.label || c.id)) || S.requests.find((r) => r.key === key)?.key_label || key; };
+
 const REQ_SHOW = [['all', 'All'], ['errors', 'Failed'], ['cancelled', 'Cancelled'], ['rerouted', 'Moved to another account']];
 function reqToolsHTML(base = visibleRequests()) {
   const counts = chipCounts(base);
   const seg = `<div class="seg q-show" role="group" aria-label="Show">${REQ_SHOW.map(([id, label]) => `<button type="button" data-act="req-chip" data-id="${id}" aria-pressed="${S.reqChip === id}"><span>${label}</span> <span class="n">${counts[id]}</span></button>`).join('')}</div>`;
   const chips = [];
+  const chip = (key, what) => chips.push(onlyChipHTML(`data-req-clear="${key}"`, what));
   if (S.reqAcc) {
     const a = accountById(S.reqAcc);
-    chips.push(onlyChipHTML('data-act="clear-pill" data-id="acc"', a ? `<span data-no-i18n>${esc(acctLabel(a))}</span> <span>(${esc(serviceName(a))})</span>` : '<span>an account that is gone</span>'));
+    const gone = a ? '' : goneAccount(heldRequests().find((r) => r.account_id === S.reqAcc)?.account);
+    chip('reqAcc', a ? `<span data-no-i18n>${esc(acctLabel(a))}</span> <span>(${esc(serviceName(a))})</span>` : gone ? `<span data-no-i18n>${esc(gone)}</span> <span>(removed)</span>` : '<span>an account that is gone</span>');
   }
-  if (S.reqSess) chips.push(onlyChipHTML('data-act="clear-pill" data-id="sess"', `<span>conversation</span> <span class="mono">${esc(S.reqSess.slice(0, 8))}</span>`));
+  if (S.reqClient) chip('reqClient', `<span data-no-i18n>${esc(keyText(clientNameOf(S.reqClient)))}</span>`);
+  if (S.reqModel) chip('reqModel', `<span class="mono">${esc(S.reqModel)}</span>`);
+  if (S.reqSess) chip('reqSess', `<span>conversation</span> <span class="mono">${esc(S.reqSess.slice(0, 8))}</span>`);
   return `${seg}${chips.length ? `<div class="only-chips">${chips.join('')}</div>` : ''}`;
 }
 
+// What was searched for may be a name, so turning privacy on empties the field.
+let searchedInPrivate = false;
 function requestsHTML() {
+  if (S.private && !searchedInPrivate) S.filter = '';
+  searchedInPrivate = S.private;
+  syncRequestsHash();
   const base = visibleRequests();
   return `<div class="activity-page">${activityHeadHTML('requests')}
     <section class="sec">
       <div class="q-tools"><div id="req-tools">${reqToolsHTML(base)}</div>
         <div class="q-find"><div class="searchbox">${ICON.search}<label class="sr-only" for="req-filter">Find a request</label><input id="req-filter" type="search" placeholder="Client, model or account…" value="${esc(S.filter)}" autocomplete="off" spellcheck="false"></div><span id="req-pause">${pauseHTML()}</span></div></div>
+      <div class="q-hour">${foldHTML('requests|hour', 'Last hour', `<div id="req-hour">${lastOpen.has('requests|hour') ? hourHTML() : ''}</div>`)}</div>
       <div id="req-list">${reqListHTML(base)}</div>
       <p class="note">Fusebox remembers the last 300 requests since it started.</p>
     </section></div>`;
@@ -184,9 +217,9 @@ function reqListHTML(base = visibleRequests()) {
   // The whole log is on its way (the first paint fetched only the newest few).
   if (!S.requestsFull) return skeletonHTML();
   const rows = shownRequests(base);
-  const none = S.requests.length ? 'No requests match.' : 'No requests yet. They appear here the moment a client sends one.';
-  return `<div class="card q-list" id="req-body">${rows.map(reqRowHTML).join('') || `<p class="q-none" id="req-empty">${none}</p>`}</div>`;
+  return `<div class="card q-list" id="req-body">${rows.map(reqRowHTML).join('') || noRequestsHTML()}</div>`;
 }
+const noRequestsHTML = () => `<p class="q-none" id="req-empty">${S.requests.length ? 'No requests match.' : 'No requests yet. They appear here the moment a client sends one.'}</p>`;
 
 const isFresh = (r) => (S.fresh.get(r.id) || 0) > Date.now();
 
@@ -209,17 +242,26 @@ function reqRowHTML(r) {
 let scrollRest = 0;
 function insertRequests(logs) {
   patchChanged('req-tools', reqToolsHTML);
+  patchHour();
   const body = $('#req-body');
   if (!body) return;
+  const kept = new Map(S.requests.map((r) => [String(r.id), r]));
+  // What the history no longer holds goes from the page too: it couldn't be opened.
+  for (const row of body.querySelectorAll('[data-req]')) {
+    if (kept.has(row.dataset.req)) continue;
+    if (row === document.activeElement) row.previousElementSibling?.focus({ preventScroll: true });
+    row.remove();
+  }
   const chip = chipFilter();
-  const kept = new Set(S.requests);
-  const rows = logs.filter((log) => kept.has(log) && requestFilter(log) && chip(log) && !body.querySelector(`[data-req="${log.id}"]`));
-  if (!rows.length) return;
-  $('#req-empty')?.remove();
+  const rows = logs.filter((log) => kept.get(String(log.id)) === log && requestFilter(log) && chip(log) && !body.querySelector(`[data-req="${log.id}"]`));
+  if (rows.length) $('#req-empty')?.remove();
+  else {
+    if (!body.querySelector('[data-req]')) writeHTML(body, noRequestsHTML());
+    return;
+  }
   const first = body.firstElementChild;
   const box = first?.getBoundingClientRect();
   body.insertAdjacentHTML('afterbegin', rows.reverse().map(reqRowHTML).join(''));
-  while (body.children.length > 300) body.lastElementChild.remove();
   // Only once the top of the list has scrolled off: at the top, new rows push down.
   // Screens scroll by whole pixels; what is left over goes with the next one.
   if (!(box?.top < 0)) { scrollRest = 0; return; }
@@ -230,28 +272,72 @@ function insertRequests(logs) {
 }
 
 function refreshRequests() {
+  if (!S.paused) pausedRequests = null;
+  else pausedRequests ||= S.requests.slice(S.pending);
   const base = visibleRequests();
   patchChanged('req-tools', reqToolsHTML, base);
-  patchChanged('req-list', reqListHTML, base);
+  patch('req-list', reqListHTML, base);
   patchChanged('req-pause', pauseHTML);
+  patchHour();
 }
+
+// ---------------------------------------------------------------- the last hour
+
+// Everything through Fusebox in the last 60 minutes, whatever the list is narrowed to.
+function hourHTML() {
+  const now = Math.floor(Date.now() / 60000), known = new Map((S.overview?.series || []).map((b) => [b.minute, b]));
+  const series = Array.from({ length: 60 }, (_, i) => known.get(now - 59 + i) || { minute: now - 59 + i, requests: 0, failed: 0, cancelled: 0, tokens: 0 });
+  const c = seriesCounters(series), all = c.requests || 0, ended = all - (c.cancelled || 0), ok = ended - (c.failed || 0);
+  const speeds = hourSpeeds(series), rate = tokRate(speeds.output, speeds.stream_ms);
+  const stats = [[fmt(all), 'Requests'], [ended ? `<span title="Of the requests that weren’t cancelled">${(ok / ended * 100).toFixed(ok === ended ? 0 : 1)}%</span>` : '—', 'Succeeded'], [fmt(c.failed || 0), 'Failed'], [fmt(c.cancelled || 0), 'Cancelled'],
+    [aggregateTokensHTML(c, 'input_tokens'), 'Tokens in'], [aggregateTokensHTML(c, 'output_tokens'), 'Tokens out'], [aggregateTokensHTML(c, 'cache_tokens'), 'Cached'],
+    [rate == null ? '<span title="No answer in the last hour streamed long enough to time">—</span>' : `${fmt(rate)} <small>tok/s</small>`, 'Output speed'], [fmt(S.overview?.active || 0), 'Under way now'], ...usageStats(c)];
+  const tier = { fast: 'Fast', ultrafast: 'Ultrafast' };
+  const models = speeds.models.map((m) => `<li><span><span class="mono">${esc(m.model)}</span>${tier[m.speed] ? ` <span class="tag">${tier[m.speed]}</span>` : ''}</span><span class="dim">${fmt(tokRate(m.output, m.stream_ms))} tok/s</span></li>`).join('');
+  return `<dl class="stats">${stats.map(([v, k]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>
+    <div><div class="bars h72">${barsHTML(series)}</div><div class="axis" aria-hidden="true"><span>60 min ago</span><span>now</span></div></div>
+    ${models ? `<div class="q-speeds"><h3>Output speed by model</h3><ul>${models}</ul></div>` : ''}<p class="note">Everything through Fusebox, also what the list doesn’t show now.</p>`;
+}
+// Output speed over the answers that could be timed, and per model and tier, busiest first.
+function hourSpeeds(series) {
+  const sum = { output: 0, stream_ms: 0 }, models = new Map();
+  for (const b of series) {
+    sum.output += b.timed_output || 0; sum.stream_ms += b.stream_ms || 0;
+    for (const m of b.speeds || []) {
+      const key = `${m.model}\u0000${m.speed}`, at = models.get(key) || { model: m.model, speed: m.speed, output: 0, stream_ms: 0 };
+      at.output += m.output || 0; at.stream_ms += m.stream_ms || 0;
+      models.set(key, at);
+    }
+  }
+  return { ...sum, models: [...models.values()].sort((a, b) => b.output - a.output) };
+}
+const patchHour = () => { if (lastOpen.has('requests|hour')) patchChanged('req-hour', hourHTML); };
 
 // ---------------------------------------------------------------- its address
 
-// #/requests?acc=…&sess=…&show=failed: what is shown can be shared and survives a reload.
-// What is typed in the search field stays out of it.
+// #/requests?acc=…&client=…&model=…&sess=…&show=failed: what is shown can be shared and
+// survives a reload. What is typed in the search field stays out of it, and while privacy
+// is on so do the account and the client: an account's id is often its email.
 const REQ_SHOW_NAMES = { errors: 'failed', cancelled: 'cancelled', rerouted: 'moved' };
+const REQ_PARAMS = { acc: 'reqAcc', client: 'reqClient', model: 'reqModel', sess: 'reqSess' };
 function requestsHash() {
   const q = new URLSearchParams();
-  if (S.reqAcc) q.set('acc', S.reqAcc);
-  if (S.reqSess) q.set('sess', S.reqSess);
+  for (const [name, key] of Object.entries(REQ_PARAMS)) if (S[key] && !(S.private && ['acc', 'client'].includes(name))) q.set(name, S[key]);
   if (REQ_SHOW_NAMES[S.reqChip]) q.set('show', REQ_SHOW_NAMES[S.reqChip]);
   return `#/requests${q.toString() ? `?${q}` : ''}`;
 }
+// The filter openRequests asked for, until the page it went to picks it up.
+let askedRequests = null;
 function readRequestsHash(query) {
-  S.reqAcc = query.get('acc');
-  S.reqSess = query.get('sess');
+  const asked = askedRequests;
+  askedRequests = null;
+  if (asked) { Object.assign(S, asked); return; }
+  const was = S.reqAcc || S.reqClient || S.reqModel || S.reqSess;
+  for (const [name, key] of Object.entries(REQ_PARAMS)) S[key] = query.get(name) || null;
   S.reqChip = Object.keys(REQ_SHOW_NAMES).find((k) => REQ_SHOW_NAMES[k] === query.get('show')) || 'all';
+  // An address that names what to show means just that, not that and an earlier search.
+  const now = S.reqAcc || S.reqClient || S.reqModel || S.reqSess;
+  if (now && now !== was) S.filter = '';
 }
 // Keeps the address bar in step with the filters.
 function syncRequestsHash() {
@@ -259,11 +345,31 @@ function syncRequestsHash() {
   if (location.hash !== hash) history.replaceState(null, '', hash);
   routedQuery = parseHash().query.toString();
 }
-// Goes to the list with these filters and no others.
-function openRequests({ show = 'all', acc = null, sess = null, text = '' } = {}) {
-  Object.assign(S, { reqChip: show, reqAcc: acc, reqSess: sess, filter: text });
-  const hash = requestsHash();
-  if (location.hash !== hash) location.hash = hash; else render();
+// Goes to the list with exactly this filter: what isn't given is cleared. `show` is one of
+// REQ_SHOW, `acc`, `client` and `model` are exact ids (a client's id, or its key's when it
+// has no name), `sess` a conversation's, and `text` goes in the search field.
+function openRequests({ show = 'all', text = '', acc = null, sess = null, client = null, model = null } = {}) {
+  const filter = { reqChip: show, filter: text, reqAcc: acc || null, reqSess: sess || null, reqClient: client || null, reqModel: model || null };
+  Object.assign(S, filter);
+  if (S.route === 'requests') { syncRequestsHash(); render(); window.scrollTo(0, 0); return; }
+  askedRequests = filter;
+  location.hash = requestsHash();
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-req-clear]');
+    if (!el) return;
+    S[el.dataset.reqClear] = null;
+    syncRequestsHash();
+    refreshRequests();
+    $('.q-show [aria-pressed="true"]')?.focus({ preventScroll: true });
+  });
+  document.addEventListener('toggle', (e) => {
+    if (e.target.dataset?.last === 'requests|hour' && e.target.open && $('#req-hour')) writeHTML($('#req-hour'), hourHTML());
+  }, true);
+  // Without new requests the hour still moves on.
+  setInterval(() => { if (S.route === 'requests' && !document.hidden && !S.locked) patchHour(); }, 15000);
 }
 
 function cachePolicyHTML(r) {
@@ -305,7 +411,7 @@ const droppedText = (r) => (r.control_downgrades || []).map((d) => DROPPED_CONTR
 // The requests a panel was opened for. The log keeps only the newest 300, and one that is
 // being read shouldn't close because others arrived.
 const openedRequests = new Map();
-const requestOf = (id) => openedRequests.get(Number(id)) || S.requests.find((r) => r.id === Number(id)) || null;
+const requestOf = (id) => openedRequests.get(Number(id)) || heldRequests().find((r) => r.id === Number(id)) || null;
 
 SIDES.request = {
   gone: (id) => !requestOf(id),
@@ -363,7 +469,7 @@ function requestBodyHTML(id) {
 
 function requestRouteHTML(r, warning) {
   const kind = { images: 'Image', video: 'Video', ws: 'WebSocket', collector: 'T3 Code (collector)' }[r.transport] || '';
-  const tried = (r.routing_attempts || []).map((t) => `<li><span data-no-i18n>${esc(accountById(t.account_id) ? acctLabel(accountById(t.account_id)) : who(t.account) || '—')}</span>${t.reason ? ` <span class="dim">${esc(routingReason(t.reason))}</span>` : ''}</li>`).join('');
+  const tried = (r.routing_attempts || []).map((t) => `<li><span data-no-i18n>${esc(accountById(t.account_id) ? acctLabel(accountById(t.account_id)) : goneAccount(t.account) || '—')}</span>${t.reason ? ` <span class="dim">${esc(routingReason(t.reason))}</span>` : ''}</li>`).join('');
   const source = r.session_source ? SESSION_SOURCE[r.session_source] : '';
   return `${pairsHTML([
     ['Program', esc(r.client_app || '')],

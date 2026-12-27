@@ -396,6 +396,8 @@ pub struct Notifications {
     /// The same reminder a day before; with both on, each date is reminded twice.
     pub renewals_day_before: bool,
     /// A 5-hour or weekly limit that will likely run out before it resets, by the forecast.
+    /// Written only when on: releases from before it refuse a file that has it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub runs_out_early: bool,
     /// Chat and webhook URLs that get the same notifications (Discord, Slack, Teams,
     /// Telegram, ntfy, or any URL that takes JSON).
@@ -1279,6 +1281,10 @@ mod tests {
             Config::parse("notifications:\n  renewals-day-before: true\n").unwrap().notifications.renewals_day_before
         );
         assert!(!defaults.notifications.runs_out_early && !saved.notifications.runs_out_early);
+        assert!(
+            !serde_json::to_string(&defaults.notifications).unwrap().contains("runs-out-early"),
+            "an older release can read the file"
+        );
         assert!(Config::parse("notifications:\n  runs-out-early: true\n").unwrap().notifications.runs_out_early);
         assert!(Config::parse("notifications:\n  runs-out-early: often\n").is_err());
         for (text, problem) in [

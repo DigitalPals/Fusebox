@@ -43,7 +43,8 @@ const S = {
   side: null, // the open side panel: { kind, id } (home.js)
   sideBack: [], // the panels under it
   forecast: null, // where usage is heading (home.js)
-  forecastAt: 0,
+  forecastAt: 0, // the last one that came, and the last try
+  forecastTried: 0,
   homeSort: ['reset', 'order'].includes(store.get('home-sort')) ? store.get('home-sort') : 'out',
   homeModels: store.get('home-models') === '1',
   overview: null,
@@ -71,7 +72,6 @@ const S = {
   addModel: null, // { provider, picked, model, msg, err } while the Add a model panel is open
   modelUse: null, // model id -> its requests and speed in the last 30 days (models.js)
   modelUseAt: 0,
-  modelRulesError: null, // why the configuration couldn't be read for the Models page
   fallback: null, // the fallback being edited in its panel (models.js)
   drawer: null, // the account in the side panel
   palette: null, // { q, i, opener }
@@ -508,6 +508,7 @@ function resume() {
 function setLive(state) {
   S.live = state;
   renderLive();
+  if (S.overview && !S.locked) renderFaults(); // Home's heading and its line about now
 }
 
 function onLive(msg) {
@@ -686,7 +687,10 @@ function usageStats(c) {
 function focusSelector(el) {
   if (!el || el === document.body) return null;
   if (el.id) return `#${CSS.escape(el.id)}`;
-  const attrs = ['data-act', 'data-id', 'data-config-act', 'data-path', 'data-provider', 'data-section', 'data-resolution', 'data-reset-grant'];
+  const attrs = ['data-act', 'data-id', 'data-config-act', 'data-path', 'data-provider', 'data-section', 'data-resolution', 'data-reset-grant', 'data-value', 'data-panel', 'data-kind'];
+  const fold = el.tagName === 'SUMMARY' && el.parentElement?.dataset?.last;
+  if (fold) return `[data-last="${CSS.escape(fold)}"] > summary`;
+  if (el.classList?.contains('tplot')) return `[data-chart="${CSS.escape(el.parentElement.dataset.chart)}"] .tplot`;
   const parts = attrs.filter((a) => el.hasAttribute(a)).map((a) => `[${a}="${CSS.escape(el.getAttribute(a))}"]`);
   return parts.length ? parts.join('') : null;
 }
@@ -886,7 +890,7 @@ function accountIndex() {
 }
 const accountById = (id) => accountIndex().byId.get(id);
 // Request logs name their account by id; older entries only by provider and label.
-const accountOf = (r) => (r.account_id && accountById(r.account_id)) || accountIndex().byLabel.get(r.provider)?.get(r.account);
+const accountOf = (r) => (r.account_id ? accountById(r.account_id) : accountIndex().byLabel.get(r.provider)?.get(r.account));
 
 const SIGNIN_ERR = /invalid_grant|refresh token|sign in again|re-?authenticat|unauthori[sz]ed|\b401\b|token (?:has )?expired|expired token|revoked/i;
 
@@ -962,12 +966,14 @@ const metered = (a) => (a.kind === 'oauth' && ['claude', 'codex', 'meta'].includ
   || (a.quota?.windows || []).length > 0 || (a.quota?.limits || []).length > 0;
 
 // The tightest live usage window of a kind: short (5-hour) or long (weekly).
+const plainWindow = (w) => (['5h', 'week', 'day'].includes(w.name) ? 1 : 0);
 function windowOf(a, short) {
   const now = Date.now();
   return ((a.quota && a.quota.windows) || [])
     .filter((w) => !w.model && quotaOf(w, now))
     .filter((w) => /^\d+h$/.test(w.name) === short)
-    .sort((x, y) => y.used - x.used)[0];
+    // The plain limit first; another one ("week oauth apps") only stands in without it.
+    .sort((x, y) => plainWindow(y) - plainWindow(x) || y.used - x.used)[0];
 }
 
 const noShortLimit = (a) => !!a.quota?.no_five_hour_limit && !windowOf(a, true);
@@ -1069,7 +1075,7 @@ const scopedTitle = (w) => `${cap(w.model)} ${windowTitle({ name: w.name.split('
 // estimates in percentage points of the window, so 18 points read "18%".
 const sharePercent = (points) => quotaPercent(Math.min(100, Math.max(0, Number(points) || 0)));
 // A window's key as the server writes it: "5h", "week", or "<name> · <model>".
-const shareKey = (w) => (w.model ? `${w.name} · ${w.model}` : w.name);
+const shareKey = (w) => (w.model && !String(w.name).includes(w.model) ? `${w.name} · ${w.model}` : w.name);
 // A window as people read it: "5h", "week", "week opus".
 const windowName = (name, model) => (model && !String(name).includes(model) ? `${name} ${model}` : String(name || ''));
 const currentShare = (a, key) => (a.quota_attribution?.current || []).find((s) => s.key === key) || null;
@@ -1343,10 +1349,11 @@ function snippet(kind, key = null, modelId = null) {
   }
 }
 
-// Until this browser has seen Fusebox serve a request, the overview opens with the main
-// line and how to connect a client. After that they live in Config, Clients.
-function firstRun() {
-  if (!S.served && S.overview.totals.requests) {
+// Nothing is connected yet: Home shows how to begin. With accounts it is Home, and until
+// anything has gone through Fusebox it also says how to point a tool at it.
+const firstRun = () => !(S.accounts || []).length;
+function neverServed() {
+  if (!S.served && (S.overview.totals.requests || S.forecast?.history_days > 0 || (S.accounts || []).some((a) => a.last_used))) {
     S.served = true;
     store.set('served', '1');
   }
@@ -1452,6 +1459,7 @@ function paletteItems(q) {
   for (const [id, name] of PAGE_NAMES) add('Pages', 'page', id, name, '', { words: PAGE_WORDS[id] });
   const act = (ref, label, hint, kbd = '', words = '') => add('Actions', 'act', ref, label, hint, { kbd, words });
   act('connect', 'Connect an account', 'A subscription or an API key', 'C', 'sign in login add');
+  act('apikey', 'Add an API key', 'Anthropic, OpenAI, Gemini, OpenRouter and others', '', 'provider key');
   act('add-client', 'Add a client', 'A computer or tool that will use Fusebox', '', 'key set up claude code codex opencode');
   act('play', 'Try a model', 'Send a prompt and see which account answers', '', 'playground inspect');
   act('privacy', S.private ? 'Show emails and keys' : 'Hide emails and keys', 'For screenshots and screen sharing', '.', 'privacy');
@@ -1543,6 +1551,7 @@ function runPalette(i) {
   switch (it.ref) {
     case 'refresh-page': return refreshPage();
     case 'connect': return openPanel('connect');
+    case 'apikey': return openPanel('key');
     case 'add-client':
       if (SIDES['new-client']) return openSide('new-client');
       location.hash = '#/clients';
@@ -1666,7 +1675,7 @@ function detLoadHTML() {
 }
 
 function storedIn(a) {
-  if (a.file) return `${home(S.overview.auth_dir)}/${S.private ? who(a.file) : a.file}`;
+  if (a.file) return S.private ? HIDDEN : `${home(S.overview.auth_dir)}/${a.file}`;
   if (a.provider === 'openai-compat') return `config.yaml › openai-compatibility › ${a.group || ''}`;
   return `config.yaml › ${a.provider === 'codex' ? 'codex' : a.provider}-api-key`;
 }
@@ -2637,14 +2646,32 @@ async function copy(btn) {
   setTimeout(() => { btn.innerHTML = prev; btn.classList.remove('copied'); }, 1400);
 }
 
+// An address never carries an account's or client's id while names are hidden: ids hold
+// emails. The panel or filter stays; only the address goes back to the page's own.
+const privateId = () => S.private;
+function hidePrivateAddress() {
+  if (!S.private) return;
+  const { side, query } = parseHash();
+  if (!side && !query.size) return;
+  history.replaceState(null, '', PAGE_HASH[S.route] || '#/home');
+  routedQuery = '';
+}
+
+function applyPrivacy() {
+  // What was shown on purpose is hidden again with the rest.
+  S.config.named.shown = {};
+  hidePrivateAddress();
+  const paste = $('#paste-url')?.value;
+  render();
+  renderSide({ force: true });
+  if (S.palette) renderPalette();
+  if (paste && $('#paste-url')) $('#paste-url').value = paste;
+}
 function togglePrivacy() {
   S.private = !S.private;
   store.set('private', S.private ? '1' : '0');
-  const paste = $('#paste-url')?.value;
   const focused = document.activeElement?.hasAttribute('data-privacy');
-  render();
-  if (S.palette) renderPalette();
-  if (paste && $('#paste-url')) $('#paste-url').value = paste;
+  applyPrivacy();
   if (focused) $$('[data-privacy]').find((b) => b.offsetParent)?.focus();
 }
 
@@ -2670,16 +2697,19 @@ document.addEventListener('click', (e) => {
     case 'palette': return openPalette();
     case 'close-palette': return closePalette();
     case 'fault-dismiss': return dismissFault(id);
-    case 'faults-restore': return restoreFaults();
+    case 'faults-restore': return showNeeds();
     case 'open-acc': return openAccount(id);
     case 'open-side': return openSide(el.dataset.kind, id);
     case 'close-side': return closeSide();
     case 'back-side': return backSide();
     case 'open-client': return SIDES.client ? openSide('client', id) : (location.hash = '#/clients');
-    case 'client-spending': return openNamedClientUsage(id);
+    case 'client-spending': return openNamedClientUsage(id, el.dataset.scope || 'month');
+    case 'spend-today': return typeof usageOpenToday === 'function' ? usageOpenToday() : (location.hash = '#/activity');
+    case 'account-requests': closeSide({ route: true }); return openRequests({ acc: id });
+    case 'usage-history': return openUsageCollection();
+    case 'need-hide': return hideNeed(id);
     case 'go': location.hash = id; return;
-    case 'show-failed':
-      return openRequests({ show: 'errors', acc: id || null });
+    case 'show-failed': closeSide({ route: true }); return openRequests({ show: 'errors', acc: id || null });
     case 'home-sort':
       S.homeSort = id;
       if (id === 'out') store.del('home-sort'); else store.set('home-sort', id);
@@ -2710,11 +2740,6 @@ document.addEventListener('click', (e) => {
       e.stopPropagation();
       closeSide({ route: true });
       return openRequests({ sess: id });
-    case 'clear-pill':
-      if (id === 'acc') S.reqAcc = null; else S.reqSess = null;
-      syncRequestsHash();
-      refreshRequests();
-      return $('#req-filter')?.focus();
     case 'req-chip':
       S.reqChip = id;
       syncRequestsHash();
@@ -3110,17 +3135,18 @@ async function pollOverview() {
     S.overview = await api('/overview');
     if (S.route === 'overview') patchHomeLive();
     if (S.drawer) loadActivity(S.drawer, true);
-    loadForecast();
   } catch {}
 }
 setInterval(() => { if (!document.hidden && Date.now() - overviewAt >= 30000) pollOverview(); }, 60000);
+
+setInterval(() => { if (!document.hidden && S.overview && !S.locked) { loadForecast(); if (S.route === 'overview') loadHomeClients(); } }, 30000);
 
 window.addEventListener('beforeunload', (e) => {
   if (!pageRefreshDiscard && (configDirty() || rawDirty())) e.preventDefault();
 });
 
 window.addEventListener('storage', (e) => {
-  if (e.key === `${STORE}private`) { S.private = e.newValue === '1'; render(); }
+  if (e.key === `${STORE}private`) { S.private = e.newValue === '1'; applyPrivacy(); }
 });
 
 // Crossing the phone breakpoint switches layouts.

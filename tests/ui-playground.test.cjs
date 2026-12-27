@@ -23,6 +23,7 @@ function load() {
     modelListed: (id) => context.S.models.some((m) => m.id === id),
     modelNow: () => ({ next: {} }),
     openSide: (kind, id) => { context.opened = [kind, id]; context.newPlay(id); },
+    modelOptions: () => '', namedName: (c) => c.label,
     openPanel: (panel) => { context.opened = [panel]; },
     $: (sel) => elements[sel] || null,
     $$: () => [],

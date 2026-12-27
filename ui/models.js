@@ -226,7 +226,7 @@ function removedNoteHTML() {
 }
 
 // The fallbacks: the newest list from the server, which also follows changes made elsewhere.
-const fallbacks = () => S.routes?.groups || S.config.saved?.['model-groups'] || {};
+const fallbacks = () => S.routes?.groups || savedRules()?.['model-groups'] || {};
 const isFallback = (name) => Object.hasOwn(fallbacks(), name);
 const chainHTML = (g) => `<span class="chain">${groupModels(g).map((m) => `<span class="idchip static">${esc(m)}</span>`).join(`<span class="dim">${groupBalanced(g) ? 'and' : 'then'}</span>`)}</span>`;
 const fallbackHow = (g) => (groupBalanced(g) ? 'Ask for this name and Fusebox spreads conversations over these.' : 'Ask for this name and Fusebox tries these in order.');
@@ -369,15 +369,22 @@ function filterModels(text) {
 
 // ---------------------------------------------------------------- rules in the configuration
 
-// The settings this page shows, read once. Only the parts that show them are repainted.
+// The settings this page shows. They are read once for the whole dashboard (loadConfig), so
+// whichever page or panel is open when they arrive gets them.
+let rulesAwaited = false;
 async function loadModelRules() {
   const c = S.config;
-  if (c.values || c.loading || c.busy || S.modelRulesError) return;
-  c.loading = true;
-  try { takeConfig(await api('/config/settings')); }
-  catch (e) { S.modelRulesError = e.message; }
-  c.loading = false;
+  if (c.values || c.msg || rulesAwaited) return;
+  rulesAwaited = true;
+  const before = S.modelFilter;
+  await loadConfig();
+  // Another page's read may be under way already.
+  while (c.loading) await new Promise((done) => { setTimeout(done, 60); });
+  rulesAwaited = false;
   modelRulesChanged();
+  // The page was drawn again: go on typing where that was.
+  const filter = S.route === 'models' && S.modelFilter !== before && (!document.activeElement || document.activeElement === document.body) && $('#model-filter');
+  if (filter) { filter.focus({ preventScroll: true }); filter.setSelectionRange?.(filter.value.length, filter.value.length); }
 }
 
 function modelRulesChanged() {
@@ -390,52 +397,95 @@ function modelRulesChanged() {
   if (S.side?.kind === 'model') renderSide();
 }
 
-// Takes a new configuration while keeping what is typed but not saved yet, on this page or
-// another. `edit` is the change just saved: a setting that also has unsaved changes gets it too.
+// Whether two values are the same, whatever the order of their fields.
+const inOrder = (v) => (Array.isArray(v) ? v.map(inOrder) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, inOrder(v[k])])) : v ?? null);
+const sameValue = (a, b) => JSON.stringify(inOrder(a)) === JSON.stringify(inOrder(b));
+
+// The newest settings read here. They are the saved ones, unless someone else changed a
+// setting that also has unsaved changes in this window (see takeConfig).
+let newerRules = null;
+const savedRules = () => (newerRules && newerRules.over === S.config.saved ? newerRules.values : S.config.saved);
+
+// Takes new settings while keeping what is typed but not saved yet, on this page or another.
+// `edit` is the change just saved: a setting that also has unsaved changes gets it too.
+// When someone else changed a setting that has unsaved changes here, those keep the version
+// they were made to, so that saving them is refused instead of writing over the newer one.
 function takeConfig(result, edit = null) {
   const c = S.config;
   const drafts = configChanges();
+  const fresh = result.values;
+  const keys = Object.keys(drafts);
+  const expected = configClone(c.saved || {});
+  const own = configClone({ ...fresh, ...drafts });
+  if (edit && keys.length) { edit(expected); edit(own); }
+  if (keys.some((key) => !sameValue(expected[key], fresh[key]))) {
+    for (const key of Object.keys(fresh)) {
+      if (!keys.includes(key)) c.saved[key] = configClone(fresh[key]);
+      c.values[key] = own[key];
+    }
+    newerRules = { over: c.saved, values: configClone(fresh) };
+    return;
+  }
   const { secrets, errors } = c;
   const raw = rawDirty() ? c.raw : null;
-  const fresh = result.values;
   acceptConfig(result);
-  if (Object.keys(drafts).length) {
-    const own = configClone({ ...fresh, ...drafts });
-    if (edit) edit(own);
-    for (const key of Object.keys(drafts)) c.values[key] = own[key];
-    Object.assign(c, { secrets, errors });
-  }
+  for (const key of keys) c.values[key] = own[key];
+  if (keys.length) Object.assign(c, { secrets, errors });
   if (raw) c.raw = raw;
 }
 
-// Saves one change at once, for a control in the side panel. `edit` makes it to the values
-// it is given, so when the file has moved on it is made again to the newer one.
+// Someone else changed the very thing being saved; `now` is what it is.
+class RuleConflict extends Error {
+  constructor(now) { super('It was changed somewhere else in the meantime.'); this.now = now; }
+}
+
+// Saves one change at once, for a control in the side panel. `edit` makes it to the values it
+// is given. `about` picks out the thing it changes and `was` is that thing as the person saw
+// it: when the file moved on, the change is made to the newer file only while that is still
+// what it was. Otherwise nothing is saved and RuleConflict says what it is now.
 let ruleSaving = false;
-async function saveRule(edit, text) {
+async function saveRule(edit, text, { about = null, was = null } = {}) {
   const c = S.config;
-  if (ruleSaving || c.busy) return false;
+  if (ruleSaving || c.busy) throw new Error('Another change is being saved. Try again in a moment.');
   ruleSaving = true;
+  const newest = (values) => { if (S.routes) S.routes.groups = configClone(values['model-groups'] || {}); };
+  const read = async () => {
+    const result = await api('/config/settings');
+    const file = { values: configClone(result.values), revision: result.revision, fresh: true };
+    takeConfig(result);
+    newest(file.values);
+    return file;
+  };
   try {
-    for (let again = false; ; again = true) {
-      if (!c.values || again) takeConfig(await api('/config/settings'));
-      const next = configClone(c.saved);
+    let file = c.saved ? { values: savedRules(), revision: c.revision, fresh: false } : await read();
+    for (let tries = 0; ; tries++) {
+      const next = configClone(file.values);
       edit(next);
-      const changes = Object.fromEntries(Object.entries(next).filter(([key, value]) => !configEqual(value, c.saved[key])));
-      if (!Object.keys(changes).length) break;
+      const changes = Object.fromEntries(Object.entries(next).filter(([key, value]) => !sameValue(value, file.values[key])));
+      const none = !Object.keys(changes).length;
+      const moved = about && !sameValue(about(file.values), was);
+      // What this window has may be old: look before calling it done or a conflict.
+      if ((none || moved) && !file.fresh) { file = await read(); continue; }
+      if (none) { toast(text); break; }
+      if (moved) throw new RuleConflict(about(file.values));
       try {
-        const result = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: c.revision, changes }) });
+        const result = await api('/config/settings', { method: 'PATCH', body: JSON.stringify({ revision: file.revision, changes }) });
+        newest(result.values);
         takeConfig(result, edit);
         // What is worth reading stays in the bar; the rest is said in passing.
         if (result.restart_required || result.rewritten) configSaved(result); else toast(text);
         break;
-      } catch (e) { if (again || e.status !== 409) throw e; }
+      } catch (e) {
+        if (e.status !== 409 || tries >= 3) throw e;
+        file = await read();
+      }
     }
-    if (S.routes) S.routes.groups = configClone(c.saved['model-groups'] || {});
     refreshModels();
+  } finally {
+    ruleSaving = false;
     modelRulesChanged();
     if (S.route === 'models') patchModels();
-    return true;
-  } finally { ruleSaving = false; }
+  }
 }
 
 function modelRulesHTML() {
@@ -443,7 +493,7 @@ function modelRulesHTML() {
   const broken = Object.keys(c.errors).some((id) => /^setting-(oauth-|extra-models|model-capabilities)/.test(id));
   if (broken) lastOpen.add('models|rules');
   const body = c.values ? `<p class="meta">These rules are for the accounts you signed in to. An API key has its own, next to the key in <a class="linkbtn" href="#/settings/providers">Settings</a>.</p><div class="m-rules-body">${configModelsHTML()}</div>`
-    : S.modelRulesError ? `<p class="note err" role="alert">${esc(S.modelRulesError)}</p><div class="actions"><button class="btn" type="button" data-act="retry-model-rules">Try again</button></div>` : skeletonHTML();
+    : c.msg ? `<p class="note err" role="alert">${esc(c.msg.text)}</p><div class="actions"><button class="btn" type="button" data-act="retry-model-rules">Try again</button></div>` : skeletonHTML();
   return foldHTML('models|rules', 'Rules for all models of a provider', body);
 }
 
@@ -463,7 +513,7 @@ function rulePattern(pattern, id) {
 // Models hidden by name that no account offers any more.
 function hiddenModels() {
   const names = new Map();
-  for (const { list } of hideLists(S.config.saved)) for (const name of list) if (name.trim() && !name.includes('*') && !modelListed(name.trim())) names.set(name.trim().toLowerCase(), name.trim());
+  for (const { list } of hideLists(savedRules())) for (const name of list) if (name.trim() && !name.includes('*') && !modelListed(name.trim())) names.set(name.trim().toLowerCase(), name.trim());
   return [...names.values()].sort((a, b) => a.localeCompare(b));
 }
 function hiddenModelsHTML() {
@@ -485,7 +535,7 @@ function modelOffered(id) {
   if (offering?.id === id && offering.models === S.models) return offering.on;
   if (modelListed(id)) return true;
   const names = providerNames(id);
-  return hideLists(S.config.saved).some(({ list }) => list.some((p) => names.some((n) => sameModel(p, n)))) ? false : null;
+  return hideLists(savedRules()).some(({ list }) => list.some((p) => names.some((n) => sameModel(p, n)))) ? false : null;
 }
 
 // The rule that hides a model, for every account of the providers that have it.
@@ -512,20 +562,35 @@ function showModel(values, names) {
     if (!rules[provider].length) delete rules[provider];
   }
   for (const [, , field] of CONFIG_PROVIDERS) for (const entry of values[field] || []) {
-    if (entry['excluded-models']) entry['excluded-models'] = keep(entry['excluded-models']);
+    if (!entry['excluded-models']) continue;
+    entry['excluded-models'] = keep(entry['excluded-models']);
+    if (!entry['excluded-models'].length) delete entry['excluded-models'];
   }
 }
+
+// Where a model is hidden by one of its names, which is what its switch changes.
+const hiddenIn = (values, names) => hideLists(values).filter(({ list }) => list.some((p) => names.some((n) => sameModel(p, n)))).map((x) => x.provider).sort();
+let offerMoved = null; // the model whose switch was changed somewhere else first
 
 async function offerModel(id, on) {
   const names = providerNames(id);
   if (!on) hiddenNow.set(id, names);
+  offerMoved = null;
   const steps = S.routes;
+  const seen = savedRules();
   try {
     // The rule is worked out from who has the model now, also when it is made again.
-    const saved = await saveRule((values) => (on ? showModel(values, names) : withRoutes(steps, () => hideModel(values, id))), on ? `${id} is offered again` : `${id} is hidden`);
-    if (!saved) return;
+    await saveRule((values) => (on ? showModel(values, names) : withRoutes(steps, () => hideModel(values, id))), on ? `${id} is offered again` : `${id} is hidden`,
+      seen ? { about: (values) => hiddenIn(values, names), was: hiddenIn(seen, names) } : {});
     offering = { id, on, models: S.models };
-  } catch (e) { toast(e.message); }
+  } catch (e) {
+    if (e instanceof RuleConflict) {
+      offering = null;
+      offerMoved = id;
+      refreshModels();
+    }
+    if (!(e instanceof RuleConflict) || S.side?.kind !== 'model') toast(e.message);
+  }
   if (S.side?.kind === 'model') renderSide();
 }
 function withRoutes(routes, run) {
@@ -596,17 +661,18 @@ async function submitAddModel(form) {
     if (S.side?.kind === 'add-model') { if (S.sideBack.length) backSide(); else closeSide(); }
     if ($('#model-filter')) { $('#model-filter').value = ''; filterModels(''); }
     toast(`Added ${model}`);
-    addedModelsChanged();
+    addedModelsChanged((values) => { const all = (values['extra-models'] ||= {}); if (!(all[provider] || []).some((x) => sameModel(x, model))) all[provider] = [...(all[provider] || []), model]; });
   } catch (e) {
     Object.assign(m, { model, msg: e.message, err: true });
     patchModelsPanel();
   }
 }
 
-// The list of added models is in the configuration too: the next save must know the newer one.
-function addedModelsChanged() {
+// The server added or removed the one model in the file as it is, so nobody's change is lost.
+// The list is in the settings here too: the next save must know the newer one.
+function addedModelsChanged(edit) {
   refreshAccounts();
-  if (S.config.values && !S.config.busy) api('/config/settings').then((fresh) => { takeConfig(fresh); modelRulesChanged(); }).catch(() => {});
+  if (S.config.values && !S.config.busy) api('/config/settings').then((fresh) => { takeConfig(fresh, edit); modelRulesChanged(); }).catch(() => {});
 }
 
 async function checkModels(btn) {
@@ -634,7 +700,10 @@ async function removeModel(id, provider) {
     await api('/models/added', { method: 'DELETE', body: JSON.stringify({ provider, model: id }) });
     if (S.side?.kind === 'model' && S.side.id === id) { if (S.sideBack.length) backSide(); else closeSide(); }
     toast(`Removed ${id}`);
-    addedModelsChanged();
+    addedModelsChanged((values) => {
+      const all = values['extra-models'] || {};
+      for (const key of Object.keys(all)) { all[key] = all[key].filter((x) => key !== provider || !sameModel(x, id)); if (!all[key].length) delete all[key]; }
+    });
   } catch (e) {
     toast(e.message);
   }
@@ -642,20 +711,50 @@ async function removeModel(id, provider) {
 
 // ---------------------------------------------------------------- a fallback's form
 
-const blankFallback = (id) => {
-  const g = id ? fallbacks()[id] : null;
-  return { id, name: id, models: [...groupModels(g)], balance: groupBalanced(g), add: '', err: '', busy: false, confirm: false };
-};
+// A fallback in one form, wherever it comes from; null for one that doesn't exist.
+const plainFallback = (g) => (g ? { models: [...groupModels(g)], balance: groupBalanced(g) } : null);
+const fallbackIn = (groups, name) => plainFallback(groups && Object.hasOwn(groups, name) ? groups[name] : null);
+// What is being edited. `seen` holds each fallback by name as the person last saw it.
+const fallbackDraft = (id, g = fallbackIn(fallbacks(), id)) => ({ id, name: id, models: [...(g?.models || [])], balance: !!g?.balance, add: '', err: '', busy: false, confirm: false, conflict: null, seen: id ? { [id]: g } : {} });
+const fallbackTouched = (f) => f.name !== f.id || !!f.add || !sameValue({ models: f.models, balance: f.balance }, f.id ? f.seen[f.id] : { models: [], balance: false });
 
 SIDES.fallback = {
   title: (id) => (id ? `Edit <span class="mono">${esc(id)}</span>` : 'New fallback'),
   sub: () => 'One name for several models',
-  open: (id) => { if (S.fallback?.id !== id) S.fallback = blankFallback(id); },
+  open: (id) => { if (S.fallback?.id !== id) S.fallback = fallbackDraft(id); },
   close: () => { S.fallback = null; },
-  gone: (id) => !!id && !isFallback(id),
-  keep: () => true, // it repaints itself, so what is typed stays
+  // Removed somewhere else: what was changed here stays, to decide about.
+  gone: (id) => !!id && !isFallback(id) && !(S.fallback?.id === id && (S.fallback.busy || S.fallback.conflict || fallbackTouched(S.fallback))),
+  keep: () => { fallbackMoved(); return true; }, // it repaints itself, so what is typed stays
   body: () => `<div id="fallback-root">${fallbackFormHTML()}</div>`,
 };
+
+// The fallback changed somewhere else while it is open here: an untouched form follows it,
+// one with changes says so.
+function fallbackMoved() {
+  const f = S.fallback;
+  if (!f?.id || f.busy || f.conflict) return;
+  const now = fallbackIn(fallbacks(), f.id);
+  if (sameValue(now, f.seen[f.id])) return;
+  if (now && !fallbackTouched(f)) { S.fallback = fallbackDraft(f.id, now); return patchFallback(); }
+  f.conflict = { name: f.id, now, act: 'save' };
+  patch('fallback-conflict', fallbackConflictHTML);
+}
+
+// What someone else made of it, and the choice between the two.
+function fallbackConflictHTML() {
+  const x = S.fallback?.conflict;
+  if (!x) return '';
+  const { name, now, act } = x;
+  const other = name !== S.fallback.id;
+  const button = (id, label) => `<button class="btn sm" type="button" data-act="${id}">${label}</button>`;
+  const title = other ? 'Another fallback got this name in the meantime.' : now ? 'This fallback was changed somewhere else in the meantime.' : 'This fallback was removed somewhere else in the meantime.';
+  const how = now ? `<span class="note">${now.balance ? 'Now it spreads conversations over:' : 'Now it tries in order:'}</span>${chainHTML(now)}` : '';
+  const choice = act === 'remove' ? button('fallback-mine', 'Remove it anyway') + button('fallback-theirs', 'Keep it')
+    : other ? button('fallback-mine', 'Replace it with mine')
+      : now ? button('fallback-mine', 'Save mine over it') + button('fallback-theirs', 'Take the newer one') : button('fallback-mine', 'Save mine again') + button('fallback-theirs', 'Leave it removed');
+  return `<section class="notice warn m-conflict" role="alert"><div class="cell2"><span>${title}</span><span class="note">Nothing was saved. Your changes are still below.</span>${how}${other ? '<span class="note">Give yours another name, or replace that one.</span>' : ''}</div><div class="actions">${choice}</div></section>`;
+}
 
 function fallbackFormHTML() {
   const f = S.fallback;
@@ -665,6 +764,7 @@ function fallbackFormHTML() {
   const rows = f.models.map((m, i) => `<li><span class="dim">${f.balance ? '' : i + 1}</span><span class="cell2"><span class="mono">${esc(m)}</span>${modelListed(m.replace(/\(.*\)$/, '')) ? '' : '<span class="sub warn">No account offers this now</span>'}</span>
       ${move(i, -1, 'up', '↑')}${move(i, 1, 'down', '↓')}<button class="icon-btn" type="button" data-act="fallback-drop" data-id="${i}" aria-label="Remove ${esc(m)}">${ICON.x}</button></li>`).join('');
   return `<form class="side-parts" data-form="fallback" aria-label="Fallback">
+    <div id="fallback-conflict">${fallbackConflictHTML()}</div>
     <div class="field"><label for="fallback-name">Name</label><input id="fallback-name" type="text" value="${esc(f.name)}" placeholder="best-coder" autocomplete="off" spellcheck="false" required><small>Your tools ask for this name. Use the name of a real model to give that model a backup.</small></div>
     <div class="block"><h3 id="fallback-how">How it picks a model</h3><div class="seg" role="group" aria-labelledby="fallback-how"><button type="button" data-act="fallback-how" data-value="" aria-pressed="${!f.balance}">In order</button><button type="button" data-act="fallback-how" data-value="1" aria-pressed="${f.balance}">Spread out</button></div>
       <p class="note">${f.balance ? 'New conversations start on different models. Each one then stays on its model.' : 'The first model answers. When it can’t, the next one takes over.'}</p></div>
@@ -701,35 +801,63 @@ function fallbackProblem(f, taken) {
   return f.models.length ? '' : 'Add at least one model.';
 }
 
-async function saveFallback() {
+async function saveFallback(over = false) {
   const f = S.fallback;
   if (f.busy) return;
-  if (addToFallback()) f.err = fallbackProblem(f, Object.keys(fallbacks()));
+  // `over`: they chose to replace the one that has the name.
+  if (addToFallback()) f.err = fallbackProblem(f, over ? [] : Object.keys(fallbacks()));
   if (f.err) return patchFallback();
   const name = f.name.trim();
   const value = f.balance ? { models: f.models, balance: true } : f.models;
-  await storeFallback((groups) => {
+  await storeFallback('save', (groups) => {
     const out = Object.entries(groups).map(([k, g]) => (k === f.id ? [name, value] : [k, g]));
     return Object.fromEntries(out.some(([k]) => k === name) ? out.map(([k, g]) => [k, k === name ? value : g]) : [...out, [name, value]]);
   }, `Saved ${name}`, name);
 }
 
-async function storeFallback(change, text, name) {
+function removeFallback() {
+  const { id, busy } = S.fallback;
+  if (!busy) return storeFallback('remove', (groups) => Object.fromEntries(Object.entries(groups).filter(([k]) => k !== id)), `Removed ${id}`, '');
+}
+
+// Saves while the fallback opened, and one by the name it gets, are still what was seen here.
+async function storeFallback(act, change, text, name) {
   const f = S.fallback;
-  Object.assign(f, { busy: true, err: '' });
+  const names = [...new Set([f.id, name].filter(Boolean))];
+  Object.assign(f, { busy: true, err: '', conflict: null });
   patchFallback();
   try {
-    const done = await saveRule((values) => { values['model-groups'] = change(values['model-groups'] || {}); }, text);
-    if (done) {
-      // The panel under this one is about the fallback by its old name.
-      S.sideBack = S.sideBack.filter((s) => name || !(s.kind === 'model' && s.id === f.id)).map((s) => (s.kind === 'model' && s.id === f.id ? { ...s, id: name } : s));
-      if (S.fallback === f && S.side?.kind === 'fallback') leaveFallback();
-      return;
-    }
-    f.err = 'Another change is being saved. Try again in a moment.';
-  } catch (e) { f.err = e.message; }
+    await saveRule((values) => { values['model-groups'] = change(values['model-groups'] || {}); }, text,
+      { about: (values) => names.map((n) => fallbackIn(values['model-groups'], n)), was: names.map((n) => (Object.hasOwn(f.seen, n) ? f.seen[n] : null)) });
+    // The panel under this one is about the fallback by its old name.
+    S.sideBack = S.sideBack.filter((s) => name || !(s.kind === 'model' && s.id === f.id)).map((s) => (s.kind === 'model' && s.id === f.id ? { ...s, id: name } : s));
+    if (S.fallback === f && S.side?.kind === 'fallback') leaveFallback();
+    return;
+  } catch (e) {
+    if (e instanceof RuleConflict) {
+      const i = names.findIndex((n, at) => !sameValue(e.now[at], Object.hasOwn(f.seen, n) ? f.seen[n] : null));
+      f.conflict = { name: names[i], now: e.now[i], act };
+      f.confirm = false;
+    } else f.err = e.message;
+  }
   f.busy = false;
-  if (S.fallback === f) patchFallback();
+  if (S.fallback !== f) return;
+  patchFallback();
+  $('#fallback-conflict')?.scrollIntoView({ block: 'nearest' });
+}
+
+// The person's choice about a conflict: this version over the one they have now seen, or that one.
+function settleFallback(mine) {
+  const f = S.fallback;
+  const { name, now, act } = f.conflict;
+  if (mine) {
+    Object.defineProperty(f.seen, name, { value: now, enumerable: true, configurable: true, writable: true });
+    return act === 'remove' ? removeFallback() : saveFallback(true);
+  }
+  if (!now) return leaveFallback();
+  S.fallback = fallbackDraft(f.id, now);
+  patchFallback();
+  $('#fallback-name')?.focus();
 }
 
 // ---------------------------------------------------------------- one model's panel
@@ -752,7 +880,7 @@ SIDES.model = {
     loadModelRules();
     loadModelUse();
   },
-  close: () => closePlay(),
+  close: () => { closePlay(); fixConflict = null; offerMoved = null; },
   // Its parts repaint one by one, so an answer coming in and what is typed stay as they are.
   keep: (id) => { patchModelSide(id); return true; },
   body: (id) => `<div class="side-parts">${modelSideParts().map(([part, fn]) => `<div id="${part}">${fn(id)}</div>`).join('')}</div>`,
@@ -771,6 +899,9 @@ function patchModelSide(id) {
   }
   // An answer coming in writes itself.
   if (S.play?.busy !== 'send') patchChanged('play-result', playResultHTML);
+  // The settings came in, or privacy changed: only this field, not what is typed beside it.
+  if (S.play) patchChanged('play-client-box', playClientHTML);
+  if (S.config.saved) $('#md-fix [type="submit"]')?.removeAttribute('disabled');
 }
 const formTouched = (form) => !!form && [...form.elements].some((el) => (el.options ? [...el.options].some((o) => o.selected !== o.defaultSelected && (o.defaultSelected || el.selectedIndex > 0)) : el.name && el.value !== el.defaultValue));
 const canTry = (id) => modelListed(id) || isFallback(id);
@@ -780,7 +911,7 @@ function modelNowHTML(id) {
   if (isFallback(id)) return '';
   if (!modelListed(id)) {
     if (modelOffered(id) === false) return '';
-    const rule = hideLists(S.config.saved).flatMap(({ list }) => list).find((p) => p.includes('*') && rulePattern(p, id));
+    const rule = hideLists(savedRules()).flatMap(({ list }) => list).find((p) => p.includes('*') && rulePattern(p, id));
     if (rule) return `<section class="notice"><div class="cell2"><span>A rule hides it: <span class="mono">${esc(rule)}</span></span></div><button class="btn sm" type="button" data-act="open-model-rules">See the rule</button></section>`;
     return `<section class="notice"><div class="cell2"><span>None of your accounts offers this model now.</span></div><button class="btn sm" type="button" data-act="add-model">Add a model</button></section>`;
   }
@@ -793,7 +924,7 @@ function modelNowHTML(id) {
 function modelFailuresHTML(id) {
   const list = failuresByModel()[id] || [];
   if (!list.length) return '';
-  const why = String(hideEmails(list[0].error || '')).replace(/^\d{3}[^:]*:\s*/, '').slice(0, 160);
+  const why = String(who(list[0].error || '')).replace(/^\d{3}[^:]*:\s*/, '').slice(0, 160);
   return `<section class="notice${list.length >= 3 ? ' bad' : ''}"><div class="cell2"><span>${list.length === 1 ? 'Failed once in the last hour' : `Failed ${list.length} times in the last hour`}</span><span class="note"><span>Last: ${list[0].status}</span>${why ? ` · <span>${esc(why)}</span>` : ''}</span></div><button class="btn sm" type="button" data-act="view-model" data-id="${esc(id)}">See requests</button></section>`;
 }
 
@@ -840,7 +971,7 @@ function modelOfferHTML(id) {
   const reach = on ? hideReach(id) : [];
   const names = on ? otherNames(id) : [];
   const more = reach.length ? ` <span>This covers ${esc(reach.join(' and '))}.</span>${names.length ? ' <span>Its other names go too.</span>' : ''}` : '';
-  return `<div class="line"><div class="cell2"><span>Offer this model</span><span class="note"><span>${on ? 'Switch off to hide it from your tools.' : 'Your tools can’t see it or ask for it.'}</span>${more}</span></div>
+  return `<div class="line"><div class="cell2"><span>Offer this model</span><span class="note"><span>${on ? 'Switch off to hide it from your tools.' : 'Your tools can’t see it or ask for it.'}</span>${more}</span>${offerMoved === id ? '<span class="note warn" role="alert">This was changed somewhere else in the meantime, so nothing was saved. The switch shows how it is now.</span>' : ''}</div>
     <button class="switch" type="button" role="switch" aria-checked="${on}" data-act="offer-model" data-id="${esc(id)}" data-value="${on ? '' : '1'}" aria-label="Offer this model"${on && !S.routes ? ' disabled' : ''}></button></div>`;
 }
 
@@ -878,10 +1009,22 @@ function modelFactsHTML(id) {
   return `<section class="block"><h3>${modelInfo(id).provider === 'fusebox' ? 'About this name' : 'About this model'}</h3><div>${rows.join('')}</div>${unknown}</section>`;
 }
 
+const correctionIn = (values, id) => { const all = values?.['model-capabilities'] || {}; return Object.hasOwn(all, id) ? all[id] : null; };
+let fixConflict = null; // { id, fields, now }: a correction that someone else changed first
+
+function fixConflictHTML(id) {
+  if (fixConflict?.id !== id) return '';
+  const { now } = fixConflict;
+  const said = now && [now.context_window && `<span>${now.context_window.toLocaleString('en-US')} tokens of room</span>`, now.max_output_tokens && `<span>answers up to ${now.max_output_tokens.toLocaleString('en-US')} tokens</span>`,
+    now.input_modalities && `<span>${now.input_modalities.includes('image') ? 'reads images' : 'doesn’t read images'}</span>`, now.tool_calling != null && `<span>${now.tool_calling ? 'uses tools' : 'doesn’t use tools'}</span>`].filter(Boolean).join(', ');
+  return `<section class="notice warn m-conflict" role="alert"><div class="cell2"><span>This was changed somewhere else in the meantime.</span><span class="note">Nothing was saved. Your changes are still below.</span><span class="note">${now ? `<span>Now it says:</span> ${said || '<span>something this form doesn’t show</span>'}` : 'Now it is what the provider says.'}</span></div>
+    <div class="actions"><button class="btn sm" type="button" data-act="fix-mine">Save mine over it</button><button class="btn sm" type="button" data-act="fix-theirs">Take the newer one</button></div></section>`;
+}
+
 // Correcting what tools are told about a model. Only its own form: it saves at once.
 function modelFixHTML(id) {
   if (!canTry(id)) return '';
-  const own = S.config.saved?.['model-capabilities']?.[id];
+  const own = correctionIn(savedRules(), id);
   const c = modelInfo(id).capabilities || {};
   const number = (key, label) => `<div class="field"><label for="fix-${key}">${label}</label><input id="fix-${key}" name="${key}" type="number" min="1" step="1" inputmode="numeric" value="${esc(own?.[key] ?? '')}" placeholder="${esc(c[key] ?? '')}"></div>`;
   const pick = (key, label, value, more = '') => `<div class="field"><label for="fix-${key}">${label}</label><select id="fix-${key}" name="${key}">${[['', 'From the provider'], ['yes', 'Yes'], ['no', 'No']].map(([v, text]) => `<option value="${v}"${v === value ? ' selected' : ''}>${text}</option>`).join('')}${more}</select></div>`;
@@ -890,13 +1033,14 @@ function modelFixHTML(id) {
   const images = pick('images', 'Reads images', !input ? '' : plainInput ? (input.includes('image') ? 'yes' : 'no') : 'file', plainInput ? '' : `<option value="file" selected>${esc(input.join(', '))}</option>`);
   const tools = pick('tools', 'Uses tools', own?.tool_calling == null ? '' : own.tool_calling ? 'yes' : 'no');
   return foldHTML('model|fix', 'Correct what it can do', `<p class="note">For when the provider says nothing, or gets it wrong. Tools read this; it doesn’t change the model.</p>
-    <form class="m-fix" data-form="model-fix" data-id="${esc(id)}">${number('context_window', 'Room for a conversation (tokens)')}${number('max_output_tokens', 'Longest answer (tokens)')}${images}${tools}
+    <div id="md-fix-conflict">${fixConflictHTML(id)}</div>
+    <form class="m-fix" data-form="model-fix" data-id="${esc(id)}" data-was="${esc(JSON.stringify(own))}">${number('context_window', 'Room for a conversation (tokens)')}${number('max_output_tokens', 'Longest answer (tokens)')}${images}${tools}
       <div class="actions"><button class="btn" type="submit"${S.config.saved ? '' : ' disabled'}>Save</button>${own ? `<button class="btn ghost" type="button" data-act="model-unfix" data-id="${esc(id)}">Use what the provider says</button>` : ''}</div></form>`);
 }
 
 // The override a filled-in form stands for, over the one there was (which may hold more).
-function modelFixValue(fields, old = {}) {
-  const out = { ...old };
+function modelFixValue(fields, old) {
+  const out = { ...(old || {}) };
   const set = (key, value) => { if (value == null) delete out[key]; else out[key] = value; };
   set('context_window', fields.context_window ? Number(fields.context_window) : null);
   set('max_output_tokens', fields.max_output_tokens ? Number(fields.max_output_tokens) : null);
@@ -905,16 +1049,23 @@ function modelFixValue(fields, old = {}) {
   return Object.keys(out).length ? out : null;
 }
 
-async function saveModelFix(id, fields) {
+// `was` is the correction the form was filled in over.
+async function saveModelFix(id, fields, was) {
   try {
     await saveRule((values) => {
       const all = { ...(values['model-capabilities'] || {}) };
       const value = fields && modelFixValue(fields, all[id]);
       if (value) Object.defineProperty(all, id, { value, enumerable: true, configurable: true, writable: true }); else delete all[id];
       values['model-capabilities'] = all;
-    }, `Saved ${id}`);
+    }, `Saved ${id}`, { about: (values) => correctionIn(values, id), was });
+    fixConflict = null;
     patch('md-fix', modelFixHTML, id);
-  } catch (e) { toast(e.message); }
+  } catch (e) {
+    if (!(e instanceof RuleConflict)) return toast(e.message);
+    fixConflict = { id, fields, now: e.now };
+    patch('md-fix-conflict', fixConflictHTML, id);
+    $('#md-fix-conflict')?.scrollIntoView({ block: 'nearest' });
+  }
 }
 
 function modelFootHTML(id) {
@@ -939,20 +1090,17 @@ const MODEL_ACTS = {
     patchChanged('models-note', removedNoteHTML);
   },
   'clear-model-filter': () => { $('#model-filter').value = ''; filterModels(''); $('#model-filter').focus(); },
-  'view-model': (id) => {
-    Object.assign(S, { filter: id, reqAcc: null, reqSess: null, reqChip: 'errors' });
-    location.hash = '#/requests';
-  },
+  'view-model': (id) => openRequests({ show: 'errors', model: id }),
   'maker-fold': (id) => { if (!makersShut.delete(id)) makersShut.add(id); patchModelList(); },
   'maker-more': (id) => { if (!makersAll.delete(id)) makersAll.add(id); patchModelList(); },
   'offer-model': (id, el) => offerModel(id, el.dataset.value === '1'),
-  'retry-model-rules': () => { S.modelRulesError = null; loadModelRules(); },
+  'retry-model-rules': () => { S.config.msg = null; loadModelRules(); patch('models-rules', modelRulesHTML); },
   'open-model-rules': () => {
     lastOpen.add('models|rules');
     if (S.route === 'models') { closeSide(); patch('models-rules', modelRulesHTML); } else location.hash = '#/models';
     setTimeout(() => $('#models-rules summary')?.focus(), 60);
   },
-  'model-unfix': (id) => saveModelFix(id, null),
+  'model-unfix': (id, el) => saveModelFix(id, null, JSON.parse(el.closest('form').dataset.was)),
   'edit-fallback': (id) => openFallback(id),
   'fallback-how': (id, el) => { S.fallback.balance = el.dataset.value === '1'; patchFallback(); $(`[data-act="fallback-how"][data-value="${el.dataset.value}"]`)?.focus(); },
   'fallback-add': () => { addToFallback(); patchFallback(); $('#fallback-add')?.focus(); },
@@ -969,7 +1117,11 @@ const MODEL_ACTS = {
   'fallback-cancel': () => leaveFallback(),
   'fallback-ask': () => { S.fallback.confirm = true; patchFallback(); $('[data-act="fallback-keep"]')?.focus(); },
   'fallback-keep': () => { S.fallback.confirm = false; patchFallback(); $('[data-act="fallback-ask"]')?.focus(); },
-  'fallback-remove': () => { const { id } = S.fallback; storeFallback((groups) => Object.fromEntries(Object.entries(groups).filter(([k]) => k !== id)), `Removed ${id}`, ''); },
+  'fallback-remove': () => removeFallback(),
+  'fallback-mine': () => settleFallback(true),
+  'fallback-theirs': () => settleFallback(false),
+  'fix-mine': () => { const { id, fields, now } = fixConflict; saveModelFix(id, fields, now); },
+  'fix-theirs': () => { const { id } = fixConflict; fixConflict = null; patch('md-fix', modelFixHTML, id); $('#fix-context_window')?.focus(); },
 };
 
 document.addEventListener('click', (e) => {
@@ -1004,5 +1156,5 @@ document.addEventListener('submit', (e) => {
   const kind = form?.dataset.form;
   if (kind === 'add-model') { e.preventDefault(); submitAddModel(form); }
   else if (kind === 'fallback') { e.preventDefault(); saveFallback(); }
-  else if (kind === 'model-fix') { e.preventDefault(); saveModelFix(form.dataset.id, Object.fromEntries(new FormData(form))); }
+  else if (kind === 'model-fix') { e.preventDefault(); saveModelFix(form.dataset.id, Object.fromEntries(new FormData(form)), JSON.parse(form.dataset.was)); }
 });

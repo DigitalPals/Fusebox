@@ -366,6 +366,15 @@ impl Quota {
             .collect()
     }
 
+    /// The windows as the dashboard draws them, each with the model families it counts (none:
+    /// the account's, or its one model's). Antigravity's come from its group limits.
+    pub fn scoped_windows(&self) -> Vec<(Window, Vec<String>)> {
+        if self.windows.is_empty() {
+            return self.group_windows();
+        }
+        self.windows.iter().map(|w| (w.clone(), Vec::new())).collect()
+    }
+
     pub fn limit_remaining(&self, model: &str) -> Option<f64> {
         self.limit_pressure(model).map(|u| 100.0 - u.clamp(0.0, 100.0)).reduce(f64::min)
     }

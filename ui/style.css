@@ -492,7 +492,7 @@ html.ios-pull-refresh, .ios-pull-refresh body { overscroll-behavior-y: none; }
 .notice .cell2 > * { white-space: normal; }
 .notice .mono { font-size: 13px; }
 .notice .small { font-size: 12px; }
-#ov-push:empty, #home-needs:empty, #home-today:empty, #home-other:empty, #home-subs:empty { display: none; }
+#ov-push:empty, #home-needs:empty, #home-today:empty, #home-start:empty, #home-other:empty, #home-subs:empty { display: none; }
 .push-ask { padding: 14px 18px; background: var(--surface); }
 .push-ask h2 { font-size: 14px; font-weight: 500; }
 .push-ask p { font-size: 13px; color: var(--fg-3); }
@@ -989,6 +989,7 @@ button.u-sp-row:hover { background: var(--row-hover); }
   .u-custom input { width: 100%; height: 44px; font-size: 13px; }
   .u-custom .btn { grid-column: 1 / -1; height: 44px; font-size: 14px; background: var(--icon-hover); }
   .u-custom-err { grid-column: 1 / -1; }
+  .u-custom .linkbtn { grid-column: 1 / -1; min-height: 40px; }
   .u-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 10px; padding-top: 0; width: 100%; }
   .u-stats > div { align-items: flex-start; min-width: 0; }
   .u-stats dd { font-size: 16px; line-height: 1.25; }
@@ -1040,6 +1041,12 @@ button.u-sp-row:hover { background: var(--row-hover); }
 .q-show .n { margin-left: 3px; font-weight: 400; color: var(--fg-3); }
 .q-find { display: flex; flex: 0 1 340px; align-items: center; gap: 8px; min-width: 0; }
 .q-find .searchbox { flex: 1; min-width: 0; height: 34px; border-radius: 7px; }
+.q-hour > .fold { border-bottom: 1px solid var(--line); }
+#req-hour { display: flex; flex-direction: column; gap: 16px; }
+#req-hour small { font-size: 12px; font-weight: 400; color: var(--fg-3); }
+.q-speeds ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 4px 32px; margin: 6px 0 0; padding: 0; list-style: none; font-size: 13px; }
+.q-speeds li { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; overflow-wrap: anywhere; }
+.q-speeds li > .dim { flex: none; }
 .q-list { overflow: hidden; }
 .q-row {
   display: grid; grid-template-columns: 70px minmax(0, 1.15fr) minmax(0, 1.6fr) 52px 88px 14px; align-items: center; gap: 2px 16px; width: 100%; padding: 11px 16px;
@@ -1218,6 +1225,9 @@ button.u-row:not(:disabled):hover, .u-row.on { background: var(--row-hover); }
 .m-hidden li { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 40px; }
 
 /* one model's panel */
+.m-conflict { flex-direction: column; align-items: stretch; } .m-conflict .cell2 { gap: 5px; }
+#fallback-conflict:empty, #md-fix-conflict:empty { display: none; }
+.note.warn { color: var(--warn); }
 #side-title .mono { font-weight: 500; }
 #md-offer .cell2 > *, #md-foot .cell2 > * { white-space: normal; }
 .m-bg input::placeholder { font-family: var(--sans); }

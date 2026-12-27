@@ -48,21 +48,27 @@ function openPlay() {
   $('#play-prompt')?.focus();
 }
 
+// Which client a pasted request is from. The settings with the clients may come in later, and
+// privacy may change, so this field is drawn apart from the ones that are typed in.
+function playClientHTML() {
+  const P = S.play;
+  const names = S.config.values?.['named-clients'];
+  const name = (c, i) => (S.private ? `Client ${i + 1}` : namedName(c));
+  return `<label for="play-client">Client</label><select id="play-client" data-play="client"${names ? '' : ' disabled'}><option value="">No client</option>${(names || []).map((c, i) => `<option value="${esc(c.id)}"${c.id === P.client ? ' selected' : ''}>${esc(name(c, i))}</option>`).join('')}</select>`;
+}
+
 function playHTML() {
   const P = S.play;
   if (!P) return '';
-  const names = S.config.values?.['named-clients'] || [];
-  const client = names.length ? `<select id="play-client" data-play="client"><option value="">No client</option>${names.map((c) => `<option value="${esc(c.id)}"${c.id === P.client ? ' selected' : ''}>${esc(namedName(c))}</option>`).join('')}</select>`
-    : `<input id="play-client" data-play="client" value="${esc(P.client)}" autocomplete="off" spellcheck="false" placeholder="Client id">`;
   return `<section class="block play" aria-label="Try it"><h3>Try it</h3>
     <form id="play-form" class="block"><div class="field"><label class="sr-only" for="play-prompt">Your question</label><textarea id="play-prompt" data-play="prompt" rows="3" required>${esc(P.prompt)}</textarea></div>
       <div class="actions" id="play-acts">${playActsHTML()}</div></form>
     <div id="play-result">${playResultHTML()}</div>
-    ${foldHTML('play|name', 'Use another name for it', `<div class="field"><label for="play-model">Name to ask for</label><input id="play-model" data-play="model" value="${esc(P.model)}" autocomplete="off" spellcheck="false"><small>Add how hard it should think in brackets, such as <span class="mono">${esc(P.id)}(high)</span>.</small></div>`)}
+    ${foldHTML('play|name', 'Use another name for it', `<div class="field"><label for="play-model">Name to ask for</label><input id="play-model" data-play="model" list="play-models" value="${esc(P.model)}" autocomplete="off" spellcheck="false"><datalist id="play-models">${modelOptions()}</datalist><small>Add how hard it should think in brackets, such as <span class="mono">${esc(P.id)}(high)</span>.</small></div>`)}
     ${foldHTML('play|own', 'Check a request of your own', `<form id="inspect-form" class="block"><p class="note">Paste what a tool sends, to see what Fusebox makes of it. Nothing is sent, so it uses no limit.</p>
       <div class="field"><label for="play-request">Request</label><textarea id="play-request" data-play="request" class="mono" rows="8" spellcheck="false" required>${esc(P.request)}</textarea></div>
       <div class="m-two"><div class="field"><label for="play-format">Format</label><select id="play-format" data-play="format">${PLAY_FORMATS.map(([v, label]) => `<option value="${v}"${P.format === v ? ' selected' : ''}>${label}</option>`).join('')}</select></div>
-        <div class="field"><label for="play-client">Client</label>${client}</div></div>
+        <div class="field" id="play-client-box">${playClientHTML()}</div></div>
       <div class="field"><label for="play-headers">Headers, one per line</label><textarea id="play-headers" data-play="headers" class="mono" rows="2" spellcheck="false" placeholder="user-agent: claude-cli/2.1.318 (external, cli)">${esc(P.headers)}</textarea></div>
       <div class="actions"><button class="btn" type="submit">Check this request</button></div></form>`)}</section>`;
 }
@@ -73,15 +79,22 @@ function playActsHTML() {
     ${busy === 'send' ? '<button class="btn" type="button" data-act="stop-play">Stop</button>' : `<button class="btn" type="button" data-act="check-play"${busy ? ' disabled' : ''}>${busy ? 'Checking…' : 'Check without sending'}</button>`}`;
 }
 
+// Text from the server, without addresses, keys or the client's name while those are hidden.
+function playText(text) {
+  const id = S.private && S.play?.client;
+  const shown = String(who(String(text ?? '')));
+  return id ? shown.replaceAll(id, HIDDEN) : shown;
+}
+
 // The answer with who gave it and how fast, or what a check found.
 function playResultHTML() {
   const P = S.play;
   if (!P) return '';
-  if (P.inspectError) return `<p class="play-out err" role="alert">${esc(P.inspectError)}</p>`;
+  if (P.inspectError) return `<p class="play-out err" role="alert">${esc(playText(P.inspectError))}</p>`;
   if (P.inspected) return inspectedHTML(P.inspected);
   if (!P.out && !P.error && !P.answer && !P.stopped && P.busy !== 'send') return '';
   const text = `<div class="play-out" id="play-out" tabindex="0" aria-label="Answer"${P.out ? '' : ' hidden'}>${esc(P.out)}</div>`;
-  const error = P.error ? `<p class="play-out err" role="alert">${esc(hideEmails(P.error))}</p>` : '';
+  const error = P.error ? `<p class="play-out err" role="alert">${esc(playText(P.error))}</p>` : '';
   const wait = P.busy === 'send' && !P.out ? '<p class="meta" id="play-wait">Waiting for the first word…</p>' : '';
   return `${text}${error}${wait}<div role="status">${P.answer ? answerHTML(P.answer) : P.stopped ? '<p class="meta">Stopped.</p>' : ''}</div>`;
 }
@@ -108,12 +121,13 @@ function inspectedHTML(r) {
   const route = others.map((s) => `<span class="inspect-step"><span>${esc(label(s.account))}</span> <span class="meta">${ROUTE_STATE[s.state] || esc(s.state)}${s.fallback ? ' · only if the others can’t' : ''}</span></span>`).join('');
   const req = r.request;
   const headers = req ? req.headers.map(([k, v]) => `${k}: ${v}`).join('\n') : '';
+  const notes = (r.notes || []).map((n) => `<p class="note">${esc(playText(n))}</p>`).join('');
   return `<div class="inspect-out" role="status" aria-label="What would be sent">
-      ${r.refusal ? `<p class="play-out err"><span>Refused with ${r.refusal.status}</span>: ${esc(hideEmails(r.refusal.message))}</p>` : '<p><b>Nothing was sent.</b> This is what would happen.</p>'}
+      ${r.refusal ? `<p class="play-out err"><span>Refused with ${r.refusal.status}</span>: ${esc(playText(r.refusal.message))}</p>` : '<p><b>Nothing was sent.</b> This is what would happen.</p>'}
       ${row('Goes to', acct)}${row('Model', model)}${row('Why', how)}${row('Sent as', shape)}
       ${row('Left out', (r.dropped_controls || []).map((d) => `<span>${esc(DROPPED_CONTROL[d] || d)}</span>`).join(' · '))}${row('After that', route)}
-      ${req ? foldHTML('play|sent', 'The exact request', `<p class="mono inspect-url">POST ${esc(req.url)} · ${fmt(req.bytes)} bytes</p><pre class="play-out mono" tabindex="0" aria-label="The exact request">${esc(headers)}\n\n${esc(JSON.stringify(req.body, null, 2))}</pre>${(r.notes || []).map((n) => `<p class="note">${esc(n)}</p>`).join('')}`)
-        : (r.notes || []).map((n) => `<p class="note">${esc(n)}</p>`).join('')}</div>`;
+      ${req ? foldHTML('play|sent', 'The exact request', `<p class="mono inspect-url">POST ${esc(req.url)} · ${fmt(req.bytes)} bytes</p><pre class="play-out mono" tabindex="0" aria-label="The exact request">${esc(playText(`${headers}\n\n${JSON.stringify(req.body, null, 2)}`))}</pre>${notes}`)
+        : notes}</div>`;
 }
 
 function parseHeaderLines(text) {
