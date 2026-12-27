@@ -115,6 +115,49 @@ async fn summary(app: &App) -> Value {
 }
 
 #[tokio::test]
+async fn recording_health_distinguishes_new_loss_from_closed_sessions() {
+    let dir = Directory::new();
+    let cfg = config(&dir, "http://127.0.0.1:9", false);
+    let db = store::Store::open(&dir.0.join("usage.sqlite3"), 8, 90, None).unwrap();
+    db.call(|conn| {
+        conn.execute_batch(
+            "INSERT INTO usage_writer_sessions(id,started_at_ms,ended_at_ms,clean,dropped,rejected,writer_errors)
+             VALUES ('first',1000,2000,1,4,0,1), ('second',3000,4000,1,0,2,0)",
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.shutdown().await.unwrap();
+
+    let app = App::new(cfg, dir.0.join("config.yaml"));
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let client = reqwest::Client::new();
+    let get = |path: &str| client.get(format!("{}{path}", proxy.url)).bearer_auth("synthetic-management").send();
+    for (state, rejected, gauge) in [("healthy", 0, 1), ("degraded", 1, 0)] {
+        if rejected > 0 {
+            let invalid = types::Observation::new("proxy", "bad-timestamp".into(), "openai", 0);
+            assert!(!app.usage.as_ref().unwrap().enqueue(invalid));
+        }
+        let status: Value = get("/api/usage/status").await.unwrap().json().await.unwrap();
+        let health = &status["health"];
+        assert_eq!(health["state"], state);
+        assert_eq!(health["dropped"], 0);
+        assert_eq!(health["rejected"], rejected);
+        assert_eq!(health["writer_errors"], 0);
+        assert_eq!(health["historical_gap"], json!({"dropped":4,"rejected":2,"writer_errors":1}));
+        assert_eq!(health["last_gap_session_started_at_ms"], 3000);
+        let ready: Value = get("/readyz").await.unwrap().json().await.unwrap();
+        assert_eq!(ready["usage"], state);
+        assert!(ready.get("historical_gap").is_none());
+        let metrics = get("/metrics").await.unwrap().text().await.unwrap();
+        assert!(metrics.lines().any(|line| line == format!("fusebox_usage_store_healthy {gauge}")));
+        assert!(metrics.lines().any(|line| line == "fusebox_usage_dropped_total 0"));
+    }
+    app.usage.as_ref().unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn retired_summary_needs_management_auth_but_not_an_analytics_store() {
     let dir = Directory::new();
     let mut cfg = config(&dir, "http://127.0.0.1:9", false);

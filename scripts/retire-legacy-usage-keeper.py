@@ -29,6 +29,9 @@ def require_native_capture(status, now_ms=None):
         raise RuntimeError("native usage capture is not healthy")
     if any(health.get(k, 0) for k in ("dropped", "rejected", "writer_errors", "prior_unclosed_sessions")):
         raise RuntimeError("native usage capture has unresolved gaps")
+    # The live writer can be healthy even when the legacy records are still needed.
+    if any(health.get("historical_gap", {}).values()):
+        raise RuntimeError("native usage capture has historical gaps")
     if health.get("written", 0) < 1 or not 0 <= now_ms - health.get("last_commit_at_ms", 0) <= 300_000:
         raise RuntimeError("native usage capture needs a recent durable observation")
     return {k: health.get(k) for k in ("state", "written", "last_commit_at_ms", "dropped", "rejected", "writer_errors")}

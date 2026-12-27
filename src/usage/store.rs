@@ -83,6 +83,7 @@ struct Health {
     historical_dropped: u64,
     historical_rejected: u64,
     historical_errors: u64,
+    last_gap_session_started_at_ms: Option<i64>,
     prior_unclosed: u64,
     closed: AtomicBool,
     gate: RwLock<()>,
@@ -181,13 +182,7 @@ struct HealthCounters {
 struct HealthCheckpoint(Option<HealthCounters>);
 impl HealthCheckpoint {
     fn persist(&mut self, conn: &Connection, id: &str, health: &Health) -> Result<()> {
-        let counters = HealthCounters {
-            dropped: health.dropped.load(Ordering::Relaxed),
-            rejected: health.rejected.load(Ordering::Relaxed),
-            errors: health.errors.load(Ordering::Relaxed),
-            written: health.written.load(Ordering::Relaxed),
-            last_commit: health.last_commit.load(Ordering::Relaxed),
-        };
+        let counters = health.counters();
         if self.0 == Some(counters) {
             return Ok(());
         }
@@ -302,6 +297,15 @@ fn write_batch(
     }
 }
 impl Health {
+    fn counters(&self) -> HealthCounters {
+        HealthCounters {
+            dropped: self.dropped.load(Ordering::Relaxed),
+            rejected: self.rejected.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            written: self.written.load(Ordering::Relaxed),
+            last_commit: self.last_commit.load(Ordering::Relaxed),
+        }
+    }
     fn fail(&self, e: &anyhow::Error) {
         self.errors.fetch_add(1, Ordering::Relaxed);
         *self.error.lock().unwrap() = Some(e.to_string());
@@ -537,7 +541,25 @@ impl Store {
             client_totals::ensure(&mut conn)?;
         }
         let (tx, mut rx) = mpsc::channel(queue_capacity);
-        let (historical_dropped,historical_rejected,historical_errors,prior_unclosed):(u64,u64,u64,u64)=conn.query_row("SELECT COALESCE(SUM(dropped),0),COALESCE(SUM(rejected),0),COALESCE(SUM(writer_errors),0),COALESCE(SUM(clean=0),0) FROM usage_writer_sessions",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        // Snapshot earlier sessions before registering this writer. Session times
+        // tell us when recording started, not the exact time a write failed.
+        let health = Arc::new(conn.query_row(
+            "SELECT COALESCE(SUM(dropped),0), COALESCE(SUM(rejected),0), COALESCE(SUM(writer_errors),0),
+                    COALESCE(SUM(clean=0),0),
+                    MAX(started_at_ms) FILTER (WHERE dropped>0 OR rejected>0 OR writer_errors>0)
+             FROM usage_writer_sessions",
+            [],
+            |row| {
+                Ok(Health {
+                    historical_dropped: row.get(0)?,
+                    historical_rejected: row.get(1)?,
+                    historical_errors: row.get(2)?,
+                    prior_unclosed: row.get(3)?,
+                    last_gap_session_started_at_ms: row.get(4)?,
+                    ..Default::default()
+                })
+            },
+        )?);
         conn.execute(
             "INSERT INTO usage_writer_sessions(id,started_at_ms) VALUES(?1,?2)",
             params![session_id, Utc::now().timestamp_millis()],
@@ -546,15 +568,6 @@ impl Store {
         let mut trimmer =
             trim::Trimmer::new(path, byte_limit.is_none(), size_trim_enabled, policy, size_grace, pending_age);
         let mut speed_backfill = speed::Backfill::new(byte_limit.is_some());
-        let health = Arc::new(Health {
-            historical_dropped,
-            historical_rejected,
-            historical_errors,
-            prior_unclosed,
-            // Measured by the writer as it starts, so opening never waits on it.
-            database: Mutex::new(None),
-            ..Default::default()
-        });
         let snapshot = byte_limit.is_none().then(|| Arc::new(snapshot::State::new(path)));
         if snapshot.is_some() {
             snapshot::install_hook(&mut conn)?;
@@ -874,7 +887,40 @@ impl Store {
     }
     pub fn health(&self) -> Value {
         let error = self.health.error.lock().unwrap().clone();
-        json!({"state":if self.tx.is_closed() || self.health.closed.load(Ordering::Acquire){"stopped"}else if error.is_some() || self.health.dropped.load(Ordering::Relaxed)>0 || self.health.rejected.load(Ordering::Relaxed)>0 || self.health.historical_dropped>0 || self.health.historical_rejected>0 || self.health.historical_errors>0 || self.health.prior_unclosed>0{"degraded"}else{"healthy"},"message":error,"session_id":self.session_id.as_str(),"historical_gap":{"dropped":self.health.historical_dropped,"rejected":self.health.historical_rejected,"writer_errors":self.health.historical_errors},"prior_unclosed_sessions":self.health.prior_unclosed,"recovery_warning":if self.health.prior_unclosed>0{Some("Previous unclosed writer sessions may represent concurrent writers or an unclean shutdown; queued observations may be missing.")}else{None},"counter_scope":"dropped/rejected/writer_errors describe this writer; historical_gap describes earlier sessions; counters persist best effort between commands and on a one-second idle timer; busy transactions or disk failure can delay persistence", "queue_depth":self.tx.max_capacity()-self.tx.capacity(),"queue_capacity":self.tx.max_capacity(),"dropped":self.health.dropped.load(Ordering::Relaxed),"rejected":self.health.rejected.load(Ordering::Relaxed),"accepted":self.health.accepted.load(Ordering::Relaxed),"written":self.health.written.load(Ordering::Relaxed),"writer_errors":self.health.errors.load(Ordering::Relaxed),"last_commit_at_ms":self.health.last_commit.load(Ordering::Relaxed),"durability":"enqueued observations become durable at committed transaction; queued plus current batch are crash-loss bound"})
+        let counters = self.health.counters();
+        // Closed sessions describe past coverage. An unclosed one may still
+        // have a concurrent writer, so keep its recovery warning active.
+        let recovery = self.health.prior_unclosed > 0;
+        let state = if self.tx.is_closed() || self.health.closed.load(Ordering::Acquire) {
+            "stopped"
+        } else if error.is_some() || counters.dropped > 0 || counters.rejected > 0 || counters.errors > 0 || recovery {
+            "degraded"
+        } else {
+            "healthy"
+        };
+        json!({
+            "state": state,
+            "message": error,
+            "session_id": self.session_id.as_str(),
+            "historical_gap": {
+                "dropped": self.health.historical_dropped,
+                "rejected": self.health.historical_rejected,
+                "writer_errors": self.health.historical_errors,
+            },
+            "last_gap_session_started_at_ms": self.health.last_gap_session_started_at_ms,
+            "prior_unclosed_sessions": self.health.prior_unclosed,
+            "recovery_warning": recovery.then_some("Previous unclosed writer sessions may represent concurrent writers or an unclean shutdown; queued observations may be missing."),
+            "counter_scope": "dropped/rejected/writer_errors describe this writer; historical_gap describes earlier sessions; counters persist best effort between commands and on a one-second idle timer; busy transactions or disk failure can delay persistence",
+            "queue_depth": self.tx.max_capacity() - self.tx.capacity(),
+            "queue_capacity": self.tx.max_capacity(),
+            "dropped": counters.dropped,
+            "rejected": counters.rejected,
+            "accepted": self.health.accepted.load(Ordering::Relaxed),
+            "written": counters.written,
+            "writer_errors": counters.errors,
+            "last_commit_at_ms": counters.last_commit,
+            "durability": "enqueued observations become durable at committed transaction; queued plus current batch are crash-loss bound",
+        })
     }
     async fn read<F, R>(&self, f: F) -> Result<R>
     where
