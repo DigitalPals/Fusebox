@@ -8,7 +8,7 @@ const vm = require('node:vm');
 const read = (name) => fs.readFileSync(path.join(__dirname, '../ui', name), 'utf8');
 const app = read('app.js');
 const piece = (start) => { const at = app.indexOf(start); assert.ok(at >= 0, `app.js no longer has ${start}`); const end = /^(async )?function/.test(start) ? app.indexOf('\n}\n', at) + 2 : app.indexOf('\n', at); return app.slice(at, end); };
-const helpers = ['const esc = (v) =>', "const HIDDEN = '", 'const plural = (n, word', 'function fmt(n) {', 'const plain = (s) =>', 'const home = (path)'].map(piece).join('\n');
+const helpers = ['const esc = (v) =>', "const HIDDEN = '", 'const EMAIL =', 'const KEY_ENDS =', 'const hideEmails =', 'const who =', 'const plural = (n, word', 'function fmt(n) {', 'const plain = (s) =>', 'const home = (path)'].map(piece).join('\n');
 
 const SAVED = {
   host: '127.0.0.1', port: 8317, 'auth-dir': '~/.fusebox', tls: { enable: false, cert: '', key: '' }, 'api-keys': [], 'named-clients': [], 'management-key': '', 'management-allow-remote': null,
@@ -225,31 +225,226 @@ test('privacy hides paths, the proxy and webhook hosts', () => {
   assert.ok(html.includes('stays hidden while emails and keys are'));
 });
 
-test('a change made elsewhere in the meantime is kept: another setting is fine, the same one is not', async () => {
-  const world = (theirs) => {
-    let now = { ...clone(SAVED), ...theirs }, revision = 'r9';
-    const sent = [];
-    const page = settings({ routing: 'round-robin', debug: true }, { extra: { api: async (at, opts = {}) => {
-      if (opts.method !== 'PATCH') return { values: clone(now), defaults: {}, revision };
-      const body = JSON.parse(opts.body);
-      if (body.revision !== revision) throw Object.assign(new Error('The config changed since you opened it.'), { status: 409 });
-      sent.push(body.changes); now = { ...now, ...body.changes }; revision = 'r10';
-      return { values: clone(now), defaults: {}, revision };
-    } } });
-    return { page, sent, now: () => now };
+// One settings file and what a server does with it: a save needs the revision it was made against.
+function world(edits, theirs = null) {
+  const w = { now: clone(SAVED), revision: 0, sent: [] };
+  w.api = async (at, opts = {}) => {
+    if (at === '/config' && opts.method === 'PUT') { const b = JSON.parse(opts.body); if (b.revision !== `r${w.revision}`) throw Object.assign(new Error('The config changed since you opened it.'), { status: 409 }); return { revision: 'x' }; }
+    if (opts.method !== 'PATCH') return { values: clone(w.now), defaults: {}, revision: `r${w.revision}` };
+    const body = JSON.parse(opts.body);
+    if (body.revision !== `r${w.revision}`) throw Object.assign(new Error('The config changed since you opened it.'), { status: 409 });
+    if (body.dry_run) return { before: 'a: 1', after: 'a: 2' };
+    w.sent.push(body.changes);
+    Object.assign(w.now, clone(body.changes)); w.revision++;
+    return { values: clone(w.now), defaults: {}, revision: `r${w.revision}` };
   };
-  // A new client, added by another tool: both changes end up in the file.
+  w.page = settings(edits, { extra: { api: w.api } });
+  if (theirs) { Object.assign(w.now, clone(theirs)); w.revision++; }
+  w.save = () => w.page.run('saveConfig()');
+  return w;
+}
+const events = (change) => ({ ...SAVED.notifications, ...change });
+
+test('someone else saved another setting meanwhile: both are kept, also inside one block of the file', async () => {
+  // A new client, added by another tool, and a switch next to the one that was changed here.
   const client = { id: 'whombat', label: 'Whombat', key: 'wbgw_1' };
-  let w = world({ 'named-clients': [client] });
-  await w.page.run("commitConfig({ routing: 'round-robin' })");
-  assert.deepEqual(w.sent, [{ routing: 'round-robin' }]);
-  assert.deepEqual(w.now()['named-clients'], [client]);
-  assert.equal(w.page.config.values.debug, true, 'the edit that was not part of this save is still there');
-  assert.equal(w.page.run('changedSettings().length'), 1);
-  // The same setting changed: theirs stays, and it says so.
-  w = world({ routing: 'fill-first' });
-  await w.page.run("commitConfig({ routing: 'round-robin' })");
-  assert.deepEqual(w.sent, []);
-  assert.equal(w.page.config.values.routing, 'round-robin', 'nothing typed is lost');
+  const w = world({ routing: 'round-robin', notifications: events({ renewals: false }) }, { 'named-clients': [client], notifications: events({ 'account-errors': true }) });
+  await w.save();
+  assert.deepEqual(w.now['named-clients'], [client]);
+  assert.equal(w.now.routing, 'round-robin');
+  assert.deepEqual([w.now.notifications.renewals, w.now.notifications['account-errors']], [false, true]);
+  assert.equal(w.page.run('configDirty()'), false);
+});
+
+test('someone else saved the same setting meanwhile: nothing is written over until it is said', async () => {
+  for (const [edits, theirs, name, read] of [
+    [{ routing: 'round-robin' }, { routing: 'fill-first' }, 'Which account gets the next conversation', (v) => v.routing],
+    [{ 'embeddings': { ...SAVED.embeddings, 'cache-seconds': 60 } }, { embeddings: { ...SAVED.embeddings, 'cache-seconds': 90, concurrency: 4 } }, 'Keep embedding results for', (v) => v.embeddings],
+    [{ 'gemini-api-key': [{ 'api-key': 'mine' }] }, { 'gemini-api-key': [{ 'api-key': 'theirs' }] }, 'Gemini keys', (v) => v['gemini-api-key']],
+    [{ 'oauth-excluded-models': { claude: ['a'] } }, { 'oauth-excluded-models': { claude: ['b'] } }, 'Hidden models', (v) => v['oauth-excluded-models']],
+  ]) {
+    const w = world(edits, theirs);
+    const key = Object.keys(edits)[0];
+    const before = clone(w.now);
+    await w.save();
+    assert.deepEqual(w.sent, [], name);
+    assert.deepEqual(w.now, before, 'theirs is untouched');
+    assert.match(w.page.text('configFootHTML()'), new RegExp(`“${name}” was changed somewhere else too\\. +Save again to use yours, or undo to keep theirs\\.`));
+    // Undo shows theirs.
+    const kept = clone(w.page.config.values);
+    w.page.run('discardConfig()');
+    assert.deepEqual(clone(read(w.page.config.values)), read(before));
+    // Saving again is a choice, and still keeps what only they changed.
+    w.page.config.values = kept;
+    await w.save();
+    assert.deepEqual(clone(w.now[key]), clone(kept[key]));
+    if (key === 'embeddings') assert.deepEqual(w.now.embeddings, { ...SAVED.embeddings, 'cache-seconds': 60, concurrency: 4 });
+  }
+});
+
+test('a newer file that came in with another save counts as well, whoever took it in', async () => {
+  const w = world({ routing: 'round-robin' });
+  Object.assign(w.now, { routing: 'fill-first' }); w.revision++;
+  // A client saved here takes in the newer settings on its way.
+  await w.page.run("saveClients(() => ({ 'named-clients': [{ id: 'a', label: 'A', key: 'k' }] }), 'Saved')");
+  assert.deepEqual(w.sent, [{ 'named-clients': [{ id: 'a', label: 'A', key: 'k' }] }]);
+  await w.save();
+  assert.equal(w.now.routing, 'fill-first');
+  assert.match(w.page.text('configFootHTML()'), /was changed somewhere else too/);
+  await w.save();
+  assert.equal(w.now.routing, 'round-robin');
+  // Another page's own way of taking them in puts the edits back as a whole (models.js).
+  const m = world({ notifications: events({ renewals: false }) }, { notifications: events({ 'account-errors': true }) });
+  await m.page.run("(async () => { const drafts = configChanges(); acceptConfig(await api('/config/settings')); Object.assign(S.config.values, drafts); })()");
+  await m.save();
+  assert.deepEqual(m.sent, [], 'it is said before their switch is put back');
+});
+
+test('a sheet that was open while they saved shows theirs first', async () => {
+  const w = world({ port: 9000 });
+  await w.save();
+  assert.ok(w.page.config.review);
+  Object.assign(w.now, { port: 7000 }); w.revision++;
+  await w.page.run('confirmReview()');
+  assert.equal(w.now.port, 7000);
+  assert.match(w.page.text('configFootHTML()'), /“Port” was changed somewhere else too/);
+  await w.save();
+  assert.equal(w.now.port, 7000, 'this one is looked at once more');
+  await w.page.run('confirmReview()');
+  assert.equal(w.now.port, 9000);
+});
+
+test('the settings file as text is never written over a newer one', async () => {
+  const w = world({}, { routing: 'fill-first' });
+  Object.assign(w.page.config.raw, { text: 'port: 1', saved: 'port: 2', revision: 'r0' });
+  await w.save();
+  await w.page.run('confirmReview()');
   assert.match(w.page.text('configFootHTML()'), /changed since you opened it.*Read the file again/);
+  assert.equal(w.page.config.raw.text, 'port: 1');
+});
+
+// The same page with listeners that can be fired, and one form that stays while its content changes.
+function live(change = {}, options = {}) {
+  const on = { document: {}, window: {}, form: {} };
+  const listen = (to) => (type, f) => { (on[to][type] ||= []).push(f); };
+  const form = { addEventListener: listen('form') };
+  const page = settings(change, { ...options, extra: {
+    window: { addEventListener: listen('window'), fuseboxLanguage: { current: 'en' } },
+    document: { addEventListener: listen('document'), querySelectorAll: () => [], getElementById: () => null, querySelector: () => null },
+    $: (sel) => (sel === '#config-form' ? form : sel === '.review' ? page.sheet : null), scrollTo() {},
+    trapFocus: (e, root) => { if (!root) throw new Error('no dialog'); page.trapped = true; }, ...options.extra } });
+  page.S.config.opens = {};
+  Object.assign(page, { sheet: null, trapped: false, fire: (to, type, e) => { for (const f of on[to][type] || []) f({ preventDefault() {}, stopImmediatePropagation() {}, ...e }); }, on, listen });
+  return page;
+}
+
+test('typing in the settings file counts whichever text area shows it: after a fold, after a search', () => {
+  const page = live();
+  Object.assign(page.config.raw, { text: 'port: 1', saved: 'port: 1', revision: 'r0' });
+  page.config.opens['adv:file'] = true;
+  page.run('bindConfig()'); // once, as a render does
+  const area = (value) => ({ id: 'cfg-yaml', value, closest: () => null, selectionStart: 0, selectionEnd: 0, readOnly: false, setRangeText(t) { this.value = t + this.value; } });
+  // The fold closed and opened again, which draws another text area.
+  page.config.opens['adv:file'] = false;
+  page.config.opens['adv:file'] = true;
+  page.fire('form', 'input', { target: area('port: 2') });
+  assert.equal(page.run('rawDirty()'), true);
+  assert.match(page.text('configFootHTML()'), /settings file has changes that aren’t saved/);
+  // A search and back: the edit is what is drawn.
+  page.config.q = 'config.yaml';
+  assert.ok(page.run('settingsListHTML()').includes('>port: 2</textarea>'));
+  page.config.q = '';
+  assert.ok(page.run('settingsListHTML()').includes('>port: 2</textarea>'));
+  const again = area('port: 2');
+  page.fire('form', 'keydown', { target: again, key: 'Tab', shiftKey: false });
+  assert.equal(page.config.raw.text, '  port: 2');
+  page.fire('form', 'keydown', { target: { ...area('x'), id: 'other' }, key: 'Tab' });
+  assert.equal(page.config.raw.text, '  port: 2');
+});
+
+test('a review sheet ends with its page, a late preview opens none, and Tab is only kept in a sheet that shows', async () => {
+  let answer;
+  const page = live({ port: 9000 }, { extra: { api: () => new Promise((done) => { answer = () => done({ before: 'a', after: 'b' }); }) } });
+  const leave = () => { page.S.route = 'overview'; page.fire('window', 'hashchange', {}); };
+  const asked = page.run('saveConfig()');
+  leave();
+  answer();
+  await asked;
+  assert.equal(page.config.review, null, 'the answer came too late');
+  assert.equal(page.config.busy, false);
+  page.fire('document', 'keydown', { key: 'Tab', target: {} });
+  page.S.route = 'config';
+  const second = page.run('saveConfig()');
+  answer();
+  await second;
+  assert.ok(page.config.review);
+  page.fire('document', 'keydown', { key: 'Tab', target: {} }); // not drawn: nothing to keep the focus in
+  assert.equal(page.trapped, false);
+  page.sheet = {};
+  page.fire('document', 'keydown', { key: 'Tab', target: {} });
+  assert.equal(page.trapped, true);
+  leave();
+  assert.equal(page.config.review, null);
+  assert.equal(page.config.values.port, 9000, 'the edit itself is kept');
+});
+
+test('settings are found by what is shown in Chinese, in the page and for Find anything', () => {
+  const zh = { 通知: 1 };
+  const names = { Notifications: '通知', Port: '端口', Models: '模型', 'Model groups and fallbacks': '模型组与备用' };
+  const page = settings({}, { extra: { window: { fuseboxLanguage: { current: 'zh' }, FUSEBOX_I18N: { tr: (t) => names[t] || t } } } });
+  const find = (q) => { page.config.q = q; return page.run('settingsListHTML()'); };
+  assert.ok(Object.keys(zh).every((q) => find(q).includes('data-setting="notifications.renewals"')));
+  assert.ok(find('端口').includes('data-setting="port"'));
+  assert.ok(find('模型组').includes('href="#/models"'));
+  assert.ok(find('session affinity').includes('data-setting="session-affinity"'), 'old and English names still count');
+  const index = page.json('settingsIndex()');
+  assert.ok(index.filter((x) => x.words.includes('通知')).length > 5);
+  assert.ok(index.some((x) => x.hash === '#/models' && x.words.includes('模型组与备用')));
+});
+
+test('a provider key’s own link works before the settings are there, for keys that look the same too', async () => {
+  const keys = { 'gemini-api-key': [{ 'api-key': 'AIzaSyAAAAAAAAAAAAQk3w' }, { 'api-key': 'AIzaSyBBBBBBBBBBBBQk3w' }], 'openai-compatibility': [{ name: 'openrouter', 'api-keys': ['k'] }] };
+  const account = (id, provider, label, group) => ({ id, kind: 'api-key', provider, label, group });
+  const accounts = [{ id: 'x', kind: 'oauth' }, account('g1', 'gemini', 'AIzaSy…Qk3w'), account('g2', 'gemini', 'AIzaSy…Qk3w'), account('o1', 'openai-compat', 'k', 'openrouter')];
+  const moved = [];
+  for (const [i, own] of [[1, 'gemini-api-key.0'], [2, 'gemini-api-key.1'], [3, 'openai-compatibility.0']]) {
+    const page = settings({}, { values: keys, extra: { history: { replaceState: (_, __, hash) => moved.push(hash) } } });
+    const { values } = page.config;
+    page.S.accounts = accounts;
+    page.config.values = null;
+    const early = page.run(`providerKeyHash(S.accounts[${i}])`);
+    assert.equal(early, `#/settings/key-${i}`, 'not the generic list, and no id in it');
+    page.run(`settingsGo('key-${i}')`);
+    page.config.values = values;
+    page.run('configHTML()');
+    assert.equal(moved.at(-1), `#/settings/${own}`);
+    assert.equal(page.config.opens[own.replace('.', ':')], true);
+    assert.equal(page.run(`providerKeyHash(S.accounts[${i}])`), `#/settings/${own}`);
+  }
+  // The same goes for a row that only exists with the settings.
+  const page = settings({ tls: { enable: true, cert: '', key: '' } });
+  const { values } = page.config;
+  page.config.values = null;
+  page.run("settingsGo('tls.cert')");
+  page.config.values = values;
+  page.run('configHTML()');
+  assert.equal(page.config.hit, 'tls.cert');
+});
+
+test('names of keys, chats and folders hide with the rest, and nothing can be shown while they do', () => {
+  const page = settings({ 'gemini-api-key': [{ 'api-key': 'AIzaSyAAAAAAAAAAAAQk3w', label: 'Maya at maya@box.test', 'base-url': 'http://10.1.2.3/v1' }], 'openai-compatibility': [{ name: 'maya-ollama', 'base-url': 'http://10.1.2.4', 'api-keys': ['k'] }], notifications: events({ webhooks: ['https://chat.maya.test/hook'] }) });
+  page.S.private = true;
+  page.config.opens['adv:keys'] = page.config.opens['gemini-api-key:0'] = page.config.opens['openai-compatibility:0'] = true;
+  page.config.webhooks.results['https://chat.maya.test/hook'] = { ok: false, text: 'No answer from https://chat.maya.test/hook' };
+  for (const provider of ['gemini', 'compat']) {
+    page.config.provider = provider;
+    const html = page.run('settingsListHTML()');
+    const seen = html.replace(/<input[^>]*type="password"[^>]*>/g, '');
+    for (const hidden of ['maya', 'Maya', '10.1.2.3', '10.1.2.4', 'AIzaSyA']) assert.ok(!seen.includes(hidden), `${hidden} (${provider})`);
+    assert.ok(!html.includes('data-config-act="reveal"'));
+  }
+  page.config.reveal = true;
+  page.S.private = false;
+  page.run('configHTML()');
+  assert.equal(page.config.reveal, false, 'the file that was shown on purpose hides again the next time');
 });
