@@ -67,7 +67,6 @@ const S = {
   reqChip: 'all',
   reqAcc: null,
   reqSess: null,
-  openReq: null,
   modelFilter: '',
   addModel: null, // { provider, picked, model, msg, err } while the Add model form is open
   drawer: null, // the account in the side panel
@@ -110,10 +109,10 @@ function cycleTheme() {
   S.theme = { system: 'light', light: 'dark' }[S.theme] || 'system';
   if (S.theme === 'system') store.del('theme'); else store.set('theme', S.theme);
   applyTheme();
-  if (S.route === 'usage') usageRenderChart();
+  if (S.route === 'usage') usageThemeChanged();
   toast(`Theme: ${THEMES[S.theme]}`);
 }
-LIGHT.addEventListener('change', () => { applyTheme(); if (S.route === 'usage') usageRenderChart(); });
+LIGHT.addEventListener('change', () => { applyTheme(); if (S.route === 'usage') usageThemeChanged(); });
 applyTheme();
 
 const PROVIDER = {
@@ -1442,131 +1441,6 @@ function refreshSetups() {
   }
 }
 
-// ---------------------------------------------------------------- request rows
-
-const ROUTING_LABEL = { 'least-used': 'Most quota remaining', 'smart-quota': 'Smart quota balancing', 'round-robin': 'Round robin', 'fill-first': 'Fill first' };
-const ROUTING_REASON = {
-  expiring_reset: 'Expiring reset',
-  new_session: 'New session',
-  session_reused: 'Same session',
-  observed_via_collector: 'Direct',
-  quota_exhausted: 'Moved: quota used up',
-  account_disabled: 'Moved: account disabled',
-  account_removed: 'Moved: account removed',
-  model_unavailable: 'Moved: model not served',
-  temporary_detour: 'Detour: account busy',
-  missing_session: 'No session id',
-  affinity_disabled: 'Affinity off',
-  retry_same: 'Retried same account',
-};
-const MOVED = /^(quota_exhausted|account_|model_unavailable|temporary_detour)/;
-const ROUTING_WARNING = {
-  missing_session_id: ['No session ID', 'The client supplied no stable session identifier. Later requests may use another account and lose cache reuse.'],
-  connection_only: ['Connection only', 'This assignment lasts for the WebSocket connection. A reconnect without a stable session identifier may use another account.'],
-  response_id_only: ['Response ID only', 'This assignment relies on a previous response ID held in memory. A stable session identifier is needed to preserve it across server restarts.'],
-  affinity_disabled: ['Affinity off', 'Session affinity is disabled. Requests from this session may use different accounts.'],
-  inferred_session: ['Inferred session', 'The client sent no session ID, so this conversation was recognised by its first message. Conversations that start the same way share an account; send x-fusebox-session-id to keep them apart.'],
-};
-const SESSION_SOURCE = {
-  previous_response_id: 'a previous response ID',
-  websocket_connection: 'this WebSocket connection',
-  generated_response: 'a generated response ID',
-  prompt_cache_key: 'the prompt cache key',
-  conversation_start: 'the conversation’s first message, as the client sent no session ID',
-  t3_code: 'T3 Code thread',
-};
-const STRATEGY_PICK = {
-  'least-used': 'the account with the most quota left',
-  'smart-quota': 'the account with an expiring banked reset, or the earliest weekly renewal',
-  'round-robin': 'the next account in turn',
-  'fill-first': 'the first available account',
-};
-const COUNT = ['zero', 'one', 'two', 'three', 'four', 'five'];
-
-const routingReason = (reason) => ROUTING_REASON[reason] || (reason || '').replaceAll('_', ' ');
-const isErr = (r) => r.status >= 400 && r.status !== 499;
-const isRerouted = (r) => MOVED.test(r.routing_reason || '');
-
-// One sentence on why a request went where it did, from its routing record.
-function whySentence(r) {
-  const pick = STRATEGY_PICK[r.routing_strategy] || 'the routing strategy’s pick';
-  const base = {
-    expiring_reset: 'This new session went to an account with a banked reset nearing expiry, to use its allowance before restoring it. The session stays on this account.',
-    new_session: `First request of this session. It went to ${pick}, and the session stays there from now on.`,
-    session_reused: 'Stayed on the account this session is pinned to, so its prompt cache keeps working.',
-    temporary_detour: 'The session’s account was busy, so this one request used another. The session stays pinned to its account.',
-    quota_exhausted: 'The session’s account ran out of quota, so the session moved here and stays here. Its prompt cache starts cold.',
-    account_disabled: 'The session’s account was disabled, so the session moved here and stays here. Its prompt cache starts cold.',
-    account_removed: 'The session’s account was removed, so the session moved here and stays here. Its prompt cache starts cold.',
-    model_unavailable: 'The session’s account doesn’t serve this model, so the session moved here and stays here.',
-    missing_session: `The client sent no session id, so this request went to ${pick} on its own.`,
-    affinity_disabled: `Session affinity is off, so each request goes to ${pick}.`,
-    retry_same: 'Retried on the same account.',
-    observed_via_collector: 'Ran directly in T3 Code and was reported by a collector. Fusebox did not route this request.',
-  }[r.routing_reason] || (r.account ? `It went to ${pick}.` : 'No account could take this request.');
-  const tries = r.attempts > 1 ? ` It took ${COUNT[r.attempts] || r.attempts} tries.` : '';
-  let end = '';
-  if (r.status === 499) end = ` ${cancellationText(r)}`;
-  else if (isErr(r)) end = r.attempts > 1 ? ' It still failed upstream.' : ' The request failed upstream; nothing was retried.';
-  const chunks = r.chunks ? ` It used ${r.chunks} embedding chunks.` : '';
-  return base + tries + chunks + end;
-}
-
-function routeHTML(r, tags = true, logoSize = 14) {
-  const acct = accountOf(r);
-  const provider = acct ? provName(acct) : PROVIDER[r.provider] || r.provider || '—';
-  const kind = { ws: 'ws', images: 'image', video: 'video' }[r.transport];
-  const extra = tags ? [kind, r.attempts > 1 ? `${r.attempts} tries` : null, r.chunks ? `${r.chunks} chunks` : null].filter(Boolean) : [];
-  return `<span class="route">${esc(CLIENT[r.client] || r.client)} <span class="arrow">→</span> ${r.provider ? logo(r.provider, acct ? acct.group : r.account, acct && acct.kind, logoSize) : ''} ${esc(provider)}${extra.map((t) => `<span class="tag">${t}</span>`).join('')}</span>`;
-}
-
-const reqAcctName = (r) => (accountOf(r) ? acctLabel(accountOf(r)) : who(r.account)) || '—';
-const noteHTML = (r) => (r.routing_reason ? `<span class="${isRerouted(r) ? 'note-warn' : ''}">${esc(routingReason(r.routing_reason))}</span>` : '');
-
-function sessHTML(r, button = true) {
-  if (!r.session_id) {
-    const w = ROUTING_WARNING[r.routing_warning];
-    return w ? `<span class="note-warn" title="${esc(w[1])}">${esc(w[0])}</span>` : '';
-  }
-  const source = SESSION_SOURCE[r.session_source] || (r.session_source ? `the client’s ${r.session_source}` : 'the client');
-  const title = `Session fingerprint: ${r.session_id}\nIdentified by ${source}. Click to show only this session.`;
-  const short = esc(r.session_id.slice(0, 8));
-  return button
-    ? `<button class="sess-btn" type="button" data-act="filter-session" data-id="${esc(r.session_id)}" title="${esc(title)}" aria-label="Show requests for session ${short}">${short}</button>`
-    : `<span class="mono">${short}</span>`;
-}
-
-function acctCellHTML(r, button = true) {
-  const parts = [noteHTML(r), sessHTML(r, button)].filter(Boolean).join('<span class="dim"> · </span>');
-  return `<span class="cell2"><span title="${esc(reqAcctName(r))}">${esc(reqAcctName(r))}</span>${parts ? `<span class="acct-note">${parts}</span>` : ''}</span>`;
-}
-
-const statusCls = (r) => (isErr(r) ? 'code-err' : r.status === 499 ? 'code-closed' : 'code-ok');
-const statusCell = (r) => `<span class="mono ${statusCls(r)}"${r.status === 499 ? ` title="${esc(cancellationText(r))}"` : ''}>${r.status || '—'}</span>`;
-
-function cancellationText(r) {
-  return {
-    downstream_disconnect: 'Connection closed before completion.',
-    downstream_write_timeout: 'Timed out sending the response to the client.',
-    downstream_write_error: 'Connection error while sending the response to the client.',
-    downstream_read_error: 'Connection error while reading from the client.',
-    downstream_queue_limit: 'Connection ended because the pending request limit was reached.',
-    server_shutdown: 'Fusebox stopped or restarted before the answer was complete.',
-  }[r.failure_kind] || 'Connection ended before completion.';
-}
-
-function tokensText(r, field) {
-  const completeness = usageState(r);
-  if (completeness === 'missing') return '<span class="dim" title="No provider token usage was reported; consumption is unknown.">Unknown</span>';
-  const partial = completeness === 'partial';
-  return `<span title="${Number(r[field] || 0).toLocaleString('en-US')} reported tokens${partial ? '; partial usage, total consumption is unknown' : ''}">${partial ? '≥' : ''}${fmt(r[field] || 0)}</span>`;
-}
-
-function requestTokensHTML(r) {
-  if (usageState(r) === 'missing') return '<span class="dim">Unknown · provider usage not reported</span>';
-  return `${tokensText(r, 'input_tokens')} in · ${tokensText(r, 'output_tokens')} out · ${tokensText(r, 'cache_tokens')} cached${usageState(r) === 'partial' ? ' · partial usage' : ''}`;
-}
-
 // ---------------------------------------------------------------- an account's errors
 
 const openAccount = (id) => openSide('account', id);
@@ -2428,210 +2302,6 @@ resetModal.addEventListener('click', (e) => {
   if (e.target === resetModal && (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)) closeResetModal();
 });
 
-// ---------------------------------------------------------------- requests
-
-function textMatches(r) {
-  const q = S.filter.trim().toLowerCase();
-  if (!q) return true;
-  const acct = accountOf(r);
-  const attempts = (r.routing_attempts || []).flatMap((a) => [a.account, a.previous_account, a.reason, routingReason(a.reason)]);
-  return [r.model, r.account, acct && acctLabel(acct), acct && provName(acct), r.provider, r.client, CLIENT[r.client], r.client_app, String(r.status), r.error,
-    r.source?.ip, r.source?.login, r.key_label,
-    r.session_id, r.session_source, r.routing_strategy, r.routing_reason, routingReason(r.routing_reason),
-    r.routing_warning, ...(ROUTING_WARNING[r.routing_warning] || []), ...attempts,
-  ].some((s) => s != null && String(s).toLowerCase().includes(q));
-}
-
-// The account, session and text filters (the chips come on top).
-const requestFilter = (r) => (!S.reqAcc || r.account_id === S.reqAcc || accountOf(r)?.id === S.reqAcc)
-  && (!S.reqSess || r.session_id === S.reqSess)
-  && textMatches(r);
-// Requests on screen: newest first, minus any that arrived while paused.
-const visibleRequests = () => S.requests.slice(S.paused ? S.pending : 0).filter(requestFilter);
-const CHIPS = { all: () => true, errors: isErr, cancelled: (r) => r.status === 499, rerouted: isRerouted };
-const chipFilter = () => CHIPS[S.reqChip] || CHIPS.all;
-const shownRequests = (base = visibleRequests()) => base.filter(chipFilter());
-
-// How many requests each chip would show, in one pass.
-function chipCounts(base) {
-  const n = { all: 0, errors: 0, cancelled: 0, rerouted: 0 };
-  for (const r of base) {
-    n.all++;
-    if (isErr(r)) n.errors++;
-    if (r.status === 499) n.cancelled++;
-    if (isRerouted(r)) n.rerouted++;
-  }
-  return n;
-}
-
-function pauseHTML() {
-  const label = S.paused ? (S.pending ? (mob() ? `${S.pending} new` : `Resume · ${S.pending} new`) : 'Resume') : 'Pause';
-  return `<button class="btn pause" type="button" data-act="pause" aria-pressed="${S.paused}"${mob() ? ' style="height:44px;font-size:14px;padding:0 14px"' : ''}><span class="dot s7 ${S.paused ? 'warn' : 'ok'}"></span>${label}</button>`;
-}
-
-function reqToolsHTML(base = visibleRequests()) {
-  const counts = chipCounts(base);
-  const chips = [['all', 'All'], ['errors', 'Errors'], ['cancelled', 'Cancelled'], ['rerouted', 'Rerouted']].map(([id, label]) => `<button class="chip" type="button" data-act="req-chip" data-id="${id}" aria-pressed="${S.reqChip === id}">${label} <span class="n">${counts[id]}</span></button>`).join('');
-  const acct = S.reqAcc && accountById(S.reqAcc);
-  const pills = [];
-  if (S.reqAcc) pills.push(['acc', 'Account', acct ? acctLabel(acct) : S.reqAcc.slice(0, 12)]);
-  if (S.reqSess) pills.push(['sess', 'Session', S.reqSess.slice(0, 8)]);
-  const shown = counts[S.reqChip] ?? counts.all;
-  if (mob()) {
-    return `<div class="m-filters">${chips}${pills.map(([k, , v]) => `<button class="pill" type="button" data-act="clear-pill" data-id="${k}" aria-label="Remove filter ${esc(v)}"><span class="v">${esc(v)}</span><span class="dim">×</span></button>`).join('')}</div>
-      <span class="meta" style="font-size:12px;text-wrap:pretty;display:block;margin-top:12px">${fmt(shown)} shown, newest first. Tap a row to see why it went where it did.</span>`;
-  }
-  return `<div class="req-tools"><div class="chips" role="group" aria-label="Show">${chips}</div>
-    ${pills.map(([k, label, v]) => `<span class="pill"><span class="k">${label}</span><span class="v">${esc(v)}</span><button type="button" data-act="clear-pill" data-id="${k}" aria-label="Remove ${label.toLowerCase()} filter">×</button></span>`).join('')}
-    <span class="grow"></span><span class="meta" style="font-size:12.5px">${fmt(shown)} shown</span></div>`;
-}
-
-function requestsHTML() {
-  const search = `<div class="searchbox"${mob() ? ' style="flex:1;height:44px;padding:0 12px"' : ''}>${ICON.search}<label class="sr-only" for="req-filter">Filter requests</label><input id="req-filter" type="text" placeholder="${mob() ? 'Session, account, address…' : 'Filter by session, account, model, address…'}" value="${esc(S.filter)}" autocomplete="off" spellcheck="false"${mob() ? ' style="font-size:14px"' : ''}>${S.filter && !mob() ? '<button class="clear" type="button" data-act="clear-filter" aria-label="Clear filter">×</button>' : ''}</div>`;
-  const head = mob()
-    ? `<div style="display:flex;gap:8px">${search}<span id="req-pause" style="display:contents">${pauseHTML()}</span></div>`
-    : `<div class="page-head"><div><h1 class="h-page">Requests</h1><p class="meta">The last 300 since the server started, newest first. Click a row to see why it went where it did.</p></div>
-        <span class="grow"></span>${search}<span id="req-pause" style="display:contents">${pauseHTML()}</span></div>`;
-  const base = visibleRequests();
-  return `${head}<div id="req-tools">${reqToolsHTML(base)}</div><div id="req-list">${reqListHTML(base)}</div>`;
-}
-
-function reqListHTML(base = visibleRequests()) {
-  // The whole log is on its way (the first paint fetched only the newest few).
-  if (!S.requestsFull) return skeletonHTML();
-  const rows = shownRequests(base);
-  const none = S.requests.length ? 'No requests match.' : 'No requests yet. They appear here the moment a client sends one.';
-  if (mob()) return `<div class="card lines" id="req-body">${rows.map(reqMobileHTML).join('') || `<p class="empty-line" style="padding:20px 12px">${none}</p>`}</div>`;
-  return `<div class="card table req-table" role="table" aria-label="Requests">
-    <div class="th" role="row"><span>Time</span><span>Route</span><span>Model</span><span>Account</span><span>Status</span><span class="c-ft r">First token</span><span class="r">Total</span><span class="c-tok r">In</span><span class="c-tok r">Out</span><span class="c-tok r">Cached</span></div>
-    <div id="req-body">${rows.map(reqItemHTML).join('') || `<div class="empty" id="req-empty">${none}</div>`}</div></div>`;
-}
-
-const isFresh = (r) => (S.fresh.get(r.id) || 0) > Date.now();
-
-function errLineText(r) {
-  if (r.status === 499) return cancellationText(r);
-  if (!r.error) return '';
-  return r.status >= 400 ? String(hideEmails(r.error)) : '';
-}
-
-function cachePolicyHTML(r) {
-  const p = r.cache_policy;
-  const d = r.cache_diagnostics;
-  if (!p && !d) return '';
-  const labels = { provider_default: 'Provider default', prewarm: 'Prewarm', automatic: 'Automatic', explicit: 'Explicit boundaries',
-    explicit_no_breakpoints: 'Explicit without boundaries', none: 'No cache controls', rejected: 'Rejected',
-    caller: 'Caller key', session: 'Session', client: 'Client', workspace: 'Workspace',
-    session_fallback: 'Session fallback', not_sent: 'No cache key sent' };
-  const results = { cache_hit: 'Cache hit', cache_miss: 'Cache miss', comparison_response_not_found: 'Comparison response not found', unavailable: 'Unavailable' };
-  const reasons = { model_changed: 'Model changed', prompt_cache_key_changed: 'Prompt cache key changed',
-    service_tier_changed: 'Service tier changed', tools_changed: 'Tools changed', text_format_changed: 'Text format changed',
-    reasoning_effort_changed: 'Reasoning effort changed', verbosity_changed: 'Verbosity changed',
-    context_compacted: 'Context compacted', input_changed: 'Input changed' };
-  const counts = [];
-  if (d?.type === 'cache_miss') {
-    for (const [key, label] of [['comparison_reusable_tokens', 'Comparison reusable tokens'], ['cache_missed_tokens', 'Cache missed tokens']]) {
-      if (Number.isSafeInteger(d[key]) && d[key] >= 0) counts.push(`<span>${label}</span>: ${esc(fmt(d[key]))}`);
-    }
-  }
-  const reported = d
-    ? `<p><span>Provider-reported result</span>: <span>${Object.hasOwn(results, d.type) ? results[d.type] : 'Unavailable'}</span>${d.type === 'cache_miss' ? ` · <span>${Object.hasOwn(reasons, d.reason) ? reasons[d.reason] : 'Unknown cache miss reason'}</span>` : ''}</p>${counts.length ? `<p>${counts.join(' · ')}</p>` : ''}`
-    : '<p>No provider cache diagnostics reported; cache reuse is unconfirmed.</p>';
-  const policy = p ? `<p><span>Fusebox policy</span> · <span>Requested</span>: ${esc(labels[p.requested] || p.requested)} · <span>Applied</span>: ${esc(labels[p.applied] || p.applied)} · ${esc(labels[p.key_scope] || p.key_scope)}</p>${p.downgrade_reason ? `<p>${esc(p.downgrade_reason)}</p>` : ''}` : '';
-  return `<div class="why-text"><span class="label">Prompt cache</span>${reported}${policy}</div>`;
-}
-
-// Controls Fusebox took off a request before sending it (`control_downgrades`).
-const DROPPED_CONTROL = {
-  speed_fast_subscription: 'Fast mode: sent at standard speed (subscription without fast mode)',
-  speed_fast_unsupported_model: 'Fast mode: sent at standard speed (model has no fast mode)',
-  service_tier_not_enabled: 'Service tier', verbosity_unsupported: 'Verbosity', prefill_unsupported: 'Assistant prefill',
-};
-const droppedText = (r) => (r.control_downgrades || []).map((d) => DROPPED_CONTROL[d] || d).join(' · ');
-
-function reqItemHTML(r) {
-  const open = S.openReq === r.id;
-  const err = errLineText(r);
-  const endpoint = (r.transport === 'images' ? '/v1/images' : r.transport === 'video' ? '/v1/videos' : ENDPOINT[r.client] || '') + (r.transport === 'ws' ? ' (websocket)' : '');
-  const client = r.client_app || `${CLIENT[r.client] || r.client} format`;
-  return `<div class="req-item${isFresh(r) ? ' fresh' : ''}${open ? ' open' : ''}" data-req="${r.id}">
-    <div class="tr" data-act="toggle-req" data-id="${r.id}">
-      <button class="textbtn t req-toggle" type="button" aria-expanded="${open}" aria-label="Details for the request at ${clock(r.ts)}" title="${esc(r.ts)}">${clock(r.ts)}</button>${routeHTML(r)}<span class="m">${esc(r.model)}</span>${acctCellHTML(r)}${statusCell(r)}
-      <span class="n c-ft">${ms(r.ttft_ms)}</span><span class="n">${ms(r.latency_ms)}</span>
-      <span class="n c-tok">${tokensText(r, 'input_tokens')}</span><span class="n c-tok">${tokensText(r, 'output_tokens')}</span><span class="n c-tok">${tokensText(r, 'cache_tokens')}</span>
-    </div>
-    ${err ? `<div class="errline${r.status === 499 ? ' closed' : ''}" title="${esc(err)}">${esc(err)}</div>` : ''}
-    ${open ? `<div class="why">
-      <div class="why-kv">
-        <div><span>Client</span><span>${esc(client)}</span></div>
-        <div><span>Endpoint</span><span class="mono">${esc(endpoint)}</span></div>
-        <div><span>Session</span><span class="mono" title="${esc(r.session_id || '')}">${esc(r.session_id ? r.session_id.slice(0, 8) : 'none')}</span></div>
-        ${r.source ? `<div><span>Source</span><span class="mono">${esc(sourceText(r.source))}</span></div>` : ''}
-        ${r.key_label ? `<div><span>Key</span><span>${esc(keyText(r.key_label))}</span></div>` : ''}
-        ${droppedText(r) ? `<div><span>Dropped</span><span>${esc(droppedText(r))}</span></div>` : ''}
-        <div class="why-ft"><span>Latency</span><span class="mono">${ms(r.ttft_ms)} to first token</span></div>
-        <div class="why-tok"><span>Tokens</span><span class="mono">${requestTokensHTML(r)}</span></div>
-      </div>
-      <div class="why-text"><span class="label">Why this account</span><p>${esc(whySentence(r))}</p></div>
-      ${cachePolicyHTML(r)}
-      <div class="why-acts">${accountOf(r) ? `<button class="btn sm" type="button" data-act="open-acc" data-id="${esc(accountOf(r).id)}">Open account</button>` : ''}${r.session_id ? `<button class="btn sm" type="button" data-act="filter-session" data-id="${esc(r.session_id)}">Only this session</button>` : ''}</div>
-    </div>` : ''}
-  </div>`;
-}
-
-function reqMobileHTML(r) {
-  const open = S.openReq === r.id;
-  const acct = accountOf(r);
-  const kind = { ws: 'ws', images: 'image', video: 'video', collector: 'live' }[r.transport] || (r.attempts > 1 ? `${r.attempts} tries` : '');
-  const err = errLineText(r);
-  const client = r.client_app || `${CLIENT[r.client] || r.client} format`;
-  const endpoint = (r.transport === 'images' ? '/v1/images' : r.transport === 'video' ? '/v1/videos' : ENDPOINT[r.client] || '') + (r.transport === 'ws' ? ' (websocket)' : '');
-  return `<div class="item m-req${isFresh(r) ? ' fresh' : ''}${open ? ' open' : ''}" data-req="${r.id}" data-act="toggle-req" data-id="${r.id}">
-    <div class="l1"><button class="textbtn t req-toggle" type="button" aria-expanded="${open}" aria-label="Details for the request at ${clock(r.ts)}">${clock(r.ts)}</button>${r.provider ? logo(r.provider, acct?.group || r.account, acct?.kind, 13) : ''}<span class="rt" style="flex:0 1 auto">${esc(CLIENT[r.client] || r.client)} → ${esc(acct ? provName(acct) : PROVIDER[r.provider] || r.provider || '—')}</span>${kind ? `<span class="tag">${kind}</span>` : ''}<span class="grow"></span>${statusCell(r)}<span class="n">${ms(r.latency_ms)}</span></div>
-    <span class="l2">${esc(r.model)}</span>
-    <span class="l3">${esc(reqAcctName(r))}${r.routing_reason ? ` · ${noteHTML(r)}` : ''}${r.session_id ? ` · <span class="mono">${esc(r.session_id.slice(0, 8))}</span>` : ''}</span>
-    ${err ? `<span class="errline${r.status === 499 ? ' dim' : ''}" style="font-size:11.5px${r.status === 499 ? ';color:var(--fg-3)' : ''}">${esc(err)}</span>` : ''}
-    ${open ? `<div class="m-why"><p>${esc(whySentence(r))}</p><span class="meta" style="font-size:12px">${esc(client)} · <span class="mono">${esc(endpoint)}</span></span>
-      ${r.source || r.key_label ? `<span class="meta" style="font-size:12px">${r.source ? `From <span class="mono">${esc(sourceText(r.source))}</span>` : ''}${r.source && r.key_label ? ' · ' : ''}${r.key_label ? `key ${esc(keyText(r.key_label))}` : ''}</span>` : ''}
-      <span class="meta" style="font-size:12px">First token ${ms(r.ttft_ms)} · ${requestTokensHTML(r)}</span>
-      ${droppedText(r) ? `<span class="meta" style="font-size:12px">Dropped: ${esc(droppedText(r))}</span>` : ''}
-      ${cachePolicyHTML(r)}
-      <div class="acts">${acct ? `<button class="btn" type="button" data-act="open-acc" data-id="${esc(acct.id)}">Open account</button>` : ''}${r.session_id ? `<button class="btn" type="button" data-act="filter-session" data-id="${esc(r.session_id)}">Session ${esc(r.session_id.slice(0, 8))}</button>` : ''}</div></div>` : ''}
-  </div>`;
-}
-
-// A live arrival goes on top without re-rendering the list (a frame's worth at a
-// time, oldest first).
-function insertRequests(logs) {
-  patchChanged('req-tools', reqToolsHTML);
-  const body = $('#req-body');
-  if (!body) return;
-  const chip = chipFilter();
-  const kept = new Set(S.requests);
-  const rows = logs.filter((log) => kept.has(log) && requestFilter(log) && chip(log) && !body.querySelector(`[data-req="${log.id}"]`));
-  if (!rows.length) return;
-  $('#req-empty')?.remove();
-  body.querySelector('.empty-line')?.remove();
-  body.insertAdjacentHTML('afterbegin', rows.reverse().map(mob() ? reqMobileHTML : reqItemHTML).join(''));
-  while (body.children.length > 300) body.lastElementChild.remove();
-}
-
-function refreshRequests() {
-  const base = visibleRequests();
-  patch('req-tools', reqToolsHTML, base);
-  patch('req-list', reqListHTML, base);
-  patch('req-pause', pauseHTML);
-}
-
-// Keeps the address bar in step with the account and session filters.
-function syncRequestsHash() {
-  const q = new URLSearchParams();
-  if (S.reqAcc) q.set('acc', S.reqAcc);
-  if (S.reqSess) q.set('sess', S.reqSess);
-  const hash = `#/requests${q.toString() ? `?${q}` : ''}`;
-  if (location.hash !== hash) history.replaceState(null, '', hash);
-}
-
 // ---------------------------------------------------------------- models
 
 const FAMILIES = [
@@ -3442,10 +3112,7 @@ document.addEventListener('click', (e) => {
     case 'client-spending': closeSide({ route: true }); return usageOpenClient(id);
     case 'go': location.hash = id; return;
     case 'show-failed':
-      Object.assign(S, { reqChip: 'errors', filter: '', reqAcc: null, reqSess: null });
-      if (id) S.reqAcc = id;
-      location.hash = id ? `#/requests?acc=${encodeURIComponent(id)}` : '#/requests';
-      return;
+      return openRequests({ show: 'errors', acc: id || null });
     case 'home-sort':
       S.homeSort = id;
       if (id === 'out') store.del('home-sort'); else store.set('home-sort', id);
@@ -3474,13 +3141,8 @@ document.addEventListener('click', (e) => {
       return $(`[data-act="${act}"][data-value="${el.dataset.value}"]`)?.focus();
     case 'filter-session':
       e.stopPropagation();
-      S.reqSess = id;
-      S.reqChip = 'all';
-      S.openReq = null;
       closeSide({ route: true });
-      if (S.route !== 'requests') { location.hash = `#/requests?sess=${encodeURIComponent(id)}`; return; }
-      syncRequestsHash();
-      return refreshRequests();
+      return openRequests({ sess: id });
     case 'clear-pill':
       if (id === 'acc') S.reqAcc = null; else S.reqSess = null;
       syncRequestsHash();
@@ -3488,37 +3150,20 @@ document.addEventListener('click', (e) => {
       return $('#req-filter')?.focus();
     case 'req-chip':
       S.reqChip = id;
-      S.openReq = null;
+      syncRequestsHash();
       return refreshRequests();
-    case 'toggle-req': {
-      if (e.target.closest('.why, .m-why') && !e.target.closest('.tr, .l1')) return;
-      const rid = Number(id);
-      S.openReq = S.openReq === rid ? null : rid;
-      const r = S.requests.find((x) => x.id === rid);
-      const item = $(`#req-body [data-req="${rid}"]`);
-      for (const other of $$('#req-body .open')) {
-        const oid = Number(other.dataset.req);
-        const or = S.requests.find((x) => x.id === oid);
-        if (or && oid !== rid) other.outerHTML = mob() ? reqMobileHTML(or) : reqItemHTML(or);
-      }
-      if (item && r) item.outerHTML = mob() ? reqMobileHTML(r) : reqItemHTML(r);
-      return $(`#req-body [data-req="${rid}"] .req-toggle`)?.focus({ preventScroll: true });
-    }
     case 'clear-filter':
       S.filter = '';
-      return refreshRequests() || $('#req-filter')?.focus();
+      if ($('#req-filter')) $('#req-filter').value = '';
+      refreshRequests();
+      return $('#req-filter')?.focus();
     case 'clear-model-filter':
       S.modelFilter = '';
       $('#model-filter').value = '';
       patch('models-root', modelsBodyHTML);
       return $('#model-filter')?.focus();
     case 'view-model':
-      S.filter = id;
-      S.reqAcc = null;
-      S.reqSess = null;
-      S.reqChip = 'errors';
-      location.hash = '#/requests';
-      return;
+      return openRequests({ show: 'errors', text: id });
     case 'download-setup':
       return downloadSetup(el.dataset.text, el.dataset.filename);
     case 'snippet':
@@ -3584,7 +3229,6 @@ document.addEventListener('input', (e) => {
     S.billing.date = e.target.value;
   } else if (e.target.id === 'req-filter') {
     S.filter = e.target.value;
-    S.openReq = null;
     const base = visibleRequests();
     patch('req-tools', reqToolsHTML, base);
     patch('req-list', reqListHTML, base);
@@ -3831,7 +3475,7 @@ function installPullToRefresh() {
 // ---------------------------------------------------------------- routing + timers
 
 // #/home, #/accounts/{id} (its panel over Home), #/clients, #/clients/{id}, #/models,
-// #/models/{id}, #/activity, #/requests?acc=…&sess=…, #/settings, #/settings/{section}.
+// #/models/{id}, #/activity, #/requests?acc=…&sess=…&show=…, #/settings, #/settings/{section}.
 // The addresses from before (#/overview, #/accounts, #/usage, #/config/…) keep working:
 // notifications sent earlier and people's bookmarks use them.
 const ALIAS = { home: 'overview', activity: 'usage', settings: 'config' };
@@ -3868,11 +3512,7 @@ function onRoute() {
   S.sub = sub;
   S.confirm = null;
   routedQuery = query.toString();
-  if (route === 'requests') {
-    S.reqAcc = query.get('acc');
-    S.reqSess = query.get('sess');
-    if (from !== 'requests') S.openReq = null;
-  }
+  if (route === 'requests') readRequestsHash(query);
   if (route === 'config') {
     if (S.sub && CONFIG_SECTIONS.some(([id]) => id === S.sub) && !(S.config.section === 'yaml' && S.sub !== 'yaml' && rawDirty())) S.config.section = S.sub;
   } else if (from === 'config') Object.assign(S.config, { msg: null, reveal: false });
@@ -3880,7 +3520,7 @@ function onRoute() {
   if (route === 'models' && S.overview && (S.routesStale || !S.routes)) loadRoutes();
   render();
   if (S.overview && needsLog()) loadRequests();
-  if (!(route === 'usage' && Usage.drawerOpen)) view.focus({ preventScroll: true });
+  view.focus({ preventScroll: true });
   window.scrollTo(0, 0);
   if (side) openSide(side.kind, side.id, { route: true });
 }
@@ -3979,7 +3619,7 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
   const { route, sub, query } = parseHash();
   S.route = route;
   S.sub = sub;
-  if (route === 'requests') { S.reqAcc = query.get('acc'); S.reqSess = query.get('sess'); }
+  if (route === 'requests') readRequestsHash(query);
   if (route === 'config' && sub && CONFIG_SECTIONS.some(([id]) => id === sub)) S.config.section = sub;
 }
 installPullToRefresh();

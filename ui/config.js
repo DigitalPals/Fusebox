@@ -419,8 +419,6 @@ function openNamedClientUsage(id, scope = 'month') {
 
 function openUsageCollection() {
   if (typeof usageOpenCollection === 'function') usageOpenCollection();
-  if (S.route === 'usage' && typeof usageOpenDrawer === 'function') { usageOpenDrawer(); return; }
-  if (typeof location !== 'undefined') location.hash = '#/usage';
 }
 
 // "60 a minute · 1.2M of 5M tokens today · $3.10 of $100 this month · until 31 Dec 2026".

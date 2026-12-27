@@ -121,12 +121,12 @@ fn link_probe(args: &[&str]) -> bool {
 /// until it changes. Assets are listed after every asset they name.
 fn build_assets() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    let mut declarations = String::from("static ASSETS: [(&str, Asset); 11] = [\n");
     let mut versions: Vec<(String, String)> = Vec::new();
-    for (path, file, content_type) in [
+    let assets = [
         ("app.js", "app.js", "text/javascript; charset=utf-8"),
         ("usage.js", "usage.js", "text/javascript; charset=utf-8"),
         ("playground.js", "playground.js", "text/javascript; charset=utf-8"),
+        ("requests.js", "requests.js", "text/javascript; charset=utf-8"),
         ("config.js", "config.js", "text/javascript; charset=utf-8"),
         ("home.js", "home.js", "text/javascript; charset=utf-8"),
         ("i18n-zh.js", "i18n-zh.js", "text/javascript; charset=utf-8"),
@@ -136,7 +136,9 @@ fn build_assets() {
         ("manifest.webmanifest", "manifest.webmanifest", "application/manifest+json"),
         ("sw.js", "sw.js", "text/javascript; charset=utf-8"),
         ("/", "index.html", "text/html; charset=utf-8"),
-    ] {
+    ];
+    let mut declarations = format!("static ASSETS: [(&str, Asset); {}] = [\n", assets.len());
+    for (path, file, content_type) in assets {
         println!("cargo:rerun-if-changed=ui/{file}");
         let mut source = fs::read_to_string(format!("ui/{file}")).expect("read dashboard asset");
         if path == "/" {
