@@ -12,6 +12,7 @@ function element() {
     innerHTML: '', outerHTML: '<svg></svg>', textContent: '', value: '', hidden: false, disabled: false, className: '', dataset: {}, children: [], attributes: {},
     style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
     setAttribute(k, v) { el.attributes[k] = v; }, removeAttribute(k) { delete el.attributes[k]; }, getAttribute: (k) => el.attributes[k] ?? null, hasAttribute: (k) => k in el.attributes,
+    toggleAttribute(k, on) { if (on ?? !(k in el.attributes)) el.attributes[k] = ''; else delete el.attributes[k]; },
     addEventListener() {}, removeEventListener() {}, append() {}, appendChild() {}, remove() {}, replaceWith() {}, focus() {}, click() {}, scrollIntoView() {}, close() {}, showModal() {},
     contains: () => false, closest: () => null, matches: () => false, querySelector: () => null, querySelectorAll: () => [], getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 0, right: 0, width: 0, height: 0 }),
     content: { firstElementChild: null },
