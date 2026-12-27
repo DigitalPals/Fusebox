@@ -1,6 +1,10 @@
-//! What is usual: the average cost of each local weekday and hour over the last four
-//! weeks, for everything together, each provider and each named client. Built from the
+//! What is usual: the average cost of each local hour over the last seven days of the same
+//! kind, a work day or a weekend day, for everything together, each provider and each named client. Built from the
 //! usage totals at most every 15 minutes; a forecast only looks things up in it.
+//!
+//! Seven days of a kind did better than four of the same weekday when sixty real days were
+//! replayed (`replay` in the tests): habits move faster than a month, and Tuesdays aren't
+//! special.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -12,10 +16,12 @@ use crate::zone::Zone;
 pub const SLOT_MS: i64 = 900_000;
 /// Slots in an hour.
 const SLOTS: f64 = 4.0;
-/// Days of history the averages come from.
+/// Days of history looked at: seven weekend days take at most four weeks.
 pub const HISTORY_DAYS: usize = 28;
-/// The latest days of one weekday an average uses.
-const SAME_WEEKDAYS: usize = 4;
+/// The latest days of a kind an average uses, and how many of that kind it needs before
+/// days of the other kind stand in.
+const ALIKE_DAYS: usize = 7;
+const ALIKE_NEEDED: usize = 3;
 /// Full days of history a forecast needs.
 pub const NEEDED_DAYS: usize = 3;
 /// Part of a week's usual use that is spread evenly over it when use is measured between
@@ -98,87 +104,101 @@ impl Hour {
     }
 }
 
-/// Usual cost by weekday (Monday first) and hour.
-pub type Table = [[f64; 24]; 7];
+/// A work day (Monday to Friday) or a weekend day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Work,
+    Weekend,
+}
 
-pub fn weekday(date: NaiveDate) -> usize {
-    date.weekday().num_days_from_monday() as usize
+impl Kind {
+    pub fn of(date: NaiveDate) -> Self {
+        if date.weekday().num_days_from_monday() < 5 { Self::Work } else { Self::Weekend }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Work => "work",
+            Self::Weekend => "weekend",
+        }
+    }
+}
+
+/// Usual cost by hour of the clock, for each kind of day.
+#[derive(Debug, Clone, Default)]
+pub struct Table {
+    work: [f64; 24],
+    weekend: [f64; 24],
+}
+
+impl Table {
+    pub fn of(&self, kind: Kind) -> &[f64; 24] {
+        match kind {
+            Kind::Work => &self.work,
+            Kind::Weekend => &self.weekend,
+        }
+    }
+
+    /// The average hour of a week.
+    fn hourly(&self) -> f64 {
+        (5.0 * self.work.iter().sum::<f64>() + 2.0 * self.weekend.iter().sum::<f64>()) / (7.0 * 24.0)
+    }
 }
 
 /// One past day: which hours of the clock it had, usually each one once.
 pub struct Day {
-    pub weekday: usize,
+    kind: Kind,
     hours: [f64; 24],
 }
 
 /// The past days' cost of one provider, client or everything.
 pub struct Series {
-    /// Its first day with any use, and the hour that day it began. Everything after
-    /// counts, days without use too.
+    /// Its first full day since it was first used. Every day after counts, unused ones too.
     first: usize,
-    first_hour: usize,
     /// Cost per day and hour.
     pub days: Vec<[f64; 24]>,
     pub usual: Table,
 }
 
+/// The first full day of use; a day use began in the middle of isn't one. Use on the first
+/// day looked at began before it.
+fn first_full(days: &[[f64; 24]]) -> usize {
+    let used = |d: &[f64; 24]| d.iter().position(|cost| *cost > 0.0);
+    match days.iter().enumerate().find_map(|(i, d)| Some((i, used(d)?))) {
+        None => days.len(),
+        Some((0, _)) => 0,
+        Some((day, hour)) => day + usize::from(hour > 0),
+    }
+}
+
 impl Series {
     fn new(calendar: &[Day], days: Vec<[f64; 24]>) -> Self {
-        let used = |d: &[f64; 24]| d.iter().position(|cost| *cost > 0.0);
-        let (mut first, mut first_hour) =
-            days.iter().enumerate().find_map(|(i, d)| Some((i, used(d)?))).unwrap_or((days.len(), 0));
-        // Use before the days looked at: the first of them is a whole day.
-        if first == 0 {
-            first_hour = 0;
-        }
         // One busy day doesn't make a habit: something newer than the needed days counts
         // the days before it as unused.
-        let latest = days.len().saturating_sub(NEEDED_DAYS);
-        if first > latest {
-            (first, first_hour) = (latest, 0);
-        }
-        let mut series = Self { first, first_hour, days, usual: [[0.0; 24]; 7] };
-        series.usual = series.usual_since(calendar, first, first_hour);
+        let first = first_full(&days).min(days.len().saturating_sub(NEEDED_DAYS));
+        let mut series = Self { first, days, usual: Table::default() };
+        series.usual = series.usual_since(calendar, first);
         series
     }
 
-    fn usual_since(&self, calendar: &[Day], first: usize, first_hour: usize) -> Table {
-        let mut table = [[0.0; 24]; 7];
-        for (weekday, hours) in table.iter_mut().enumerate() {
-            let same = same_days(calendar, first, weekday);
-            let alike = alike_days(calendar, first, weekday);
-            for (hour, usual) in hours.iter_mut().enumerate() {
-                let average = |days: &[usize]| {
-                    let counted = || days.iter().filter(|d| **d > first || hour >= first_hour);
-                    let hours: f64 = counted().map(|d| calendar[*d].hours[hour]).sum();
-                    let cost: f64 = counted().map(|d| self.days[*d][hour]).sum();
-                    (
-                        counted().filter(|d| calendar[**d].hours[hour] > 0.0).count(),
-                        if hours > 0.0 { cost / hours } else { 0.0 },
-                    )
-                };
-                let (n, own) = average(&same);
-                *usual = match n {
-                    0 => average(&alike).1,
-                    1 => (own + average(&alike).1) / 2.0,
-                    _ => own,
-                };
-            }
-        }
-        table
+    fn usual_since(&self, calendar: &[Day], first: usize) -> Table {
+        let average = |kind| {
+            let days = days_like(calendar, first, kind);
+            std::array::from_fn(|hour| {
+                let hours: f64 = days.iter().map(|d| calendar[*d].hours[hour]).sum();
+                let cost: f64 = days.iter().map(|d| self.days[*d][hour]).sum();
+                if hours > 0.0 { cost / hours } else { 0.0 }
+            })
+        };
+        Table { work: average(Kind::Work), weekend: average(Kind::Weekend) }
     }
 }
 
-/// The last days of this weekday.
-fn same_days(calendar: &[Day], first: usize, weekday: usize) -> Vec<usize> {
-    let same = (first..calendar.len()).rev().filter(|d| calendar[*d].weekday == weekday);
-    same.take(SAME_WEEKDAYS).collect()
-}
-
-/// Every weekday for a weekday, every weekend day for one of those; every day without any.
-fn alike_days(calendar: &[Day], first: usize, weekday: usize) -> Vec<usize> {
-    let alike: Vec<usize> = (first..calendar.len()).filter(|d| (calendar[*d].weekday >= 5) == (weekday >= 5)).collect();
-    if alike.is_empty() { (first..calendar.len()).collect() } else { alike }
+/// The last seven days of this kind, or of any kind with fewer than three of it.
+fn days_like(calendar: &[Day], first: usize, kind: Kind) -> Vec<usize> {
+    let recent = || (first..calendar.len()).rev();
+    let alike: Vec<usize> = recent().filter(|d| calendar[*d].kind == kind).take(ALIKE_DAYS).collect();
+    if alike.len() >= ALIKE_NEEDED { alike } else { recent().take(ALIKE_DAYS).collect() }
 }
 
 /// Usual activity as a running total over time, so any two moments' difference is a lookup.
@@ -189,13 +209,13 @@ pub struct Curve {
 }
 
 impl Curve {
-    fn new(slots: &[(usize, usize)], start: i64, usual: &Table) -> Self {
-        let even = EVENLY * usual.iter().flatten().sum::<f64>() / (7.0 * 24.0);
+    fn new(slots: &[(Kind, usize)], start: i64, usual: &Table) -> Self {
+        let even = EVENLY * usual.hourly();
         let mut total = Vec::with_capacity(slots.len() + 1);
         let mut sum = 0.0;
         total.push(sum);
-        for (weekday, hour) in slots {
-            sum += ((1.0 - EVENLY) * usual[*weekday][*hour] + even) / SLOTS;
+        for (kind, hour) in slots {
+            sum += ((1.0 - EVENLY) * usual.of(*kind)[*hour] + even) / SLOTS;
             total.push(sum);
         }
         Self { start, total }
@@ -265,7 +285,7 @@ impl Past {
         let mut calendar = Vec::with_capacity(HISTORY_DAYS);
         let mut slots: Vec<(usize, usize)> = Vec::with_capacity(HISTORY_DAYS * 96);
         for (i, date) in first.iter_days().take(HISTORY_DAYS).enumerate() {
-            let mut day = Day { weekday: weekday(date), hours: [0.0; 24] };
+            let mut day = Day { kind: Kind::of(date), hours: [0.0; 24] };
             for h in place.hours(date) {
                 day.hours[h.hour] += h.length();
                 slots.extend((h.at..h.end).step_by(SLOT_MS as usize).map(|_| (i, h.hour)));
@@ -303,7 +323,7 @@ impl Past {
         let mut grid = Vec::with_capacity((BACK_DAYS + AHEAD_DAYS) as usize * 96);
         for date in grid_from.iter_days().take((BACK_DAYS + AHEAD_DAYS) as usize) {
             for h in place.hours(date) {
-                grid.extend((h.at..h.end).step_by(SLOT_MS as usize).map(|_| (weekday(date), h.hour)));
+                grid.extend((h.at..h.end).step_by(SLOT_MS as usize).map(|_| (Kind::of(date), h.hour)));
             }
         }
         let grid_start = place.day_start(grid_from);
@@ -312,9 +332,8 @@ impl Past {
         let providers = providers
             .into_iter()
             .filter_map(|(name, days)| {
-                let first = days.iter().position(|d| d.iter().any(|c| *c > 0.0))?;
+                let enough = calendar.len() - first_full(&days) >= NEEDED_DAYS;
                 let series = Series::new(&calendar, days);
-                let enough = calendar.len() - first >= NEEDED_DAYS;
                 enough.then(|| (name, Curve::new(&grid, grid_start, &series.usual)))
             })
             .collect();
@@ -322,14 +341,9 @@ impl Past {
         Self { today, calendar, total, clients, everything, providers, month, month_clients }
     }
 
-    /// Whole days of history, up to 28. The day use began counts when it began at midnight.
+    /// Full days of history, up to 28.
     pub fn history_days(&self) -> usize {
-        let hours = |d: &[f64; 24]| d.iter().position(|cost| *cost > 0.0);
-        match self.total.days.iter().enumerate().find_map(|(i, d)| Some((i, hours(d)?))) {
-            None => 0,
-            Some((0, _)) => self.total.days.len(),
-            Some((first, hour)) => self.total.days.len() - first - usize::from(hour > 0),
-        }
+        self.calendar.len() - first_full(&self.total.days)
     }
 
     pub fn ready(&self) -> bool {
@@ -344,30 +358,23 @@ impl Past {
 
     /// A client's usual use counted over the same days as everyone's, to take it out of them.
     pub fn usual_within_total(&self, client: &Series) -> Table {
-        client.usual_since(&self.calendar, self.total.first, self.total.first_hour)
+        client.usual_since(&self.calendar, self.total.first)
     }
 
-    /// The past days a forecast of this weekday is compared with.
-    pub fn days_like(&self, weekday: usize) -> Vec<usize> {
-        let mut days = same_days(&self.calendar, self.total.first, weekday);
-        if days.len() < 2 {
-            days.extend(alike_days(&self.calendar, self.total.first, weekday));
-        }
-        days
+    /// The past days a day of this kind is compared with.
+    pub fn days_like(&self, kind: Kind) -> Vec<usize> {
+        days_like(&self.calendar, self.total.first, kind)
     }
 
-    /// What a past day used in one hour of the clock; None when it had no such hour, or
-    /// use had yet to begin.
+    /// What a past day used in one hour of the clock; None when it had no such hour.
     pub fn used(&self, series: &Series, day: usize, hour: usize) -> Option<f64> {
-        let began = day > self.total.first || hour >= self.total.first_hour;
         let length = self.calendar[day].hours[hour];
-        (began && length > 0.0).then(|| series.days[day][hour] / length)
+        (length > 0.0).then(|| series.days[day][hour] / length)
     }
 
     /// The last whole weeks' totals, up to four.
     pub fn weeks(&self) -> Vec<f64> {
-        let first = self.total.first + usize::from(self.total.first_hour > 0);
-        let days = self.total.days.get(first..).unwrap_or_default();
+        let days = self.total.days.get(self.total.first..).unwrap_or_default();
         days.rchunks_exact(7).map(|week| week.iter().flatten().sum()).collect()
     }
 }

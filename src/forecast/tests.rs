@@ -1,6 +1,6 @@
-use chrono::{Datelike, NaiveDate, TimeDelta};
+use chrono::{NaiveDate, TimeDelta};
 
-use super::shape::weekday;
+use super::shape::Kind;
 use super::spend::Outlook;
 use super::*;
 use crate::attribution::Attribution;
@@ -55,6 +55,15 @@ fn past(place: &Place, today: &str, spent: &Spent) -> Past {
     Past::build(place, date(today), spent, &named)
 }
 
+fn weekend(d: NaiveDate) -> bool {
+    Kind::of(d) == Kind::Weekend
+}
+
+/// What is usual at an hour of a work day and of a weekend day.
+fn usual(series: &shape::Series, hour: usize) -> (f64, f64) {
+    (series.usual.of(Kind::Work)[hour], series.usual.of(Kind::Weekend)[hour])
+}
+
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)
 }
@@ -92,50 +101,49 @@ fn an_even_habit_stays_even_across_a_clock_change() {
         let ams = place("Europe/Amsterdam");
         let p = past(&ams, today, &habit(&ams, first, today, "laptop", |_, _| 100));
         assert_eq!(p.history_days(), 28);
-        for (day, hours) in p.total.usual.iter().enumerate() {
-            assert!(hours.iter().all(|h| close(*h, 100.0)), "{today}, weekday {day}: {hours:?}");
+        for kind in [Kind::Work, Kind::Weekend] {
+            let hours = p.total.usual.of(kind);
+            assert!(hours.iter().all(|h| close(*h, 100.0)), "{today}, {kind:?}: {hours:?}");
         }
     }
 }
 
 #[test]
-fn usual_is_the_average_of_the_last_four_of_a_weekday_with_unused_days() {
+fn usual_is_the_average_of_the_last_seven_days_of_a_kind_with_unused_ones() {
     let utc = place("UTC");
-    // Wednesdays used 100, 200, nothing and 300 at nine; one longer ago isn't counted.
+    // Wednesday the 16th: the seven work days before it are the 7th to 11th, 14th and 15th.
     let cost = |d: NaiveDate, hour: usize| match (d.to_string().as_str(), hour) {
-        ("2026-11-11", 9) => 9_000,
-        ("2026-11-18", 9) => 100,
-        ("2026-11-25", 9) => 200,
-        ("2026-12-09", 9) => 300,
+        ("2026-12-04", 9) => 90_000,
+        ("2026-12-07", 9) => 300,
+        ("2026-12-15", 9) => 400,
+        // Seven weekend days go back to 22 November.
+        ("2026-11-21", 9) => 90_000,
+        ("2026-11-22", 9) => 70,
         _ => 0,
     };
-    let p = past(&utc, "2026-12-16", &habit(&utc, "2026-11-01", "2026-12-16", "laptop", cost));
-    assert!(close(p.total.usual[2][9], 150.0), "{:?}", p.total.usual[2]);
-    assert_eq!(p.total.usual[2][10], 0.0);
-    assert_eq!(p.total.usual[3][9], 0.0, "Thursdays had none");
-    // Today never counts toward its own usual.
     let mut spent = habit(&utc, "2026-11-01", "2026-12-16", "laptop", cost);
+    spent.push(ms("2026-11-18T00:00:00Z"), Some("anthropic"), Some("laptop"), 1);
+    let p = past(&utc, "2026-12-16", &spent);
+    let (work, weekend) = usual(&p.total, 9);
+    assert!(close(work, 100.0) && close(weekend, 10.0), "{work} {weekend}");
+    assert_eq!(usual(&p.total, 10), (0.0, 0.0));
+    // Today never counts toward its own usual.
     add(&mut spent, &utc, "2026-12-16", "2026-12-17", "laptop", |_, _| 50_000);
-    assert!(close(past(&utc, "2026-12-16", &spent).total.usual[2][9], 150.0));
+    assert!(close(usual(&past(&utc, "2026-12-16", &spent).total, 9).0, 100.0));
 }
 
 #[test]
-fn a_weekday_seen_less_than_twice_leans_on_days_like_it() {
+fn a_kind_seen_less_than_three_times_uses_the_last_seven_days_of_any_kind() {
     let utc = place("UTC");
-    // A week of history: every weekday once, busy at 100 but for Wednesday's 300.
-    let cost = |d: NaiveDate, _| match weekday(d) {
-        2 => 300,
-        5 | 6 => 10,
-        _ => 100,
-    };
-    let p = past(&utc, "2026-12-16", &habit(&utc, "2026-12-09", "2026-12-16", "laptop", cost));
-    assert_eq!(p.history_days(), 7);
-    // Half its own 300, half the weekdays' average of 140.
-    assert!(close(p.total.usual[2][9], 220.0), "{}", p.total.usual[2][9]);
-    assert!(close(p.total.usual[6][9], 10.0));
-    // No weekend seen yet: the days there are stand in for it.
-    let p = past(&utc, "2026-12-11", &habit(&utc, "2026-12-07", "2026-12-11", "laptop", |_, _| 100));
-    assert!(close(p.total.usual[6][9], 100.0));
+    let cost = |d: NaiveDate, _| if weekend(d) { 30 } else { 100 };
+    // Ten days with one weekend: its own two days don't say enough.
+    let p = past(&utc, "2026-12-16", &habit(&utc, "2026-12-06", "2026-12-16", "laptop", cost));
+    assert_eq!(p.history_days(), 10);
+    let (work, rest) = usual(&p.total, 9);
+    assert!(close(work, 100.0) && close(rest, 30.0), "three weekend days: {work} {rest}");
+    let p = past(&utc, "2026-12-16", &habit(&utc, "2026-12-07", "2026-12-16", "laptop", cost));
+    let (work, rest) = usual(&p.total, 9);
+    assert!(close(work, 100.0) && close(rest, 80.0), "five of the last seven were work days: {work} {rest}");
 }
 
 #[test]
@@ -148,7 +156,7 @@ fn history_starts_at_the_first_use_and_needs_three_whole_days() {
     let p = days("2026-12-16");
     assert_eq!((p.history_days(), p.ready()), (3, true));
     // Its morning isn't counted as unused.
-    assert!(close(p.total.usual[5][9], 100.0), "{}", p.total.usual[5][9]);
+    assert_eq!(usual(&p.total, 9), (100.0, 100.0));
     let none = past(&utc, "2026-12-16", &Spent::default());
     assert_eq!((none.history_days(), none.ready()), (0, false));
 }
@@ -159,10 +167,9 @@ fn one_busy_day_is_not_a_habit() {
     let mut spent = habit(&utc, "2026-11-01", "2026-12-16", "laptop", |_, _| 100);
     add(&mut spent, &utc, "2026-12-15", "2026-12-16", "agent", |_, _| 900);
     let p = past(&utc, "2026-12-16", &spent);
-    // Its last three days count: a Sunday and a Monday without it, and that Tuesday.
-    assert!(close(p.clients["agent"].usual[4][9], 450.0), "{}", p.clients["agent"].usual[4][9]);
-    assert!(close(p.clients["agent"].usual[1][9], 675.0));
-    assert_eq!(p.clients["agent"].usual[6][9], 0.0);
+    // Its last three days count, two of them without it.
+    let (work, weekend) = usual(&p.clients["agent"], 9);
+    assert!(close(work, 300.0) && close(weekend, 300.0), "{work} {weekend}");
 }
 
 // ------------------------------------------------------------------------ spend
@@ -176,37 +183,41 @@ fn client(id: &str) -> Budget {
 }
 
 #[test]
-fn a_usual_day_ends_as_usual_and_a_busy_one_halfway_there() {
+fn todays_pace_counts_for_more_as_the_day_passes() {
     let utc = place("UTC");
-    let until_noon = |per_hour: i64| {
+    let until = |hour: usize, per_hour: i64| {
         let mut spent = habit(&utc, "2026-11-01", "2026-12-16", "laptop", |_, _| 100);
-        add(&mut spent, &utc, "2026-12-16", "2026-12-17", "laptop", |_, h| if h < 12 { per_hour } else { 0 });
-        ahead(&utc, "2026-12-16", &spent, "2026-12-16T12:00:00Z", &[]).day
+        add(&mut spent, &utc, "2026-12-16", "2026-12-17", "laptop", |_, h| if h < hour { per_hour } else { 0 });
+        ahead(&utc, "2026-12-16", &spent, &format!("2026-12-16T{hour:02}:00:00Z"), &[]).day
     };
-    let usual = until_noon(100);
+    let usual = until(12, 100);
     assert_eq!((usual.so_far, usual.likely, usual.low, usual.high), (1200, 2400, 2400, 2400));
-    // Twice as busy: the rest of the day at one and a half times, usual at the least.
-    let busy = until_noon(200);
+    // Twice as busy: half the day says so, so the rest goes at one and a half times.
+    let busy = until(12, 200);
     assert_eq!((busy.so_far, busy.likely, busy.low, busy.high), (2400, 4200, 3600, 4200));
+    // At six it says a quarter, at six in the evening three quarters.
+    assert_eq!(until(6, 200).likely, 1200 + 18 * 125);
+    assert_eq!(until(18, 200).likely, 3600 + 6 * 175);
     // Ten times counts as three; nothing at all as a third.
-    assert_eq!(until_noon(1000).likely, 12_000 + 2400);
-    let idle = until_noon(0);
-    // Two thirds of 100, rounded for each hour.
-    assert_eq!((idle.so_far, idle.likely, idle.high), (0, 12 * 67, 1200));
+    assert_eq!(until(12, 1000).likely, 12_000 + 2400);
+    let idle = until(18, 0);
+    assert_eq!((idle.so_far, idle.likely, idle.high), (0, 6 * 50, 600));
 }
 
 #[test]
-fn the_range_is_the_quietest_and_busiest_of_the_same_weekdays() {
+fn the_range_is_the_quietest_and_busiest_of_the_days_like_it() {
     let utc = place("UTC");
-    // The last Wednesdays: 50, 100, 150 and 100 an hour.
-    let mut spent = habit(&utc, "2026-11-01", "2026-12-16", "laptop", |d, _| match d.day() {
-        18 if d.month() == 11 => 50,
-        2 => 150,
+    // Work days at 100 an hour but for two of the last seven; a busy weekend is another kind.
+    let mut spent = habit(&utc, "2026-11-01", "2026-12-16", "laptop", |d, _| match d.to_string().as_str() {
+        "2026-12-08" => 50,
+        "2026-12-10" => 150,
+        "2026-12-04" | "2026-12-12" => 900,
         _ => 100,
     });
     add(&mut spent, &utc, "2026-12-16", "2026-12-17", "laptop", |_, h| if h < 12 { 100 } else { 0 });
-    let day = ahead(&utc, "2026-12-16", &spent, "2026-12-16T12:00:00Z", &[]).day;
-    assert_eq!((day.low, day.likely, day.high), (1200 + 600, 2400, 1200 + 1800));
+    let o = ahead(&utc, "2026-12-16", &spent, "2026-12-16T12:00:00Z", &[]);
+    assert_eq!((o.day.low, o.day.likely, o.day.high), (1200 + 600, 2400, 1200 + 1800));
+    assert_eq!(o.kind, Kind::Work);
 }
 
 #[test]
@@ -244,7 +255,7 @@ fn hours_add_up_also_when_the_clocks_change_and_mid_hour() {
 fn the_month_is_what_was_spent_and_the_usual_days_still_to_come() {
     let ams = place("Europe/Amsterdam");
     // 24 a day on weekdays, 240 at weekends; today, Wednesday the 16th, half gone as usual.
-    let cost = |d: NaiveDate, _| if weekday(d) >= 5 { 10 } else { 1 };
+    let cost = |d: NaiveDate, _| if weekend(d) { 10 } else { 1 };
     let mut spent = habit(&ams, "2026-11-01", "2026-12-16", "laptop", cost);
     add(&mut spent, &ams, "2026-12-16", "2026-12-17", "laptop", |_, h| i64::from(h < 12));
     let o = ahead(&ams, "2026-12-16", &spent, "2026-12-16T11:00:00Z", &[client("laptop"), client("agent")]);
@@ -277,10 +288,10 @@ fn the_months_range_follows_quiet_and_busy_weeks() {
     let mut spent = habit(&utc, "2026-11-18", "2026-12-16", "laptop", cost);
     add(&mut spent, &utc, "2026-12-16", "2026-12-17", "laptop", |_, _| 100);
     let o = ahead(&utc, "2026-12-16", &spent, "2026-12-16T23:59:59Z", &[]);
-    let later = 15 * 2400;
-    assert!((o.month.likely - o.month.so_far - later).abs() <= 1, "{:?}", o.month);
-    assert!((o.month.low - o.month.so_far - later / 2).abs() <= 2, "{:?}", o.month);
-    assert!((o.month.high - o.month.so_far - later * 3 / 2).abs() <= 2, "{:?}", o.month);
+    let later = o.month.likely - o.month.so_far;
+    assert!((15 * 2400..16 * 2400).contains(&later), "{:?}", o.month);
+    assert!((o.month.low - o.month.so_far - later / 2).abs() <= 20, "{:?}", o.month);
+    assert!((o.month.high - o.month.so_far - later * 3 / 2).abs() <= 20, "{:?}", o.month);
 }
 
 #[test]
@@ -406,7 +417,7 @@ fn a_limit_that_runs_out_says_when() {
 fn quiet_hours_dont_use_a_limit() {
     // Only used from nine to five on weekdays, but for a tenth spread evenly.
     let utc = place("UTC");
-    let office = |d: NaiveDate, h: usize| if weekday(d) < 5 && (9..17).contains(&h) { 100 } else { 0 };
+    let office = |d: NaiveDate, h: usize| if !weekend(d) && (9..17).contains(&h) { 100 } else { 0 };
     let p = past(&utc, "2026-12-16", &habit(&utc, "2026-11-01", "2026-12-16", "laptop", office));
     // The week resets Monday at midnight: of its forty hours, nineteen are gone.
     let [l] = &see(&subject(vec![window("week", 50.0, 108)]), &p)[..] else { panic!("one limit") };
@@ -510,3 +521,4 @@ fn a_provider_with_little_history_follows_everyones_habits() {
 // -------------------------------------------------------------------------- API
 
 mod api;
+mod replay;

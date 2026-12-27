@@ -94,7 +94,7 @@ JSON API requests and multipart image edits support `Content-Encoding: gzip` or 
 ```json
 {
   "ready": true, "reason": null, "history_days": 28, "generated_at_ms": 1798362000000, "timezone": "Europe/Amsterdam",
-  "day": { "date": "2026-12-27", "so_far": 41000000000, "likely": 63000000000, "low": 55000000000, "high": 80000000000, "usual": 60000000000,
+  "day": { "date": "2026-12-27", "kind": "weekend", "so_far": 41000000000, "likely": 63000000000, "low": 55000000000, "high": 80000000000, "usual": 60000000000,
     "hours": [{ "hour": 0, "at_ms": 1798326000000, "used": 900000000, "usual": 800000000, "ahead": 0 }] },
   "month": { "month": "2026-12", "so_far": 1500000000000, "likely": 1750000000000, "low": 1690000000000, "high": 1830000000000,
     "days": [{ "date": "2026-12-27", "ahead": 22000000000 }] },
@@ -104,9 +104,9 @@ JSON API requests and multipart image edits support `Content-Encoding: gzip` or 
 }
 ```
 
-- **What is usual:** for each weekday and hour, the average cost of the last four of that weekday, days without use included, from the first use on. A weekday seen only once is averaged with the days like it (weekdays, or weekend days); one not seen yet uses those. Today never counts toward its own average.
-- **Today:** what is spent, plus what is usual for the rest of the day, at today's level: halfway between usual and how busy today has been so far (between a third and three times as busy; usual until 5% of a usual day has passed). `low` and `high` are the quietest and busiest of the same days. `hours` has 23 or 25 entries when the clocks change; `ahead` is what is still expected in that hour.
-- **This month:** what is spent, the rest of today, and the usual days to the end of the month (`days`, today first). `low` and `high` follow the quietest and busiest of the last four weeks.
+- **What is usual:** for each hour, the average cost of the last seven full days of the same kind: work days (Monday to Friday) or weekend days, days without use included, from the first full day of use on. With fewer than three of that kind, the last seven days of any kind. Today never counts toward its own average. `kind` says which kind today is: `work` or `weekend`.
+- **Today:** what is spent, plus what is usual for the rest of the day, at today's level. The level is how busy today has been against usual (between a third and three times as busy), and counts for more as more of a usual day has passed. `low` and `high` are what the quietest and the busiest of those seven days still used after this moment, lower on a quiet day and higher on a busy one. `hours` has 23 or 25 entries when the clocks change; `ahead` is what is still expected in that hour.
+- **This month:** what is spent, the rest of today, and what is usual for each day to the end of the month by its own kind (`days`, today first). `low` and `high` follow the quietest and busiest of the last four weeks.
 - **`clients`:** each named client by its own habits, up to its `usd-per-month`. `out_at` is when the budget is likely reached this month; null when it isn't, or already was. `blocked` is true while requests are refused for the budget (reached, or a request without a known price). What a client can't use any more isn't in the day's and month's forecast either. The budget goes by its own count, which includes every attempt and the server's calendar month.
 - **`limits`:** for every account, the windows that can be forecast. The window's own use says how fast it goes and the provider's usual hours say when, so use outside Fusebox counts too. The windows before it weigh in, less as more of this one has passed. `ahead` walks from now to the reset, by the hour (15 minutes for windows of a day or less), and ends at 100 at `out_at` when it runs out. `readings` are what the provider reported in this window: the first of each hour and the latest. A window is left out when it has no reset time, has reset, is used up or hasn't started, or when under a tenth of its usual activity has passed and no earlier window is known. Accounts that are switched off, watch-only, signed out or on hold have an empty list.
 

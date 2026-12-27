@@ -2,7 +2,7 @@
 //! what every subscription limit likely has left when it resets.
 //!
 //! Two simple ideas, so a number can be explained. What is still to come is what is usual
-//! for those weekdays and hours ([`shape`]), as busy as today has been so far ([`spend`]).
+//! at those hours of such days ([`shape`]), as busy as today has been so far ([`spend`]).
 //! A limit keeps being used as fast as it has been, following the same habits
 //! ([`limits`]). `GET /api/usage/forecast` and the "will likely run out" notification use
 //! the same functions.
@@ -170,6 +170,7 @@ fn ready(
     let range = |r: &Range| json!({ "so_far": r.so_far, "likely": r.likely, "low": r.low, "high": r.high });
     let mut day = range(&outlook.day);
     day["date"] = json!(past.today);
+    day["kind"] = json!(outlook.kind.name());
     day["usual"] = json!(outlook.usual);
     day["hours"] = outlook
         .hours

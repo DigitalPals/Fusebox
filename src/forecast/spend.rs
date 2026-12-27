@@ -4,13 +4,11 @@ use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 
-use super::shape::{Hour, Past, Place, SLOT_MS, Table, month_end, weekday};
+use super::shape::{Hour, Kind, Past, Place, SLOT_MS, Table, month_end};
 use crate::usage::store::Spent;
 
 /// Today counts for or against the usual level between these.
-const BUSY: (f64, f64) = (1.0 / 3.0, 3.0);
-/// Until this part of a usual day has passed, today says nothing about its level.
-const EARLY: f64 = 0.05;
+const BUSY: (f64, f64) = (0.33, 3.0);
 
 /// What a named client may spend, and has.
 #[derive(Debug, Clone, Default)]
@@ -54,6 +52,7 @@ pub struct ClientAhead {
 
 #[derive(Debug)]
 pub struct Outlook {
+    pub kind: Kind,
     pub day: Range,
     pub usual: i64,
     pub hours: Vec<HourAhead>,
@@ -65,7 +64,7 @@ pub struct Outlook {
 /// An hour still to come, or the rest of the current one.
 struct Ahead {
     day: usize,
-    weekday: usize,
+    kind: Kind,
     hour: usize,
     from: i64,
     until: i64,
@@ -79,25 +78,26 @@ struct Stop {
     until: i64,
 }
 
-fn sum_usual(table: &Table, weekday: usize, hours: &[Hour], now: i64) -> f64 {
+fn sum_usual(table: &Table, kind: Kind, hours: &[Hour], now: i64) -> f64 {
     let passed = |h: &Hour| (now.clamp(h.at, h.end) - h.at) as f64 / 3_600_000.0;
-    hours.iter().map(|h| table[weekday][h.hour] * passed(h)).sum()
+    hours.iter().map(|h| table.of(kind)[h.hour] * passed(h)).sum()
 }
 
-/// How today compares with the usual so far, halfway back to usual: a busy morning says
-/// something about the afternoon, but not everything.
+/// How the rest of today compares with usual. The more of a usual day has passed, the more
+/// today's own pace says: nothing at midnight, everything at the end.
 fn level(so_far: f64, usual_so_far: f64, usual_day: f64) -> f64 {
-    if usual_day <= 0.0 || usual_so_far < EARLY * usual_day {
+    if usual_so_far <= 0.0 || usual_day <= 0.0 {
         return 1.0;
     }
-    (1.0 + (so_far / usual_so_far).clamp(BUSY.0, BUSY.1)) / 2.0
+    let busy = (so_far / usual_so_far).clamp(BUSY.0, BUSY.1);
+    1.0 + (busy - 1.0) * (usual_so_far / usual_day).min(1.0)
 }
 
 pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], now: i64) -> Outlook {
     let date = past.today;
     let hours = place.hours(date);
     let (start, end) = (hours.first().map_or(now, |h| h.at), hours.last().map_or(now, |h| h.end));
-    let today_is = weekday(date);
+    let today_is = Kind::of(date);
 
     // Today so far, by hour and by client.
     let mut slots = vec![0_i64; ((end - start) / SLOT_MS) as usize];
@@ -120,12 +120,12 @@ pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], no
         ahead.extend(of_day.iter().filter(|h| h.end > now).map(|h| {
             let from = h.at.max(now);
             let length = (h.end - from) as f64 / 3_600_000.0;
-            Ahead { day, weekday: weekday(d), hour: h.hour, from, until: h.end, length }
+            Ahead { day, kind: Kind::of(d), hour: h.hour, from, until: h.end, length }
         }));
     }
 
     // Each client by its own habits, up to its budget.
-    let nothing: Table = [[0.0; 24]; 7];
+    let nothing = Table::default();
     let mut clients = BTreeMap::new();
     let mut stopped: Vec<(Stop, usize)> = Vec::new();
     for (i, b) in budgets.iter().enumerate() {
@@ -147,7 +147,7 @@ pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], no
                 (left, renewed) = (limit, true);
                 stopped.extend(stop.take().map(|from| (Stop { from, until: b.renews }, i)));
             }
-            let amount = usual[h.weekday][h.hour] * h.length * if h.day == 0 { level } else { 1.0 };
+            let amount = usual.of(h.kind)[h.hour] * h.length * if h.day == 0 { level } else { 1.0 };
             let take = left.map_or(amount, |l| amount.min(l));
             if take < amount && stop.is_none() {
                 let at = h.from + ((h.until - h.from) as f64 * take / amount) as i64;
@@ -177,8 +177,8 @@ pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], no
         overlap as f64 / (h.until - h.from).max(1) as f64
     };
     let expected = |h: &Ahead| {
-        let gone: f64 = without.iter().map(|(stop, _, usual)| part_stopped(stop, h) * usual[h.weekday][h.hour]).sum();
-        (past.total.usual[h.weekday][h.hour] - gone).max(0.0) * h.length
+        let gone: f64 = without.iter().map(|(stop, _, usual)| part_stopped(stop, h) * usual.of(h.kind)[h.hour]).sum();
+        (past.total.usual.of(h.kind)[h.hour] - gone).max(0.0) * h.length
     };
 
     // Today's level, among those who can still use anything.
@@ -201,7 +201,7 @@ pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], no
             used: slots[((h.at - start) / SLOT_MS) as usize..((h.end - start) / SLOT_MS) as usize]
                 .iter()
                 .fold(0, |a, b| a.saturating_add(*b)),
-            usual: (past.total.usual[today_is][h.hour] * h.length()).round() as i64,
+            usual: (past.total.usual.of(today_is)[h.hour] * h.length()).round() as i64,
             ahead: 0,
         })
         .collect();
@@ -218,7 +218,8 @@ pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], no
         }
     }
 
-    // The quietest and the busiest of the days like today, for the same hours.
+    // What the quietest and the busiest of the days like it used in the same hours. Of seven
+    // days, those are the 10th and the 90th percentile.
     let rest_of = |day: usize, hours: &mut dyn Iterator<Item = &Ahead>| -> f64 {
         hours
             .map(|h| {
@@ -231,9 +232,9 @@ pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], no
             })
             .sum()
     };
-    let spread = |weekday: usize, day: usize| {
+    let spread = |kind: Kind, day: usize| {
         let of_day = || ahead.iter().filter(move |h| h.day == day);
-        let rests = past.days_like(weekday).into_iter().map(|d| rest_of(d, &mut of_day()));
+        let rests = past.days_like(kind).into_iter().map(|d| rest_of(d, &mut of_day()));
         rests.fold(None, |r: Option<(f64, f64)>, x| Some(r.map_or((x, x), |(low, high)| (low.min(x), high.max(x)))))
     };
     let rest = rest_today as f64;
@@ -253,7 +254,7 @@ pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], no
     let (mut below, mut above, mut below2, mut above2) = (0.0, 0.0, 0.0, 0.0);
     for (i, (d, usual)) in days.iter().enumerate().skip(1) {
         later += usual;
-        let (least, most) = spread(weekday(*d), i).unwrap_or((*usual, *usual));
+        let (least, most) = spread(Kind::of(*d), i).unwrap_or((*usual, *usual));
         let (down, up) = ((usual - least).max(0.0), (most - usual).max(0.0));
         below += down;
         above += up;
@@ -280,6 +281,7 @@ pub fn outlook(past: &Past, place: &Place, today: &Spent, budgets: &[Budget], no
     };
     let ordered = |r: Range| Range { low: r.low.min(r.likely), high: r.high.max(r.likely), ..r };
     Outlook {
+        kind: today_is,
         day: ordered(day),
         usual: hourly.iter().map(|h| h.usual).sum(),
         hours: hourly,

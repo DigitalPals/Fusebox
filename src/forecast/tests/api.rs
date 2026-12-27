@@ -1,6 +1,7 @@
 //! `GET /api/usage/forecast` through the real router, beside the dashboard's own numbers,
 //! and a benchmark at production's scale.
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::routing::post;
@@ -147,6 +148,7 @@ async fn the_forecast_agrees_with_the_dashboard() {
         assert_eq!((status, &f["ready"], &f["reason"]), (200, &json!(true), &Value::Null), "{f}");
         assert_eq!((&f["timezone"], &f["history_days"]), (&json!(zone), &json!(28)));
         let today: chrono::NaiveDate = f["day"]["date"].as_str().unwrap().parse().unwrap();
+        assert_eq!(f["day"]["kind"], shape::Kind::of(today).name());
         let first = shape::month_start(today);
         let between = |start: chrono::NaiveDate, end: chrono::NaiveDate| {
             format!("{}/api/usage/dashboard?start={start}&end={end}&timezone={zone}", server.url)
@@ -325,17 +327,20 @@ async fn forecast_bench() {
     let client = reqwest::Client::new();
     for round in 0..3 {
         for busy in [false, true] {
+            let asked = Arc::new(AtomicU64::new(0));
             let asking = busy.then(|| {
-                let app = app.clone();
+                let (app, asked) = (app.clone(), asked.clone());
                 tokio::spawn(async move {
                     loop {
                         let _ = read(&app, "Europe/Amsterdam").await;
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        asked.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 })
             });
             let mut samples = Vec::new();
-            for _ in 0..500 {
+            let round_started = Instant::now();
+            while round_started.elapsed() < Duration::from_secs(4) {
                 let started = Instant::now();
                 let status = client
                     .post(format!("{}/v1/responses", server.url))
@@ -351,7 +356,7 @@ async fn forecast_bench() {
             if let Some(task) = asking {
                 task.abort();
             }
-            let name = if busy { "ten forecasts a second" } else { "alone" };
+            let name = format!("{} requests, {} forecasts", samples.len(), asked.load(Ordering::Relaxed));
             out.insert(format!("proxied_ms_median_p95 {round} {name}"), json!(median(&mut samples)));
         }
     }
