@@ -184,6 +184,7 @@ h4 { margin: 0; font-size: 13px; }
 .seg button:hover { color: var(--fg); }
 .seg button[aria-pressed="true"] { background: var(--seg-on); color: var(--fg); font-weight: 600; }
 .seg .logo { width: 14px; height: 14px; }
+@media (max-width: 359px) { .seg { flex-wrap: wrap; } }
 
 /* filter chips and removable pills */
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
