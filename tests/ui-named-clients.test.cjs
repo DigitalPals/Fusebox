@@ -4,68 +4,64 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-// Config, Clients: the clients and shared keys lists, run from the dashboard's own sources.
-const source = fs.readFileSync(path.join(__dirname, '../ui/config.js'), 'utf8');
-const app = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
+// Clients: the list, one client's panel and the form for a new one, run from the
+// dashboard's own sources.
+const read = (name) => fs.readFileSync(path.join(__dirname, '../ui', name), 'utf8');
+const app = read('app.js');
+const sources = ['home.js', 'clients.js', 'config.js'].map(read).join('\n');
 const line = (start) => { const at = app.indexOf(start); assert.ok(at >= 0, `app.js no longer has ${start}`); const to = app.indexOf('\n', at); assert.ok(to > at, `app.js no longer ends ${start}`); return app.slice(at, to); };
 // A whole top-level function from app.js, up to its closing brace.
 const fn = (name) => { const at = app.indexOf(`function ${name}(`); assert.ok(at >= 0, `app.js no longer has function ${name}`); const to = app.indexOf('\n}\n', at); assert.ok(to > at, `app.js no longer ends function ${name}`); return app.slice(at, to + 2); };
-const helpers = [line("const esc = (v) =>"), line("const HIDDEN = '"), line('const secret = (key) =>'), line('const copyBtn = (text, label, note) =>'),
-  fn('ago'), line('const liveAgo = (iso) =>'), line('const plural = (n, word')].join('\n');
+const helpers = [line("const esc = (v) =>"), line("const HIDDEN = '"), line('const secret = (key) =>'), line('const addrText ='), line('const keyText ='), line('const EMAIL ='), line('const hideEmails ='),
+  fn('viaText'), fn('ago'), fn('fmt'), line('const liveAgo = (iso) =>'), line('const plural = (n, word')].join('\n');
 
-function clients(values, { private: hidden = false, usage = null, extra = {} } = {}) {
+function clients(values, { private: hidden = false, usage = null, forecast = null, origin = 'https://fusebox.test', fail = null, extra = {} } = {}) {
   const saves = [];
-  const dryRuns = [];
-  const location = { hash: '#/config/clients' };
+  const toasts = [];
+  const url = new URL(origin);
+  const location = { hash: '#/clients', origin, host: url.host, hostname: url.hostname, port: url.port, protocol: url.protocol };
   const context = {
     S: {
-      private: hidden, route: 'config',
-      overview: { client_keys: values['api-keys'] || [], named_clients: (values['named-clients'] || []).length },
-      config: { values, saved: JSON.parse(JSON.stringify(values)), busy: false, errors: {}, section: 'clients', clientUsage: usage, review: null },
+      private: hidden, route: 'clients', side: null, sideBack: [], forecast, forecastAt: Date.now(), overview: { client_keys: [], named_clients: 0 },
+      config: { values, saved: JSON.parse(JSON.stringify(values)), busy: false, errors: {}, opens: {}, secrets: {}, raw: { text: null, saved: null }, clientUsage: usage, clientUsageAt: Date.now(), review: null, restart_fields: [], ignored: [] },
     },
-    location,
-    ICON: { copy: '' }, document: { addEventListener() {}, activeElement: null }, crypto: globalThis.crypto, CSS: { escape: (v) => v },
-    fmt: String, render() {}, patch() {}, refreshAccounts() {}, $: () => null, $$: () => [],
-    endpointItemHTML: () => '',
+    location, history: { replaceState() {} }, URL,
+    ICON: { copy: '', chev: '', x: '', back: '' }, document: { addEventListener() {}, activeElement: null, body: { style: {} }, hidden: false }, crypto: globalThis.crypto,
+    lastOpen: new Set(), hm: () => '17:00', MOD: 'Ctrl ',
+    render() {}, patch() {}, patchChanged() {}, refreshAccounts() {}, refreshSetups() {}, $: () => null, $$: () => [],
+    toast: (text) => toasts.push(text),
     setupHTML: (key, uid) => `<div class="stub-setup" data-key="${key}" data-uid="${uid}">setup</div>`,
-    // The settings API: dry_run previews the YAML diff; normal PATCH applies and answers with the new values.
-    api: async (url, opts = {}) => {
-      if (opts.method !== 'PATCH') return { clients: {}, last_used: {}, shared_last_used: [] };
-      const { changes, dry_run } = JSON.parse(opts.body);
-      if (dry_run) {
-        dryRuns.push(changes);
-        const before = JSON.stringify(context.S.config.values['named-clients'] || [], null, 2);
-        const after = JSON.stringify(changes['named-clients'] || [], null, 2);
-        return { before, after, rewritten: false };
-      }
+    // The settings API: a PATCH applies and answers with the new values.
+    api: async (at, opts = {}) => {
+      if (opts.method !== 'PATCH') return at === '/config/settings' ? { values: context.S.config.values, defaults: {}, revision: 'now' } : { clients: {}, last_used: {}, shared_last_used: [] };
+      if (fail) throw Object.assign(new Error(fail), { status: 400 });
+      const { changes } = JSON.parse(opts.body);
       saves.push(changes);
-      return { values: { ...context.S.config.values, ...JSON.parse(JSON.stringify(changes)) }, defaults: {}, revision: `r${saves.length}` };
+      return { values: { ...JSON.parse(JSON.stringify(context.S.config.saved)), ...JSON.parse(JSON.stringify(changes)) }, defaults: {}, revision: `r${saves.length}` };
     },
     ...extra,
   };
   vm.createContext(context);
-  vm.runInContext(`${helpers}\n${source}`, context);
+  vm.runInContext(`${helpers}\n${sources}`, context);
   vm.runInContext('S.config.named = namedIdle()', context);
-  const html = () => vm.runInContext('`${sharedKeysHTML()}${namedClientsHTML()}`', context);
+  const run = (code) => vm.runInContext(code, context);
+  const list = () => run('clientsListHTML()');
+  const panel = (id) => { context.S.side ||= { kind: 'client', id }; return run(`clientBodyHTML(${JSON.stringify(id)})`); };
+  // What a person sees, and what a screen reader reads out.
+  const visible = (html) => `${html.replace(/<[^>]*>/g, ' ')} ${[...html.matchAll(/(?:aria-label|placeholder)="([^"]*)"/g)].map((m) => m[1]).join(' ')}`.replace(/\s+/g, ' ');
+  // A form with its fields as typed: every field it has in the page, the rest left alone.
+  const form = (id, part, fields) => ({ dataset: { id, part }, elements: Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, { value: v }])) });
   return {
-    named: context.S.config.named,
-    config: context.S.config,
-    saves,
-    dryRuns,
-    location,
+    named: context.S.config.named, S: context.S, config: context.S.config, saves, toasts, location, run, list, panel, visible, form,
+    save: async (fnName, f) => { context.form = f; await run(`${fnName}(form)`); },
     values: () => context.S.config.values,
-    html,
-    // What a person sees, and what a screen reader reads out.
-    visible: () => {
-      const labels = [...html().matchAll(/aria-label="([^"]*)"/g)].map((m) => m[1]);
-      return `${html().replace(/<[^>]*>/g, ' ')} ${labels.join(' ')}`.replace(/\s+/g, ' ');
-    },
-    run: (code) => vm.runInContext(code, context),
   };
 }
 
 const whombat = { id: 'whombat-cybex', label: 'Whombat · Cybex BV', key: 'wbgw_0123456789abcdefghij' };
 const laptop = { id: 'laptop', label: 'Laptop', key: 'fbx_abcdefghijklmnopqrstuvwx' };
+const shared = 'fbx_sharedkeysharedkey01';
+const other = 'fbx_sharedkeysharedkey02';
 
 test('ids come from the label: lowercase, a-z0-9 and dashes, unique, at most 40', () => {
   const { run } = clients({});
@@ -90,158 +86,177 @@ test('new keys are fbx_ client keys, never collector keys', () => {
 });
 
 test('keys are masked until shown, and copy buttons carry the real key', () => {
-  const page = clients({ 'api-keys': ['fbx_shared'], 'named-clients': [whombat, laptop] });
-  page.named.open = 'whombat-cybex';
-  assert.ok(page.visible().includes('Whombat · Cybex BV'));
-  assert.ok(page.visible().includes('whombat-cybex'));
-  assert.ok(page.visible().includes('wbgw_01…ghij'));
-  assert.ok(!page.visible().includes(whombat.key));
-  assert.ok(page.html().includes(`data-text="${whombat.key}"`));
-  assert.ok(page.html().includes('Show key'));
-  page.named.shown['whombat-cybex'] = true;
-  assert.ok(page.visible().includes(whombat.key));
-  assert.ok(page.html().includes('Hide key'));
-  assert.ok(!page.visible().includes(laptop.key));
-  assert.ok(!page.visible().includes('fbx_shared'), 'a shared key is masked too');
+  const page = clients({ 'api-keys': [shared], 'named-clients': [whombat, laptop] });
+  let html = page.panel(whombat.id);
+  assert.ok(page.visible(html).includes('wbgw_01…ghij'));
+  assert.ok(!page.visible(html).includes(whombat.key));
+  assert.ok(html.includes(`data-text="${whombat.key}"`));
+  page.run(`namedAction('named-reveal', '${whombat.id}')`);
+  html = page.panel(whombat.id);
+  assert.ok(page.visible(html).includes(whombat.key) && page.visible(html).includes('Hide'));
+  assert.ok(!page.visible(page.panel(laptop.id)).includes(laptop.key), 'only the one that was asked for');
+  assert.ok(!page.visible(page.list()).includes(shared), 'a key without a name is masked too');
+  assert.ok(!page.visible(page.panel('~0')).includes(shared));
+  page.run('SIDES.client.close("whombat-cybex")');
+  assert.ok(!page.visible(page.panel(whombat.id)).includes(whombat.key), 'closing the panel hides it again');
 });
 
-test('privacy hides labels, ids and keys, even a shown key', () => {
-  const page = clients({ 'api-keys': ['fbx_sharedsharedshared'], 'named-clients': [whombat, laptop] }, { private: true });
-  page.named.shown['whombat-cybex'] = true;
-  page.named.open = 'whombat-cybex';
-  const html = page.visible();
-  for (const text of [whombat.label, whombat.id, whombat.key, laptop.key, 'wbgw_01', 'fbx_sha']) assert.ok(!html.includes(text), text);
-  assert.ok(html.includes('fbx_••••••••'));
-  assert.ok(!page.html().includes('named-reveal'));
-  assert.ok(page.html().includes(`data-text="${laptop.key}"`));
+test('privacy hides labels, ids, addresses and keys, even a shown key', () => {
+  const at = new Date().toISOString();
+  const usage = { clients: {}, last_used: { [whombat.id]: at }, addresses: { [whombat.id]: [{ ip: '10.9.8.7', via: 'direct', first: at, last: at, requests: 3 }] }, connected: [{ label: whombat.label, ip: '10.9.8.7', via: 'direct', in_flight: 1, last: at }] };
+  const page = clients({ 'api-keys': [shared], 'named-clients': [{ ...whombat, addresses: ['10.9.8.0/24'] }, laptop] }, { private: true, usage });
+  page.named.shown[whombat.id] = true;
+  const text = [page.list(), page.panel(whombat.id), page.panel('~0'), page.run('connectedHTML()'), page.run(`SIDES.client.title('${whombat.id}') + SIDES.client.sub('${whombat.id}')`)].map(page.visible).join(' ');
+  for (const hidden of [whombat.label, whombat.id, whombat.key, laptop.key, 'Laptop', 'wbgw_01', 'fbx_sha', '10.9.8']) assert.ok(!text.includes(hidden), hidden);
+  assert.ok(text.includes('••••••'));
+  const html = page.panel(whombat.id);
+  assert.ok(!html.includes('named-reveal'));
+  assert.ok(html.includes(`data-text="${whombat.key}"`), 'copying still gives the real key');
+  assert.equal(page.run(`SIDES.client.hash('${whombat.id}')`), '#/clients', 'the address does not name it either');
 });
 
-test('removing the last named client without a shared key warns that keys turn off', () => {
-  const alone = clients({ 'api-keys': [], 'named-clients': [whombat] });
-  alone.named.confirm = 'whombat-cybex';
-  assert.ok(alone.visible().includes('Fusebox will accept requests without a key again.'));
-  const shared = clients({ 'api-keys': ['fbx_shared'], 'named-clients': [whombat] });
-  shared.named.confirm = 'whombat-cybex';
-  assert.ok(shared.visible().includes('Remove Whombat · Cybex BV?'));
-  assert.ok(!shared.visible().includes('without a key again'));
-  const two = clients({ 'api-keys': [], 'named-clients': [whombat, laptop] });
-  two.named.confirm = 'laptop';
-  assert.ok(!two.visible().includes('without a key again'));
+test('removing the last key warns that keys turn off; replacing and removing always ask', () => {
+  const asks = (values, id) => { const page = clients(values); page.panel(id); page.run(`namedAction('named-remove', '${id}')`); assert.equal(page.saves.length, 0); return page.visible(page.panel(id)); };
+  const off = 'Fusebox will accept requests without a key again.';
+  assert.ok(asks({ 'api-keys': [], 'named-clients': [whombat] }, whombat.id).includes(off));
+  const kept = asks({ 'api-keys': [shared], 'named-clients': [whombat] }, whombat.id);
+  assert.ok(kept.includes('Remove Whombat · Cybex BV?') && !kept.includes(off));
+  assert.ok(!asks({ 'api-keys': [], 'named-clients': [whombat, laptop] }, 'laptop').includes(off));
+  assert.ok(asks({ 'api-keys': [shared], 'named-clients': [] }, '~0').includes(off));
+  const last = asks({ 'api-keys': [shared], 'named-clients': [laptop] }, '~0');
+  assert.ok(last.includes('Tools that use it stop working.') && !last.includes(off));
 });
 
-test('adding the first key-giving client says Fusebox will ask for keys', () => {
-  const open = clients({ 'api-keys': [], 'named-clients': [] });
-  open.named.adding = true;
-  open.named.label = 'Whombat · Cybex BV';
-  assert.ok(open.visible().includes('After this, Fusebox only accepts requests with a key.'));
-  assert.ok(open.visible().includes('Id: whombat-cybex-bv'));
-  assert.equal(open.run(`namedLabelProblem('${laptop.label}', [${JSON.stringify(laptop)}])`), 'Another client already has this name.');
-  assert.equal(open.run("namedLabelProblem('', [])"), 'Enter a name.');
-  const keyed = clients({ 'api-keys': ['fbx_shared'], 'named-clients': [] });
-  keyed.named.adding = true;
-  assert.ok(!keyed.visible().includes('only accepts requests with a key'));
+test('removing takes out only that client or key', async () => {
+  const page = clients({ 'api-keys': [shared, other], 'named-clients': [whombat, laptop] });
+  await page.run(`namedAction('named-remove-yes', 'laptop')`);
+  assert.deepEqual(page.saves[0], { 'named-clients': [whombat] });
+  await page.run(`namedAction('named-remove-yes', '~0')`);
+  assert.deepEqual(page.saves[1], { 'api-keys': [other] });
 });
 
-const shared = 'fbx_sharedkeysharedkey01';
-const other = 'fbx_sharedkeysharedkey02';
+test('adding the first client says Fusebox will ask for keys', () => {
+  const says = (values) => { const page = clients(values); return page.visible(page.run('newClientHTML()')); };
+  assert.ok(says({ 'api-keys': [], 'named-clients': [] }).includes('Fusebox only accepts requests with a key'));
+  assert.ok(!says({ 'api-keys': [shared], 'named-clients': [] }).includes('only accepts requests with a key'));
+  const { run } = clients({});
+  assert.equal(run(`namedLabelProblem('${laptop.label}', [${JSON.stringify(laptop)}])`), 'Another client already has this name.');
+  assert.equal(run("namedLabelProblem('', [])"), 'Enter a name.');
+});
 
-test('shared keys are listed, masked, with when each was last used, until each is named', () => {
+test('the list shows each key with when it was last used, those without a name last', () => {
   const page = clients({ 'api-keys': [shared, other], 'named-clients': [laptop] },
     { usage: { last_used: { laptop: new Date(Date.now() - 120000).toISOString() }, shared_last_used: [null, new Date().toISOString()] } });
-  const text = page.visible();
-  assert.ok(text.includes('Shared keys'));
+  const text = page.visible(page.list());
+  assert.ok(text.includes('3 keys'));
   assert.ok(text.includes('fbx_sha…ey01') && text.includes('fbx_sha…ey02'));
   assert.ok(!text.includes(shared) && !text.includes(other));
-  assert.ok(text.includes('Name shared key 1') && text.includes('Remove shared key 2'));
-  assert.ok(text.includes('Last used just now'), 'the second key was used');
-  assert.ok(text.includes('Last used 2m ago'), 'and so was the laptop');
-  assert.equal(clients({ 'api-keys': [], 'named-clients': [laptop] }).run('sharedKeysHTML()').includes('Name it'), false);
+  assert.ok(text.indexOf('Laptop') < text.indexOf('fbx_sha…ey01'));
+  assert.ok(text.includes('Give it a name to track it and set a budget'));
+  assert.ok(text.includes('Used 2m ago') && text.includes('Not used yet') && text.includes('Used just now'));
 });
 
-test('naming a shared key makes it a client with the same key, in one save', async () => {
+test('naming a key makes it a client with the same key, in one save', async () => {
   const page = clients({ 'api-keys': [shared, other], 'named-clients': [laptop] });
-  page.run('sharedAction("shared-name", 1)');
-  assert.equal(page.named.shared.naming, other);
-  assert.ok(page.visible().includes('Save name'));
-  page.named.shared.label = 'MacBook Pro';
-  await page.run('nameSharedKey()');
+  assert.ok(page.visible(page.panel('~1')).includes('Whose key is this?'));
+  await page.save('nameSharedKey', page.form('~1', 'name', { label: 'MacBook Pro' }));
   assert.equal(page.saves.length, 1, 'the key never stops working');
   assert.deepEqual(page.saves[0]['api-keys'], [shared]);
   assert.deepEqual(page.saves[0]['named-clients'], [laptop, { id: 'macbook-pro', label: 'MacBook Pro', key: other }]);
-  assert.equal(page.named.shared.naming, null);
-  assert.ok(!page.run('sharedKeysHTML()').includes('ey02'));
-  assert.ok(page.visible().includes('MacBook Pro'));
+  assert.ok(!page.list().includes('ey02'));
+  assert.deepEqual({ ...page.S.side }, { kind: 'client', id: 'macbook-pro' }, 'the panel goes on with the client');
 });
 
-test('a shared key needs a name no other client has', async () => {
+test('a key needs a name no other client has', async () => {
   const page = clients({ 'api-keys': [shared], 'named-clients': [laptop] });
-  page.run('sharedAction("shared-name", 0)');
-  page.named.shared.label = ' laptop ';
-  await page.run('nameSharedKey()');
+  await page.save('nameSharedKey', page.form('~0', 'name', { label: ' laptop ' }));
   assert.equal(page.saves.length, 0);
-  assert.ok(page.visible().includes('Another client already has this name.'));
+  assert.ok(page.visible(page.panel('~0')).includes('Another client already has this name.'));
 });
 
-test('removing the last shared key without clients warns that keys turn off', () => {
-  const alone = clients({ 'api-keys': [shared], 'named-clients': [] });
-  alone.run('sharedAction("shared-remove", 0)');
-  assert.ok(alone.visible().includes('Fusebox will accept requests without a key again.'));
-  const keyed = clients({ 'api-keys': [shared], 'named-clients': [laptop] });
-  keyed.run('sharedAction("shared-remove", 0)');
-  assert.ok(keyed.visible().includes('Tools using it stop working.'));
-  assert.ok(!keyed.visible().includes('without a key again'));
-});
-
-test('a new client shows its key with the setup for it', async () => {
+test('a new client shows its key, its setup, and waits for its first request', async () => {
   const page = clients({ 'api-keys': [], 'named-clients': [laptop] });
-  page.run('namedAction("named-add")');
-  page.named.label = 'Build server';
+  page.S.side = { kind: 'new-client', id: '' };
+  page.named.create.label = 'Build server';
   await page.run('addNamedClient()');
-  const [added] = page.saves[0]['named-clients'].slice(-1);
+  const added = page.saves[0]['named-clients'].at(-1);
   assert.equal(added.id, 'build-server');
   assert.match(added.key, /^fbx_[a-z0-9]{24}$/);
-  const text = page.visible();
-  assert.ok(text.includes('Build server is ready'));
-  assert.ok(page.html().includes(`data-key="${added.key}" data-uid="-new"`), 'the setup carries the new key');
+  assert.deepEqual({ ...page.S.side }, { kind: 'client', id: 'build-server' });
+  const html = page.panel('build-server');
+  assert.ok(html.includes(`data-key="${added.key}" data-uid="-side"`), 'the setup carries the new key');
+  assert.ok(page.visible(html).includes(added.key), 'shown once, to copy');
+  assert.ok(page.visible(html).includes('Waiting for the first request…'));
+  // Someone else's request says nothing about this client.
+  page.run(`clientsRequests([{ key: 'laptop', status: 200 }])`);
+  assert.equal(page.named.fresh.state, 'waiting');
+  page.run(`clientsRequests([{ key: 'build-server', status: 502, error: 'no account' }])`);
+  assert.ok(page.visible(page.run('freshHTML()')).includes('it failed') && page.run('freshHTML()').includes('no account'));
+  page.run(`clientsRequests([{ key: 'build-server', status: 200 }])`);
+  assert.ok(page.visible(page.run('freshHTML()')).includes('It works.'));
 });
 
-test('Set up shows the setup with that client’s key; one row panel at a time', () => {
-  const page = clients({ 'named-clients': [whombat, laptop] });
-  page.run('namedAction("named-more", "laptop")');
-  assert.ok(page.visible().includes('Replace the key for Laptop'));
-  page.run('namedAction("named-setup", "laptop")');
-  assert.equal(page.named.open, null, 'opening the setup closes the other actions');
-  assert.ok(page.html().includes(`data-key="${laptop.key}" data-uid="-row"`));
-  assert.ok(!page.html().includes(`data-key="${whombat.key}"`));
-  page.run('namedAction("named-setup", "laptop")');
-  assert.ok(!page.html().includes('stub-setup'));
+test('the last use of a removed client of the same name is not the new one’s first request', async () => {
+  let used = '2026-12-01T10:00:00Z';
+  const page = clients({ 'named-clients': [] }, { extra: { api: async () => ({ clients: {}, last_used: { laptop: used } }) } });
+  page.named.fresh = { id: 'laptop', state: 'waiting', error: '' };
+  await page.run('loadClientUsage(true)');
+  await page.run('loadClientUsage(true)');
+  assert.equal(page.named.fresh.state, 'waiting');
+  used = '2026-12-27T10:00:00Z';
+  await page.run('loadClientUsage(true)');
+  assert.equal(page.named.fresh.state, 'works', 'also when the live line missed it');
+});
+
+test('a new client needs a name of its own, and a failed save keeps what was typed', async () => {
+  let page = clients({ 'named-clients': [laptop] });
+  page.named.create.label = 'laptop';
+  await page.run('addNamedClient()');
+  assert.equal(page.saves.length, 0);
+  assert.equal(page.named.create.error, 'Another client already has this name.');
+  page = clients({ 'named-clients': [laptop] }, { fail: 'disk full' });
+  page.named.create.label = 'Build server';
+  await page.run('addNamedClient()');
+  const text = page.run('newClientHTML()');
+  assert.ok(text.includes('value="Build server"') && text.includes('disk full'));
+});
+
+test('the setup names an address the tool can reach, or says that there is none', () => {
+  const origin = (values, at, far) => clients(values, { origin: at }).run(`clientOrigin(${far})`);
+  // Where the dashboard was opened from another computer, its own address works for all.
+  assert.equal(origin({ host: '127.0.0.1' }, 'https://box.example.ts.net', true), 'https://box.example.ts.net');
+  assert.equal(origin({ host: '0.0.0.0', port: 8317 }, 'http://127.0.0.1:8317', false), 'http://127.0.0.1:8317');
+  assert.equal(origin({ host: '192.168.1.20', port: 8317 }, 'http://localhost:8317', true), 'http://192.168.1.20:8317');
+  assert.equal(origin({ host: 'fd00::5', port: 8317 }, 'http://[::1]:8317', true), 'http://[fd00::5]:8317');
+  assert.equal(origin({ host: '0.0.0.0', port: 8317 }, 'http://127.0.0.1:8317', true), 'http://your-fusebox-computer:8317');
+  const note = (host, at = 'http://127.0.0.1:8317') => clients({ host }, { origin: at }).run('farNoteHTML(true)');
+  assert.ok(note('127.0.0.1').includes('listens only on this computer') && note('127.0.0.1').includes('#/settings/host'));
+  assert.ok(note('0.0.0.0').includes('your-fusebox-computer'));
+  assert.ok(!note('127.0.0.1', 'https://box.example.ts.net').includes('listens only'));
 });
 
 test('replacing a key keeps the client’s id, name and limits', async () => {
   const limited = { ...laptop, 'requests-per-minute': 60 };
   const page = clients({ 'named-clients': [whombat, limited] });
+  page.panel('laptop');
   page.run('namedAction("named-replace", "laptop")');
-  assert.ok(page.visible().includes('Tools using the current key stop working until you give them the new one.'));
-  await page.run('namedAction("named-replace-confirm", "laptop")');
-  const [, saved] = page.saves[0]['named-clients'];
+  assert.equal(page.saves.length, 0, 'asks first');
+  assert.ok(page.visible(page.panel('laptop')).includes('stop working until you give them the new one.'));
+  await page.run('namedAction("named-replace-yes", "laptop")');
+  const [first, saved] = page.saves[0]['named-clients'];
   assert.deepEqual({ ...saved, key: 'new' }, { ...limited, key: 'new' });
   assert.notEqual(saved.key, laptop.key);
-  assert.deepEqual(page.saves[0]['named-clients'][0], whombat);
-  assert.ok(page.visible().includes('New key for Laptop'));
-  assert.ok(page.visible().includes('The old key no longer works.'));
+  assert.deepEqual(first, whombat);
+  const text = page.visible(page.panel('laptop'));
+  assert.ok(text.includes('The old one no longer works') && text.includes(saved.key));
 });
 
 test('renaming changes the label only', async () => {
   const page = clients({ 'named-clients': [whombat, laptop] });
-  page.run('namedAction("named-rename", "laptop")');
-  assert.equal(page.named.renameLabel, 'Laptop');
-  page.named.renameLabel = 'Whombat · Cybex BV';
-  await page.run('renameNamedClient({ dataset: { id: "laptop" } })');
+  await page.save('renameNamedClient', page.form('laptop', 'name', { label: whombat.label }));
   assert.equal(page.saves.length, 0, 'not a name another client has');
-  page.named.renameLabel = 'Old laptop';
-  await page.run('renameNamedClient({ dataset: { id: "laptop" } })');
+  await page.save('renameNamedClient', page.form('laptop', 'name', { label: 'Old laptop' }));
   assert.deepEqual(page.saves[0]['named-clients'][1], { ...laptop, label: 'Old laptop' });
-  assert.equal(page.named.rename, null);
 });
 
 // The setup snippets, from app.js: a client's key, or a placeholder while keys are on.
@@ -264,41 +279,67 @@ test('setup snippets carry the client’s key, never a shared one', () => {
   assert.ok(!open('codex').text.includes('env_key'));
 });
 
-test('identity learning requires an explicit named-client opt-in and can be revoked', async () => {
+test('learning from a client requires an explicit opt-in and can be revoked', async () => {
   const page = clients({ 'api-keys': [], 'named-clients': [laptop] });
-  page.named.open = laptop.id;
-  assert.ok(page.html().includes('Allow identity learning'));
+  const on = () => /aria-checked="(\w+)"[^>]*data-config-act="named-trust-identity"/.exec(page.panel(laptop.id))[1];
+  assert.equal(on(), 'false');
   await page.run(`namedAction('named-trust-identity', '${laptop.id}')`);
   assert.equal(page.values()['named-clients'][0]['trust-client-identity'], true);
-  assert.ok(page.html().includes('Stop identity learning'));
+  assert.equal(on(), 'true');
   await page.run(`namedAction('named-trust-identity', '${laptop.id}')`);
   assert.equal(page.values()['named-clients'][0]['trust-client-identity'], false);
   assert.equal(page.values()['named-clients'][0].key, laptop.key);
 });
 
-test('saving limits keeps fields the form does not know and writes the model map', async () => {
-  const withMap = { ...laptop, 'model-map': { 'claude-*': 'claude-sonnet-5-5' }, 'trust-client-identity': true, 'future-field': 'keep-me' };
+test('saving limits keeps fields the form does not know or show, and writes the model map', async () => {
+  const withMap = { ...laptop, 'usd-per-month': 50, 'model-map': { 'claude-*': 'claude-sonnet-5-5' }, 'trust-client-identity': true, 'future-field': 'keep-me' };
   const page = clients({ 'named-clients': [withMap] });
-  const form = (overrides) => `(() => { const elements = {}; for (const [k] of LIMITS) elements[k] = { value: '' };
-    for (const [k, v] of Object.entries(${JSON.stringify(overrides)})) elements[k].value = v;
-    return { dataset: { id: 'laptop' }, elements, ownerDocument: { getElementById: () => null } }; })()`;
-  // The form opens showing the map it would resave.
-  page.run('S.config.named.limits = "laptop"');
-  assert.ok(page.html().includes('value="claude-* = claude-sonnet-5-5"'), page.html());
-  await page.run(`saveLimits(${form({ 'model-map': 'claude-opus-* = claude-sonnet-5-5, gpt-6-astra=gpt-6-astra-mini(low)', 'requests-per-minute': '30' })})`);
+  assert.ok(page.panel('laptop').includes('value="claude-* = claude-sonnet-5-5"'), 'the form shows the map it would save');
+  await page.save('saveLimits', page.form('laptop', 'limits', { 'model-map': 'claude-opus-* = claude-sonnet-5-5, gpt-6-astra=gpt-6-astra-mini(low)', 'requests-per-minute': '30', models: '' }));
   assert.equal(page.saves.length, 1);
+  assert.deepEqual(page.toasts, ['Saved']);
   const saved = page.saves[0]['named-clients'][0];
   assert.deepEqual(saved['model-map'], { 'claude-opus-*': 'claude-sonnet-5-5', 'gpt-6-astra': 'gpt-6-astra-mini(low)' });
   assert.equal(saved['requests-per-minute'], 30);
+  assert.equal(saved['usd-per-month'], 50, 'the budget has a form of its own');
   assert.equal(saved['future-field'], 'keep-me', 'an unknown field survives a limits save');
   assert.equal(saved['trust-client-identity'], true);
   assert.equal(saved.key, laptop.key);
-  // A mapping without `=` is refused in the form, not saved half-parsed.
-  await page.run(`saveLimits(${form({ 'model-map': 'claude-opus-5-5' })})`);
+  // A mapping without `=` is refused in the form, not saved half-parsed; what was typed stays.
+  page.named.drafts = { 'model-map': 'claude-opus-5-5', 'requests-per-minute': '45' };
+  await page.save('saveLimits', page.form('laptop', 'limits', page.named.drafts));
   assert.equal(page.saves.length, 1, 'no second save');
-  assert.ok(page.named.limitsError.includes('pattern = model'), page.named.limitsError);
-  // The limits line names the mapping.
-  assert.ok(page.visible().includes('claude-opus-* → claude-sonnet-5-5'));
+  assert.ok(page.visible(page.panel('laptop')).includes('asked = given'));
+  assert.ok(page.panel('laptop').includes('value="claude-opus-5-5"') && page.panel('laptop').includes('value="45"'));
+});
+
+test('a client’s other limits are counted while they are folded away', () => {
+  const page = clients({ 'named-clients': [{ ...laptop, 'usd-per-month': 10, models: ['claude-*'], 'requests-per-minute': 60 }, whombat] });
+  const text = page.visible(page.panel('laptop'));
+  assert.ok(text.includes('More limits 2 set'), 'the budget is not one of them');
+  assert.match(page.panel('laptop'), /name="models"[^>]*\s+value="claude-\*"/);
+  assert.ok(!page.visible(page.panel(whombat.id)).includes(' set '));
+});
+
+test('a draft and the focus keep live updates away from the panel', () => {
+  const page = clients({ 'named-clients': [laptop] });
+  assert.equal(page.run('SIDES.client.keep("laptop")'), false);
+  page.named.drafts['usd-per-month'] = '12';
+  assert.equal(page.run('SIDES.client.keep("laptop")'), true);
+  assert.ok(page.panel('laptop').includes('value="12"'));
+});
+
+test('unsaved settings survive a client save, and an unsaved settings file stops it', async () => {
+  const page = clients({ routing: 'least-used', port: 8317, 'named-clients': [laptop] });
+  page.config.values.routing = 'round-robin';
+  await page.save('saveLimits', page.form('laptop', 'budget', { 'usd-per-month': '20', 'tokens-per-day': '' }));
+  assert.deepEqual(Object.keys(page.saves[0]), ['named-clients'], 'only the client is saved');
+  assert.equal(page.config.values.routing, 'round-robin');
+  assert.equal(page.run('JSON.stringify(configChanges())'), '{"routing":"round-robin"}');
+  page.config.raw = { text: 'port: 1', saved: 'port: 2' };
+  await page.save('saveLimits', page.form('laptop', 'budget', { 'usd-per-month': '30' }));
+  assert.equal(page.saves.length, 1);
+  assert.ok(page.visible(page.panel('laptop')).includes('Save or undo that first'));
 });
 
 test('learned identity inspection escapes values and respects privacy mode', () => {
@@ -311,234 +352,110 @@ test('learned identity inspection escapes values and respects privacy mode', () 
   assert.ok(!page.run('clientIdentitiesHTML()').includes('private-client'));
 });
 
-test('blocked budgets explain unpriced monthly requests, unknown daily tokens, accounting states and caps', () => {
+test('a client that is blocked says why, in the list and in its panel', () => {
   const monthly = { ...laptop, 'usd-per-month': 100 };
   const daily = { ...whombat, 'tokens-per-day': 5000000 };
   const both = { id: 'ci-bot', label: 'CI Bot', key: 'fbx_cibot0123456789abcdef', 'tokens-per-day': 100000, 'usd-per-month': 50 };
-  const rpmOnly = { id: 'rate-only', label: 'Rate Only', key: 'fbx_rateonly0123456789abcd', 'requests-per-minute': 30 };
+  const rate = { id: 'rate-only', label: 'Rate Only', key: 'fbx_rateonly0123456789abcd', 'requests-per-minute': 30 };
+  const load = (list, usage) => clients({ 'named-clients': list }, { usage: { clients: Object.fromEntries(Object.entries(usage).map(([id, u]) => [id, { tokens_today: 0, usd_month: 0, unpriced_month: 0, unknown_tokens_today: 0, accounting: 'ready', ...u }])) } });
 
-  // Unpriced monthly request with $0 priced spend: must not show misleading "$0.00 of $100 this month".
-  let page = clients({ 'named-clients': [monthly] }, {
-    usage: { clients: { laptop: { tokens_today: 14, usd_month: 0, unpriced_month: 1, unknown_tokens_today: 0, accounting: 'ready' } } },
-  });
-  assert.ok(!page.visible().includes('$0.00 of $100'), page.visible());
-  assert.ok(page.visible().includes('Limit $100 this month'));
-  assert.ok(page.visible().includes('Budget blocked · 1 unpriced request this month'));
-  assert.ok(page.html().includes('data-config-act="named-usage" data-id="laptop" data-scope="month"'));
-  assert.ok(page.visible().includes('Inspect in Usage'));
+  // A request without a price makes the known total a lower bound, never a plain "$0.00".
+  let page = load([monthly], { laptop: { unpriced_month: 1 } });
+  let text = page.visible(page.list());
+  assert.ok(text.includes('at least $0.00 of $100.00'), text);
+  assert.ok(text.includes('Blocked: 1 request this month has no known price'));
+  assert.ok(page.panel('laptop').includes('data-config-act="named-usage" data-id="laptop" data-scope="month"'));
+  assert.ok(page.visible(page.panel('laptop')).includes('usage.pricing-overrides'));
+  page = load([monthly], { laptop: { usd_month: 12.5, unpriced_month: 2 } });
+  assert.ok(page.visible(page.list()).includes('at least $12.50 of $100.00'));
+  assert.ok(page.visible(page.list()).includes('2 requests this month have no known price'));
 
-  // Non-zero priced spend plus unpriced requests marks the known total as a lower bound.
-  page = clients({ 'named-clients': [monthly] }, {
-    usage: { clients: { laptop: { tokens_today: 5000, usd_month: 12.5, unpriced_month: 2, unknown_tokens_today: 0, accounting: 'ready' } } },
-  });
-  assert.ok(page.visible().includes('≥$12.50 of $100 this month'));
-  assert.ok(page.visible().includes('Budget blocked · 2 unpriced requests this month'));
+  // Missing counts only matter to the limit they belong to.
+  page = load([monthly, daily, rate], { laptop: { usd_month: 4, unknown_tokens_today: 3 }, 'whombat-cybex': { tokens_today: 200, unpriced_month: 4 }, 'rate-only': { unpriced_month: 5, unknown_tokens_today: 5, accounting: 'disabled' } });
+  text = page.visible(page.list());
+  assert.ok(!text.includes('Blocked'), text);
+  assert.ok(text.includes('$4.00 of $100.00') && text.includes('200 of 5M tokens today'));
 
-  // Daily-only unknown tokens vs monthly-only unpriced are strictly scoped to their configured cap.
-  page = clients({ 'named-clients': [monthly, daily, rpmOnly] }, {
-    usage: {
-      clients: {
-        laptop: { tokens_today: 0, usd_month: 4, unpriced_month: 0, unknown_tokens_today: 3, accounting: 'ready' },
-        'whombat-cybex': { tokens_today: 200, usd_month: 0, unpriced_month: 4, unknown_tokens_today: 0, accounting: 'ready' },
-        'rate-only': { tokens_today: 0, usd_month: 0, unpriced_month: 5, unknown_tokens_today: 5, accounting: 'disabled' },
-      },
-    },
-  });
-  assert.ok(!page.visible().includes('Budget blocked'), 'unrelated missing counts and non-budget clients stay unblocked');
-  assert.ok(page.visible().includes('$4.00 of $100 this month'));
-  assert.ok(page.visible().includes('200 of 5000000 tokens today'));
+  page = load([daily], { 'whombat-cybex': { unknown_tokens_today: 2 } });
+  assert.ok(page.visible(page.list()).includes('at least 0 of 5M tokens today'));
+  assert.ok(page.visible(page.list()).includes('Blocked: 2 requests today didn’t report their tokens'));
+  assert.ok(page.panel(whombat.id).includes('data-scope="day"'));
 
-  // Unknown tokens on a daily token limit block daily only and point to Usage for today.
-  page = clients({ 'named-clients': [daily] }, {
-    usage: { clients: { 'whombat-cybex': { tokens_today: 0, usd_month: 0, unpriced_month: 0, unknown_tokens_today: 2, accounting: 'ready' } } },
-  });
-  assert.ok(!page.visible().includes('0 of 5000000'), page.visible());
-  assert.ok(page.visible().includes('Limit 5000000 tokens today'));
-  assert.ok(page.visible().includes('Budget blocked · 2 requests with unknown tokens today'));
-  assert.ok(page.html().includes('data-config-act="named-usage" data-id="whombat-cybex" data-scope="day"'));
+  page = load([both], { 'ci-bot': { tokens_today: 500, usd_month: 1, unpriced_month: 1, unknown_tokens_today: 1 } });
+  text = page.visible(page.list());
+  assert.ok(text.includes('1 request today didn’t report its tokens') && text.includes('1 request this month has no known price'));
+  assert.ok(page.panel('ci-bot').includes('data-scope="month"'));
 
-  // Both caps with both missing counts show both reasons and inspect the month.
-  page = clients({ 'named-clients': [both] }, {
-    usage: { clients: { 'ci-bot': { tokens_today: 500, usd_month: 1, unpriced_month: 1, unknown_tokens_today: 1, accounting: 'ready' } } },
-  });
-  assert.ok(page.visible().includes('Budget blocked · 1 request with unknown tokens today · 1 unpriced request this month'));
-  assert.ok(page.html().includes('data-scope="month"'));
-
-  // Accounting states: disabled, unavailable, stale, refreshing (warn).
-  for (const [state, phrase, cls, hasCollection] of [
-    ['disabled', 'Usage accounting is disabled', 'err', false],
-    ['unavailable', 'Usage database is unavailable', 'err', true],
-    ['stale', 'Usage totals are stale', 'err', true],
-    ['refreshing', 'Refreshing usage totals', 'warn', false],
-  ]) {
-    page = clients({ 'named-clients': [monthly] }, {
-      usage: { clients: { laptop: { tokens_today: 0, usd_month: 0, unpriced_month: 0, unknown_tokens_today: 0, accounting: state } } },
-    });
-    assert.ok(!page.visible().includes('$0.00 of $100'), `${state}: must not show $0.00`);
-    assert.ok(page.visible().includes(`Budget blocked · ${phrase}`), state);
-    assert.ok(page.html().includes(`class="named-budget ${cls}"`), state);
-    assert.equal(page.html().includes('data-config-act="named-collection"'), hasCollection, state);
+  // When nothing can be added up, no amount is shown.
+  for (const [state, phrase, cls, collection] of [['disabled', 'Usage history is switched off', 'err', false], ['unavailable', 'The usage history can’t be read', 'err', true],
+    ['stale', 'The usage totals are out of date', 'err', true], ['refreshing', 'Fusebox is adding up what was used', 'warn', false]]) {
+    page = load([monthly], { laptop: { accounting: state } });
+    text = page.visible(page.list());
+    assert.ok(!text.includes('$0.00'), `${state}: ${text}`);
+    assert.ok(text.includes(`Blocked: ${phrase}`), state);
+    assert.ok(page.list().includes(`class="then ${cls}">Blocked`), state);
+    assert.equal(page.panel('laptop').includes('data-config-act="named-collection"'), collection, state);
   }
 
-  // Reached caps show the real total and why the key is blocked.
-  page = clients({ 'named-clients': [monthly, daily] }, {
-    usage: {
-      clients: {
-        laptop: { tokens_today: 100, usd_month: 100, unpriced_month: 0, unknown_tokens_today: 0, accounting: 'ready' },
-        'whombat-cybex': { tokens_today: 5000000, usd_month: 0, unpriced_month: 0, unknown_tokens_today: 0, accounting: 'ready' },
-      },
-    },
-  });
-  assert.ok(page.visible().includes('$100.00 of $100 this month'));
-  assert.ok(page.visible().includes('Budget blocked · Monthly budget reached'));
-  assert.ok(page.visible().includes('5000000 of 5000000 tokens today'));
-  assert.ok(page.visible().includes('Budget blocked · Daily token limit reached'));
-  assert.ok(page.visible().includes('View in Usage'));
+  // A limit that was reached shows the real total and until when.
+  page = load([monthly, daily], { laptop: { usd_month: 100 }, 'whombat-cybex': { tokens_today: 5000000 } });
+  text = page.visible(page.list());
+  assert.ok(text.includes('Budget used up $100.00 of $100.00'), text);
+  assert.ok(text.includes('5M of 5M tokens today') && text.includes('Blocked: Today’s tokens are used up'));
+  assert.ok(page.visible(page.panel('laptop')).includes('refused until next month, unless you raise the budget'));
+  // A key past its last day is refused whatever its budget.
+  page = load([{ ...monthly, expires: '2001-01-31' }], { laptop: { usd_month: 5 } });
+  assert.ok(page.visible(page.list()).includes('Stopped working after 31 January'));
 });
 
-test('jumping to Usage from a blocked budget keeps client identity out of the URL and respects privacy mode', () => {
-  const calls = [];
-  const monthly = { ...whombat, 'usd-per-month': 100 };
-  const page = clients({ 'named-clients': [monthly] }, {
-    private: true,
-    usage: { clients: { 'whombat-cybex': { tokens_today: 0, usd_month: 0, unpriced_month: 1, unknown_tokens_today: 0, accounting: 'ready' } } },
-    extra: {
-      usageOpenClient: (id, scope) => calls.push({ fn: 'client', id, scope }),
-      usageOpenCollection: () => calls.push({ fn: 'collection' }),
-    },
-  });
-  // Privacy mode hides client label and id from visible text and aria-label.
-  const text = page.visible();
-  assert.ok(text.includes('Budget blocked · 1 unpriced request this month'));
-  assert.ok(text.includes('Inspect in Usage for ••••••'));
-  assert.ok(!text.includes(whombat.label) && !text.includes(whombat.id));
-  // Navigation passes client id in memory and keeps URL clean (#/usage only).
-  page.run(`namedAction('named-usage', 'whombat-cybex', { dataset: { scope: 'month' } })`);
-  assert.equal(page.location.hash, '#/usage');
-  assert.ok(!page.location.hash.includes(whombat.id) && !page.location.hash.includes('Whombat'));
-  assert.deepEqual(calls, [{ fn: 'client', id: 'whombat-cybex', scope: 'month' }]);
+test('the forecast says where a budget is heading', () => {
+  const n = 1e9;
+  const soon = new Date(Date.now() + 3 * 864e5);
+  const client = { ...laptop, 'usd-per-month': 100 };
+  const usage = { clients: { laptop: { tokens_today: 0, usd_month: 88, accounting: 'ready' }, 'whombat-cybex': { usd_month: 9, accounting: 'ready' } } };
+  const at = (f) => { const page = clients({ 'named-clients': [client, whombat] }, { usage, forecast: { ready: true, clients: { 'whombat-cybex': { so_far: 9 * n, likely: 11.4 * n }, laptop: { so_far: 88 * n, blocked: false, ...f } } } }); return [page.visible(page.list()), page.visible(page.panel('laptop'))]; };
+  const day = soon.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' });
+  let [list, panel] = at({ likely: 100 * n, out_at: soon.toISOString() });
+  assert.ok(list.includes(`Likely used up about ${day}`) && panel.includes(`Likely used up about ${day}`), list);
+  assert.ok(list.includes('88% of its budget'));
+  assert.ok(list.includes('$9.00 likely $11, no budget'));
+  [list] = at({ likely: 95 * n, out_at: null });
+  assert.ok(list.includes('Likely $95 by the end of'));
+  // Without a forecast nothing is promised.
+  const page = clients({ 'named-clients': [client] }, { usage, forecast: { ready: false, reason: 'history' } });
+  assert.ok(!page.visible(page.list()).includes('ikely'));
+});
 
+test('jumping to Activity for a client keeps its identity out of the address', () => {
+  const calls = [];
+  const page = clients({ 'named-clients': [whombat] }, { private: true,
+    extra: { usageOpenClient: (id, scope) => calls.push({ fn: 'client', id, scope }), usageOpenCollection: () => calls.push({ fn: 'collection' }) } });
+  page.run(`namedAction('named-usage', 'whombat-cybex', { dataset: { scope: 'month' } })`);
+  assert.equal(page.location.hash, '#/activity');
+  assert.deepEqual(calls, [{ fn: 'client', id: 'whombat-cybex', scope: 'month' }]);
   page.run(`namedAction('named-collection', '')`);
-  assert.equal(page.location.hash, '#/usage');
+  assert.equal(page.location.hash, '#/activity');
   assert.deepEqual(calls[1], { fn: 'collection' });
 });
 
-test('codex-usage opt-in uses the reviewed config editor, omits false and preserves all other fields', async () => {
-  const rich = {
-    ...laptop,
-    'usd-per-month': 100,
-    'requests-per-minute': 60,
-    'model-map': { 'claude-*': 'claude-sonnet-5-5' },
-    'trust-client-identity': true,
-    'future-field': 'keep-me',
-  };
-  const noCap = { ...whombat };
-  const page = clients({ 'named-clients': [noCap, rich] });
-
-  // Disabled by default; a client without a monthly dollar limit cannot opt in.
-  assert.equal(Object.hasOwn(page.values()['named-clients'][1], 'codex-usage'), false);
-  await page.run(`namedAction('named-codex-usage', '${noCap.id}')`);
-  assert.equal(page.dryRuns.length, 0);
-  assert.equal(page.saves.length, 0);
-  assert.equal(page.config.review, null);
-
-  // Enabling via the switch opens the normal review sheet first (dry_run), without saving yet.
+test('the budget in Codex needs a monthly budget, is left out when off, and changes nothing else', async () => {
+  const rich = { ...laptop, 'usd-per-month': 100, 'requests-per-minute': 60, 'model-map': { 'claude-*': 'claude-sonnet-5-5' }, 'trust-client-identity': true, 'future-field': 'keep-me' };
+  const page = clients({ 'named-clients': [whombat, rich] });
+  const button = (id) => /<button[^>]*data-config-act="named-codex-usage"[^>]*>/.exec(page.panel(id))[0];
+  assert.match(button(whombat.id), / disabled/);
+  assert.match(button(rich.id), /aria-checked="false"/);
+  assert.doesNotMatch(button(rich.id), / disabled/);
+  await page.run(`namedAction('named-codex-usage', '${whombat.id}')`);
+  assert.equal(page.saves.length, 0, 'nothing to show without a budget');
   await page.run(`namedAction('named-codex-usage', '${rich.id}')`);
-  assert.equal(page.dryRuns.length, 1);
-  assert.equal(page.saves.length, 0, 'nothing saved until review is confirmed');
-  assert.ok(page.config.review, 'review sheet opened');
-  const reviewHTML = page.run('configReviewHTML()');
-  assert.ok(reviewHTML.includes('Save these changes to config.yaml?'));
-  assert.ok(reviewHTML.includes('codex-usage'));
-
-  // Cancelling the review leaves the config unchanged.
-  page.run('closeReview()');
-  assert.equal(page.config.review, null);
-  assert.equal(page.saves.length, 0);
-  assert.equal(Object.hasOwn(page.values()['named-clients'][1], 'codex-usage'), false);
-
-  // Confirming the review writes 'codex-usage': true and preserves every other field and client.
+  assert.deepEqual(page.saves[0]['named-clients'], [whombat, { ...rich, 'codex-usage': true }]);
+  assert.match(button(rich.id), /aria-checked="true"/);
   await page.run(`namedAction('named-codex-usage', '${rich.id}')`);
-  await page.run('confirmReview()');
-  assert.equal(page.saves.length, 1);
-  assert.deepEqual(page.saves[0]['named-clients'][0], noCap);
-  const enabled = page.saves[0]['named-clients'][1];
-  assert.equal(enabled['codex-usage'], true);
-  assert.equal(enabled['future-field'], 'keep-me');
-  assert.equal(enabled['trust-client-identity'], true);
-  assert.deepEqual(enabled['model-map'], { 'claude-*': 'claude-sonnet-5-5' });
-  assert.equal(enabled['usd-per-month'], 100);
-  assert.equal(enabled.key, rich.key);
-  assert.ok(page.visible().includes('Monthly budget in Codex on'));
-
-  // Turning it off also goes through review and omits 'codex-usage' (never writes false).
+  assert.deepEqual(page.saves[1]['named-clients'], [whombat, rich], 'off leaves the field out instead of writing false');
+  // Taking the budget off takes this with it.
   await page.run(`namedAction('named-codex-usage', '${rich.id}')`);
-  assert.ok(page.config.review);
-  await page.run('confirmReview()');
-  assert.equal(page.saves.length, 2);
-  const disabled = page.saves[1]['named-clients'][1];
-  assert.equal(Object.hasOwn(disabled, 'codex-usage'), false, 'disabled omits codex-usage instead of writing false');
-  assert.equal(disabled['future-field'], 'keep-me');
-  assert.equal(disabled['usd-per-month'], 100);
-});
-
-test('Limits form offers codex-usage only with a monthly dollar limit and reviews changes', async () => {
-  const withCap = { ...laptop, 'usd-per-month': 100, 'future-field': 'keep-me' };
-  const withoutCap = { ...whombat };
-  const page = clients({ 'named-clients': [withoutCap, withCap] });
-
-  // Without monthly cap, the toggle row stays hidden and disabled.
-  page.named.limits = withoutCap.id;
-  assert.match(page.html(), /id="limit-codex-usage-row" hidden/);
-  assert.match(page.html(), /id="limit-codex-usage"[^>]*disabled/);
-
-  // With monthly cap, the toggle row is visible and unchecked by default.
-  page.named.limits = withCap.id;
-  assert.doesNotMatch(page.html(), /id="limit-codex-usage-row" hidden/);
-  assert.match(page.html(), /id="limit-codex-usage"[^>]*role="switch" aria-checked="false"/);
-
-  const form = (overrides, codexChecked) => `(() => { const elements = {}; for (const [k] of LIMITS) elements[k] = { value: '' };
-    for (const [k, v] of Object.entries(${JSON.stringify(overrides)})) elements[k].value = v;
-    return { dataset: { id: 'laptop' }, elements, querySelector: (sel) => sel === '#limit-codex-usage' ? { getAttribute: () => ${JSON.stringify(String(codexChecked))} } : null, ownerDocument: { getElementById: () => null } }; })()`;
-
-  // Keep the latest edits even if an earlier field fails after toggling the switch.
-  page.named.limitsDraft = { id: 'laptop', fields: { 'usd-per-month': '100' }, codexUsage: true };
-  await page.run(`saveLimits(${form({ 'model-map': 'invalid', 'usd-per-month': '125' }, true)})`);
-  assert.match(page.html(), /value="125"/);
-  assert.match(page.html(), /value="invalid"/);
-  assert.match(page.html(), /id="limit-codex-usage"[^>]*aria-checked="true"/);
-
-  // Enabling codex-usage in Limits opens the reviewed config editor and preserves unknown fields.
-  await page.run(`saveLimits(${form({ 'usd-per-month': '100', 'requests-per-minute': '45' }, true)})`);
-  assert.equal(page.dryRuns.length, 1);
-  assert.equal(page.saves.length, 0);
-  assert.ok(page.config.review);
-  await page.run('confirmReview()');
-  assert.equal(page.saves.length, 1);
-  const saved = page.saves[0]['named-clients'][1];
-  assert.equal(saved['codex-usage'], true);
-  assert.equal(saved['usd-per-month'], 100);
-  assert.equal(saved['requests-per-minute'], 45);
-  assert.equal(saved['future-field'], 'keep-me');
-
-  // Clearing Dollars a month removes codex-usage cleanly (never writes false) via review.
-  page.named.limits = withCap.id;
-  await page.run(`saveLimits(${form({ 'usd-per-month': '' }, true)})`);
-  assert.equal(page.dryRuns.length, 2);
-  assert.ok(page.config.review);
-  await page.run('confirmReview()');
-  assert.equal(page.saves.length, 2);
-  const cleared = page.saves[1]['named-clients'][1];
-  assert.equal(Object.hasOwn(cleared, 'usd-per-month'), false);
-  assert.equal(Object.hasOwn(cleared, 'codex-usage'), false);
+  await page.save('saveLimits', page.form('laptop', 'budget', { 'usd-per-month': '', 'tokens-per-day': '' }));
+  const cleared = page.saves[3]['named-clients'][1];
+  assert.ok(!Object.hasOwn(cleared, 'usd-per-month') && !Object.hasOwn(cleared, 'codex-usage'));
   assert.equal(cleared['future-field'], 'keep-me');
-});
-
-test('review sheet hides diff content in privacy mode when opting into codex-usage', async () => {
-  const withCap = { ...whombat, 'usd-per-month': 100 };
-  const page = clients({ 'named-clients': [withCap] }, { private: true });
-  await page.run(`namedAction('named-codex-usage', '${withCap.id}')`);
-  const html = page.run('configReviewHTML()');
-  assert.ok(html.includes('Hidden while emails and keys are hidden.'));
-  assert.ok(!html.includes(whombat.key) && !html.includes(whombat.label));
 });

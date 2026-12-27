@@ -89,7 +89,7 @@ const S = {
   resetModal: null,
   push: { loaded: false, loading: false, status: null, endpoint: null, busy: false, msg: null, later: false }, // Config, Notifications and the overview's prompt
   config: { values: null, saved: null, defaults: {}, revision: '', path: '', ignored: [], restart_fields: [],
-    msg: null, busy: false, loading: false, section: 'clients', provider: 'claude', oauthProvider: 'claude',
+    msg: null, busy: false, loading: false, q: '', hit: null, go: null, provider: 'claude', oauthProvider: 'claude',
     errors: {}, opens: {}, secrets: {}, reloadConfirm: false, reveal: false, raw: { text: null, saved: null, revision: '', loading: false }, named: namedIdle(),
     webhooks: { draft: '', error: '', testing: null, results: {} }, review: null, clientUsage: null, clientUsageAt: 0 },
   play: null, // what is being tried in a model's panel (playground.js): drafts and last result
@@ -633,6 +633,7 @@ function flushRequests() {
   }
   if (showsRoutes()) patchModelFailures();
   if (on(S.drawer)) loadActivity(S.drawer);
+  if (typeof clientsRequests === 'function') clientsRequests(logs);
 }
 
 function usageState(r) {
@@ -1278,7 +1279,7 @@ function codexUsageOriginSafe(origin) {
 // A copyable/downloadable configuration for the selected public model ID. Known
 // provider metadata is kept; unknown limits are omitted rather than guessed.
 function snippet(kind, key = null, modelId = null) {
-  const origin = location.origin;
+  const origin = S.setupOrigin || location.origin; // another computer's way in (setupFor in clients.js)
   const keyed = !!key || S.overview.client_keys.length > 0 || S.overview.named_clients > 0;
   const token = key || (keyed ? 'your-client-key' : 'fbx_local');
   const model = setupModel(kind, key, modelId);
@@ -1881,12 +1882,12 @@ function detWatchHTML(a) {
     const where = esc(watchWhere(a));
     const read = w.read_at ? `${esc(when(w.read_at))} · ${esc(ago(w.read_at))}` : 'Not yet';
     const old = w.numbers_read_at && w.numbers_read_at !== w.read_at ? `<div class="kv"><span>Numbers from</span><span>${esc(ago(w.numbers_read_at))}</span></div>` : '';
-    const note = w.revoked ? `<p class="errline" style="margin:8px 0 0">The collector ${where} was revoked, so its readings are no longer taken.</p>`
-      : w.state === 'signed_out' ? `<p class="errline" style="margin:8px 0 0">agy on ${where} has no Google sign-in. Run agy there once and sign in.</p>`
+    const note = w.revoked ? `<p class="note err" style="margin:8px 0 0">The collector ${where} was revoked, so its readings are no longer taken.</p>`
+      : w.state === 'signed_out' ? `<p class="note err" style="margin:8px 0 0">agy on ${where} has no Google sign-in. Run agy there once and sign in.</p>`
       : w.state === 'unavailable' ? `<p class="meta warn" style="margin:8px 0 0">agy on ${where} gave no quota on its last try. The collector tries again every few minutes.</p>`
       : !w.state ? `<p class="meta" style="margin:8px 0 0">Waiting for the first reading. Run the collector on ${where} with <code>--antigravity-quota</code>.</p>` : '';
     const stop = S.watchConfirm === a.id
-      ? `<div class="u-confirm" role="alert" style="margin-top:10px"><span class="meta">Stop watching? The account stays switched off until someone signs in to it again.</span><div class="acct-actions" style="margin-top:8px"><button class="btn ghost" type="button" data-act="watch-cancel">Keep</button><button class="btn danger" type="button" data-act="watch-unlink" data-id="${esc(a.id)}">Stop watching</button></div></div>`
+      ? `<div class="u-confirm" role="alert" style="margin-top:10px"><span class="meta">Stop watching? The account stays switched off until someone signs in to it again.</span><div class="actions" style="margin-top:8px"><button class="btn ghost" type="button" data-act="watch-cancel">Keep</button><button class="btn danger" type="button" data-act="watch-unlink" data-id="${esc(a.id)}">Stop watching</button></div></div>`
       : `<button class="btn" type="button" data-act="watch-unlink-ask" data-id="${esc(a.id)}" style="margin-top:10px">Stop watching</button>`;
     const inst = w.account_key && w.account_key !== 'antigravity' ? `<div class="kv"><span>Instance</span><span class="mono fg2">${esc(w.account_key)}</span></div>` : '';
     return `<section class="block" aria-label="Where its limits come from"><h3>Where its limits come from</h3>
@@ -1939,7 +1940,7 @@ function detSigninHTML(a) {
   const more = (a.models || []).length - models.length;
   const kv = (list) => list.map(([k, v]) => `<div class="kv"><span>${k}</span><span>${esc(v)}</span></div>`).join('');
   return `<div>${kv(rows)}${manageRowHTML(a)}${billingRowHTML(a)}${kv(after)}
-      <div class="kv col"><span>Stored in</span><span class="mono fg2" style="font-size:12px;word-break:break-all">${esc(storedIn(a))}</span></div>
+      ${a.kind === 'api-key' ? `<div class="kv"><span>Address, models, headers</span><a class="link" href="${esc(providerKeyHash(a))}">Change in Settings</a></div>` : ''}<div class="kv col"><span>Stored in</span><span class="mono fg2" style="font-size:12px;word-break:break-all">${esc(storedIn(a))}</span></div>
       <div class="kv col" style="gap:6px"><span>Serves</span><span class="chipset">${models.map((m) => `<span class="idchip static">${esc(m)}</span>`).join('')}${more > 0 ? `<span class="idchip static">+${more} more</span>` : ''}${models.length ? '' : '<span class="dim">No models</span>'}</span></div></div>`;
 }
 
@@ -2692,7 +2693,7 @@ document.addEventListener('click', (e) => {
     case 'close-side': return closeSide();
     case 'back-side': return backSide();
     case 'open-client': return SIDES.client ? openSide('client', id) : (location.hash = '#/clients');
-    case 'client-spending': closeSide({ route: true }); return usageOpenClient(id);
+    case 'client-spending': return openNamedClientUsage(id);
     case 'go': location.hash = id; return;
     case 'show-failed':
       return openRequests({ show: 'errors', acc: id || null });
@@ -3048,7 +3049,7 @@ function parseHash() {
   try { sub = rest.length ? decodeURIComponent(rest.join('/')) || null : null; } catch {}
   let side = null;
   if (route === 'accounts') { route = 'overview'; if (sub) side = { kind: 'account', id: sub }; sub = null; }
-  if (route === 'config' && sub === 'clients') { route = 'clients'; sub = null; }
+  if (route === 'config' && ['clients', 'models'].includes(sub)) { route = sub; sub = null; }
   if (route === 'clients' && sub) side = { kind: 'client', id: sub };
   if (route === 'models' && sub) side = { kind: 'model', id: sub };
   return { route: ROUTES.includes(route) ? route : 'overview', sub: route === 'config' ? sub : null, side, query: new URLSearchParams(query) };
@@ -3074,7 +3075,7 @@ function onRoute() {
   routedQuery = query.toString();
   if (route === 'requests') readRequestsHash(query);
   if (route === 'config') {
-    if (S.sub && CONFIG_SECTIONS.some(([id]) => id === S.sub) && !(S.config.section === 'yaml' && S.sub !== 'yaml' && rawDirty())) S.config.section = S.sub;
+    settingsGo(sub);
   } else if (from === 'config') Object.assign(S.config, { msg: null, reveal: false });
   if (route !== 'clients') S.config.named = namedIdle();
   if (route === 'models' && S.overview && (S.routesStale || !S.routes)) loadRoutes();
@@ -3180,7 +3181,7 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
   S.route = route;
   S.sub = sub;
   if (route === 'requests') readRequestsHash(query);
-  if (route === 'config' && sub && CONFIG_SECTIONS.some(([id]) => id === sub)) S.config.section = sub;
+  if (route === 'config') settingsGo(sub);
 }
 installPullToRefresh();
 boot();
