@@ -72,7 +72,6 @@ const S = {
   addModel: null, // { provider, picked, model, msg, err } while the Add a model panel is open
   modelUse: null, // model id -> its requests and speed in the last 30 days (models.js)
   modelUseAt: 0,
-  modelRulesError: null, // why the configuration couldn't be read for the Models page
   fallback: null, // the fallback being edited in its panel (models.js)
   drawer: null, // the account in the side panel
   palette: null, // { q, i, opener }
