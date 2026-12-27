@@ -46,7 +46,7 @@ test('multiple roots, collector progress and labels stay clear and private in th
   assert.ok(html.includes('Private &lt;laptop&gt;') && !html.includes('Private <laptop>'));
   assert.ok(html.includes('total historical coverage unknown'));
   assert.ok(html.includes('keeps the time it happened, not the time it was imported'));
-  assert.ok(!html.includes('Earlier writer sessions recorded'));
+  assert.ok(!html.includes('Past recording issues'));
   d.run('Usage.dim = "client"');
   assert.ok(d.run('usageHTML()').includes('Private &lt;laptop&gt;'));
   d.run('S.private = true'); html = d.run('usageHTML() + usageCollectionHTML()');
@@ -1130,6 +1130,32 @@ test('what stops the counting is said on the page, with the way to it', () => {
   assert.doesNotMatch(off, /role="alert"/);
   d.seed({ status: { health: { state: 'healthy' } }, error: '' });
   assert.equal(d.run('usageNoticesHTML()').trim(), '');
+});
+
+test('past recording issues keep their own counts and date beside live recording health', () => {
+  const d = dashboard();
+  const started = Date.parse('2026-11-13T23:15:00Z');
+  const health = {
+    state: 'healthy', dropped: 0, rejected: 0, writer_errors: 0,
+    historical_gap: { dropped: 4, rejected: 0, writer_errors: 1 }, last_gap_session_started_at_ms: started,
+  };
+  d.seed({ timezone: 'Europe/Amsterdam', status: { health } });
+  let html = d.run('usageCollectionHTML()');
+  assert.match(html, /dot ok.*Healthy/);
+  assert.match(html, /Past recording issues[\s\S]*4 records dropped[\s\S]*1 write error</);
+  assert.ok(html.includes('Last affected session started ' + helpers.timeText(started, 'Europe/Amsterdam', 'timestamp')));
+  assert.doesNotMatch(html, /notice warn|Everything is recorded|0 records rejected/);
+  assert.equal(d.run('usageNoticesHTML()').trim(), '');
+  for (const key of ['dropped', 'rejected', 'writer_errors']) {
+    d.seed({ status: { health: { ...health, state: 'degraded', [key]: 1 } } });
+    assert.match(d.run('usageNoticesHTML()'), /Some usage may be missing/);
+    assert.match(d.run('usageCollectionHTML()'), /dot warn[\s\S]*Past recording issues/);
+  }
+  // An older server may only send counters. Keep recovery warnings separate.
+  d.seed({ status: { health: { state: 'degraded', recovery_warning: 'unclosed', historical_gap: { rejected: 1 } } } });
+  html = d.run('usageCollectionHTML()');
+  assert.match(html, /notice warn[\s\S]*concurrent writer[\s\S]*1 record rejected/);
+  assert.doesNotMatch(html, /Last affected session|Invalid Date/);
 });
 
 test('the usage history repaints itself wherever it is, but not under someone typing', () => {

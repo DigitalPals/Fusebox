@@ -32,6 +32,14 @@ class KeeperRetirement(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             retirement.require_recent_proxy_capture({"items": []}, now)
 
+    def test_healthy_writer_does_not_authorize_retirement_after_historical_loss(self):
+        gap = {"dropped": 0, "rejected": 0, "writer_errors": 0}
+        health = {"state": "healthy", "written": 1, "last_commit_at_ms": 900_000, "historical_gap": gap}
+        retirement.require_native_capture({"health": health}, 1_000_000)
+        for key in gap:
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "historical gaps"):
+                retirement.require_native_capture({"health": {**health, "historical_gap": {**gap, key: 1}}}, 1_000_000)
+
     def test_native_capture_is_rechecked_after_backup_before_disabling_service(self):
         with mock.patch("sys.argv", ["retire", "--apply", "--base-url", "https://proxy.invalid:8317"]), \
                 mock.patch.object(retirement.os, "geteuid", return_value=0), \

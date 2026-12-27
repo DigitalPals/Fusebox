@@ -35,6 +35,9 @@ test('the browser language picks Chinese, and a saved choice wins', () => {
 test('exact strings, patterns and dates translate', () => {
   const { tr } = load().FUSEBOX_I18N;
   assert.equal(tr('Overview'), '概览');
+  assert.equal(tr('Past recording issues'), '以往的记录问题');
+  assert.equal(tr('4 records dropped · 1 record rejected · 1 write error'), '丢弃了 4 条记录 · 拒绝了 1 条记录 · 1 次写入错误');
+  assert.equal(tr('Last affected session started 2026/11/13 17:06:00.'), '最近受影响的记录时段始于 2026/11/13 17:06:00。');
   assert.equal(tr('Some accounts are still being checked; results will appear automatically.'), '部分账号仍在检查中；结果将自动显示。');
   assert.equal(tr('  Accounts '), '  账号 ', 'surrounding space is kept');
   assert.equal(tr('Copy gpt-6-astra'), '复制 gpt-6-astra');
