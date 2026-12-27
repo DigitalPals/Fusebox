@@ -175,3 +175,15 @@ test('blocked client budget explanations translate cleanly into Chinese', () => 
   );
 });
 
+
+test('Home, limits and forecasts read as Chinese', () => {
+  const { tr } = load().FUSEBOX_I18N;
+  assert.equal(tr('Running, but 7 things need you'), '正在运行，但有 7 件事需要你处理');
+  assert.equal(tr('ops@example.com will likely be the first to run out, about Mon 14:00.'), 'ops@example.com 可能最先用完，大约在 周一 14:00。');
+  assert.equal(tr('$15.63 today, likely $23 by midnight'), '今天 $15.63，到午夜可能达到 $23');
+  assert.equal(tr('Likely 17% left by then'), '届时可能剩余 17%');
+  assert.equal(tr('Runs out about Mon 14:00'), '大约 周一 14:00 用完');
+  assert.equal(tr('resets Wed 00:50'), '周三 00:50 重置');
+  assert.equal(tr('A usual Sunday is $17, so today is busier.'), '平常的星期日是 $17，所以今天更忙。');
+  assert.equal(tr('ci@example.com was signed out of ChatGPT'), 'ci@example.com 已从 ChatGPT 退出登录');
+});
