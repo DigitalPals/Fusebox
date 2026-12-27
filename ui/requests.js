@@ -476,7 +476,7 @@ function requestBodyHTML(id) {
     ${cache ? foldHTML('request|cache', 'Prompt cache', `<div class="q-cache">${cache}</div>`) : ''}</div>`;
 }
 
-function requestAttemptHTML(t) {
+function requestAttemptHTML(t, showModel) {
   const account = accountById(t.account_id);
   const label = account ? acctLabel(account) : goneAccount(t.account) || '—';
   const transport = { http: 'HTTP', sse: 'HTTP stream', ws: 'WebSocket', connect_rpc: 'Connect RPC' }[t.transport];
@@ -484,7 +484,7 @@ function requestAttemptHTML(t) {
   const failure = { upstream_connect: 'Connection failed', upstream_send: 'Send failed', upstream_stalled: 'Timed out',
     upstream_empty_completion: 'Empty response', account_busy: 'Account busy', credential_refresh: 'Sign-in failed' }[t.failure];
   const result = t.status === 499 ? 'Cancelled' : failure || (t.status >= 400 ? 'Failed' : t.status ? 'Done' : '');
-  const detail = [transport || (t.status ? 'Before sending' : ''), target, result, t.status]
+  const detail = [showModel && t.model, transport || (t.status ? 'Before sending' : ''), target, result, t.status]
     .filter(Boolean).map((part) => `<span>${esc(part)}</span>`).join(' · ');
   return `<li><span data-no-i18n>${esc(label)}</span>${t.reason ? ` <span class="dim">${esc(routingReason(t.reason))}</span>` : ''}
     ${detail ? `<div class="meta">${detail}</div>` : ''}</li>`;
@@ -492,7 +492,9 @@ function requestAttemptHTML(t) {
 
 function requestRouteHTML(r, warning) {
   const kind = { images: 'Image', video: 'Video', ws: 'WebSocket', collector: 'T3 Code (collector)' }[r.transport] || '';
-  const tried = (r.routing_attempts || []).map(requestAttemptHTML).join('');
+  const attempts = r.routing_attempts || [];
+  const showModel = !S.private && new Set(attempts.map(t => t.model).filter(Boolean)).size > 1;
+  const tried = attempts.map(t => requestAttemptHTML(t, showModel)).join('');
   const count = Math.max(r.attempts || 0, r.routing_attempts?.length || 0);
   const source = r.session_source ? SESSION_SOURCE[r.session_source] : '';
   return `${pairsHTML([

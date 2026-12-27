@@ -308,15 +308,15 @@ test('the filters are in the address and come back from it; what is typed is not
 test('retry details use the transport and result of each attempt and hide destinations in private mode', () => {
   const d = dashboard();
   Object.assign(d.record(200, 'complete', 12), { account: 'Work', attempts: 1, routing_attempts: [
-    { account: 'Personal', destination: 'chatgpt.com', transport: 'ws', status: 429 },
-    { account: 'Work', destination: 'api.openai.com', transport: 'sse', status: 200 },
+    { account: 'Personal', model: 'gpt-gone', destination: 'chatgpt.com', transport: 'ws', status: 429 },
+    { account: 'Work', model: 'gpt-up', destination: 'api.openai.com', transport: 'sse', status: 200 },
   ] });
   const html = d.panel();
-  assert.match(html, /WebSocket.*chatgpt\.com.*Failed.*429/);
-  assert.match(html, /HTTP stream.*api\.openai\.com.*Done.*200/);
+  assert.match(html, /gpt-gone.*WebSocket.*chatgpt\.com.*Failed.*429/);
+  assert.match(html, /gpt-up.*HTTP stream.*api\.openai\.com.*Done.*200/);
   assert.match(html, /It took two tries/);
   d.S.private = true;
-  assert.doesNotMatch(d.panel(), /chatgpt\.com|api\.openai\.com/);
+  assert.doesNotMatch(d.panel(), /gpt-gone|gpt-up|chatgpt\.com|api\.openai\.com/);
   assert.match(d.panel(), /WebSocket.*429/);
   d.S.private = false;
   Object.assign(d.S.requests[0].routing_attempts[0], { destination: 'custom', status: 502, failure: 'upstream_connect' });

@@ -913,11 +913,20 @@ async fn native_turn(
         // Switched on since it was picked: HTTP finds a route that keeps the residency.
         return Native::Fallback("siwc_residency");
     }
+    // A selected account can fail before opening a socket. Keep the reason
+    // with the HTTP fallback, without counting an upstream send.
+    let mut before_send = |status, failure| {
+        let mut attempt = crate::state::RoutingAttempt::selected(&selected);
+        attempt.status = Some(status);
+        attempt.failure = Some(failure);
+        recovery.routes.push(attempt);
+    };
     // The grant is checked every turn, on a reused socket too: one refused, paused or
     // unbound since the socket opened no longer serves, and one due is renewed first. This
     // happens before the turn waits for a slot: a renewal never holds one.
     if siwc && crate::siwc::ready(app, &acct).await.is_err() {
         sess.close_upstream("siwc_unavailable").await;
+        before_send(401, "credential_refresh");
         return Native::Fallback("siwc_unavailable");
     }
     // Read before the token, so a renewal after this only makes the next turn reconnect.
@@ -949,6 +958,7 @@ async fn native_turn(
         let others = [acct.id.clone()];
         if !kept && proxy::another_slot_free(app, &cfg, &model, only.as_ref(), &others, codex_client) {
             recovery.skip = Some(acct.id.clone());
+            before_send(429, "account_busy");
             return Native::Fallback("account_busy");
         }
         let message = format!(
@@ -973,6 +983,7 @@ async fn native_turn(
     if !reuse {
         sess.close_upstream("account_changed").await;
         if !siwc && crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), false).await.is_err() {
+            before_send(401, "credential_refresh");
             return Native::Fallback("oauth_refresh");
         }
         let token = if siwc {
@@ -984,6 +995,7 @@ async fn native_turn(
             }
         };
         if siwc && token.is_none() {
+            before_send(401, "credential_refresh");
             return Native::Fallback("siwc_unavailable");
         }
         let service_tier = body["service_tier"].as_str();

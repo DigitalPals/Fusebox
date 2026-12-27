@@ -869,8 +869,8 @@ impl Tracker {
         }
     }
 
-    pub(crate) fn embedding_route(&mut self, acct: &Account, url: &str) {
-        self.log.routing_attempts.push(RoutingAttempt::new(acct));
+    pub(crate) fn embedding_route(&mut self, acct: &Account, model: &str, url: &str) {
+        self.log.routing_attempts.push(RoutingAttempt::new(acct, model));
         self.upstream(RoutingAttempt::destination(url), "http");
     }
 

@@ -327,6 +327,13 @@ async fn media_gateway_timeouts_do_not_repeat_work_on_another_account() {
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT, "{path}");
         assert_eq!(response.json::<Value>().await.unwrap()["error"]["message"], "generation still running");
         assert_eq!(*s.mock.calls.lock(), [("a".into(), model.into())], "{path} repeated an ambiguous generation");
+        let routes = last_request(&s).routing_attempts;
+        assert_eq!(routes.len(), 1, "{path}");
+        assert_eq!(
+            (routes[0].destination, routes[0].transport, routes[0].status),
+            (Some("custom"), Some("http"), Some(504)),
+            "{path}"
+        );
     }
 }
 
@@ -720,9 +727,15 @@ async fn model_groups_move_on_and_background_calls_go_elsewhere() {
     {
         let recent = s.app.stats.recent.lock();
         let routes = &recent.back().unwrap().routing_attempts;
+        assert_eq!(routes.first().unwrap().model.as_deref(), Some("gpt-gone"));
+        assert_eq!(routes.last().unwrap().model.as_deref(), Some("gpt-up"));
         assert_eq!(routes.first().unwrap().status, Some(404));
         assert_eq!(routes.last().unwrap().status, Some(200));
         assert_eq!(routes.last().unwrap().transport, Some("sse"));
+    }
+    let acct = s.app.pool.all().remove(0);
+    for sensitive in ["projects/tenant/models/custom", "https://private.example/path", "other?key=secret"] {
+        assert!(crate::state::RoutingAttempt::new(&acct, sensitive).model.is_none());
     }
     // The group is listed for clients.
     let models: Value = reqwest::Client::new()
@@ -2552,6 +2565,11 @@ async fn embedding_failover_to_google_records_each_attempt_once() {
     assert_eq!(status, 200);
     let log = last_request(&s);
     assert_eq!((log.attempts, log.chunks, log.input_tokens), (2, 1, 6));
+    let routes = &log.routing_attempts;
+    assert_eq!(routes.iter().map(|a| a.status).collect::<Vec<_>>(), [Some(503), Some(200)]);
+    assert!(routes.iter().all(|a| a.destination == Some("custom")
+        && a.transport == Some("http")
+        && a.model.as_deref() == Some("text-embedding-005")));
     let store = s.app.usage.as_ref().unwrap();
     store.flush().await.unwrap();
     // The failed OpenAI-shaped attempt keeps no usage; Vertex's chunk records its own.

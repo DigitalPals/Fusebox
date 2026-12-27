@@ -735,6 +735,7 @@ impl<'a> Sharing<'a> {
 #[derive(Debug, Clone, Serialize)]
 pub struct RoutingAttempt {
     pub account_id: String,
+    pub model: Option<String>,
     pub account: String,
     pub reason: &'static str,
     pub previous_account: Option<String>,
@@ -747,9 +748,13 @@ pub struct RoutingAttempt {
 }
 
 impl RoutingAttempt {
-    pub fn new(account: &crate::accounts::Account) -> Self {
+    pub fn new(account: &crate::accounts::Account, model: &str) -> Self {
+        // A custom route can use a path as a model. Only keep plain model IDs.
+        let plain = (1..=128).contains(&model.len())
+            && model.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b':'));
         Self {
             account_id: account.id.clone(),
+            model: plain.then(|| model.to_owned()),
             account: account.label.clone(),
             reason: "",
             previous_account: None,
@@ -764,7 +769,7 @@ impl RoutingAttempt {
         Self {
             reason: selection.reason,
             previous_account: selection.previous_account.clone(),
-            ..Self::new(&selection.account)
+            ..Self::new(&selection.account, &selection.model)
         }
     }
 

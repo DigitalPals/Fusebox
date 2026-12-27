@@ -641,7 +641,7 @@ async fn request(
     tracker: &mut Tracker,
 ) -> Result<Value, (u16, Value)> {
     tracker.attempt(acct);
-    tracker.embedding_route(acct, url);
+    tracker.embedding_route(acct, model, url);
     if let Some(c) = tracker.usage_tap() {
         c.model(model);
     }
@@ -703,7 +703,7 @@ async fn google(
     } else {
         5
     };
-    tracker.embedding_route(acct, &url);
+    tracker.embedding_route(acct, model, &url);
     let mut jobs = texts.chunks(limit).enumerate().map(|(index, chunk)| {
         let mut req = if vertex {
             json!({"instances":chunk.iter().map(|t|json!({"content":t})).collect::<Vec<_>>(),"parameters":{"autoTruncate":false}})
