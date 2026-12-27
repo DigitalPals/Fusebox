@@ -13,7 +13,7 @@ function load() {
     S: { play: null, models: [{ id: 'claude-sonnet-5-5', provider: 'claude' }, { id: 'gemini-3.8-flash', provider: 'gemini' }], accounts: [], requests: [], config: { values: null }, key: '', private: false },
     PROVIDER: { claude: 'Claude', codex: 'Codex' }, HIDDEN: '••', DROPPED_CONTROL: { verbosity_unsupported: 'Verbosity' },
     esc: (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
-    isErr: (r) => r.status >= 400, who: (s) => s, hideEmails: (s) => s, acctLabel: (a) => a.label,
+    isErr: (r) => r.status >= 400, who: (s) => s, hideEmails: (s) => s, privateText: (s) => String(s ?? ''), acctLabel: (a) => a.label,
     fmt: (n) => String(n), tokRate: (n, t) => Math.round(n * 1000 / t),
     ms: (n) => `${n} ms`,
     foldHTML: (id, title, body) => `<details><summary>${title}</summary>${body}</details>`,

@@ -23,7 +23,7 @@ function dashboard(options = {}) {
   const indicator = { hidden: true, style: { setProperty() {} }, classList: { toggle() {} } };
   const modal = { open: false, showModal() { this.open = true; }, close() { this.open = false; } };
   const buttons = [{ disabled: false }, { disabled: false }];
-  const state = { dirty: false, rawDirty: false };
+  const state = { dirty: false, rawDirty: false, drafts: false, models: false };
   const body = {};
   const element = (extra = {}) => ({ closest: () => false, parentElement: body, scrollHeight: 0, clientHeight: 0, scrollWidth: 0, clientWidth: 0, ...extra });
   const target = element();
@@ -46,7 +46,7 @@ function dashboard(options = {}) {
     AbortController,
     mob: () => true,
     configDirty: () => state.dirty,
-    rawDirty: () => state.rawDirty,
+    rawDirty: () => state.rawDirty, draftsWaiting: () => state.drafts, modelEditsWaiting: () => state.models,
     location: { reload: () => { calls.reload++; } },
     toast: (text) => calls.toasts.push(text),
     fetch: (...args) => { calls.fetch++; calls.fetchArgs = args; return options.fetch ? options.fetch(...args) : Promise.resolve({ ok: true }); },
@@ -220,7 +220,7 @@ test('offline, HTTP failure and timeout keep the dashboard and allow retry', asy
 });
 
 test('unsaved Config and YAML require explicit discard; cancel leaves the unload guard intact', async () => {
-  for (const key of ['dirty', 'rawDirty']) {
+  for (const key of ['dirty', 'rawDirty', 'drafts', 'models']) {
     const d = dashboard();
     d.state[key] = true;
     await d.context.refreshPage();

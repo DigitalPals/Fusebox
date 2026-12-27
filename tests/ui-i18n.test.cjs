@@ -87,7 +87,7 @@ test('page refresh gestures and the discard confirmation read in Chinese', () =>
   assert.equal(tr('Release to refresh'), '松开刷新');
   assert.equal(tr('Refreshing…'), '正在刷新…');
   assert.equal(tr('Reload and discard changes?'), '重新加载并放弃更改？');
-  assert.equal(tr('Refreshing the page will discard your unsaved Config changes.'), '刷新页面将放弃尚未保存的配置更改。');
+  assert.equal(tr('Refreshing the page will discard your unsaved settings.'), '刷新页面将放弃尚未保存的配置更改。');
 });
 
 test('quota attribution and the usage database read in Chinese', () => {

@@ -55,7 +55,7 @@ function load() {
   };
   vm.createContext(context);
   const helpers = ['const esc = (v) =>', "const HIDDEN = '", 'const plural = (n, word', 'function fmt(n) {', 'const plain = (s) =>', 'const home = (path)', 'const secret = (key) =>', 'const addrText =', 'const keyText =', 'const EMAIL =', 'const hideEmails =', 'function viaText(s) {', 'function ago(iso) {', 'const liveAgo = (iso) =>', 'function pushDeviceHTML() {', 'function pushDeviceInner() {'].map(piece).join('\n');
-  vm.runInContext(`${helpers}\n${read('home.js')}\n${read('clients.js')}\n${read('config.js')}`, context);
+  vm.runInContext(`${helpers}\nconst privateText = (s) => String(s ?? '');\nconst ownAddress = () => location.host;\n${read('home.js')}\n${read('clients.js')}\n${read('config.js')}`, context);
   vm.runInContext('S.config.named = namedIdle(); window.isSecureContext = true; for (const g of SETTING_GROUPS) S.config.opens[`adv:${g.id}`] = true', context);
   return { S: context.S, run: (code) => vm.runInContext(code, context) };
 }

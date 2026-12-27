@@ -39,6 +39,7 @@ const KEEP_ZONES: usize = 4;
 
 struct Kept {
     zone: String,
+    named: BTreeSet<String>,
     built: Instant,
     past: Arc<Past>,
 }
@@ -56,18 +57,22 @@ impl Cache {
         };
         let today = place.date(now);
         let mut kept = self.0.lock().await;
-        if let Some(k) = kept.iter().find(|k| k.zone == zone && k.past.today == today && k.built.elapsed() < KEEP_FOR) {
+        if let Some(k) = kept
+            .iter()
+            .find(|k| k.zone == zone && k.past.today == today && k.named == named && k.built.elapsed() < KEEP_FOR)
+        {
             return Ok(k.past.clone());
         }
         let (start, end) = past_range(place, today);
         let place = place.clone();
+        let clients = named.clone();
         let past =
-            store.spent(start, end, move |spent| Ok(Arc::new(Past::build(&place, today, &spent, &named)))).await?;
+            store.spent(start, end, move |spent| Ok(Arc::new(Past::build(&place, today, &spent, &clients)))).await?;
         kept.retain(|k| k.zone != zone);
         if kept.len() >= KEEP_ZONES {
             kept.remove(0);
         }
-        kept.push(Kept { zone, built: Instant::now(), past: past.clone() });
+        kept.push(Kept { zone, named, built: Instant::now(), past: past.clone() });
         Ok(past)
     }
 }

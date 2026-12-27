@@ -215,7 +215,7 @@ function modelsHTML() {
   return `<form id="config-form" class="models-page" novalidate aria-label="Models">
     <div class="page-head"><div><h1 class="h-page">Models</h1><p class="lead">Every model your accounts can use. Open one to try it, hide it, or see which account answers next.</p></div><span class="grow"></span><button class="btn" type="button" data-act="add-model">Add a model</button></div>
     <div id="models-note">${removedNoteHTML()}</div>
-    <section class="sec" id="models-fallbacks" aria-labelledby="fallbacks-title"><div class="sec-head"><h2 class="h-sec" id="fallbacks-title">Fallbacks</h2><span class="grow"></span><button class="linkbtn" type="button" data-act="edit-fallback" data-id="">New fallback</button></div>
+    <section class="sec" id="models-fallbacks" aria-labelledby="fallbacks-title"><div class="sec-head"><h2 class="h-sec" id="fallbacks-title">Fallbacks</h2><span class="grow"></span><button class="linkbtn" type="button" data-act="edit-fallback" data-id="">New fallback</button><span id="fallback-new-mark">${newFallbackMark()}</span></div>
       <div class="card m-sets"><div id="models-groups">${groupsCardHTML()}</div><div id="models-background">${backgroundHTML()}</div></div></section>
     <section class="sec" aria-labelledby="all-models-title"><div class="sec-head"><h2 class="h-sec" id="all-models-title">All models</h2><span class="meta" id="models-count">${modelsCountText()}</span><span class="grow"></span>
         <div class="searchbox" id="models-search">${modelSearchHTML()}</div></div>
@@ -256,6 +256,7 @@ function modelsPrivacy() {
 function patchModels() {
   patchChanged('models-note', removedNoteHTML);
   patchChanged('models-groups', groupsCardHTML);
+  patchChanged('fallback-new-mark', newFallbackMark);
   patchChanged('models-count', modelsCountText);
   patchChanged('models-head', modelsHeadHTML);
   patchModelList();
@@ -276,11 +277,13 @@ const isFallback = (name) => Object.hasOwn(fallbacks(), name);
 const chainHTML = (g) => `<span class="chain">${groupModels(g).map((m) => `<span class="idchip static">${esc(m)}</span>`).join(`<span class="dim">${groupBalanced(g) ? 'and' : 'then'}</span>`)}</span>`;
 const fallbackHow = (g) => (groupBalanced(g) ? 'Ask for this name and Fusebox spreads conversations over these.' : 'Ask for this name and Fusebox tries these in order.');
 
+const UNSAVED = '<span class="unsaved">Not saved</span>';
+const newFallbackMark = () => (fallbackDrafts[''] ? UNSAVED : '');
 function groupsCardHTML() {
   const q = S.modelFilter.trim().toLowerCase();
   const groups = Object.entries(fallbacks()).filter(([name, g]) => !q || 'fallbacks'.includes(q) || `${name} ${groupModels(g).join(' ')}`.toLowerCase().includes(q));
   if (!groups.length) return q ? '' : '<p class="m-set meta">Give several models one name, and the next one takes over when a model can’t answer.</p>';
-  return groups.map(([name, g]) => `<div class="m-set"><div class="cell2"><button class="name-btn mono" type="button" data-act="open-side" data-kind="model" data-id="${esc(name)}">${esc(name)}</button><span class="sub">${fallbackHow(g)}</span></div>
+  return groups.map(([name, g]) => `<div class="m-set"><div class="cell2"><button class="name-btn mono" type="button" data-act="open-side" data-kind="model" data-id="${esc(name)}">${esc(name)}</button><span class="sub">${fallbackHow(g)}</span>${fallbackDrafts[name] ? UNSAVED : ''}</div>
     <button class="linkbtn" type="button" data-act="edit-fallback" data-id="${esc(name)}" aria-label="Edit ${esc(name)}">Edit</button>${chainHTML(g)}</div>`).join('');
 }
 
@@ -348,7 +351,7 @@ function modelRowHTML(r) {
   const now = modelNow(r.id);
   const state = now.next ? `<span class="dim">Next: <span>${esc(acctLabel(now.next))}</span></span>` : `<span class="${now.cls}">${esc(now.short)}</span>`;
   const only = r.prefix ? `<span class="sub">only accounts with ${esc(r.prefix)}/</span>` : '';
-  const tags = `${r.target ? `<span class="sub">short for <span class="mono">${esc(r.target)}</span></span>` : ''}${only}${r.added ? '<span class="tag">Added by you</span>' : ''}`;
+  const tags = `${r.target ? `<span class="sub">short for <span class="mono">${esc(r.target)}</span></span>` : ''}${only}${r.added ? '<span class="tag">Added by you</span>' : ''}${fixDrafts[r.id] ? UNSAVED : ''}`;
   return `<li><button class="m-row" type="button" data-act="open-side" data-kind="model" data-id="${esc(r.id)}"><span class="m-id"><span class="mono">${esc(r.id)}</span>${tags}</span>
     <span class="m-next">${r.fails >= 3 ? `<span class="err">Failed ${r.fails} times this hour</span>` : state}</span><span class="chev" aria-hidden="true">${ICON.chev}</span></button></li>`;
 }
@@ -496,6 +499,7 @@ let ruleSaving = false;
 async function saveRule(edit, text, { about = null, was = null } = {}) {
   const c = S.config;
   if (ruleSaving || c.busy) throw new Error('Another change is being saved. Try again in a moment.');
+  if (rawDirty()) throw new Error('You changed the settings file and didn’t save it yet. Save or undo that first, under Settings.');
   ruleSaving = true;
   const newest = (values) => { if (S.routes) S.routes.groups = configClone(values['model-groups'] || {}); };
   const read = async () => {
@@ -761,6 +765,7 @@ async function removeModel(id, provider) {
   try {
     await api('/models/added', { method: 'DELETE', body: JSON.stringify({ provider, model: id }) });
     if (S.side?.kind === 'model' && S.side.id === id) { if (S.sideBack.length) backSide(); else closeSide(); }
+    delete fixDrafts[id];
     toast(`Removed ${id}`);
     addedModelsChanged((values) => {
       const all = values['extra-models'] || {};
@@ -780,13 +785,28 @@ const fallbackIn = (groups, name) => plainFallback(groups && Object.hasOwn(group
 const fallbackDraft = (id, g = fallbackIn(fallbacks(), id)) => ({ id, name: id, models: [...(g?.models || [])], balance: !!g?.balance, add: '', err: '', busy: false, confirm: false, conflict: null, seen: id ? { [id]: g } : {} });
 const fallbackTouched = (f) => f.name !== f.id || !!f.add || !sameValue({ models: f.models, balance: f.balance }, f.id ? f.seen[f.id] : { models: [], balance: false });
 
+// Changes to a fallback, by its name ('' for a new one), whose panel was closed before they
+// were saved: they are there when it is opened again. Cancel and Save end them.
+const fallbackDrafts = {};
 SIDES.fallback = {
   title: (id) => (id ? `Edit <span class="mono">${esc(id)}</span>` : 'New fallback'),
   sub: () => 'One name for several models',
-  open: (id) => { if (S.fallback?.id !== id) S.fallback = fallbackDraft(id); },
-  close: () => { S.fallback = null; },
+  open: (id) => {
+    if (S.fallback?.id !== id) S.fallback = fallbackDrafts[id] || fallbackDraft(id);
+    delete fallbackDrafts[id];
+    S.fallback.confirm = false;
+  },
+  close: () => {
+    const f = S.fallback;
+    if (f && !f.done && (f.busy || f.conflict || fallbackTouched(f))) fallbackDrafts[f.id] = f;
+    S.fallback = null;
+    if (S.route === 'models') patchModels();
+  },
   // Removed somewhere else: what was changed here stays, to decide about.
-  gone: (id) => !!id && !isFallback(id) && !(S.fallback?.id === id && (S.fallback.busy || S.fallback.conflict || fallbackTouched(S.fallback))),
+  gone: (id) => {
+    const f = S.fallback?.id === id ? S.fallback : fallbackDrafts[id];
+    return !!id && !isFallback(id) && !(f && (f.busy || f.conflict || fallbackTouched(f)));
+  },
   keep: () => { fallbackMoved(); return true; }, // it repaints itself, so what is typed stays
   body: () => `<div id="fallback-root">${fallbackFormHTML()}</div>`,
 };
@@ -842,7 +862,7 @@ function openFallback(id) {
   if (!id) $('#fallback-name')?.focus();
 }
 const patchFallback = () => patch('fallback-root', fallbackFormHTML);
-const leaveFallback = () => (S.sideBack.length ? backSide() : closeSide());
+const leaveFallback = () => { S.fallback.done = true; return S.sideBack.length ? backSide() : closeSide(); };
 
 function addToFallback() {
   const f = S.fallback;
@@ -893,7 +913,11 @@ async function storeFallback(act, change, text, name) {
       { about: (values) => names.map((n) => fallbackIn(values['model-groups'], n)), was: names.map((n) => (Object.hasOwn(f.seen, n) ? f.seen[n] : null)) });
     // The panel under this one is about the fallback by its old name.
     S.sideBack = S.sideBack.filter((s) => name || !(s.kind === 'model' && s.id === f.id)).map((s) => (s.kind === 'model' && s.id === f.id ? { ...s, id: name } : s));
-    if (S.fallback === f && S.side?.kind === 'fallback') leaveFallback();
+    if (S.fallback === f && S.side?.kind === 'fallback') return leaveFallback();
+    // Its panel was closed, or another one is over it, by now: it is done all the same.
+    if (fallbackDrafts[f.id] === f) delete fallbackDrafts[f.id];
+    if (S.fallback === f) { S.fallback = null; S.sideBack = S.sideBack.filter((s) => s.kind !== 'fallback'); renderSide(); }
+    if (S.route === 'models') patchModels();
     return;
   } catch (e) {
     if (e instanceof RuleConflict) {
@@ -903,7 +927,7 @@ async function storeFallback(act, change, text, name) {
     } else f.err = e.message;
   }
   f.busy = false;
-  if (S.fallback !== f) return;
+  if (S.fallback !== f || S.side?.kind !== 'fallback') return toast(`${f.name.trim()} was not saved. Open it to see why.`);
   patchFallback();
   $('#fallback-conflict')?.scrollIntoView({ block: 'nearest' });
 }
@@ -942,7 +966,9 @@ SIDES.model = {
     loadModelRules();
     loadModelUse();
   },
-  close: () => { closePlay(); fixConflict = null; offerMoved = null; },
+  close: (id) => { keepFix(id); closePlay(); fixConflict = null; offerMoved = null; if (S.route === 'models') patchModels(); },
+  cover: (id) => keepFix(id),
+  drawn: (id) => restoreFix(id),
   // Its parts repaint one by one, so an answer coming in and what is typed stay as they are.
   keep: (id) => { patchModelSide(id); return true; },
   body: (id) => `<div class="side-parts">${modelSideParts().map(([part, fn]) => `<div id="${part}">${fn(id)}</div>`).join('')}</div>`,
@@ -966,7 +992,7 @@ function patchModelSide(id) {
   if (S.play) patchChanged('play-client-box', playClientHTML);
   if (S.config.saved) $('#md-fix [type="submit"]')?.removeAttribute('disabled');
 }
-const formTouched = (form) => !!form && [...form.elements].some((el) => (el.options ? [...el.options].some((o) => o.selected !== o.defaultSelected && (o.defaultSelected || el.selectedIndex > 0)) : el.name && el.value !== el.defaultValue));
+const formTouched = (form) => !!form?.elements && [...form.elements].some((el) => (el.options ? [...el.options].some((o) => o.selected !== o.defaultSelected && (o.defaultSelected || el.selectedIndex > 0)) : el.name && el.value !== el.defaultValue));
 const canTry = (id) => modelListed(id) || isFallback(id);
 
 // Why it can't answer now, or why it is gone.
@@ -987,7 +1013,7 @@ function modelNowHTML(id) {
 function modelFailuresHTML(id) {
   const list = failuresByModel()[id] || [];
   if (!list.length) return '';
-  const why = String(who(list[0].error || '')).replace(/^\d{3}[^:]*:\s*/, '').slice(0, 160);
+  const why = privateText(list[0].error || '').replace(/^\d{3}[^:]*:\s*/, '').slice(0, 160);
   return `<section class="notice${list.length >= 3 ? ' bad' : ''}"><div class="cell2"><span>${list.length === 1 ? 'Failed once in the last hour' : `Failed ${list.length} times in the last hour`}</span><span class="note"><span>Last: ${list[0].status}</span>${why ? ` · <span>${esc(why)}</span>` : ''}</span></div><button class="btn sm" type="button" data-act="view-model" data-id="${esc(id)}">See requests</button></section>`;
 }
 
@@ -1107,7 +1133,7 @@ function modelFixHTML(id) {
   return foldHTML('model|fix', 'Correct what it can do', `<p class="note">For when the provider says nothing, or gets it wrong. Tools read this; it doesn’t change the model.</p>
     <div id="md-fix-conflict">${fixConflictHTML(id)}</div>
     <form class="m-fix" data-form="model-fix" data-id="${esc(id)}" data-was="${esc(JSON.stringify(own))}">${number('context_window', 'Room for a conversation (tokens)')}${number('max_output_tokens', 'Longest answer (tokens)')}${images}${tools}
-      <div class="actions"><button class="btn" type="submit"${S.config.saved ? '' : ' disabled'}>Save</button><button class="btn ghost" type="button" data-act="model-unfix" data-id="${esc(id)}"${own ? '' : ' hidden'}>Use what the provider says</button></div></form>`);
+      <div class="actions"><button class="btn" type="submit"${S.config.saved ? '' : ' disabled'}>Save</button><button class="btn ghost" type="reset" hidden>Undo</button><button class="btn ghost" type="button" data-act="model-unfix" data-id="${esc(id)}"${own ? '' : ' hidden'}>Use what the provider says</button></div></form>`);
 }
 
 // The override a filled-in form stands for, over the one there was (which may hold more).
@@ -1136,6 +1162,31 @@ function settleFix() {
 // What a field said when it was drawn or last saved.
 const fixShown = (el) => (el.options ? ([...el.options].find((o) => o.defaultSelected) || el.options[0])?.value : el.defaultValue);
 const fixTyped = (el) => el.value !== fixShown(el);
+// What is filled in for a correction and not saved, by model, while its panel isn't open.
+const fixDrafts = {};
+function keepFix(id) {
+  const form = fixForm(id);
+  if (!form?.elements) return;
+  if (!formTouched(form)) return void delete fixDrafts[id];
+  fixDrafts[id] = { values: Object.fromEntries([...form.elements].filter((el) => el.name && fixTyped(el)).map((el) => [el.name, el.value])), was: form.dataset.was };
+}
+function restoreFix(id) {
+  const draft = fixDrafts[id], form = draft && fixForm(id);
+  if (!form?.elements) return;
+  delete fixDrafts[id];
+  for (const [key, value] of Object.entries(draft.values)) if (form.elements[key]) form.elements[key].value = value;
+  form.dataset.was = draft.was;
+  markFix(form);
+}
+// Undo shows while something in it isn't saved.
+function markFix(form) {
+  const undo = form.querySelector?.('[type="reset"]');
+  if (undo) undo.hidden = !formTouched(form);
+}
+// Whether loading the page again would lose something typed on Models.
+const modelEditsWaiting = () => Object.keys(fallbackDrafts).length > 0 || Object.keys(fixDrafts).length > 0
+  || (!!S.fallback && !S.fallback.done && fallbackTouched(S.fallback)) || formTouched($('#md-fix form'));
+
 // A correction was saved: the form stays the one it is, and only what it says changes, so
 // nothing is lost of what is being typed or selected in it. `mine` tells what was typed since
 // and stays. The field someone is in waits until they leave it, or save (`all`).
@@ -1157,6 +1208,7 @@ function fixSaved(id, mine = fixTyped, all = false) {
   patch('md-fix-conflict', fixConflictHTML, id);
   const undo = $('#md-fix [data-act="model-unfix"]');
   if (undo) undo.hidden = !own;
+  markFix(form);
 }
 
 // `was` is the correction the form was filled in over.
@@ -1172,7 +1224,13 @@ async function saveModelFix(id, fields, was) {
       values['model-capabilities'] = all;
     }, `Saved ${id}`, { about: saved, was });
     if (fixConflict?.id === id) fixConflict = null;
-    if (!here()) return; // another panel is open by now
+    if (!here()) { // another panel is open by now
+      const draft = fixDrafts[id];
+      if (draft && Object.entries(draft.values).every(([key, value]) => before?.[key] === value)) delete fixDrafts[id];
+      else if (draft) draft.was = JSON.stringify(saved(savedRules()));
+      if (S.route === 'models') patchModels();
+      return;
+    }
     const form = fixForm(id);
     // What was typed since this was sent stays, as a new edit of what is saved now. So does all
     // that is typed in the form of a panel that was opened again meanwhile.
@@ -1247,7 +1305,15 @@ document.addEventListener('click', (e) => {
   if (el && Object.hasOwn(MODEL_ACTS, el.dataset.act)) MODEL_ACTS[el.dataset.act](el.dataset.id, el);
 });
 
+document.addEventListener('reset', (e) => {
+  if (e.target.dataset?.form !== 'model-fix') return;
+  e.preventDefault();
+  fixConflict = null;
+  fixSaved(e.target.dataset.id, () => false, true);
+});
+
 document.addEventListener('input', (e) => {
+  if (e.target.form?.dataset?.form === 'model-fix') return markFix(e.target.form);
   if (e.target.id === 'model-filter') return filterModels(e.target.value);
   if (e.target.id === 'fallback-name') { S.fallback.name = e.target.value; return; }
   if (e.target.id === 'fallback-add') { S.fallback.add = e.target.value; return; }

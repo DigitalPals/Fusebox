@@ -31,7 +31,7 @@ function openSide(kind, id = '', { route = false } = {}) {
   if (!side || side.gone?.(id)) return;
   const next = { kind, id };
   if (sideKey(S.side) === sideKey(next)) return renderSide();
-  if (S.side) S.sideBack.push(S.side);
+  if (S.side) { SIDES[S.side.kind].cover?.(S.side.id); S.sideBack.push(S.side); }
   else { sideOpener = document.activeElement; S.sideBack = []; }
   showSide(next);
   if (!route && !privateId() && !S.sideBack.length && side.hash && S.route === side.page) history.pushState(null, '', side.hash(id));
@@ -87,6 +87,7 @@ function renderSide({ force = false } = {}) {
     </aside>`;
   writeHTML($('#side-head'), sideHeadHTML());
   writeHTML($('#side-body'), side.body(s.id));
+  side.drawn?.(s.id);
 }
 
 // Runs `repaint` and puts back what was typed in the element's fields.
@@ -176,10 +177,11 @@ function forecastOf(a, w) {
 // ---------------------------------------------------------------- limits
 
 // A moment as people say it: the time today, and the day with it for any other day.
-const dayTime = (iso) => (new Date(iso).toDateString() === new Date().toDateString() ? hm(iso) : `${weekday(iso)} ${hm(iso)}`);
+// "19:09" today, "Fri 02:40" this week, "Sun 3 Jan 14:00" after that.
+const dayTime = (iso) => (new Date(iso).toDateString() === new Date().toDateString() ? hm(iso) : `${new Date(iso) - Date.now() < 6.5 * 86400e3 ? weekday(iso) : dayDate(iso)} ${hm(iso)}`);
 // Only the time within half a day, else only the day.
 function shortTime(iso) {
-  const ahead = Date.parse(iso) - Date.now();
+  const ahead = new Date(iso) - Date.now();
   if (ahead < 12 * 3600e3 || new Date(iso).toDateString() === new Date().toDateString()) return hm(iso);
   return ahead < 6.5 * 86400e3 ? weekday(iso) : dayDate(iso);
 }
@@ -268,7 +270,13 @@ function accountStateHTML(a) {
 }
 
 const paused = (a) => { const st = acctState(a); return st.cls === 'cooling' && st.model === '*'; };
-const running = (a) => { const st = acctState(a); return st.cls === 'ready' || (st.cls === 'cooling' && st.model !== '*'); };
+// Whether it gets requests now. An error that isn't about its sign-in or a hold doesn't stop
+// that: the next one may work, and Fusebox sends it.
+const running = (a) => {
+  if (a.watch) return false;
+  const st = acctState(a);
+  return st.cls === 'ready' || (st.cls === 'cooling' && st.model !== '*') || (st.cls === 'error' && !st.signin && !st.hold && !st.accountOnHold);
+};
 
 // When the account itself likely runs out: its own 5-hour or weekly limit, whichever is
 // first, in milliseconds; null when both last. A limit for one model leaves it working.
@@ -336,7 +344,7 @@ function allNeeds() {
     const prov = a ? provName(a) : f.provider || '';
     // An API key's label can open with its provider's name already.
     const of = [name.startsWith(prov) ? '' : prov, name].filter(Boolean).join(' · ');
-    const detail = String(hideEmails(f.detail || ''));
+    const detail = privateText(f.detail || '');
     const base = { key: f.key || '', title: `${f.title}${of ? ` · ${of}` : ''}`, detail, act: 'open-acc', id: f.id || '', button: 'See what’s wrong' };
     if (f.kind === 'signin' || f.signin) return { ...base, title: `${name} was signed out of ${a && a.provider === 'codex' ? 'ChatGPT' : prov}`, detail: 'It takes no work until you sign in again.', act: 'signin-again', button: 'Sign in again' };
     if (f.kind === 'failures' || f.requests) return { ...base, act: 'show-failed', button: 'See requests' };
@@ -414,23 +422,26 @@ function nextBack(accounts) {
   const at = accounts.filter((a) => !a.disabled && paused(a) && !acctState(a).resetUnknown).map((a) => acctState(a).until).sort((x, y) => Date.parse(x) - Date.parse(y));
   return at[0] || null;
 }
+const workingSubs = () => (S.accounts || []).filter((a) => !a.disabled && metered(a) && !a.watch);
 function homeTitle() {
   if (S.live === 'offline') return 'Fusebox isn’t answering';
   const n = needsList().length;
   if (!(S.accounts || []).some((a) => !a.disabled)) return 'No account to work with yet';
   if (!anyRunning()) return 'Nothing can take work right now';
+  const subs = workingSubs(), up = subs.filter(running).length;
+  if (!n && up < subs.length) return `${up} of ${plural(subs.length, 'subscription')} can take work`;
   if (!n) return 'Everything is running';
   return `Running, but ${COUNT_WORDS[n] || `${n} things need`} you`;
 }
 
 function homeHeadHTML() {
-  const subs = (S.accounts || []).filter((a) => !a.disabled && metered(a) && !a.watch);
+  const subs = workingSubs(), title = homeTitle();
   const up = subs.filter(running).length;
   const first = subs.filter(running).map((a) => ({ a, at: firstOut(a) })).filter((x) => x.at).sort((x, y) => x.at - y.at)[0];
   const back = subs.length && !up ? nextBack(subs) : null;
   const lead = S.live === 'offline' ? '<p class="lead">Trying to reach it again. What you see is from before.</p>'
-    : subs.length ? `<p class="lead${up ? ' wide' : ''}"><span>${up} of ${plural(subs.length, 'subscription')} can take work.</span>${back ? ` <span>The first is back about ${esc(dayTime(back))}.</span>` : ''}${first ? ` <span>${esc(acctLabel(first.a))} will likely be the first to run out, about ${esc(dayTime(first.at))}.</span>` : ''}</p>` : '';
-  return `<div><h1 class="h-page">${esc(homeTitle())}</h1>${lead}<p class="live-line" id="home-live">${homeLiveHTML()}</p></div>`;
+    : subs.length ? `<p class="lead${up === subs.length ? ' wide' : ''}">${/can take work$/.test(title) ? '' : `<span>${up} of ${plural(subs.length, 'subscription')} can take work.</span>`}${back ? ` <span>The first is back about ${esc(dayTime(back))}.</span>` : ''}${first ? ` <span>${esc(acctLabel(first.a))} will likely be the first to run out, about ${esc(dayTime(first.at))}.</span>` : ''}</p>` : '';
+  return `<div><h1 class="h-page">${esc(title)}</h1>${lead}<p class="live-line" id="home-live">${homeLiveHTML()}</p></div>`;
 }
 
 function homeLiveHTML() {
@@ -750,7 +761,7 @@ function accountFixHTML(a) {
   const tested = S.acctTest && S.acctTest.id === a.id ? S.acctTest : null;
   const result = tested?.result ? (tested.result.ok
     ? `<p class="note ok" role="status">It answered “${esc(tested.result.reply || 'ok')}” in ${ms(tested.result.ms)} · ${esc(tested.result.model)}</p>`
-    : `<p class="note err" role="status">It failed with ${tested.result.status || 'no answer'} · ${esc(hideEmails(tested.result.error) || 'failed')}</p>`) : '';
+    : `<p class="note err" role="status">It failed with ${tested.result.status || 'no answer'} · ${esc(privateText(tested.result.error) || 'failed')}</p>`) : '';
   return `<div class="actions"><button class="btn" type="button" data-act="test" data-id="${esc(a.id)}" ${a.disabled || tested?.running ? 'disabled' : ''}>${tested?.running ? 'Testing…' : 'Test it'}</button>
       ${a.kind === 'oauth' ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Check again</button>` : ''}
       ${canSignIn(a) ? `<button class="btn" type="button" data-act="signin-again" data-id="${esc(a.id)}">Sign in again</button>` : ''}</div>

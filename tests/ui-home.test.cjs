@@ -188,7 +188,7 @@ test('only what waits for you is listed; pauses that end by themselves are not',
   assert.equal(d.run('homeTitle()'), 'Running, but two things need you');
   assert.match(d.run('needsHTML()'), /data-act="fault-dismiss" data-id="signin:ci"/);
   d.raw('S.faultList = []; S.dismissedFaults = 1');
-  assert.equal(d.run('homeTitle()'), 'Everything is running');
+  assert.equal(d.run('homeTitle()'), '1 of 2 subscriptions can take work');
   assert.match(text(d.run('needsHTML()')), /^1 message hidden until solved\. Show again$/);
   d.set({ live: 'offline' });
   assert.equal(d.run('homeTitle()'), 'Fusebox isn’t answering');
@@ -225,7 +225,7 @@ test('the head counts what can take work and names the first to run out', () => 
   const d = home([sub('ops', [week(82, FRI)]), sub('p', [five(100)], { cooldowns: { '*': FIVE }, cooldown_kinds: { '*': 'quota' } }), sub('off', [], { disabled: true })],
     { forecast: { ready: true, clients: {}, limits: { ops: [limit('week', FRI, 0, { out_at: '2026-12-28T13:00:00Z' })] }, day: { date: '2026-12-27', so_far: 15.63e9, likely: 22.7e9 } } });
   const head = text(d.run('homeHeadHTML()'));
-  assert.match(head, /1 of 2 subscriptions can take work\. ops@quietloop\.dev will likely be the first to run out, about Mon 14:00\./);
+  assert.match(head, /^1 of 2 subscriptions can take work ops@quietloop\.dev will likely be the first to run out, about Mon 14:00\./);
   assert.match(head, /\$15\.63 today, likely \$23 by midnight/);
   d.set({ private: true });
   assert.doesNotMatch(d.run('homeHeadHTML()'), /ops@/, 'hidden emails stay hidden');
@@ -445,7 +445,7 @@ test('everything paused is not “everything is running”', () => {
   assert.match(text(d.run('homeHeadHTML()')), /^Nothing can take work right now 0 of 2 subscriptions can take work\. The first is back about 19:09\./);
   // An API key that works still takes requests.
   d.set({ accounts: [...d.run('S.accounts'), { id: 'k', label: 'key', provider: 'gemini', kind: 'api-key', disabled: false, cooldowns: {}, counters: count }] });
-  assert.equal(d.run('homeTitle()'), 'Everything is running');
+  assert.equal(d.run('homeTitle()'), '0 of 2 subscriptions can take work');
 });
 
 test('an address from before names were hidden is cleaned when it is opened again', () => {
@@ -529,4 +529,34 @@ test('what is pasted while names are hidden shows as dots', () => {
   assert.equal(cls('play-request'), 'mono veil');
   d.raw("S.keyProvider = 'compat'");
   assert.equal((d.run('keyPanelHTML()').match(/class="veil"/g) || []).length, 2, 'its name and address');
+});
+
+test('an error that isn’t about its sign-in or a hold doesn’t count an account out', () => {
+  const works = (extra) => home([sub('a', [week(5)], extra)]).run('running(S.accounts[0])');
+  assert.equal(works({ last_error: '500: upstream overloaded' }), true, 'Fusebox still sends it requests');
+  assert.equal(works({ last_error: 'invalid_grant' }), false);
+  assert.equal(works({ account_on_hold: { since: NOW } }), false);
+  assert.equal(works({ last_error: '500: x', cooldowns: { '*': FIVE } }), false);
+  assert.equal(works({ watch: { state: 'ok', read_at: NOW, numbers_read_at: NOW } }), false, 'a watched one never gets any');
+});
+
+test('“everything is running” is only said when every subscription can work', () => {
+  const pausedSub = (id) => sub(id, [five(100)], { cooldowns: { '*': FIVE }, cooldown_kinds: { '*': 'quota' } });
+  const d = home([sub('a', [week(5)]), pausedSub('b'), pausedSub('c')]);
+  assert.equal(d.run('homeTitle()'), '1 of 3 subscriptions can take work');
+  assert.doesNotMatch(d.run('homeHeadHTML()'), /class="lead wide"/, 'and what follows shows on a phone too');
+  const all = home([sub('a', [week(5)]), sub('b', [week(5)])]);
+  assert.equal(all.run('homeTitle()'), 'Everything is running');
+  assert.match(all.run('homeHeadHTML()'), /class="lead wide"/);
+});
+
+test('the clock of the page ticks before there are accounts', () => {
+  const d = dashboard({ now: NOW });
+  d.raw('S.accounts = null; syncLocalTime = () => {}; tickTimers()');
+});
+
+test('a time a week away has its date', () => {
+  const d = home([]);
+  assert.equal(d.call('dayTime', '2027-01-03T15:14:00Z'), 'Sun 3 Jan 16:14');
+  assert.equal(d.call('dayTime', '2026-12-29T15:14:00Z'), 'Tue 16:14');
 });

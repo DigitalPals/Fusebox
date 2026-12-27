@@ -205,6 +205,8 @@ const HIDDEN = '••••••••';
 const hideEmails = (text) => (S.private ? String(text ?? '').replace(EMAIL, '••••••@••••••') : text);
 // An account label: an email, a masked key ("sk-ant…f3e2") or a group and key.
 const who = (text) => (S.private ? String(hideEmails(text) ?? '').replace(KEY_ENDS, '••••…••••') : text);
+// Fusebox's own address says where it runs. It is still copied in full.
+const ownAddress = () => (S.private ? HIDDEN : location.host);
 // Client keys keep their fbx_ prefix when hidden.
 const secret = (key) => (S.private ? (String(key).startsWith('fbx_') ? `fbx_${HIDDEN}` : HIDDEN) : key);
 // Signed-in accounts without an email (a Devin username, a file name) are hidden whole.
@@ -810,7 +812,7 @@ function renderChrome() {
   const lead = `${WORDMARK}<span class="dot s6" data-live-dot aria-hidden="true"></span><span class="live down" data-live-word hidden>Reconnecting</span>`;
   $('#mbar').innerHTML = `${lead}<span class="grow"></span>${ready ? searchBtn : ''}${refreshBtn}${privacyBtn}`;
   $('.bar .search').hidden = !ready;
-  for (const el of $$('[data-endpoint]')) el.textContent = location.host;
+  for (const el of $$('[data-endpoint]')) el.textContent = ownAddress();
   for (const el of $$('[data-copy-endpoint]')) el.dataset.text = location.origin;
   renderPrivacy();
   renderLive();
@@ -1181,15 +1183,15 @@ function alertsList() {
       out.push({ lvl: 'err', id: a.id, title: holdTitle(st.hold), detail: holdDetail(st.hold), act: 'View' });
     } else if (st.accountOnHold) {
       const holdDetailText = /account_on_hold/i.test(a.last_error || '') ? a.last_error : 'Anthropic put this account on hold. Check claude.ai and reconnect once cleared.';
-      out.push({ lvl: 'err', id: a.id, title: 'Account on hold', detail: String(hideEmails(holdDetailText)).slice(0, 160), act: 'View' });
+      out.push({ lvl: 'err', id: a.id, title: 'Account on hold', detail: privateText(holdDetailText).slice(0, 160), act: 'View' });
     } else if (st.cls === 'error') {
       out.push(st.signin
         ? { lvl: 'err', id: a.id, title: 'Sign-in expired', detail: 'Token refresh failed. Sign in again to put it back in rotation.', act: 'Sign in', signin: true }
-        : { lvl: 'err', id: a.id, title: 'Account error', detail: String(hideEmails(a.last_error)).slice(0, 160), act: 'View' });
+        : { lvl: 'err', id: a.id, title: 'Account error', detail: privateText(a.last_error).slice(0, 160), act: 'View' });
     }
     const f = fails[a.id];
     if (f && f.length >= 3 && st.cls !== 'error') {
-      const e = f[0].error ? `: ${String(hideEmails(f[0].error)).slice(0, 120)}` : '';
+      const e = f[0].error ? `: ${privateText(f[0].error).slice(0, 120)}` : '';
       out.push({ lvl: 'err', id: a.id, title: `${f.length} failed requests`, detail: `${f[0].status} from ${provName(a)}${e}`, act: 'View', requests: true });
     }
   }
@@ -1288,7 +1290,8 @@ function snippet(kind, key = null, modelId = null) {
   if (!caps.context_window && Number.isSafeInteger(entered) && entered > 0) caps.context_window = entered;
   const q = JSON.stringify;
   const sh = (s) => /^[A-Za-z0-9_:/.,@+=-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`;
-  const result = (text, filename, note) => ({ text, filename, note, html: esc(text).split(esc(token)).join(esc(key ? secret(key) : token)) });
+  const hideOrigin = (html) => (S.private ? html.split(esc(origin)).join(`${esc(origin.split('//')[0])}//${HIDDEN}`) : html);
+  const result = (text, filename, note) => ({ text, filename, note, html: hideOrigin(esc(text).split(esc(token)).join(esc(key ? secret(key) : token))) });
   const json = (value, filename, note) => result(`${JSON.stringify(value, null, 2)}\n`, filename, note);
   switch (kind) {
     case 'opencode': {
@@ -1427,7 +1430,7 @@ function accountErrorHTML(a) {
   const billing = a.provider === 'claude' && /third-party apps now draw from your extra usage/i.test(a.last_error || '');
   return `<section class="account-error block" aria-label="Last error" aria-busy="${!!local?.busy}">
     ${a.last_error ? `<div class="account-error-head"><span class="label">Last error</span><button class="btn sm" type="button" data-act="clear-error" data-id="${esc(a.id)}" aria-label="Clear error for ${esc(acctLabel(a))}" ${local?.busy || !a.last_error_id ? 'disabled' : ''}>${local?.busy ? 'Clearing…' : 'Clear error'}</button></div>
-    <div class="errbox">${esc(hideEmails(a.last_error))}</div>
+    <div class="errbox">${esc(privateText(a.last_error))}</div>
     ${a.google_hold ? holdHTML(a.google_hold) : '<p class="meta">Clears the saved message. A new failure will appear again.</p>'}
     ${billing ? '<a class="link" href="https://claude.ai/settings/usage" target="_blank" rel="noopener noreferrer">Manage extra usage</a>' : ''}` : ''}
     ${!a.last_error && a.google_hold ? holdHTML(a.google_hold) : ''}
@@ -1470,7 +1473,7 @@ function paletteItems(q) {
   act('add-client', 'Add a client', 'A computer or tool that will use Fusebox', '', 'key set up claude code codex opencode');
   act('play', 'Try a model', 'Send a prompt and see which account answers', '', 'playground inspect');
   act('privacy', S.private ? 'Show emails and keys' : 'Hide emails and keys', 'For screenshots and screen sharing', '.', 'privacy');
-  act('copyurl', 'Copy the Fusebox address', location.origin, '', 'endpoint url');
+  act('copyurl', 'Copy the Fusebox address', ownAddress(), '', 'endpoint url');
   act('theme', `Theme: ${THEMES[S.theme]}`, 'Switch between light, dark and the system’s', '', 'colours dark light');
   const lang = window.fuseboxLanguage;
   if (lang) act('language', lang.current === 'zh' ? 'Language: 中文' : 'Language: English', lang.current === 'zh' ? 'Switch to English' : '切换到中文');
@@ -2010,7 +2013,7 @@ function connectPanelHTML() {
 function loginStatus(L, port) {
   if (!L || L.status === 'starting') return '<span class="wait"><span class="pulse"></span>Opening the sign-in page…</span>';
   if (L.status === 'done') return `<span class="ok">Connected ${esc(who(L.message) || '')}</span>`;
-  if (L.status === 'error') return `<span class="err">${esc(hideEmails(L.message) || 'Sign-in failed')}</span>`;
+  if (L.status === 'error') return `<span class="err">${esc(privateText(L.message) || 'Sign-in failed')}</span>`;
   if (L.kind === 'device') return '<span class="wait"><span class="pulse"></span>Waiting for you to approve…</span>';
   if (L.callback) return '<span class="wait"><span class="pulse"></span>Waiting for you to approve in the browser…</span>';
   return `<span class="warn">This server can't receive the redirect${port ? ` (port ${port} is busy)` : ''}. Paste the URL below.</span>`;
@@ -2757,8 +2760,6 @@ document.addEventListener('click', (e) => {
       S.reqChip = id;
       syncRequestsHash();
       return refreshRequests();
-    case 'clear-filter':
-      S.filter = '';
     case 'download-setup':
       return downloadSetup(el.dataset.text, el.dataset.filename);
     case 'snippet':
@@ -2961,6 +2962,8 @@ function confirmPageRefresh() {
   $('[data-act="cancel-page-refresh"]', $('#page-refresh-modal')).focus();
 }
 
+// Anything typed on any page that loading the page again would lose.
+const editsWaiting = () => configDirty() || rawDirty() || draftsWaiting() || modelEditsWaiting();
 async function refreshPage(discard = false) {
   if (pageRefreshBusy || $('#page-refresh-modal').open) return;
   if (S.config.busy || S.play?.busy) {
@@ -2968,7 +2971,7 @@ async function refreshPage(discard = false) {
     toast('Wait for the current operation to finish before refreshing.');
     return;
   }
-  if (!discard && (configDirty() || rawDirty())) return confirmPageRefresh();
+  if (!discard && editsWaiting()) return confirmPageRefresh();
   pageRefreshBusy = true;
   for (const button of $$('[data-act="refresh-page"]')) button.disabled = true;
   positionRefreshFeedback();
@@ -2983,7 +2986,7 @@ async function refreshPage(discard = false) {
     // Edits or a save may have started while the health check was in flight.
     if (S.config.busy || S.play?.busy) {
       toast('Wait for the current operation to finish before refreshing.');
-    } else if (!discard && (configDirty() || rawDirty())) {
+    } else if (!discard && editsWaiting()) {
       confirmPageRefresh();
     } else {
       pageRefreshDiscard = discard;
@@ -3099,7 +3102,8 @@ function onRoute() {
   if (route === 'config') {
     settingsGo(sub);
   } else if (from === 'config') Object.assign(S.config, { msg: null, reveal: false });
-  if (route !== 'clients') S.config.named = namedIdle();
+  // A name typed for a new client is still there when they come back.
+  if (route !== 'clients') S.config.named = { ...namedIdle(), create: S.config.named.create };
   if (route === 'models' && S.overview && (S.routesStale || !S.routes)) loadRoutes();
   render();
   if (S.overview && needsLog()) loadRequests();
@@ -3121,7 +3125,7 @@ function setTimerText(el, text) {
 function tickTimers() {
   syncLocalTime();
   const now = Date.now();
-  let expired = S.accounts.some((a) => a.last_error_until && Date.parse(a.last_error_until) <= now);
+  let expired = (S.accounts || []).some((a) => a.last_error_until && Date.parse(a.last_error_until) <= now);
   let quota = false;
   for (const el of document.querySelectorAll(TIMED)) {
     const d = el.dataset;
@@ -3157,7 +3161,7 @@ setInterval(() => { if (!document.hidden && Date.now() - overviewAt >= 30000) po
 setInterval(() => { if (!document.hidden && S.overview && !S.locked) { expireForecast(); loadForecast(); loadHomeClients(); } }, 30000);
 
 window.addEventListener('beforeunload', (e) => {
-  if (!pageRefreshDiscard && (configDirty() || rawDirty())) e.preventDefault();
+  if (!pageRefreshDiscard && editsWaiting()) e.preventDefault();
 });
 
 window.addEventListener('storage', (e) => {

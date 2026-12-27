@@ -65,16 +65,8 @@ function configHelp(path, text) {
 }
 
 // What the server says can name a client, an address, a folder or a link. While those are
-// hidden, so are they in there.
-const IN_TEXT = /https?:\/\/[^\s"'”)]+|\b\d{1,3}(?:\.\d{1,3}){3}(?:\/\d+)?\b|(?:~|\b[A-Za-z]:)?[\\/][\w.@-]+[\\/][^\s"'”):]*/g;
-function privateError(text) {
-  if (!S.private) return String(text ?? '');
-  let out = String(hideEmails(text) ?? '').replace(IN_TEXT, HIDDEN);
-  for (const c of configGet(['named-clients']) || []) for (const name of [c.label, c.id]) {
-    if (name) out = out.replace(new RegExp(`(?<![\\w-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`, 'g'), '••••••');
-  }
-  return out;
-}
+// hidden, so are they in there (privateText in requests.js).
+const privateError = (text) => privateText(text);
 
 // The input of a text, number or secret setting. `scale` shows a value in a larger unit than
 // the file keeps (megabytes for bytes); `private` hides it while emails and keys are hidden.
@@ -404,7 +396,7 @@ function lookAction(act, value) {
   }
   if (act === 'look-language' && value !== window.fuseboxLanguage?.current) {
     // Another language loads the page again.
-    if (configDirty() || rawDirty()) return configSay('err', 'Save or undo your changes first; another language loads the page again.');
+    if (editsWaiting()) return configSay('err', 'Save or undo your changes first; another language loads the page again.');
     return window.fuseboxLanguage?.set(value);
   }
 }

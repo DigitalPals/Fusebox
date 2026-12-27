@@ -190,9 +190,8 @@ function markForm(form) {
   undo.hidden = !typed;
 }
 
-// Closing the page would lose them.
+// Closing the page would lose them (editsWaiting in app.js asks first).
 const draftsWaiting = () => Object.keys(clientDrafts).length > 0;
-window.addEventListener?.('beforeunload', (e) => { if (draftsWaiting()) e.preventDefault(); });
 // Hiding names and keys in another tab hides them here too, also in an open panel. The other
 // listeners (app.js) take over the choice first.
 window.addEventListener?.('storage', (e) => { if (/\.private$/.test(e.key || '')) setTimeout(clientSidePaint, 0); });
@@ -313,7 +312,7 @@ function clientsHTML() {
   const open = !sharedKeys().length && !namedClients().length;
   return `<div class="page-head"><div><h1 class="h-page">Clients</h1><p class="lead">The computers and tools that use Fusebox. Each has its own key, so you can see what it uses and set a budget.</p></div><span class="grow"></span>
       <button class="btn primary" type="button" data-act="open-side" data-kind="new-client" data-id="">Add a client</button></div>
-    <div class="card client-addr"><div class="cell2"><span>Your Fusebox address</span><span class="mono meta">${esc(location.host)}</span></div><button class="btn" type="button" data-act="copy" data-text="${esc(location.origin)}" data-toast="Address copied">Copy</button></div>
+    <div class="card client-addr"><div class="cell2"><span>Your Fusebox address</span><span class="mono meta">${esc(ownAddress())}</span></div><button class="btn" type="button" data-act="copy" data-text="${esc(location.origin)}" data-toast="Address copied">Copy</button></div>
     <div id="clients-note">${clientsNoteHTML()}</div>
     ${open ? `<section class="sec"><h2 class="h-sec">No keys yet</h2><div class="card client-open"><p>Fusebox takes requests from every program that can reach it, without a key, until you add a client. These settings work now.</p><div class="setup" data-setup="">${setupHTML()}</div></div></section>`
       : `<section class="sec" id="clients-list" aria-label="Clients">${clientsListHTML()}</section>`}
@@ -433,8 +432,9 @@ SIDES.client = {
     const at = namedClient(id) ? u.last_used?.[id] || from?.last : u.shared_last_used?.[Number(id.slice(1))];
     return at ? `<span>Used ${liveAgo(at)}</span>${from ? ` <span>from <span class="mono">${esc(addrText(from.ip))}</span></span>` : ''}` : 'Not used yet';
   },
-  open: () => {
-    Object.assign(S.config.named, { confirm: null, asked: null, failed: null });
+  open: (id) => {
+    const { failed } = S.config.named;
+    Object.assign(S.config.named, { confirm: null, asked: null, failed: failed?.id === id ? failed : null });
     if (!S.config.values) loadConfig();
     loadClientUsage();
     loadForecast();
@@ -479,9 +479,11 @@ function clientBodyHTML(id) {
     ${failedHTML('remove')}${n.confirm === 'remove' ? clientAskHTML(id, `Remove ${esc(namedName(client))}? Tools that use its key stop working.${namedClients().length === 1 && !sharedKeys().length ? ' It is the last key, so Fusebox will accept requests without a key again.' : ''}`, 'named-remove-yes', 'Remove') : ''}</div>`;
 }
 
+// The client whose panel is open; a failed save is said there, and nowhere else.
+const panelId = () => (S.side?.kind === 'client' ? S.side.id : '');
 function failedHTML(part) {
   const f = S.config.named.failed;
-  if (f?.part !== part) return '';
+  if (f?.part !== part || f.id !== panelId()) return '';
   return `<p class="note err" role="alert" data-failed="${part}">${f.lines ? f.lines.map((l) => `<span>${esc(clientLine(l))}</span>`).join(' ') : esc(privateError(f.text))}</p>`;
 }
 const busyAttr = () => (S.config.busy ? ' data-busy disabled' : '');
@@ -680,7 +682,7 @@ async function addNamedClient() {
     id = namedClientId(label, list.map((x) => x.id));
     return { 'named-clients': [...configClone(list), { id, label, key }] };
   };
-  if (!await saveClients(make, 'Saved', 'new')) return;
+  if (!await saveClients(make, 'Saved', 'new', undefined, '')) return;
   // The panel turns into the new client's: its setup, and a line that waits for its first request.
   n.far[id] = far;
   n.shown[id] = true;
@@ -696,11 +698,11 @@ async function addNamedClient() {
 // Saves what `make` gives. It is asked again when someone else saved in the meantime, so it
 // always starts from the newest clients, and throws when they changed the same thing. `then`
 // runs once it is saved, before the page and the panel are drawn again.
-async function saveClients(make, said, part = '', then = () => {}) {
+async function saveClients(make, said, part = '', then = () => {}, about = panelId()) {
   const c = S.config;
   const n = c.named;
   if (c.busy) return false;
-  if (rawDirty()) { n.failed = { part, lines: ['You changed the settings file and didn’t save it yet. Save or undo that first, under Settings.'] }; clientsPaint(); return false; }
+  if (rawDirty()) { n.failed = { part, id: about, lines: ['You changed the settings file and didn’t save it yet. Save or undo that first, under Settings.'] }; clientsPaint(); return false; }
   const back = holdFocus();
   Object.assign(n, { failed: null, note: '' });
   c.busy = true; clientsPaint();
@@ -714,8 +716,10 @@ async function saveClients(make, said, part = '', then = () => {}) {
     toast(said);
   } catch (e) {
     // What was typed for a client that isn't there any more is said by itself (settleDrafts).
-    const typed = e.other && PART_FIELDS[part] && S.side && !hasDraft(S.side.id);
-    if (e.other && S.side?.kind === 'client' && whoOf(S.side.id) == null) { if (!typed) n.note = e.lines[0]; } else n.failed = typed ? null : e.lines ? { part, lines: e.lines } : e.status === 409 ? { part, lines: ['The settings are being changed somewhere else as well. Try again.'] } : { part, text: e.message };
+    const typed = e.other && PART_FIELDS[part] && about && !hasDraft(about);
+    if (e.other && about && whoOf(about) == null) { if (!typed) n.note = e.lines[0]; } else n.failed = typed ? null : { part, id: about, ...(e.lines ? { lines: e.lines } : e.status === 409 ? { lines: ['The settings are being changed somewhere else as well. Try again.'] } : { text: e.message }) };
+    // Their panel was left before the answer came: said in passing, and in it when it is opened again.
+    if (n.failed && about && about !== panelId()) toast(`${namedClient(about) ? namedName(namedClient(about)) : 'A key'} was not saved. Open it to see why.`);
   }
   settleDrafts();
   c.busy = false; clientsPaint(); back();
@@ -772,7 +776,7 @@ async function saveLimits(form) {
   const { id, part } = form.dataset;
   if (!namedClient(id) || S.config.busy) return;
   const { change, key, error } = readLimits(form, id);
-  if (error) { n.failed = { part, lines: [error] }; clientSidePaint(); return $(`#limit-${key}`)?.focus(); }
+  if (error) { n.failed = { part, id, lines: [error] }; clientSidePaint(); return $(`#limit-${key}`)?.focus(); }
   const fields = Object.keys(change);
   if (!fields.length) return settledPart(part);
   const who = drawnKey(id);
@@ -783,7 +787,7 @@ async function saveLimits(form) {
     // Without a monthly budget there is nothing for Codex to show.
     return namedEdit(id, 'usd-per-month' in change && !change['usd-per-month'] ? { ...change, 'codex-usage': undefined } : change, who);
   };
-  if (!await saveClients(make, 'Saved', part)) return;
+  if (!await saveClients(make, 'Saved', part, undefined, id)) return;
   keepNewer(id, sent);
   clientSidePaint();
 }
@@ -811,8 +815,8 @@ async function renameNamedClient(form) {
   const who = drawnKey(id), sent = { label: draftsOf(id).label.text };
   const label = form.elements.label.value.trim();
   const check = () => { const problem = namedLabelProblem(label, namedClients(), id); if (problem) throw new ClashError([problem]); };
-  try { check(); } catch (e) { n.failed = { part: 'name', lines: e.lines }; clientSidePaint(); return $('#client-label')?.focus(); }
-  if (!await saveClients(() => { mustBe(id, who); draftClash(id, ['label']); check(); return namedEdit(id, { label }, who); }, 'Saved', 'name')) return;
+  try { check(); } catch (e) { n.failed = { part: 'name', id, lines: e.lines }; clientSidePaint(); return $('#client-label')?.focus(); }
+  if (!await saveClients(() => { mustBe(id, who); draftClash(id, ['label']); check(); return namedEdit(id, { label }, who); }, 'Saved', 'name', undefined, id)) return;
   keepNewer(id, sent);
   clientSidePaint();
 }
@@ -830,7 +834,7 @@ async function nameSharedKey(form) {
     // One save moves the key, so there is no moment it doesn't work.
     return { 'api-keys': sharedKeys().filter((k) => k !== key), 'named-clients': list.some((x) => x.key === key) ? configClone(list) : [...configClone(list), client] };
   };
-  try { make(); } catch (e) { n.failed = { part: 'name', lines: e.lines }; clientSidePaint(); return $('#client-label')?.focus(); }
+  try { make(); } catch (e) { n.failed = { part: 'name', id, lines: e.lines }; clientSidePaint(); return $('#client-label')?.focus(); }
   // The draft goes by the key, which has a name after this.
   const draft = draftKey(id);
   await saveClients(make, 'Saved. The key keeps working.', 'name', () => {
@@ -839,7 +843,7 @@ async function nameSharedKey(form) {
     if (!named || S.side?.id !== id) return;
     showSide({ kind: 'client', id: named.id });
     if (S.route === 'clients') history.replaceState(null, '', SIDES.client.hash(named.id));
-  });
+  }, id);
 }
 
 // A new key under the same id, so the client keeps its name, limits and history.
@@ -848,7 +852,7 @@ async function replaceNamedKey(id) {
   const key = generateClientKey();
   if (!namedClient(id) || !n.asked) return;
   const make = () => { sameAsAsked(id); return namedEdit(id, { key }, n.asked.key); };
-  if (!await saveClients(make, 'Key replaced', 'key', () => { if (clientDrafts[id]) clientDrafts[id].who = key; })) return;
+  if (!await saveClients(make, 'Key replaced', 'key', () => { if (clientDrafts[id]) clientDrafts[id].who = key; }, id)) return;
   n.replaced = id;
   if (!S.private) n.shown[id] = true;
   clientSidePaint();
@@ -863,7 +867,7 @@ async function removeClient(id) {
     sameAsAsked(id);
     return isMap(n.asked) ? { 'named-clients': namedClients().filter((x) => x.id !== id) } : { 'api-keys': sharedKeys().filter((k) => k !== n.asked) };
   };
-  if (!await saveClients(make, 'Removed', 'remove', () => { delete clientDrafts[draft]; })) return;
+  if (!await saveClients(make, 'Removed', 'remove', () => { delete clientDrafts[draft]; }, id)) return;
   // The next key without a name takes this one's place in the file, so close this panel.
   if (S.side?.kind === 'client' && S.side.id === id) closeSide();
 }
@@ -880,7 +884,7 @@ async function toggleNamedCodexUsage(id) {
     if (on && !budget()) throw new ClashError(['Its monthly budget was taken off somewhere else.']);
     return namedEdit(id, { 'codex-usage': on || undefined }, who); // off leaves the field out rather than writing false
   };
-  if (await saveClients(make, 'Saved', 'switch')) refreshSetups();
+  if (await saveClients(make, 'Saved', 'switch', undefined, id)) refreshSetups();
 }
 
 // ---------------------------------------------------------------- actions
@@ -932,7 +936,7 @@ function namedAction(act, id, button = null) {
     const client = namedClient(id);
     const on = !client?.['trust-client-identity'];
     const who = whoOf(id);
-    return client && saveClients(() => namedEdit(id, { 'trust-client-identity': on }, who), 'Saved', 'switch');
+    return client && saveClients(() => namedEdit(id, { 'trust-client-identity': on }, who), 'Saved', 'switch', undefined, id);
   }
 }
 

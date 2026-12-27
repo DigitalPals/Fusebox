@@ -95,16 +95,7 @@ function playActsHTML() {
 
 // Any text without the addresses, keys and names of clients and accounts in it while those
 // are hidden.
-const KEYS = /\b(?:fbx_|sk-|xai-|AIza|eyJ)[\w.-]{8,}/g;
-function playText(text) {
-  let shown = String(text ?? '');
-  if (!S.private) return shown;
-  shown = String(who(shown.replace(KEYS, HIDDEN)));
-  const names = [...(S.config.values?.['named-clients'] || []).map((c) => c.label), ...(S.accounts || []).map((a) => a.label)].filter((n) => n?.length > 2);
-  for (const name of names) shown = shown.replaceAll(name, HIDDEN);
-  const id = S.play?.client;
-  return id ? shown.replace(new RegExp(`(?<![\\w-])${id.replace(/[^\w-]/g, '\\$&')}(?![\\w-])`, 'g'), HIDDEN) : shown;
-}
+const playText = (text) => privateText(text);
 
 // The answer with who gave it and how fast, or what a check found.
 function playResultHTML() {
@@ -146,7 +137,7 @@ function inspectedHTML(r) {
       ${r.refusal ? `<p class="play-out err"><span>Refused with ${r.refusal.status}</span>: ${esc(playText(r.refusal.message))}</p>` : '<p><b>Nothing was sent.</b> This is what would happen.</p>'}
       ${row('Goes to', acct)}${row('Model', model)}${row('Why', how)}${row('Sent as', shape)}
       ${row('Left out', (r.dropped_controls || []).map((d) => `<span>${esc(DROPPED_CONTROL[d] || d)}</span>`).join(' · '))}${row('After that', route)}
-      ${req ? foldHTML('play|sent', 'The exact request', `<p class="mono inspect-url">POST ${esc(req.url)} · ${fmt(req.bytes)} bytes</p>${S.private ? `<p class="note m-veiled">${VEILED}</p>` : `<pre class="play-out mono" tabindex="0" aria-label="The exact request">${esc(headers)}\n\n${esc(JSON.stringify(req.body, null, 2))}</pre>`}${notes}`)
+      ${req ? foldHTML('play|sent', 'The exact request', `<p class="mono inspect-url">POST ${esc(S.private ? HIDDEN : req.url)} · ${fmt(req.bytes)} bytes</p>${S.private ? `<p class="note m-veiled">${VEILED}</p>` : `<pre class="play-out mono" tabindex="0" aria-label="The exact request">${esc(headers)}\n\n${esc(JSON.stringify(req.body, null, 2))}</pre>`}${notes}`)
         : notes}</div>`;
 }
 

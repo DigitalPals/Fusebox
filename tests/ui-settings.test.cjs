@@ -9,6 +9,7 @@ const read = (name) => fs.readFileSync(path.join(__dirname, '../ui', name), 'utf
 const app = read('app.js');
 const piece = (start) => { const at = app.indexOf(start); assert.ok(at >= 0, `app.js no longer has ${start}`); const end = /^(async )?function/.test(start) ? app.indexOf('\n}\n', at) + 2 : app.indexOf('\n', at); return app.slice(at, end); };
 const helpers = ['const esc = (v) =>', "const HIDDEN = '", 'const EMAIL =', 'const KEY_ENDS =', 'const hideEmails =', 'const who =', 'const plural = (n, word', 'function fmt(n) {', 'const plain = (s) =>', 'const home = (path)'].map(piece).join('\n');
+const messages = (() => { const s = read('requests.js'); const at = s.indexOf("// A provider's or Fusebox's own message"), to = s.indexOf('// Why it failed or stopped'); assert.ok(at >= 0 && to > at); return s.slice(at, to); })();
 
 const SAVED = {
   host: '127.0.0.1', port: 8317, 'auth-dir': '~/.fusebox', tls: { enable: false, cert: '', key: '' }, 'api-keys': [], 'named-clients': [], 'management-key': '', 'management-allow-remote': null,
@@ -49,7 +50,7 @@ function settings(change = {}, { origin = 'http://127.0.0.1:8317', extra = {}, v
     ...extra,
   };
   vm.createContext(context);
-  vm.runInContext(`var SIDES = {};\n${helpers}\n${read('clients.js')}\n${read('config.js')}`, context);
+  vm.runInContext(`var SIDES = {};\n${helpers}\n${messages}\nconst ownAddress = () => (S.private ? HIDDEN : location.host);\nconst editsWaiting = () => configDirty() || rawDirty() || draftsWaiting();\n${read('clients.js')}\n${read('config.js')}`, context);
   vm.runInContext('S.config.named = namedIdle()', context);
   const run = (code) => vm.runInContext(code, context);
   return { run, S: context.S, config: context.S.config, sent, toasts, json: (code) => JSON.parse(run(`JSON.stringify(${code})`)), text: (code = 'settingsListHTML()') => run(code).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ') };

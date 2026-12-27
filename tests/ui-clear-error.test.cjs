@@ -22,7 +22,7 @@ function dashboard() {
   const context = {
     S: { accounts: [a], errorClears: {} },
     esc: (s) => String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;'),
-    hideEmails: (s) => s, acctLabel: (a) => a.label,
+    privateText: (s) => s, acctLabel: (a) => a.label,
     accountById: (id) => context.S.accounts.find((a) => a.id === id),
     api: (...args) => { calls.push(args); return pending; },
     refreshViews: () => calls.push(['render']), refreshAccounts: () => calls.push(['refresh']),

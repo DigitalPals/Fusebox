@@ -528,3 +528,75 @@ test('adding a model locks its form, and only closes that form', async () => {
   assert.equal(d.run('closed'), 0);
   assert.equal(d.run('S.addModel.model'), 'claude-second');
 });
+
+test('a half-made fallback is still there when its panel is opened again, until Save or Cancel', async () => {
+  const file = settingsFile({ 'model-groups': { best: ['claude-opus-5-6'] } });
+  const d = open(file);
+  d.call('openFallback', '');
+  Object.assign(d.raw('S.fallback'), { name: 'coder', models: ['claude-opus-5-6', 'gpt-6.2-sol'] });
+  assert.equal(d.run('modelEditsWaiting()'), true, 'loading the page again asks first');
+  d.raw('closeSide()');
+  assert.equal(d.run('S.fallback'), null);
+  assert.equal(d.run('modelEditsWaiting()'), true);
+  assert.match(d.run('newFallbackMark()'), /Not saved/);
+  d.call('openFallback', '');
+  assert.deepEqual(d.run('[S.fallback.name, S.fallback.models]'), ['coder', ['claude-opus-5-6', 'gpt-6.2-sol']]);
+  await d.act('fallback-cancel');
+  assert.equal(d.run('modelEditsWaiting()'), false);
+  d.call('openFallback', '');
+  assert.equal(d.run('S.fallback.name'), '', 'Cancel ends it');
+  d.raw('closeSide()');
+  assert.equal(d.run('modelEditsWaiting()'), false, 'one nobody touched isn’t kept');
+
+  // One that is there already is marked in the list, and saving ends it too.
+  d.call('openFallback', 'best');
+  d.raw('S.fallback.models.push("claude-haiku-5-5"); closeSide()');
+  assert.match(d.run('groupsCardHTML()'), /Not saved/);
+  d.call('openFallback', 'best');
+  d.raw('saveFallback()');
+  await settle();
+  assert.deepEqual(file.values['model-groups'].best, ['claude-opus-5-6', 'claude-haiku-5-5']);
+  assert.equal(d.run('modelEditsWaiting()'), false);
+});
+
+test('a fallback saved after its panel was closed is done, and one that fails is kept and said', async () => {
+  const file = settingsFile({ 'model-groups': { best: ['claude-opus-5-6'] } });
+  const d = open(file);
+  d.call('openFallback', 'best');
+  d.raw('S.fallback.models.push("claude-haiku-5-5"); saveFallback(); closeSide()');
+  assert.equal(d.run('modelEditsWaiting()'), true);
+  await settle();
+  assert.equal(d.run('modelEditsWaiting()'), false);
+  d.call('openFallback', 'best');
+  file.change((v) => { v['model-groups'].best = ['gpt-6.2-sol']; });
+  d.raw('S.fallback.models.push("claude-sonnet-5-6"); saveFallback(); closeSide()');
+  await settle();
+  assert.equal(d.said.at(-1), 'best was not saved. Open it to see why.');
+  d.call('openFallback', 'best');
+  assert.match(d.form(), /changed somewhere else in the meantime.*Now it tries in order: gpt-6\.2-sol/);
+});
+
+test('a correction typed and not saved is still there when the model is opened again', async () => {
+  const id = 'claude-opus-5-6';
+  const file = settingsFile({});
+  const d = open(file);
+  fixFormOf(d, id, { ...EMPTY, context_window: '4242' });
+  d.raw(`document.querySelector('#md-fix form').elements[Symbol.iterator] = function* () { for (const key of Object.keys(this)) yield Object.assign(this[key], { name: key }); }`);
+  d.raw(`document.querySelector('#md-fix form').dataset.was = 'null'; keepFix(${JSON.stringify(id)})`);
+  assert.deepEqual(d.run('fixDrafts'), { [id]: { values: { context_window: '4242' }, was: 'null' } });
+  const again = fixFormOf(d, id, { ...EMPTY });
+  d.raw(`restoreFix(${JSON.stringify(id)})`);
+  assert.equal(again.values.context_window, '4242');
+  assert.deepEqual(d.run('fixDrafts'), {});
+});
+
+test('a model isn’t changed while the settings file has edits of its own', async () => {
+  const file = settingsFile({ 'model-groups': { best: ['claude-opus-5-6'] } });
+  const d = open(file);
+  d.raw("Object.assign(S.config.raw, { text: 'port: 1', saved: 'port: 2' })");
+  d.call('openFallback', 'best');
+  d.raw('S.fallback.models.push("claude-haiku-5-5"); saveFallback()');
+  await settle();
+  assert.equal(file.saves.length, 0);
+  assert.match(d.form(), /You changed the settings file and didn’t save it yet/);
+});

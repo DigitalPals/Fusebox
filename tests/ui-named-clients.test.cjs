@@ -885,3 +885,30 @@ test('the form for a new client is locked while its key is being made', () => {
   page.config.busy = true;
   assert.equal(locked(), 4, 'the name, where it runs, and the button');
 });
+
+test('a save that fails is said in its own client’s panel, and in passing when that was left', async () => {
+  const [a, b] = two({ 'named-clients': [{ ...desk, 'usd-per-month': 10 }, whombat] });
+  b.S.side = { kind: 'client', id: 'desk' };
+  b.type('desk', { 'usd-per-month': '50' });
+  await a.save('saveLimits', a.form('desk', 'budget', { 'usd-per-month': '123' }));
+  b.d.context.__form = b.form('desk', 'budget', { 'usd-per-month': '50' });
+  const saving = b.run('saveLimits(__form)');
+  b.run("S.side = { kind: 'client', id: 'whombat-cybex' }; SIDES.client.open('whombat-cybex')");
+  await saving;
+  assert.ok(!b.run("clientBodyHTML('whombat-cybex')").includes('data-failed'), 'not under another client');
+  assert.equal(b.toasts.at(-1), 'Desk was not saved. Open it to see why.');
+  b.run("S.side = { kind: 'client', id: 'desk' }; SIDES.client.open('desk')");
+  const html = b.run("clientBodyHTML('desk')");
+  assert.ok(html.includes('data-failed="budget"') && html.includes('changed to 123'));
+  assert.ok(html.includes('value="50"'));
+});
+
+test('a name typed for a new client survives another page', () => {
+  const page = clients({ 'named-clients': [desk] });
+  page.d.raw("render = () => {}; S.config.named.create.label = 'Kitchen lap'");
+  page.d.context.location.hash = '#/home';
+  page.run('onRoute()');
+  page.d.context.location.hash = '#/clients';
+  page.run('onRoute()');
+  assert.equal(page.run('S.config.named.create.label'), 'Kitchen lap');
+});

@@ -98,12 +98,15 @@ function requestTokensHTML(r) {
   return `${tokensText(r, 'input_tokens')} in · ${tokensText(r, 'output_tokens')} out · ${tokensText(r, 'cache_tokens')} cached${usageState(r) === 'partial' ? ' · partial usage' : ''}`;
 }
 
-// A provider's or Fusebox's own message, without what privacy hides: emails, keys, the
-// names of clients and accounts, and paths on the server.
+// A provider's or Fusebox's own message, without what privacy hides: emails, keys, links,
+// addresses, the names of clients and accounts, and paths on the server.
+const LINKS = /\b(https?|wss?):\/\/[^\s"'<>”)\]]+/gi;
+const KEY_TEXT = /\b(?:fbx_|sk-|xai-|AIza|eyJ|ya29\.)[\w.~+/=-]{8,}|(?<=\bBearer\s+)[^\s"',;]+/g;
+const IP_TEXT = /\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:\/\d+)?\b|(?<![\w:])(?:(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{0,4}|(?:[0-9a-f]{1,4}:)*:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?)(?![\w:])/gi;
 function privateText(text) {
-  if (!S.private) return String(text);
-  const names = [...(S.config?.values?.['named-clients'] || []).flatMap((c) => [c.label, c.id]), ...S.requests.flatMap((r) => [r.key_label, r.account]), ...(S.accounts || []).map((a) => a.label)];
-  let out = String(text);
+  if (!S.private) return String(text ?? '');
+  const names = [...(S.config?.values?.['named-clients'] || []).flatMap((c) => [c.label, c.id]), ...(S.requests || []).flatMap((r) => [r.key_label, r.account]), ...(S.accounts || []).map((a) => a.label)];
+  let out = String(text ?? '').replace(LINKS, (m, scheme) => `${scheme}://${HIDDEN}`).replace(KEY_TEXT, HIDDEN).replace(IP_TEXT, (m) => (m === ':' || m === '::' ? m : HIDDEN));
   for (const name of [...new Set(names)].filter((n) => n?.length > 1).sort((a, b) => b.length - a.length)) {
     out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'giu'), HIDDEN);
   }

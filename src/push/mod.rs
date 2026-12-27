@@ -395,8 +395,12 @@ async fn check(app: &App) {
             [(1, n.renewals_day_before), (2, n.renewals)].into_iter().filter(|l| l.1).map(|l| l.0).collect();
         send.extend(app.push.renewals(&accounts, Utc::now(), &leads));
     }
-    send.extend(early::check(app, &accounts).await);
+    // The forecast can take a while, so what is known already goes first.
     for fault in send {
+        notify(app, &fault, faults::badge(&shown)).await;
+        webhooks::deliver_all(app, hooks, &fault).await;
+    }
+    for fault in early::check(app, &accounts).await {
         notify(app, &fault, faults::badge(&shown)).await;
         webhooks::deliver_all(app, hooks, &fault).await;
     }
@@ -548,11 +552,11 @@ pub(crate) fn forecast_subjects(app: &App) -> Vec<Subject> {
 }
 
 fn subjects(app: &App, accounts: &[AccountView]) -> Vec<Subject> {
-    app.pool
-        .all()
+    // By id: accounts may have come or gone since the views were made.
+    let pool = app.pool.all();
+    accounts
         .iter()
-        .zip(accounts)
-        .filter(|(account, view)| account.id == view.id)
+        .filter_map(|view| Some((pool.iter().find(|account| account.id == view.id)?, view)))
         .map(|(account, view)| {
             // Only a used-up limit of some models asks which models the account has.
             let some = |(w, covers): &(crate::quota::Window, Vec<String>)| {
