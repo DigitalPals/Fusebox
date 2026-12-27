@@ -105,7 +105,9 @@ const DEVIN_MODELS: &[&str] = &[
     "claude-fable-5-2",
     "claude-fable-5-1",
     "claude-5-fable",
+    "claude-opus-5-6",
     "claude-opus-5-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
     "claude-opus-5",
@@ -132,6 +134,7 @@ const DEVIN_MODELS: &[&str] = &[
     "gpt-5-4",
     "gpt-5-4-mini",
     // Google
+    "gemini-helium",
     "gemini-4-neon",
     "gemini-4-hydrogen",
     "gemini-4-carbon",
@@ -156,6 +159,7 @@ const DEVIN_MODELS: &[&str] = &[
     // DeepSeek
     "deepseek-v4-pro",
     "deepseek-v4-flash",
+    "deepseek-v4-1-flash-1214",
     "deepseek-v4-1-flash-1017",
     // Nvidia
     "nemotron-3-5-super",
@@ -4466,6 +4470,10 @@ oauth-model-alias:
             (Provider::Devin, "gpt-6-2-astra"),
             (Provider::Devin, "gpt-6-2-sol"),
             (Provider::Devin, "gpt-6-1-terra"),
+            (Provider::Devin, "claude-opus-5-6"),
+            (Provider::Devin, "claude-sonnet-5-6"),
+            (Provider::Devin, "gemini-helium"),
+            (Provider::Devin, "deepseek-v4-1-flash-1214"),
             (Provider::Devin, "claude-haiku-5-5"),
             (Provider::Devin, "claude-fable-5-2"),
             (Provider::Devin, "claude-opus-4-6-1m"),
@@ -4502,6 +4510,9 @@ oauth-model-alias:
         assert!(!Provider::Gemini.serves("gemini-3.1-pro-low"));
         assert!(!Provider::Antigravity.family("gpt-6.1-terra"));
         assert!(!Provider::Devin.family("gpt-6.1-terra"));
+        assert!(!Provider::Devin.first_party("claude-opus-5-6"));
+        assert!(!Provider::Devin.first_party("claude-sonnet-5-6"));
+        assert!(!Provider::Gemini.serves("gemini-helium"));
         assert!(!Provider::Devin.first_party("claude-haiku-5-5"));
         assert!(!Provider::Devin.first_party("claude-fable-5-2"));
         assert!(!Provider::Devin.first_party("gemini-4-neon"));
