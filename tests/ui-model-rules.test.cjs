@@ -194,6 +194,7 @@ test('hiding a model that was hidden in part somewhere else shows how it is inst
 // The correction's form as it is on screen.
 function fixFormOf(d, id, values) {
   const form = { dataset: { id, was: '' }, values, reportValidity: () => form.valid !== false };
+  form.elements = Object.fromEntries(Object.keys(EMPTY).map((key) => [key, { defaultValue: '', get value() { return form.values[key]; }, set value(v) { form.values[key] = v; } }]));
   d.raw(`S.side = { kind: 'model', id: ${JSON.stringify(id)} }`);
   d.context.FormData = class { constructor(f) { return Object.entries(f.values); } };
   d.context.document.querySelector = (sel) => (sel === '#md-fix form' ? form : null);
@@ -458,12 +459,27 @@ test('a model opened again while its correction is being saved keeps what is typ
   const drawn = d.element('md-fix');
   const saving = d.raw(`saveModelFix(${JSON.stringify(id)}, ${JSON.stringify(first.values)}, null)`);
   const second = fixFormOf(d, id, { ...EMPTY, max_output_tokens: '345678' });
-  second.elements = Object.fromEntries(Object.keys(EMPTY).map((key) => [key, { value: second.values[key], defaultValue: '' }]));
-  second.elements.context_window.value = '';
   await saving;
-  assert.match(drawn.innerHTML, /name="context_window"[^>]*value="211111"/, 'the untouched field shows what was saved');
-  assert.match(drawn.innerHTML, /data-was="\{&quot;context_window&quot;:211111\}"/, 'so the next save is no conflict');
-  assert.equal(second.elements.max_output_tokens.value, '345678');
+  assert.equal(drawn.innerHTML, '', 'nothing is drawn again, so what is selected in it stays selected');
+  assert.equal(second.values.context_window, '211111', 'the untouched field shows what was saved');
+  assert.deepEqual(JSON.parse(second.dataset.was), { context_window: 211111 }, 'so the next save is no conflict');
+  assert.equal(second.values.max_output_tokens, '345678');
+});
+
+test('the field someone is in waits for what was saved until they leave it or save', async () => {
+  const id = 'claude-opus-5-6';
+  const file = settingsFile({});
+  const d = open(file);
+  const saving = d.raw(`saveModelFix(${JSON.stringify(id)}, ${JSON.stringify({ ...EMPTY, context_window: '211111' })}, null)`);
+  const again = fixFormOf(d, id, { ...EMPTY });
+  d.context.document.activeElement = again.elements.context_window;
+  await saving;
+  assert.equal(again.values.context_window, '', 'not under their hands');
+  assert.equal(again.fixWaits, true);
+  d.context.document.activeElement = null;
+  d.raw(`fixSaved(${JSON.stringify(id)})`);
+  assert.equal(again.values.context_window, '211111');
+  assert.equal(again.fixWaits, false);
 });
 
 test('a model added under another panel is done, and its form is gone', async () => {
@@ -487,13 +503,14 @@ test('what is typed while a correction is being taken away stays', async () => {
   const file = settingsFile({ 'model-capabilities': { [id]: { context_window: 1000 } } });
   const d = open(file);
   const form = fixFormOf(d, id, { ...EMPTY, context_window: '1000' });
-  form.elements = { context_window: { value: '' } };
-  d.element('md-fix');
+  form.elements.context_window.defaultValue = '1000';
+  const drawn = d.element('md-fix');
   const saving = d.raw(`saveModelFix(${JSON.stringify(id)}, null, { context_window: 1000 })`);
   form.values = { ...EMPTY, context_window: '237891' };
   await saving;
   assert.deepEqual(file.values['model-capabilities'], {});
-  assert.equal(form.elements.context_window.value, '237891');
+  assert.equal(form.values.context_window, '237891');
+  assert.equal(drawn.innerHTML, '');
 });
 
 test('adding a model locks its form, and only closes that form', async () => {

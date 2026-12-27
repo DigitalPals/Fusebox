@@ -1353,24 +1353,25 @@ fieldset.side-parts { min-width: 0; margin: 0; padding: 0; border: 0; } fieldset
 .chev svg { display: block; width: 14px; height: 14px; }
 .acc-state { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--fg-2); }
 .acc-state:empty { display: none; }
+.acc-state .brief { display: none; }
 .acc-state.warn { color: var(--warn); } .acc-state.err { color: var(--err); } .acc-state.dim { color: var(--fg-3); }
 .c-five, .c-week { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .acc-row .none { font-size: 13px; }
 
 /* one limit: what is left, when it resets, and what is likely to happen before then */
-.lim { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 13px; }
+.lim { display: flex; flex-direction: column; gap: 5px; min-width: 0; font-size: 13px; }
 .lim-top { display: flex; align-items: baseline; gap: 6px; min-width: 0; white-space: nowrap; }
 .lim-top b { font-weight: 600; }
 .lim-top .rs { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; color: var(--fg-3); }
-.lim .nm { color: var(--fg-3); }
-.acc-row .c-five > .lim:first-child .nm, .acc-row .c-week > .lim:first-child .nm { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.lim .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-3); }
+.acc-row .c-five > .lim:first-child:not(.grp) .nm, .acc-row .c-week > .lim:first-child:not(.grp) .nm { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .lim .then { font-size: 12.5px; color: var(--fg-2); }
 .lims { display: flex; flex-direction: column; gap: 16px; }
-.lim .brief { display: none; }
+.rs.warn { color: var(--warn); }
 /* Twenty blocks. Faded ones are likely used before the reset. */
-.lbar { display: flex; gap: 2px; height: 9px; --lit: var(--meter); }
+.lbar { display: flex; gap: 3px; height: 12px; --lit: var(--meter); }
 .lbar.warn { --lit: var(--warn); } .lbar.err { --lit: var(--err); }
-.lbar i { flex: 1; min-width: 0; border-radius: 1px; background: var(--line); }
+.lbar i { flex: 1; min-width: 0; border-radius: 2px; background: var(--line); }
 .lbar i.on { background: var(--lit); }
 .lbar i.go, .lg .k2.blocks { background: color-mix(in srgb, var(--lit, var(--meter)) 48%, var(--line)); }
 .under { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; font-size: 13px; }
@@ -1443,32 +1444,29 @@ fieldset.side-parts { min-width: 0; margin: 0; padding: 0; border: 0; } fieldset
 .drawer .panel h3.or { margin-top: 24px; }
 
 @media (max-width: 759px) {
-  /* An account is its name and plan on one line, then one line for each limit, so that five of
-     them fit on a screen: "Weekly ▮▮▮▮▯▯ 56% left  resets Tue 20:35". */
-  .acc-row { grid-template-columns: minmax(0, 1fr) 16px; gap: 6px 8px; padding: 11px 14px; }
+  /* An account is one line (name, what it is doing, plan), then each limit over the whole
+     width: its words, and the twenty blocks under them. */
+  .acc-row { grid-template-columns: minmax(0, 1fr) 16px; gap: 7px 8px; padding: 10px 14px 12px; }
   .acc-row.acc-th { display: none; }
+  /* The list below says the rest. */
+  #home-head .wide { display: none; }
   .acc-row .who { grid-column: 1; }
-  .acc-row .who .cell2 { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; align-items: baseline; }
-  .acc-row .who .cell2 > :nth-child(n + 3) { grid-column: 1 / -1; }
+  .acc-row .who .cell2 { display: grid; flex: 1; grid-template-columns: minmax(0, auto) auto 1fr; gap: 0 8px; align-items: baseline; }
+  .acc-row .who .cell2 > * { grid-column: 1 / -1; }
+  .acc-row .who .cell2 > .name-btn { grid-area: 1 / 1; }
+  .acc-row .who .cell2 > .name-btn + .sub { grid-area: 1 / 3; text-align: right; }
+  .acc-row .who .cell2 > .acc-state.live { grid-area: 1 / 2; }
+  .acc-state.live .long { display: none; } .acc-state.live .brief { display: inline; }
   .acc-row > .chev { grid-area: 1 / 2; }
-  .acc-row .c-five, .acc-row .c-week, .acc-row .c-both { grid-column: 1 / -1; gap: 6px; }
-  .acc-row .c-five > .lim:first-child .nm, .acc-row .c-week > .lim:first-child .nm { position: static; width: auto; height: auto; clip-path: none; }
-  .acc-row .lim { display: grid; grid-template-columns: 46px minmax(0, 1fr) 56px 118px; align-items: center; gap: 0 7px; font-size: 12.5px; }
-  .acc-row .lim-top { display: contents; }
-  .acc-row .lim-top > *, .acc-row .lim > * { grid-row: 1; }
-  .acc-row .lim .nm { overflow: hidden; text-overflow: ellipsis; }
-  .acc-row .lim .lbar { grid-column: 2; gap: 1.5px; }
-  .acc-row .lim b { grid-column: 3; white-space: nowrap; }
-  .acc-row .lim .dim { grid-column: 3 / 5; }
-  .acc-row .lim .rs, .acc-row .lim .then { grid-column: 4; margin: 0; text-align: right; white-space: nowrap; }
-  .acc-row .lim:not(.out) .then, .acc-row .lim.out .rs, .acc-row .lim .long { display: none; }
-  .acc-row .lim .brief { display: inline; }
+  .acc-row .c-five, .acc-row .c-week, .acc-row .c-both { grid-column: 1 / -1; gap: 7px; }
+  .acc-row .c-five.bare { display: none; }
+  .acc-row .c-five > .lim:first-child:not(.grp) .nm, .acc-row .c-week > .lim:first-child:not(.grp) .nm { position: static; width: auto; height: auto; clip-path: none; }
   .needs-box .needs { border-top: 1px solid var(--line); }
   .needs-line { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 8px 14px; background: var(--need-bg); border: 0; border-radius: inherit; color: inherit; font: inherit; font-weight: 500; text-align: left; }
   .needs-line .grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .needs-line svg { flex: none; width: 16px; height: 16px; color: var(--fg-3); transform: rotate(90deg); }
   .needs-line[aria-expanded="true"] svg { transform: rotate(-90deg); }
-  .u-range button { padding-inline: 9px; } .q-show button { padding-inline: 8px; }
+  .u-range button { padding-inline: 7px; } .q-show button { padding-inline: 8px; }
   .today { grid-template-columns: minmax(0, 1fr); padding: 14px; }
   .btn { height: 42px; } .btn.sm { min-height: 38px; }
   .seg button { min-height: 38px; }

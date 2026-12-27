@@ -33,9 +33,9 @@ test('every subscription shows both limits, what is left and when each resets', 
   const d = home([sub('ops', [five(44), week(82, FRI)])]);
   const row = d.run('subRowHTML(S.accounts[0])');
   assert.match(text(row), /5-hour 56% left resets 19:09/);
-  assert.match(text(row), /Weekly 18% left resets Fri 02:40/);
+  assert.match(text(row), /Weekly 18% left resets Fri/, 'further away only the day');
   assert.match(row, /aria-label="5-hour" aria-valuemin="0" aria-valuemax="100" aria-valuenow="56"/);
-  assert.doesNotMatch(row, /Likely|Runs out/, 'nothing is guessed without a forecast');
+  assert.doesNotMatch(row, /ikely|uns out/, 'nothing is guessed without a forecast');
   assert.match(row, /title="Weekly resets Friday, 1 January 2027/);
 });
 
@@ -43,10 +43,13 @@ test('a forecast says what is likely left, or when a limit runs out', () => {
   const d = home([sub('ops', [five(44), week(82, FRI)])]);
   d.set({ forecast: { ready: true, clients: {}, limits: { ops: [limit('5h', FIVE, 31), limit('week', '2027-01-01T01:41:30Z', 0, { out_at: '2026-12-28T13:00:00Z' })] } } });
   const row = d.run('subRowHTML(S.accounts[0])');
-  assert.match(text(row), /56% left resets 19:09 Likely 31% left by then/);
-  assert.match(text(row), /18% left resets Fri 02:40 Runs out about Mon 14:00/);
+  assert.match(text(row), /56% left resets 19:09/);
+  assert.match(text(row), /18% left runs out Mon/, 'in the place of the reset, with the exact time on hover');
+  assert.match(row, /title="Weekly resets Friday[^"]*It likely runs out about Mon 14:00\."/);
+  const panel = d.call('limitHTML', d.run('S.accounts[0]'), week(82, FRI));
+  assert.match(text(panel), /18% left resets Fri 02:40 Runs out about Mon 14:00/, 'its panel says it in full');
   assert.match(row, /<span class="lbar "[^>]*aria-valuetext="56% left, likely 31% when it resets"[^>]*>(<i class="on"><\/i>){6}(<i class="go"><\/i>){5}(<i><\/i>){9}<\/span>/, 'twenty blocks: 31% stays, up to 56% likely goes');
-  assert.match(row, /<span class="lbar warn"[^>]*>(<i class="go"><\/i>){4}(<i><\/i>){16}<\/span>/, 'all of it goes');
+  assert.match(row, /<span class="lbar warn"[^>]*>(<i class="on"><\/i>){4}(<i><\/i>){16}<\/span>/, 'one that runs out is all in one colour');
   assert.match(row, /Between 23% and 39% left is possible/);
 });
 
@@ -95,6 +98,20 @@ test('going to another page while the dashboard loads leaves the panel of the fi
   assert.deepEqual(d.run('opened'), ['maya']);
 });
 
+test('a time within half a day is a time, a later one a day', () => {
+  const d = home([]);
+  assert.equal(d.call('shortTime', '2026-12-27T22:30:00Z'), '23:30');
+  assert.equal(d.call('shortTime', '2026-12-28T02:00:00Z'), '03:00', 'tonight, after midnight');
+  assert.equal(d.call('shortTime', '2026-12-28T13:00:00Z'), 'Mon');
+  assert.match(d.call('shortTime', '2027-01-03T13:00:00Z'), /3 Jan/, 'a day of next week isn’t mistaken for this one');
+});
+
+test('a plan without a 5-hour limit takes no line for it on a phone', () => {
+  const ultra = sub('u', [week(55)]); ultra.quota.no_five_hour_limit = true;
+  assert.match(home([ultra]).run('subRowHTML(S.accounts[0])'), /class="c-five bare"/);
+  assert.match(home([sub('o', [five(5), week(55)])]).run('subRowHTML(S.accounts[0])'), /class="c-five"/);
+});
+
 test('a forecast about another window, a watched or a switched-off account is not used', () => {
   const other = limit('week', '2027-01-08T01:40:00Z', 5);
   for (const extra of [{}, { disabled: true }, { watch: { state: 'ok', read_at: NOW } }]) {
@@ -108,7 +125,7 @@ test('a used-up limit says when it is full again, also when a sliver still shows
   const d = home([sub('theo', [five(99), week(38)], { cooldowns: { '*': FIVE }, cooldown_kinds: { '*': 'quota' } })]);
   const row = text(d.run('subRowHTML(S.accounts[0])'));
   assert.match(row, /Paused until 19:09/);
-  assert.match(row, /5-hour Used up resets 19:09 Full again then/);
+  assert.match(row, /5-hour Used up back 19:09/);
   assert.match(row, /Weekly 62% left/);
 });
 
@@ -128,9 +145,9 @@ test('limits for one model show when asked for, and by themselves when they run 
   assert.doesNotMatch(d.run('homeSubsHTML()'), /Fable/);
   assert.match(d.run('homeSubsHTML()'), /Show limits for one model/);
   d.set({ homeModels: true });
-  assert.match(text(d.run('homeSubsHTML()')), /Fable 60% left/);
+  assert.match(text(d.run('homeSubsHTML()')), /Fable weekly 60% left/);
   d.set({ homeModels: false, accounts: [sub('u', [week(20), week(80, WED, 'fable')])] });
-  assert.match(text(d.run('homeSubsHTML()')), /Fable 20% left/, 'low: it shows by itself');
+  assert.match(text(d.run('homeSubsHTML()')), /Fable weekly 20% left/, 'low: it shows by itself');
   d.set({ accounts: [sub('u', [week(20), week(80, WED, '<b>')])] });
   assert.doesNotMatch(d.run('homeSubsHTML()'), /<b><\/span>|<b>'/, 'names are escaped');
 });
@@ -143,7 +160,7 @@ test('Antigravity’s model groups are the account’s limits and a model limit'
   assert.deepEqual(a.quota.limits.map((l) => l.id), ['x'], 'anything else stays a limit');
   d.set({ accounts: [a], homeModels: true });
   const row = text(d.run('subRowHTML(S.accounts[0])'));
-  assert.match(row, /Gemini 5-hour 62% left.*Claude & GPT 36% left.*Gemini weekly 79% left.*Claude & GPT 19% left/);
+  assert.match(row, /Gemini 5-hour 62% left.*Claude & GPT 5-hour 36% left.*Gemini weekly 79% left.*Claude & GPT weekly 19% left/);
 });
 
 test('the order: what runs out first, what resets first, or your own', () => {
@@ -333,7 +350,7 @@ test('Meta sign-ins are subscriptions with limits; a lapsed one says so; its API
   assert.equal(d.call('metered', meta({ windows: [] })), true, 'before the first reading, like Claude and ChatGPT');
   assert.equal(d.call('metered', meta({ windows: [] }, 'api-key')), false);
   d.set({ accounts: [meta({ plan_name: 'Max Usage', subscription_inactive: true, windows: [five(3), week(1)] })] });
-  assert.match(text(d.run('subRowHTML(S.accounts[0])')), /Meta Max Usage · subscription inactive .*97% left.*99% left/);
+  assert.match(text(d.run('subRowHTML(S.accounts[0])')), /Meta Max Usage subscription inactive .*97% left.*99% left/);
 });
 
 test('no two scripts of the dashboard declare the same name', () => {

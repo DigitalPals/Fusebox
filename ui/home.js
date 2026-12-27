@@ -177,6 +177,12 @@ function forecastOf(a, w) {
 
 // A moment as people say it: the time today, and the day with it for any other day.
 const dayTime = (iso) => (new Date(iso).toDateString() === new Date().toDateString() ? hm(iso) : `${weekday(iso)} ${hm(iso)}`);
+// Only the time within half a day, else only the day.
+function shortTime(iso) {
+  const ahead = Date.parse(iso) - Date.now();
+  if (ahead < 12 * 3600e3 || new Date(iso).toDateString() === new Date().toDateString()) return hm(iso);
+  return ahead < 6.5 * 86400e3 ? weekday(iso) : dayDate(iso);
+}
 // "Claude Ultra", "ChatGPT Plus": the subscription by the name it is sold under.
 const serviceName = (a) => [a.provider === 'codex' && a.kind === 'oauth' ? 'ChatGPT' : provName(a), planName(a)].filter(Boolean).join(' ');
 
@@ -192,19 +198,20 @@ function limitState(a, w) {
 }
 
 // One limit: "45% left · resets Wed 00:50", a bar whose faded blocks are likely used before
-// the reset, and in words what that comes to. In a row on a phone it is one line, where the
-// time it runs out takes the place of the reset (style.css).
-function limitHTML(a, w, name = '') {
+// the reset, and in words what that comes to. In the list (`row`) those words are only when it
+// resets, or runs out before that, by the day alone; its panel has the rest.
+function limitHTML(a, w, name = '', row = false) {
   const s = limitState(a, w);
   const label = name || windowTitle(w || { name: 'week' });
   if (!s) return `<div class="lim"><span class="lim-top"><span class="nm">${esc(label)}</span><span class="dim">Not reported yet</span></span>${limitBarHTML(null, label)}</div>`;
-  const reset = w.resets_at ? `<span class="rs">resets ${esc(dayTime(w.resets_at))}</span>` : '<span class="rs">no reset time</span>';
-  const then = s.spent ? (w.resets_at ? 'Full again then' : '')
-    : s.out ? `<span class="warn"><span class="long">Runs out about ${esc(dayTime(s.out))}</span><span class="brief">Runs out ${esc(dayTime(s.out))}</span></span>`
+  const brief = !row ? '' : s.out ? `<span class="rs warn">runs out ${esc(shortTime(s.out))}</span>` : w.resets_at ? `<span class="rs">${s.spent ? 'back' : 'resets'} ${esc(shortTime(w.resets_at))}</span>` : '';
+  const reset = brief || (w.resets_at ? `<span class="rs">resets ${esc(dayTime(w.resets_at))}</span>` : '<span class="rs">no reset time</span>');
+  const then = row ? '' : s.spent ? (w.resets_at ? 'Full again then' : '')
+    : s.out ? `<span class="warn">Runs out about ${esc(dayTime(s.out))}</span>`
       : s.f ? `Likely ${quotaPercent(s.likely)} left by then` : '';
-  const range = s.f && !s.out && s.f.low != null ? ` Between ${quotaPercent(s.f.low)} and ${quotaPercent(s.f.high)} left is possible.` : '';
+  const range = s.f && !s.out && s.f.low != null ? ` Between ${quotaPercent(s.f.low)} and ${quotaPercent(s.f.high)} left is possible.` : s.out ? ` It likely runs out about ${dayTime(s.out)}.` : '';
   const tip = w.resets_at ? ` title="${esc(`${label} resets ${fullResetTime(w.resets_at)}.${range}`)}"` : '';
-  return `<div class="lim${s.out ? ' out' : ''}"${tip}><span class="lim-top"><span class="nm">${esc(label)}</span>${s.spent ? '<b class="err">Used up</b>' : `<b>${quotaPercent(s.left)} left</b>`}${reset}</span>
+  return `<div class="lim${w.group ? ' grp' : ''}"${tip}><span class="lim-top"><span class="nm">${esc(label)}</span>${s.spent ? '<b class="err">Used up</b>' : `<b>${quotaPercent(s.left)} left</b>`}${reset}</span>
     ${limitBarHTML(s, label, w.resets_at)}${then ? `<span class="then">${then}</span>` : ''}</div>`;
 }
 
@@ -219,7 +226,8 @@ function blocksHTML(lit, fading = 0) {
 function limitBarHTML(s, label, resetsAt = '') {
   if (!s) return `<span class="lbar" role="img" aria-label="${esc(label)}: not reported">${blocksHTML(0)}</span>`;
   const left = s.spent ? 0 : s.left;
-  const stays = s.likely == null ? left : Math.min(left, s.likely);
+  // One that runs out is all in one colour: that nothing stays is said beside it.
+  const stays = s.likely == null || s.out ? left : Math.min(left, s.likely);
   // Without a forecast the colour goes by what is left; with one, by whether it lasts.
   const cls = s.spent ? 'err' : s.out ? 'warn' : s.f ? '' : s.q.cls;
   const text = `${quotaPercent(left)} left${s.out ? ', likely to run out before it resets' : s.f ? `, likely ${quotaPercent(s.likely)} when it resets` : ''}`;
@@ -255,7 +263,7 @@ function accountStateHTML(a) {
   const [text, cls] = accountStateText(a);
   // A watched account's own runs (T3 Code, through a collector) light the lamp too.
   const n = !text || text === 'Only watched' ? inFlight(a) : 0;
-  if (n) return `<span class="acc-state" data-state="${esc(a.id)}"><span class="dot ok lamp s7"></span><span>${plural(n, a.watch ? 'run' : 'request')} now</span></span>`;
+  if (n) return `<span class="acc-state live" data-state="${esc(a.id)}"><span class="dot ok lamp s7"></span><span class="long">${plural(n, a.watch ? 'run' : 'request')} now</span><span class="brief">${n} now</span></span>`;
   return `<span class="acc-state ${cls}" data-state="${esc(a.id)}">${esc(text)}</span>`;
 }
 
@@ -288,22 +296,23 @@ function sortedSubs(list) {
   return keyed.map((x) => x.a);
 }
 
-function accountWhoHTML(a, detail) {
-  return `<div class="who">${acctLogo(a)}<div class="cell2"><button class="name-btn" type="button" data-act="open-acc" data-id="${esc(a.id)}">${esc(acctLabel(a))}</button><span class="sub">${detail}</span>${accountStateHTML(a)}${bankedLineHTML(a)}${renewalLineHTML(a)}</div></div>`;
+function accountWhoHTML(a, detail, more = '') {
+  return `<div class="who">${acctLogo(a)}<div class="cell2"><button class="name-btn" type="button" data-act="open-acc" data-id="${esc(a.id)}">${esc(acctLabel(a))}</button><span class="sub">${detail}</span>${accountStateHTML(a)}${more ? `<span class="sub">${more}</span>` : ''}${bankedLineHTML(a)}${renewalLineHTML(a)}</div></div>`;
 }
 
 function subRowHTML(a) {
-  const name = `${esc(serviceName(a))}${a.quota?.subscription_inactive ? ' · subscription inactive' : ''}${a.watch ? ` · ${esc(watchReadText(a))}` : ''}`;
+  const more = [a.quota?.subscription_inactive ? 'subscription inactive' : '', a.watch ? esc(watchReadText(a)) : ''].filter(Boolean).join(' · ');
   const short = windowOf(a, true);
   const long = windowOf(a, false);
   const limitsOnly = !a.quota?.windows?.length && a.quota?.limits?.length;
   const models = modelLimits(a).filter((w) => S.homeModels || lowLimit(a, w));
   const of = (w) => (/^\d+h$/.test(w.name) ? 'five' : 'week');
-  const extra = (kind) => models.filter((w) => of(w) === kind).map((w) => limitHTML(a, w, w.model ? cap(w.model) : limitName(w))).join('');
-  const five = short ? limitHTML(a, short, windowTitle(short)) : noShortLimit(a) ? '<span class="dim none">No 5-hour limit</span>' : limitHTML(a, null, '5-hour');
+  const extra = (kind) => models.filter((w) => of(w) === kind).map((w) => limitHTML(a, w, limitName(w), true)).join('');
+  const none = !short && noShortLimit(a);
+  const five = short ? limitHTML(a, short, windowTitle(short), true) : none ? '<span class="dim none">No 5-hour limit</span>' : limitHTML(a, null, '5-hour', true);
   const cells = limitsOnly ? `<div class="c-both">${quotaLimitsHTML(a, true)}</div>`
-    : `<div class="c-five">${five}${extra('five')}</div><div class="c-week">${long ? limitHTML(a, long, windowTitle(long)) : limitHTML(a, null, 'Weekly')}${extra('week')}</div>`;
-  return `<div class="acc-row click${a.disabled ? ' off' : ''}" role="listitem" data-open="${esc(a.id)}">${accountWhoHTML(a, name)}${cells}<span class="chev" aria-hidden="true">${ICON.chev}</span></div>`;
+    : `<div class="c-five${none && !extra('five') ? ' bare' : ''}">${five}${extra('five')}</div><div class="c-week">${long ? limitHTML(a, long, windowTitle(long), true) : limitHTML(a, null, 'Weekly', true)}${extra('week')}</div>`;
+  return `<div class="acc-row click${a.disabled ? ' off' : ''}" role="listitem" data-open="${esc(a.id)}">${accountWhoHTML(a, esc(serviceName(a)), more)}${cells}<span class="chev" aria-hidden="true">${ICON.chev}</span></div>`;
 }
 
 function otherRowHTML(a) {
@@ -420,7 +429,7 @@ function homeHeadHTML() {
   const first = subs.filter(running).map((a) => ({ a, at: firstOut(a) })).filter((x) => x.at).sort((x, y) => x.at - y.at)[0];
   const back = subs.length && !up ? nextBack(subs) : null;
   const lead = S.live === 'offline' ? '<p class="lead">Trying to reach it again. What you see is from before.</p>'
-    : subs.length ? `<p class="lead"><span>${up} of ${plural(subs.length, 'subscription')} can take work.</span>${back ? ` <span>The first is back about ${esc(dayTime(back))}.</span>` : ''}${first ? ` <span>${esc(acctLabel(first.a))} will likely be the first to run out, about ${esc(dayTime(first.at))}.</span>` : ''}</p>` : '';
+    : subs.length ? `<p class="lead${up ? ' wide' : ''}"><span>${up} of ${plural(subs.length, 'subscription')} can take work.</span>${back ? ` <span>The first is back about ${esc(dayTime(back))}.</span>` : ''}${first ? ` <span>${esc(acctLabel(first.a))} will likely be the first to run out, about ${esc(dayTime(first.at))}.</span>` : ''}</p>` : '';
   return `<div><h1 class="h-page">${esc(homeTitle())}</h1>${lead}<p class="live-line" id="home-live">${homeLiveHTML()}</p></div>`;
 }
 
@@ -432,7 +441,7 @@ function homeLiveHTML() {
   const word = down ? 'Not connected' : S.live === 'live' ? 'Connected' : 'Connecting…';
   return `<span class="fg2"><span class="dot s7 ${down ? 'err' : S.live === 'live' ? 'ok' : 'idle'}"></span>${word}</span>
     ${day ? `<span class="fg2">${usd(day.so_far)} today, likely ${usdAbout(day.likely)} by midnight</span>` : ''}
-    <span>${plural(o.active || 0, 'request')} now</span><span>${fmt(c.requests || 0)} in the last hour</span>
+    <span class="wide">${plural(o.active || 0, 'request')} now</span><span class="wide">${fmt(c.requests || 0)} in the last hour</span>
     ${c.failed ? `<button class="linkbtn" type="button" data-act="show-failed">${fmt(c.failed)} failed</button>` : ''}`;
 }
 

@@ -81,7 +81,7 @@ test('watched accounts show their limits but never count as able to take work', 
   const claude = { id: 'c', provider: 'claude', kind: 'oauth', disabled: false };
   const d = home([claude, watcher({})]);
   assert.match(text(d.run('homeHeadHTML()')), /1 of 1 subscription can take work/);
-  assert.match(text(d.run('homeSubsHTML()')), /Antigravity · read by The Dragon 3m ago .*Only watched/);
+  assert.match(text(d.run('homeSubsHTML()')), /Antigravity Only watched read by The Dragon 3m ago/);
   const out = home([claude, watcher({ state: 'signed_out' })]);
   assert.match(text(out.run('needsHTML()')), /agy signed out/, 'its collector needs someone');
 });
@@ -125,7 +125,7 @@ test('a watch-only account lights its lamp while T3 Code runs are active', () =>
   const d = home([watcher({})], { load: { [id]: { in_flight: 2, sessions: 1 } } });
   const html = d.run('accountStateHTML(S.accounts[0])');
   assert.match(html, /class="dot ok lamp s7"/);
-  assert.match(text(html), /^2 runs now$/);
+  assert.match(text(html), /^2 runs now 2 now$/, 'in full, or briefly on a phone');
   d.set({ load: {} });
   assert.equal(text(d.run('accountStateHTML(S.accounts[0])')), 'Only watched');
 });

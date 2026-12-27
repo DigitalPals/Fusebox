@@ -957,7 +957,8 @@ function patchModelSide(id) {
   for (const [part, fn] of modelSideParts()) {
     // What is being tried is only added or taken away as a whole.
     if (part === 'md-play') { if (canTry(id) !== !!$('#models-play')) patch(part, fn, id); }
-    else if (part !== 'md-fix' || !formTouched($('#md-fix form'))) patchChanged(part, fn, id);
+    // Nor is the form for a correction drawn again under someone who is in it.
+    else if (part !== 'md-fix' || !(formTouched($('#md-fix form')) || $('#md-fix form')?.contains(document.activeElement))) patchChanged(part, fn, id);
   }
   // An answer coming in writes itself.
   if (S.play?.busy !== 'send') patchChanged('play-result', playResultHTML);
@@ -1083,21 +1084,30 @@ function fixConflictHTML(id) {
     <div class="actions"><button class="btn sm" type="button" data-act="fix-mine">${clear ? 'Use what the provider says' : 'Save mine over it'}</button><button class="btn sm" type="button" data-act="fix-theirs">Take the newer one</button></div></section>`;
 }
 
+// What the form says for a correction; 'file' for images it has no words for.
+function fixValues(own) {
+  const input = own?.input_modalities;
+  const plain = !input || configEqual(input, ['text', 'image']) || configEqual(input, ['text']);
+  return {
+    context_window: String(own?.context_window ?? ''), max_output_tokens: String(own?.max_output_tokens ?? ''),
+    images: !input ? '' : !plain ? 'file' : input.includes('image') ? 'yes' : 'no', tools: own?.tool_calling == null ? '' : own.tool_calling ? 'yes' : 'no',
+  };
+}
+
 // Correcting what tools are told about a model. Only its own form: it saves at once.
 function modelFixHTML(id) {
   if (!canTry(id)) return '';
   const own = correctionIn(savedRules(), id);
   const c = modelInfo(id).capabilities || {};
-  const number = (key, label) => `<div class="field"><label for="fix-${key}">${label}</label><input id="fix-${key}" name="${key}" type="number" min="1" step="1" inputmode="numeric" value="${esc(own?.[key] ?? '')}" placeholder="${esc(c[key] ?? '')}"></div>`;
-  const pick = (key, label, value, more = '') => `<div class="field"><label for="fix-${key}">${label}</label><select id="fix-${key}" name="${key}">${[['', 'From the provider'], ['yes', 'Yes'], ['no', 'No']].map(([v, text]) => `<option value="${v}"${v === value ? ' selected' : ''}>${text}</option>`).join('')}${more}</select></div>`;
-  const input = own?.input_modalities;
-  const plainInput = !input || configEqual(input, ['text', 'image']) || configEqual(input, ['text']);
-  const images = pick('images', 'Reads images', !input ? '' : plainInput ? (input.includes('image') ? 'yes' : 'no') : 'file', plainInput ? '' : `<option value="file" selected>${esc(input.join(', '))}</option>`);
-  const tools = pick('tools', 'Uses tools', own?.tool_calling == null ? '' : own.tool_calling ? 'yes' : 'no');
+  const says = fixValues(own);
+  const number = (key, label) => `<div class="field"><label for="fix-${key}">${label}</label><input id="fix-${key}" name="${key}" type="number" min="1" step="1" inputmode="numeric" value="${esc(says[key])}" placeholder="${esc(c[key] ?? '')}"></div>`;
+  const pick = (key, label, more = '') => `<div class="field"><label for="fix-${key}">${label}</label><select id="fix-${key}" name="${key}">${[['', 'From the provider'], ['yes', 'Yes'], ['no', 'No']].map(([v, text]) => `<option value="${v}"${v === says[key] ? ' selected' : ''}>${text}</option>`).join('')}${more}</select></div>`;
+  const images = pick('images', 'Reads images', says.images === 'file' ? `<option value="file" selected>${esc(own.input_modalities.join(', '))}</option>` : '');
+  const tools = pick('tools', 'Uses tools');
   return foldHTML('model|fix', 'Correct what it can do', `<p class="note">For when the provider says nothing, or gets it wrong. Tools read this; it doesn’t change the model.</p>
     <div id="md-fix-conflict">${fixConflictHTML(id)}</div>
     <form class="m-fix" data-form="model-fix" data-id="${esc(id)}" data-was="${esc(JSON.stringify(own))}">${number('context_window', 'Room for a conversation (tokens)')}${number('max_output_tokens', 'Longest answer (tokens)')}${images}${tools}
-      <div class="actions"><button class="btn" type="submit"${S.config.saved ? '' : ' disabled'}>Save</button>${own ? `<button class="btn ghost" type="button" data-act="model-unfix" data-id="${esc(id)}">Use what the provider says</button>` : ''}</div></form>`);
+      <div class="actions"><button class="btn" type="submit"${S.config.saved ? '' : ' disabled'}>Save</button><button class="btn ghost" type="button" data-act="model-unfix" data-id="${esc(id)}"${own ? '' : ' hidden'}>Use what the provider says</button></div></form>`);
 }
 
 // The override a filled-in form stands for, over the one there was (which may hold more).
@@ -1123,15 +1133,30 @@ function settleFix() {
   if (form?.reportValidity()) return saveModelFix(id, fixFields(form), now);
 }
 
-// What a field said when the form was drawn.
-function fixShown(form, key) {
-  const el = form.elements?.[key];
-  return el?.options ? ([...el.options].find((o) => o.defaultSelected) || el.options[0])?.value : el?.defaultValue;
-}
-// Draws the form as the correction is saved now, with what was typed since put back.
-function redrawFix(id, typed) {
-  patch('md-fix', modelFixHTML, id);
-  for (const [key, value] of typed) { const el = fixForm(id)?.elements[key]; if (el) el.value = value; }
+// What a field said when it was drawn or last saved.
+const fixShown = (el) => (el.options ? ([...el.options].find((o) => o.defaultSelected) || el.options[0])?.value : el.defaultValue);
+const fixTyped = (el) => el.value !== fixShown(el);
+// A correction was saved: the form stays the one it is, and only what it says changes, so
+// nothing is lost of what is being typed or selected in it. `mine` tells what was typed since
+// and stays. The field someone is in waits until they leave it, or save (`all`).
+function fixSaved(id, mine = fixTyped, all = false) {
+  const form = fixForm(id);
+  if (!form) return;
+  const own = correctionIn(savedRules(), id), now = fixValues(own);
+  // What only the file can say has an option of its own, which has to be drawn.
+  if (now.images === 'file' || form.elements.images?.value === 'file') return patch('md-fix', modelFixHTML, id);
+  form.fixWaits = false;
+  for (const [key, value] of Object.entries(now)) {
+    const el = form.elements[key];
+    const says = mine(el, key) ? el.value : value;
+    if (!all && el === document.activeElement && el.value !== says) { form.fixWaits = true; continue; }
+    if (el.options) for (const o of el.options) o.defaultSelected = o.value === value; else el.defaultValue = value;
+    if (el.value !== says) el.value = says;
+  }
+  form.dataset.was = JSON.stringify(own);
+  patch('md-fix-conflict', fixConflictHTML, id);
+  const undo = $('#md-fix [data-act="model-unfix"]');
+  if (undo) undo.hidden = !own;
 }
 
 // `was` is the correction the form was filled in over.
@@ -1149,16 +1174,9 @@ async function saveModelFix(id, fields, was) {
     if (fixConflict?.id === id) fixConflict = null;
     if (!here()) return; // another panel is open by now
     const form = fixForm(id);
-    // Opened again meanwhile: what is filled in there is a new edit, of what is saved now.
-    if (form !== asked) return redrawFix(id, form ? Object.entries(fixFields(form)).filter(([key, value]) => value !== (fixShown(form, key) ?? value)) : []);
-    const later = form ? Object.entries(fixFields(form)).filter(([key, value]) => value !== before[key]) : [];
-    if (!later.length) return patch('md-fix', modelFixHTML, id);
-    // Something else was filled in meanwhile: that stays, and starts from what was just saved.
-    if (fields) {
-      form.dataset.was = JSON.stringify(saved(savedRules()));
-      return patch('md-fix-conflict', fixConflictHTML, id);
-    }
-    redrawFix(id, later);
+    // What was typed since this was sent stays, as a new edit of what is saved now. So does all
+    // that is typed in the form of a panel that was opened again meanwhile.
+    fixSaved(id, form === asked ? (el, key) => el.value !== before[key] : fixTyped);
   } catch (e) {
     if (!(e instanceof RuleConflict)) return toast(e.message);
     if (!here()) return toast(`${id} was changed somewhere else, so your correction was not saved.`);
@@ -1245,6 +1263,8 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('focusout', (e) => {
+  const form = e.target.form;
+  if (form?.fixWaits) setTimeout(() => { if (form.isConnected && form.fixWaits) fixSaved(form.dataset.id); }, 0);
   if (S.route === 'models' && e.target.id === configId(['background-model'])) setTimeout(paintBackground, 0);
 });
 
@@ -1260,5 +1280,5 @@ document.addEventListener('submit', (e) => {
   const kind = form?.dataset.form;
   if (kind === 'add-model') { e.preventDefault(); submitAddModel(form); }
   else if (kind === 'fallback') { e.preventDefault(); saveFallback(); }
-  else if (kind === 'model-fix') { e.preventDefault(); saveModelFix(form.dataset.id, fixFields(form), JSON.parse(form.dataset.was)); }
+  else if (kind === 'model-fix') { e.preventDefault(); if (form.fixWaits) fixSaved(form.dataset.id, fixTyped, true); saveModelFix(form.dataset.id, fixFields(form), JSON.parse(form.dataset.was)); }
 });
