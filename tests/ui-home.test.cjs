@@ -415,3 +415,51 @@ test('an old forecast goes even while a new read hangs', () => {
   d.raw('expireForecast()');
   assert.equal(d.run('S.forecast.ready'), false);
 });
+
+test('a pause of the whole account counts before a longer one of a single model', () => {
+  const d = dashboard({ now: '2026-12-27T15:14:00Z' });
+  const st = d.call('acctState', { id: 'a', provider: 'claude', kind: 'oauth', cooldowns: { 'claude-opus-5-6': '2026-12-27T17:14:00Z', '*': '2026-12-27T16:14:00Z' } });
+  assert.equal(st.model, '*');
+  assert.equal(st.until, '2026-12-27T16:14:00Z');
+});
+
+test('the first subscription back is a subscription, not an API key', () => {
+  const d = dashboard({ now: '2026-12-27T15:14:00Z' });
+  const sub = { id: 'a', provider: 'claude', kind: 'oauth', cooldowns: { '*': '2026-12-27T17:05:00Z' } };
+  d.set({ accounts: [sub, { id: 'k', provider: 'gemini', kind: 'api-key', cooldowns: { '*': '2026-12-27T15:17:00Z' } }] });
+  assert.equal(d.run('nextBack(S.accounts.filter((a) => a.kind === "oauth"))'), '2026-12-27T17:05:00Z');
+});
+
+test('the last client’s removal is read once, so what it needed goes away', () => {
+  const d = dashboard({ now: '2026-12-27T15:14:00Z' });
+  d.set({ overview: { named_clients: 0 } });
+  d.raw("asked = []; loadClientUsage = (force) => { asked.push(force); S.config.values['named-clients'] = []; }; S.config.values = { 'named-clients': [{ id: 'ci' }] }; S.config.clientUsage = {}");
+  d.raw('renderFaults = () => {}');
+  return d.raw('loadHomeClients(); homeClients').then(() => { d.raw('loadHomeClients()'); assert.deepEqual(d.run('asked'), [true]); });
+});
+
+test('while names are hidden an old link’s address goes, also when its panel is already open or nothing answers', async () => {
+  const d = dashboard({ now: '2026-12-27T15:14:00Z' });
+  d.set({ private: true, route: 'overview', sub: null, overview: { series: [] }, side: { kind: 'account', id: 'claude-maya@quietloop.dev.json' } });
+  d.raw("routedQuery = ''");
+  d.context.location.hash = '#/accounts/claude-maya%40quietloop.dev.json';
+  d.raw('onRoute()');
+  assert.equal(d.context.location.hash, '#/home');
+  d.context.location.hash = '#/accounts/claude-maya%40quietloop.dev.json';
+  d.raw("render = () => {}; loadAll = async () => { throw new Error('no answer'); }; openedAt = null; boot()");
+  assert.equal(d.context.location.hash, '#/home');
+  assert.equal(d.run('openedAt.side.id'), 'claude-maya@quietloop.dev.json', 'and it still opens once there is an answer');
+});
+
+test('what is pasted while names are hidden shows as dots', () => {
+  const d = dashboard({ now: '2026-12-27T15:14:00Z' });
+  d.set({ private: true, models: [{ id: 'claude-opus-5-6', provider: 'claude' }] });
+  d.raw("newPlay('claude-opus-5-6')");
+  const cls = (id) => new RegExp(`id="${id}"[^>]*class="([^"]*)"`).exec(d.run('playHTML()'))[1];
+  assert.equal(cls('play-headers'), 'mono veil');
+  assert.equal(cls('play-request'), 'mono', 'the example may be read');
+  d.raw("S.play.request = '{}'");
+  assert.equal(cls('play-request'), 'mono veil');
+  d.raw("S.keyProvider = 'compat'");
+  assert.equal((d.run('keyPanelHTML()').match(/class="veil"/g) || []).length, 2, 'its name and address');
+});

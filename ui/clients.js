@@ -14,6 +14,7 @@ const namedIdle = () => ({
   replaced: null, // the client whose key was just replaced
   confirm: null,  // what is being asked: 'replace' or 'remove'
   asked: null,    // the client (or key) as it was when that was asked
+  drawn: null,    // the client whose panel is on screen: { id, key }
   failed: null,   // a save that didn't work: { part, text } or, in our own words, { part, lines }
   note: '',       // something worth knowing about the last save
 });
@@ -67,6 +68,8 @@ const otherClock = () => { const p = budgetPeriod(); return !!p && !(startsMonth
 const clientDrafts = {};
 const draftKey = (id) => (sharedKeyOf(id) != null ? `key:${sharedKeyOf(id)}` : id);
 const whoOf = (id) => namedClient(id)?.key ?? sharedKeyOf(id);
+// The key of the client whose panel is on screen, which its forms are for.
+const drawnKey = (id) => { const d = S.config.named.drawn; return d?.id === id ? d.key : whoOf(id); };
 function draftsOf(id) {
   const d = clientDrafts[draftKey(id)];
   return d && d.who === whoOf(id) ? d.fields : {};
@@ -80,7 +83,11 @@ function settleDrafts() {
   if (!S.config.values) return;
   for (const [key, d] of Object.entries(clientDrafts)) {
     const there = key.startsWith('key:') ? sharedKeys().includes(key.slice(4)) : namedClient(key);
-    if (there && (there === true || there.key === d.who)) continue;
+    if (there && (there === true || there.key === d.who)) {
+      // Someone else saved the same: nothing here is unsaved any more.
+      if (there !== true) for (const [f, { text }] of Object.entries(d.fields)) if (text === savedText(key, f)) dropDraft(key, [f]);
+      continue;
+    }
     delete clientDrafts[key];
     lostDrafts.push({ id: key, name: d.name, gone: !there });
     if (S.route !== 'clients' && S.side?.kind !== 'client') toast('Something you typed for a client was not saved. See Clients.');
@@ -102,10 +109,11 @@ function fieldValue(client, field) {
 }
 const fieldText = (id, field) => draftsOf(id)[field]?.text ?? savedText(id, field);
 
-function setDraft(id, field, text) {
+// `shown` is what the field said before: what is saved may have changed since it was drawn.
+function setDraft(id, field, text, shown = savedText(id, field)) {
   settleDrafts();
-  const base = draftsOf(id)[field]?.base ?? savedText(id, field);
-  if (text === base) return dropDraft(id, [field]);
+  const base = draftsOf(id)[field]?.base ?? shown;
+  if (text === base || text === savedText(id, field)) return dropDraft(id, [field]);
   const d = (clientDrafts[draftKey(id)] ||= { who: whoOf(id), name: namedClient(id) ? namedClient(id).label || id : '', fields: {} });
   d.fields[field] = { text, base };
 }
@@ -155,6 +163,30 @@ function sameAsAsked(id) {
   const text = (client, f) => (f === 'label' ? client.label || client.id : fieldValue(client, f));
   const fields = isMap(was) && isMap(now) ? ['label', ...LIMITS.map(([key]) => key)].filter((f) => text(was, f) !== text(now, f)).map((f) => ({ field: f, now: text(now, f) })) : [];
   throw new ClashError(['It was changed somewhere else after you were asked.', ...fields, ...((was?.key ?? was) === (now.key ?? now) ? [] : [OTHER]), 'Nothing was done. Look at it again, then decide.']);
+}
+
+// The open panel stays as it is while something is typed in it, but the fields nobody touched
+// follow what is saved, so nobody edits an amount that is no longer there.
+function followSaved(id) {
+  const body = $('#side-body');
+  for (const el of $$('#side-body [data-client-field]')) {
+    if (el.form?.dataset.id !== id || hasDraft(id, [el.name]) || el.validity?.badInput) continue;
+    const now = savedText(id, el.name);
+    if (el.value === now && el.defaultValue === now) continue;
+    el.defaultValue = now;
+    el.value = now;
+    painted.delete(body); // it no longer is what was drawn last
+  }
+  for (const form of $$('#side-body form[data-part]')) markForm(form);
+}
+// Its button lights up, and Undo shows, while something in it isn't saved.
+function markForm(form) {
+  const { id, part } = form.dataset;
+  const typed = hasDraft(id, PART_FIELDS[part]);
+  const save = form.querySelector('[type="submit"]'), undo = form.querySelector('[data-config-act="named-undo"]');
+  if (!typed && !undo.hidden) settledPart(part);
+  save.classList.toggle('primary', typed);
+  undo.hidden = !typed;
 }
 
 // Closing the page would lose them.
@@ -344,6 +376,7 @@ function clientSidePaint() {
   if (SIDES[s.kind].gone?.(s.id)) return renderSide();
   patchChanged('side-head', sideHeadHTML);
   patchChanged('side-body', SIDES[s.kind].body, s.id);
+  SIDES[s.kind].drawn?.(s.id);
 }
 
 // What clients used today and this month, when and from where each key was last used, and
@@ -407,12 +440,18 @@ SIDES.client = {
   },
   close: (id) => {
     const n = S.config.named;
-    Object.assign(n, { confirm: null, asked: null, failed: null, shown: {}, replaced: null });
+    Object.assign(n, { confirm: null, asked: null, failed: null, shown: {}, replaced: null, drawn: null });
     if (n.fresh?.id === id) n.fresh = null;
     if (S.setupOrigin) { setupFor(null); refreshSetups(); } // a setup on the page behind it has the usual address
     clientsChanged(); // what is typed and not saved shows in the list
   },
-  keep: (id) => hasDraft(id) || typing('#side-body'),
+  keep: (id) => {
+    if (drawnKey(id) === whoOf(id)) return hasDraft(id) || typing('#side-body');
+    // Another client by now: nothing of the one before stays, nor does what is typed next go to it.
+    if (typing('#side-body')) document.activeElement.blur();
+    return false;
+  },
+  drawn: followSaved,
   body: clientBodyHTML,
 };
 
@@ -420,6 +459,7 @@ function clientBodyHTML(id) {
   if (S.private) S.config.named.shown = {}; // a key shown before stays hidden afterwards too
   if (!S.config.values) return S.config.msg ? `<p class="note err" role="alert">${esc(S.config.msg.text)}</p>` : skeletonHTML();
   const client = namedClient(id);
+  S.config.named.drawn = { id, key: whoOf(id) }; // whose panel this is: an id can become another client's
   if (!client) return sharedKeyOf(id) == null ? '' : sharedKeyBodyHTML(id, sharedKeyOf(id));
   const n = S.config.named;
   const fresh = n.fresh?.id === id;
@@ -533,7 +573,8 @@ function farNoteHTML(far) {
 }
 
 function whereHTML(act, far, id = '') {
-  return `<div class="seg" role="group" aria-label="Where it runs">${[['here', 'On this computer'], ['far', 'On another computer']].map(([v, text]) => `<button type="button" data-config-act="${act}" data-id="${esc(id)}" data-section="${v}" aria-pressed="${far === (v === 'far')}">${text}</button>`).join('')}</div>`;
+  const off = act === 'named-new-far' ? busyAttr() : '';
+  return `<div class="seg" role="group" aria-label="Where it runs">${[['here', 'On this computer'], ['far', 'On another computer']].map(([v, text]) => `<button type="button" data-config-act="${act}" data-id="${esc(id)}" data-section="${v}" aria-pressed="${far === (v === 'far')}"${off}>${text}</button>`).join('')}</div>`;
 }
 
 function clientSetupHTML(client) {
@@ -608,7 +649,7 @@ function newClientHTML() {
   const n = S.config.named.create;
   const first = !sharedKeys().length && !namedClients().length;
   return `<form class="side-parts" id="client-new" novalidate><section class="block"><div class="field"><label for="client-new-name"><h3>Name</h3></label>
-        <input id="client-new-name" class="plain" type="${S.private ? 'password' : 'text'}" value="${esc(n.label)}" placeholder="Such as: Work laptop" maxlength="100" autocomplete="off" aria-describedby="client-new-error"${n.error ? ' aria-invalid="true"' : ''}>
+        <input id="client-new-name" class="plain" type="${S.private ? 'password' : 'text'}" value="${esc(n.label)}" placeholder="Such as: Work laptop" maxlength="100" autocomplete="off" aria-describedby="client-new-error"${n.error ? ' aria-invalid="true"' : ''}${busyAttr()}>
         <small class="cfg-error" id="client-new-error" role="alert">${esc(n.error)}</small></div></section>
     <section class="block"><h3>Where does it run?</h3>${whereHTML('named-new-far', n.far)}${farNoteHTML(n.far)}</section>
     <section class="block"><div><button class="btn primary" type="submit" id="client-save-new"${busyAttr()}>Make a key</button></div><p class="note">Next you get the lines to paste into the tool.</p>
@@ -725,7 +766,7 @@ async function saveLimits(form) {
   if (error) { n.failed = { part, lines: [error] }; clientSidePaint(); return $(`#limit-${key}`)?.focus(); }
   const fields = Object.keys(change);
   if (!fields.length) return settledPart(part);
-  const who = whoOf(id);
+  const who = drawnKey(id);
   const sent = Object.fromEntries(fields.map((f) => [f, draftsOf(id)[f]?.text]));
   const make = () => {
     mustBe(id, who);
@@ -758,7 +799,7 @@ async function renameNamedClient(form) {
   const n = S.config.named;
   const { id } = form.dataset;
   if (!namedClient(id) || !hasDraft(id, ['label'])) return settledPart('name');
-  const who = whoOf(id), sent = { label: draftsOf(id).label.text };
+  const who = drawnKey(id), sent = { label: draftsOf(id).label.text };
   const label = form.elements.label.value.trim();
   const check = () => { const problem = namedLabelProblem(label, namedClients(), id); if (problem) throw new ClashError([problem]); };
   try { check(); } catch (e) { n.failed = { part: 'name', lines: e.lines }; clientSidePaint(); return $('#client-label')?.focus(); }
@@ -770,7 +811,7 @@ async function renameNamedClient(form) {
 async function nameSharedKey(form) {
   const n = S.config.named;
   const { id } = form.dataset;
-  const key = sharedKeyOf(id);
+  const key = drawnKey(id);
   const label = form.elements.label.value.trim();
   const make = () => {
     const list = namedClients();
@@ -901,12 +942,11 @@ document.addEventListener('input', (e) => {
     if (n.create.error) { n.create.error = ''; e.target.removeAttribute('aria-invalid'); $('#client-new-error').textContent = ''; }
   } else if (e.target.matches?.('[data-client-field]')) {
     const form = e.target.form;
-    const { id, part } = form.dataset;
-    setDraft(id, e.target.name, e.target.value);
-    const typed = hasDraft(id, PART_FIELDS[part]);
-    form.querySelector('[type="submit"]').classList.toggle('primary', typed);
-    form.querySelector('[data-config-act="named-undo"]').hidden = !typed;
-    if (!typed) settledPart(part);
+    const { id } = form.dataset;
+    setDraft(id, e.target.name, e.target.value, e.target.defaultValue);
+    // Back at what was saved: the next edit starts from that.
+    if (!hasDraft(id, [e.target.name]) && !e.target.validity?.badInput) e.target.defaultValue = e.target.value;
+    markForm(form);
     clientsChanged(); // the mark in the list
   }
 });

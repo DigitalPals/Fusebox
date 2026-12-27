@@ -80,10 +80,10 @@ function playHTML() {
     <div id="play-result">${playResultHTML()}</div>
     ${foldHTML('play|name', 'Use another name for it', playField('model', 'Name to ask for', `<input id="play-model" data-play="model" list="play-models" value="${esc(P.model)}" autocomplete="off" spellcheck="false"><datalist id="play-models">${modelOptions()}</datalist><small>Add how hard it should think in brackets, such as <span class="mono">${esc(P.id)}(high)</span>.</small>`))}
     ${foldHTML('play|own', 'Check a request of your own', `<form id="inspect-form" class="block"><p class="note">Paste what a tool sends, to see what Fusebox makes of it. Nothing is sent, so it uses no limit.</p>
-      ${playField('request', 'Request', `<textarea id="play-request" data-play="request" class="mono" rows="8" spellcheck="false" required>${esc(P.request)}</textarea>`)}
+      ${playField('request', 'Request', `<textarea id="play-request" data-play="request" class="mono${P.request === sampleRequest(P.id) ? '' : ' veil'}" rows="8" spellcheck="false" required>${esc(P.request)}</textarea>`)}
       <div class="m-two"><div class="field"><label for="play-format">Format</label><select id="play-format" data-play="format">${PLAY_FORMATS.map(([v, label]) => `<option value="${v}"${P.format === v ? ' selected' : ''}>${label}</option>`).join('')}</select></div>
         <div class="field" id="play-client-box">${playClientHTML()}</div></div>
-      ${playField('headers', 'Headers, one per line', `<textarea id="play-headers" data-play="headers" class="mono" rows="2" spellcheck="false" placeholder="user-agent: claude-cli/2.1.318 (external, cli)">${esc(P.headers)}</textarea>`)}
+      ${playField('headers', 'Headers, one per line', `<textarea id="play-headers" data-play="headers" class="mono veil" rows="2" spellcheck="false" placeholder="user-agent: claude-cli/2.1.318 (external, cli)">${esc(P.headers)}</textarea>`)}
       <div class="actions"><button class="btn" type="submit">Check this request</button></div></form>`)}</section>`;
 }
 
@@ -274,6 +274,8 @@ function playWord(P) {
 document.addEventListener('input', (e) => {
   const field = e.target.dataset?.play;
   if (field && S.play) S.play[field] = e.target.value;
+  // What is pasted while names are hidden shows as dots; the example request may be read.
+  if (field === 'request' && S.play) e.target.classList.toggle('veil', e.target.value !== sampleRequest(S.play.id));
 });
 document.addEventListener('click', (e) => {
   const act = e.target.closest('[data-act]')?.dataset.act;

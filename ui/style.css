@@ -1568,3 +1568,4 @@ fieldset.side-parts { min-width: 0; margin: 0; padding: 0; border: 0; } fieldset
 @media (max-width: 759px) { .page-head > .grow { display: none; } }
 /* Pasted secrets are dots while names are hidden; the text itself stays as it was typed. */
 [data-private] .veil { -webkit-text-security: disc; }
+[data-private] .veil::placeholder { -webkit-text-security: none; }

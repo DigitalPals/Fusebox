@@ -401,9 +401,11 @@ function usageCostHTML() {
   const calls = Number(t.observations || 0), unpriced = Number(t.unpriced || 0);
   const figure = t.aggregation_overflow && cost == null ? 'Out of range' : cost == null && calls ? 'No known price' : usageMoney(cost ?? 0);
   const gap = unpriced ? `<p class="note u-gap${unpriced / Math.max(1, calls) >= 0.05 ? ' warn' : ''}"><span>${usageCount(unpriced)} of ${usageCount(calls)} calls have no known price and aren’t counted.</span> ${usageButton('show-facts', 'See why', '', false, 'linkbtn')}</p>` : '';
+  // The amount a client's budget counts can be about another day or month than this page's.
+  const clock = Usage.filters.client && typeof otherClock === 'function' && otherClock() ? '<p class="note">Days and months here go by the clock of this computer. Budgets go by the clock of the one Fusebox runs on, so the amount on Clients can differ.</p>' : '';
   const how = typeof S !== 'undefined' && (S.forecast?.ready || S.forecast?.reason === 'history') ? usageFold('how', 'How the forecast works', usageHowHTML) : '';
   return `<section class="u-cost" aria-label="Cost">
-    <div class="u-sum"><p class="u-big">${ux(figure)}</p><div class="u-says"><p>${usageSentenceHTML(cost)}</p>${gap}</div></div>
+    <div class="u-sum"><p class="u-big">${ux(figure)}</p><div class="u-says"><p>${usageSentenceHTML(cost)}</p>${gap}${clock}</div></div>
     ${usageColumnsHTML()}
     ${how ? `<div class="u-how">${how}</div>` : ''}
   </section>`;

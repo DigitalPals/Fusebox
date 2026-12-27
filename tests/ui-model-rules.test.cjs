@@ -194,6 +194,7 @@ test('hiding a model that was hidden in part somewhere else shows how it is inst
 // The correction's form as it is on screen.
 function fixFormOf(d, id, values) {
   const form = { dataset: { id, was: '' }, values, reportValidity: () => form.valid !== false };
+  d.raw(`S.side = { kind: 'model', id: ${JSON.stringify(id)} }`);
   d.context.FormData = class { constructor(f) { return Object.entries(f.values); } };
   d.context.document.querySelector = (sel) => (sel === '#md-fix form' ? form : null);
   return form;
@@ -426,4 +427,55 @@ test('an answer that names an account or client doesn’t while names are hidden
   const d = open(settingsFile({ 'named-clients': [{ id: 'studio', label: 'Studio Mac' }] }));
   d.raw('newPlay("claude-opus-5-6"); Object.assign(S.play, { out: "Dear maya@quietloop.dev at Studio Mac, sk-ant-api03-abcdefgh", busy: "send" }); S.private = true');
   assert.doesNotMatch(d.run('playResultHTML()'), /quietloop|Studio|abcdefgh/);
+});
+
+test('a correction that is saved leaves the panel of another model alone', async () => {
+  const id = 'claude-opus-5-6';
+  const file = settingsFile({});
+  const d = open(file);
+  const form = fixFormOf(d, id, { ...EMPTY, context_window: '211111' });
+  const drawn = d.element('md-fix');
+  const saving = d.raw(`saveModelFix(${JSON.stringify(id)}, ${JSON.stringify(form.values)}, null)`);
+  fixFormOf(d, 'claude-sonnet-5-6', { ...EMPTY, context_window: '345678' });
+  await saving;
+  assert.deepEqual(file.values['model-capabilities'][id], { context_window: 211111 });
+  assert.equal(drawn.innerHTML, '');
+  // One that isn't saved is said in passing: its form is gone.
+  fixFormOf(d, id, { ...EMPTY, context_window: '1' });
+  file.change((v) => { v['model-capabilities'][id] = { context_window: 5 }; });
+  const refused = d.raw(`saveModelFix(${JSON.stringify(id)}, { context_window: '1' }, { context_window: 211111 })`);
+  fixFormOf(d, 'claude-sonnet-5-6', EMPTY);
+  await refused;
+  assert.match(d.said.at(-1), /^claude-opus-5-6 was changed somewhere else, so your correction was not saved\.$/);
+  assert.equal(d.call('fixConflictHTML', id), '');
+});
+
+test('what is typed while a correction is being taken away stays', async () => {
+  const id = 'claude-opus-5-6';
+  const file = settingsFile({ 'model-capabilities': { [id]: { context_window: 1000 } } });
+  const d = open(file);
+  const form = fixFormOf(d, id, { ...EMPTY, context_window: '1000' });
+  form.elements = { context_window: { value: '' } };
+  d.element('md-fix');
+  const saving = d.raw(`saveModelFix(${JSON.stringify(id)}, null, { context_window: 1000 })`);
+  form.values = { ...EMPTY, context_window: '237891' };
+  await saving;
+  assert.deepEqual(file.values['model-capabilities'], {});
+  assert.equal(form.elements.context_window.value, '237891');
+});
+
+test('adding a model locks its form, and only closes that form', async () => {
+  const d = open(settingsFile({}));
+  let answer;
+  d.raw('api = (at) => (at === "/models/added" ? new Promise((done, fail) => { answers = { done, fail }; }) : new Promise(() => {}))');
+  d.raw("S.side = { kind: 'add-model', id: '' }; S.sideBack = []; S.addModel = { provider: 'claude', picked: true, model: '' }; closed = 0; closeSide = () => { closed++; }");
+  d.context.__f = { elements: { model: { value: 'claude-first' } } };
+  answer = d.raw('submitAddModel(__f)');
+  assert.ok((d.run('addModelHTML()').match(/ disabled/g) || []).length >= 4, 'name, providers and buttons');
+  assert.ok(d.run('addModelHTML()').includes('value="claude-first"'));
+  // Closed and opened again meanwhile: another form.
+  d.raw("S.addModel = { provider: null, picked: false, model: 'claude-second' }; answers.done({})");
+  await answer;
+  assert.equal(d.run('closed'), 0);
+  assert.equal(d.run('S.addModel.model'), 'claude-second');
 });

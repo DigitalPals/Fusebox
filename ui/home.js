@@ -77,6 +77,7 @@ function renderSide({ force = false } = {}) {
     patchChanged('side-head', sideHeadHTML);
     if (!side.keep?.(s.id)) patchChanged('side-body', side.body, s.id);
     else if (force) keepTyped($('#side-body'), () => patch('side-body', side.body, s.id));
+    side.drawn?.(s.id);
     return;
   }
   slot.innerHTML = `<div class="scrim" data-act="close-side"></div>
@@ -360,8 +361,10 @@ function showNeeds() {
 // Clients' budgets need the settings and the running totals.
 let homeClients = null;
 function loadHomeClients() {
-  if (homeClients || !S.overview?.named_clients || S.locked || typeof loadClientUsage !== 'function') return;
-  homeClients = Promise.resolve(S.config.values ? null : loadConfig()).then(() => loadClientUsage()).then(() => {
+  // The last client was removed: look once more, so what it needed goes away too.
+  const last = !S.overview?.named_clients && !!S.config.clientUsage && !!S.config.values?.['named-clients']?.length;
+  if (homeClients || !(S.overview?.named_clients || last) || S.locked || typeof loadClientUsage !== 'function') return;
+  homeClients = Promise.resolve(S.config.values ? null : loadConfig()).then(() => loadClientUsage(last)).then(() => {
     const keys = clientNeeds().map((x) => x.key), hidden = hiddenNeeds(), still = hidden.filter((k) => keys.includes(k));
     if (still.length !== hidden.length) store.set('hidden-needs', JSON.stringify(still));
     renderFaults();
@@ -382,9 +385,9 @@ function needsHTML() {
 
 const COUNT_WORDS = ['', 'one thing needs', 'two things need', 'three things need', 'four things need'];
 const anyRunning = () => (S.accounts || []).some((a) => !a.disabled && !a.watch && running(a));
-// When the first paused account comes back by itself.
-function nextBack() {
-  const at = (S.accounts || []).filter((a) => !a.disabled && paused(a) && !acctState(a).resetUnknown).map((a) => acctState(a).until).sort((x, y) => Date.parse(x) - Date.parse(y));
+// When the first paused one of these accounts comes back by itself.
+function nextBack(accounts) {
+  const at = accounts.filter((a) => !a.disabled && paused(a) && !acctState(a).resetUnknown).map((a) => acctState(a).until).sort((x, y) => Date.parse(x) - Date.parse(y));
   return at[0] || null;
 }
 function homeTitle() {
@@ -400,7 +403,7 @@ function homeHeadHTML() {
   const subs = (S.accounts || []).filter((a) => !a.disabled && metered(a) && !a.watch);
   const up = subs.filter(running).length;
   const first = subs.filter(running).map((a) => ({ a, at: firstOut(a) })).filter((x) => x.at).sort((x, y) => x.at - y.at)[0];
-  const back = subs.length && !up ? nextBack() : null;
+  const back = subs.length && !up ? nextBack(subs) : null;
   const lead = S.live === 'offline' ? '<p class="lead">Trying to reach it again. What you see is from before.</p>'
     : subs.length ? `<p class="lead"><span>${up} of ${plural(subs.length, 'subscription')} can take work.</span>${back ? ` <span>The first is back about ${esc(dayTime(back))}.</span>` : ''}${first ? ` <span>${esc(acctLabel(first.a))} will likely be the first to run out, about ${esc(dayTime(first.at))}.</span>` : ''}</p>` : '';
   return `<div><h1 class="h-page">${esc(homeTitle())}</h1>${lead}<p class="live-line" id="home-live">${homeLiveHTML()}</p></div>`;

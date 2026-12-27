@@ -680,20 +680,22 @@ function addModelHTML() {
   if (!m) return '';
   const provs = addModelProviders();
   const p = provs.includes(m.provider) ? m.provider : provs[0];
+  const off = m.busy ? ' disabled' : '';
   const lists = (S.accounts || []).some((a) => ['claude', 'codex'].includes(a.provider) && a.kind !== 'api-key');
   return `<form class="side-parts" data-form="add-model" aria-label="Add a model">
-    <div class="block"><div class="field"><label for="add-model-id">Name</label><input id="add-model-id" type="text" name="model" value="${esc(m.model || '')}" placeholder="${esc(MODEL_EXAMPLE[p] || '')}" autocomplete="off" spellcheck="false" required><small>Exactly as the provider writes it. Your tools ask for this name.</small></div>
-      ${provs.length ? `<div class="field"><span>Provider</span><div class="seg" role="group" aria-label="Provider">${provs.map((id) => `<button type="button" data-act="add-model-provider" data-id="${id}" aria-pressed="${p === id}">${logo(id, null, null, 14)}${esc(PROVIDER[id])}</button>`).join('')}</div></div>` : '<p class="note err">Connect an account first.</p>'}
-      <div class="actions"><button class="btn primary" type="submit"${provs.length ? '' : ' disabled'}>Add model</button><button class="btn ghost" type="button" data-act="close-side">Cancel</button></div>
+    <div class="block"><div class="field"><label for="add-model-id">Name</label><input id="add-model-id" type="text" name="model" value="${esc(m.model || '')}" placeholder="${esc(MODEL_EXAMPLE[p] || '')}" autocomplete="off" spellcheck="false" required${off}><small>Exactly as the provider writes it. Your tools ask for this name.</small></div>
+      ${provs.length ? `<div class="field"><span>Provider</span><div class="seg" role="group" aria-label="Provider">${provs.map((id) => `<button type="button" data-act="add-model-provider" data-id="${id}" aria-pressed="${p === id}"${off}>${logo(id, null, null, 14)}${esc(PROVIDER[id])}</button>`).join('')}</div></div>` : '<p class="note err">Connect an account first.</p>'}
+      <div class="actions"><button class="btn primary" type="submit"${provs.length ? off : ' disabled'}>Add model</button><button class="btn ghost" type="button" data-act="close-side">Cancel</button></div>
       <p class="msg${m.err ? ' err' : ''}" id="add-model-msg" aria-live="polite">${esc(m.msg || '')}</p>
       <p class="note">You can use it right away, on every account of that provider. Fusebox takes it off your list once it knows the model itself.</p></div>
-    ${lists ? '<div class="block"><h3>Or look for new ones</h3><p class="note">Claude and ChatGPT accounts say which models they have. Fusebox asks them every few hours.</p><div class="actions"><button class="btn" type="button" data-act="check-models">Check Claude and Codex for new models</button></div></div>' : ''}
+    ${lists ? '<div class="block"><h3>Or look for new ones</h3><p class="note">Claude and ChatGPT accounts say which models they have. Fusebox asks them every few hours.</p><div class="actions"><button class="btn" type="button" data-act="check-models"${off}>Check Claude and Codex for new models</button></div></div>' : ''}
   </form>`;
 }
 
 function patchModelsPanel() { patch('models-panel', addModelHTML); }
 
 function openAddModel(provider) {
+  if (S.addModel?.busy) return;
   S.addModel = { provider: provider || null, picked: !!provider, model: S.addModel?.model || '' };
   if (S.side?.kind === 'add-model') patchModelsPanel(); else openSide('add-model');
   $('#models-panel input[name="model"]')?.focus();
@@ -701,19 +703,23 @@ function openAddModel(provider) {
 
 async function submitAddModel(form) {
   const m = S.addModel;
+  if (!m || m.busy) return;
   const provider = addModelProviders().includes(m.provider) ? m.provider : addModelProviders()[0];
   const model = form.elements.model.value.trim();
-  form.querySelector('button[type="submit"]').disabled = true;
-  form.elements.model.readOnly = true;
+  // Nothing in it can change until the answer is there, so nothing typed gets lost.
+  Object.assign(m, { model, busy: true, msg: '', err: false });
+  patchModelsPanel();
   try {
     await api('/models/added', { method: 'POST', body: JSON.stringify({ provider, model }) });
-    if (S.side?.kind === 'add-model') { if (S.sideBack.length) backSide(); else closeSide(); }
+    if (S.addModel === m && S.side?.kind === 'add-model') { if (S.sideBack.length) backSide(); else closeSide(); }
     if ($('#model-filter')) { $('#model-filter').value = ''; filterModels(''); }
     toast(`Added ${model}`);
     addedModelsChanged((values) => { const all = (values['extra-models'] ||= {}); if (!(all[provider] || []).some((x) => sameModel(x, model))) all[provider] = [...(all[provider] || []), model]; });
   } catch (e) {
-    Object.assign(m, { model, msg: e.message, err: true });
+    Object.assign(m, { busy: false, msg: e.message, err: true });
+    if (S.addModel !== m) return toast(e.message);
     patchModelsPanel();
+    $('#add-model-id')?.focus();
   }
 }
 
@@ -1113,6 +1119,8 @@ function settleFix() {
 // `was` is the correction the form was filled in over.
 async function saveModelFix(id, fields, was) {
   const saved = (values) => correctionIn(values, id);
+  const here = () => S.side?.kind === 'model' && S.side.id === id;
+  const asked = fixForm(id), before = asked && fixFields(asked);
   try {
     await saveRule((values) => {
       const all = { ...(values['model-capabilities'] || {}) };
@@ -1121,13 +1129,22 @@ async function saveModelFix(id, fields, was) {
       values['model-capabilities'] = all;
     }, `Saved ${id}`, { about: saved, was });
     if (fixConflict?.id === id) fixConflict = null;
+    if (!here()) return; // another panel is open by now
     const form = fixForm(id);
-    if (!form || !fields || sameValue(fixFields(form), fields)) return patch('md-fix', modelFixHTML, id);
+    // Opened again meanwhile: what is filled in there is a new edit.
+    if (form !== asked) return form && formTouched(form) ? undefined : patch('md-fix', modelFixHTML, id);
+    const later = form ? Object.entries(fixFields(form)).filter(([key, value]) => value !== before[key]) : [];
+    if (!later.length) return patch('md-fix', modelFixHTML, id);
     // Something else was filled in meanwhile: that stays, and starts from what was just saved.
-    form.dataset.was = JSON.stringify(saved(savedRules()));
-    patch('md-fix-conflict', fixConflictHTML, id);
+    if (fields) {
+      form.dataset.was = JSON.stringify(saved(savedRules()));
+      return patch('md-fix-conflict', fixConflictHTML, id);
+    }
+    patch('md-fix', modelFixHTML, id);
+    for (const [key, value] of later) { const el = fixForm(id)?.elements[key]; if (el) el.value = value; }
   } catch (e) {
     if (!(e instanceof RuleConflict)) return toast(e.message);
+    if (!here()) return toast(`${id} was changed somewhere else, so your correction was not saved.`);
     fixConflict = { id, now: e.now, clear: !fields };
     patch('md-fix-conflict', fixConflictHTML, id);
     $('#md-fix-conflict')?.scrollIntoView({ block: 'nearest' });

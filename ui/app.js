@@ -937,7 +937,8 @@ function acctState(a) {
   if (a.google_hold) return { cls: 'error', dot: 'err', word: a.google_hold.kind === 'suspended' ? 'Suspended' : 'Verify', hold: a.google_hold };
   // Anthropic holds a Claude account out until the restriction is cleared on claude.ai.
   if (a.account_on_hold) return { cls: 'error', dot: 'err', word: 'On hold', accountOnHold: true };
-  const cds = Object.entries(a.cooldowns || {}).sort((x, y) => Date.parse(y[1]) - Date.parse(x[1]));
+  // A pause of the whole account counts before a longer one of a single model.
+  const cds = Object.entries(a.cooldowns || {}).sort((x, y) => (y[0] === '*') - (x[0] === '*') || Date.parse(y[1]) - Date.parse(x[1]));
   if (cds.length) {
     const [model, until] = cds[0];
     const kind = (a.cooldown_kinds || {})[model] || 'rate_limit';
@@ -2094,8 +2095,8 @@ function keyPanelHTML() {
     <div class="seg" role="group" aria-label="Provider">${opts.map(([id, label]) => `<button type="button" data-act="key-provider" data-id="${id}" aria-pressed="${p === id}">${logo(id, null, 'api-key', 14)}${label}</button>`).join('')}</div>
     <div class="grid">
       <label class="field wide"><span>API key${compat ? ' (optional for local servers)' : ''}</span><input type="password" name="api_key" autocomplete="off" spellcheck="false" ${compat ? '' : 'required'}></label>
-      <label class="field ${compat ? '' : 'wide'}"><span>Base URL${compat ? '' : ' (optional)'}</span><input type="url" name="base_url" placeholder="${esc(base)}" ${compat ? 'required' : ''}></label>
-      ${compat ? `<label class="field"><span>Name</span><input type="text" name="name" placeholder="openrouter"></label>
+      <label class="field ${compat ? '' : 'wide'}"><span>Base URL${compat ? '' : ' (optional)'}</span><input class="veil" type="url" name="base_url" placeholder="${esc(base)}" ${compat ? 'required' : ''}></label>
+      ${compat ? `<label class="field"><span>Name</span><input class="veil" type="text" name="name" placeholder="openrouter"></label>
       <label class="field wide"><span>Models</span><input type="text" name="models" placeholder="moonshotai/kimi-k3, kimi=moonshotai/kimi-k3" required><small>Comma separated. Write alias=upstream-name to expose a model under a shorter name.</small></label>` : ''}
     </div>
     <div class="actions"><button class="btn primary" type="submit">Add key</button><button class="btn ghost" type="button" data-act="open-panel" data-panel="connect">Choose another</button></div>
@@ -3080,7 +3081,7 @@ function onRoute() {
   // Only the side panel changed: the page under it stays as it is.
   if (S.overview && !S.locked && routedQuery !== null && route === S.route && sub === S.sub && query.toString() === routedQuery) {
     if (S.palette) closePalette();
-    if (sideKey(side) === sideKey(S.side)) return;
+    if (sideKey(side) === sideKey(S.side)) return hidePrivateAddress();
     if (!side) return closeSide({ route: true });
     closeSide({ route: true });
     openSide(side.kind, side.id, { route: true });
@@ -3165,7 +3166,13 @@ window.addEventListener('storage', (e) => {
 // Crossing the phone breakpoint switches layouts.
 PHONE.addEventListener('change', render);
 
+// The panel the page was opened with: its address is gone at once while names are hidden,
+// also when Fusebox doesn't answer or asks for its key first.
+let openedAt = null;
+window.addEventListener('hashchange', () => { openedAt = null; });
 async function boot() {
+  const { side, query } = (openedAt ||= parseHash());
+  hidePrivateAddress();
   render();
   try {
     await loadAll();
@@ -3180,10 +3187,9 @@ async function boot() {
   loadForecast();
   loadHomeClients();
   // The panel an address names opens once its page is there.
-  const { side, query } = parseHash();
-  routedQuery = query.toString();
+  openedAt = null;
+  routedQuery = S.private ? '' : query.toString();
   if (side && !S.side) openSide(side.kind, side.id, { route: true });
-  hidePrivateAddress();
   if (!ws || ws.readyState > 1) connectLive();
   if (pushAskable() && !S.push.loaded && !S.push.loading) loadPush();
 }

@@ -757,3 +757,77 @@ test('See its requests asks for the client itself, not for its name, also while 
   page.run("namedAction('named-requests', 'laptop')");
   assert.deepEqual(asked, [{ client: 'laptop' }]);
 });
+
+// ---- the panel follows what is saved, one client at a time
+
+// The fields of the open panel, as a page has them.
+function fieldsOf(page, id, names) {
+  const parts = { classes: {}, save: { classList: { toggle: (_, on) => { parts.lit = on; } } }, undo: { hidden: true } };
+  const form = { dataset: { id, part: 'budget' }, querySelector: (sel) => (sel.includes('submit') ? parts.save : parts.undo) };
+  const fields = Object.fromEntries(names.map((name) => [name, { name, form, value: page.run(`savedText('${id}', '${name}')`), defaultValue: page.run(`savedText('${id}', '${name}')`) }]));
+  page.d.context.document.querySelectorAll = (sel) => (sel.includes('data-client-field') ? Object.values(fields) : sel.includes('form[') ? [form] : []);
+  return { ...fields, parts };
+}
+
+test('a field nobody touched follows what is saved while another is being typed in', async () => {
+  const [a, b, srv] = two({ 'named-clients': [desk] });
+  b.S.side = { kind: 'client', id: 'desk' };
+  b.panel('desk');
+  const page = fieldsOf(b, 'desk', ['usd-per-month', 'tokens-per-day']);
+  b.type('desk', { 'tokens-per-day': '5555' });
+  page['tokens-per-day'].value = '5555';
+  await a.save('saveLimits', a.form('desk', 'budget', { 'usd-per-month': '777' }));
+  await b.run('loadClientUsage(true)');
+  b.run("followSaved('desk')");
+  assert.equal(page['usd-per-month'].value, '777', 'the budget someone else set is on screen');
+  assert.equal(page['tokens-per-day'].value, '5555');
+  assert.equal(page.parts.lit, true);
+  assert.equal(srv.saves.length, 1);
+});
+
+test('an edit counts from what the field said, not from what was saved behind it', async () => {
+  const [a, b, srv] = two({ 'named-clients': [desk] });
+  await a.save('saveLimits', a.form('desk', 'budget', { 'usd-per-month': '777' }));
+  await b.run('loadClientUsage(true)');
+  b.d.call('setDraft', 'desk', 'usd-per-month', '999', '');
+  b.d.context.__form = b.form('desk', 'budget', { 'usd-per-month': '999' });
+  await b.run('saveLimits(__form)');
+  assert.equal(srv.values['named-clients'][0]['usd-per-month'], 777);
+  assert.ok(b.panel('desk').includes('data-failed="budget"'));
+});
+
+test('the same amount saved somewhere else is nothing unsaved here', async () => {
+  const [a, b] = two({ 'named-clients': [desk] });
+  b.type('desk', { 'usd-per-month': '25' });
+  await a.save('saveLimits', a.form('desk', 'budget', { 'usd-per-month': '25' }));
+  await b.run('loadClientUsage(true)');
+  assert.equal(b.run('draftsWaiting()'), false);
+});
+
+test('a panel whose client was replaced is drawn again, also under someone typing', async () => {
+  const [, b, srv] = two({ 'named-clients': [desk] });
+  b.S.side = { kind: 'client', id: 'desk' };
+  b.panel('desk');
+  let left = 0;
+  const el = b.run('document.createElement()');
+  Object.assign(b.d.context.document, { activeElement: Object.assign(b.run('document.createElement()'), { matches: () => true, blur: () => { left++; } }), querySelector: () => Object.assign(el, { contains: () => true }) });
+  assert.equal(b.run("SIDES.client.keep('desk')"), true);
+  srv.save({ 'named-clients': [{ ...desk, key: 'fbx_anotheranotheranother01', 'usd-per-month': 914 }] });
+  b.run('renderSide = () => {}');
+  await b.run('refreshSettings()');
+  assert.equal(b.run("SIDES.client.keep('desk')"), false);
+  assert.equal(left, 1, 'what is typed next goes nowhere');
+  // Sent from the old form before it was drawn again: refused.
+  b.d.call('setDraft', 'desk', 'usd-per-month', '250', '');
+  b.d.context.__form = b.form('desk', 'budget', { 'usd-per-month': '250' });
+  await b.run('saveLimits(__form)');
+  assert.equal(srv.values['named-clients'][0]['usd-per-month'], 914);
+});
+
+test('the form for a new client is locked while its key is being made', () => {
+  const page = clients({ 'named-clients': [desk] });
+  const locked = () => (page.run('newClientHTML()').match(/ disabled/g) || []).length;
+  assert.equal(locked(), 0);
+  page.config.busy = true;
+  assert.equal(locked(), 4, 'the name, where it runs, and the button');
+});

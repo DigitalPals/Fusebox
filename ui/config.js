@@ -767,7 +767,23 @@ async function loadRawConfig() {
     Object.assign(r, { text: res.text, saved: res.text, revision: res.revision });
   } catch (e) { r.failed = e.message; }
   r.loading = false;
-  if (S.route === 'config' && S.config.raw === r) render();
+  if (S.route === 'config' && S.config.raw === r) configRepaint();
+}
+
+// Where someone was in the settings file, for when it is drawn or read again under them.
+let fileAt = null;
+function leaveFile() {
+  const ta = $('#cfg-yaml');
+  if (ta?.isConnected) fileAt = { at: Date.now(), top: ta.scrollTop, left: ta.scrollLeft, caret: [ta.selectionStart, ta.selectionEnd], focused: document.activeElement === ta };
+}
+function backToFile() {
+  const ta = $('#cfg-yaml');
+  if (!ta?.isConnected || !fileAt) return;
+  const { at, top, left, caret, focused } = fileAt;
+  fileAt = null;
+  if (Date.now() - at > 15000) return; // they went elsewhere in between
+  if (focused && (!document.activeElement || document.activeElement === document.body)) { ta.focus({ preventScroll: true }); try { ta.setSelectionRange(...caret); } catch {} }
+  Object.assign(ta, { scrollTop: top, scrollLeft: left });
 }
 
 // ------------------------------------------------------------ review before saving
@@ -871,10 +887,12 @@ function configRepaint() {
   const el = document.activeElement;
   const at = el && typeof focusSelector === 'function' ? focusSelector(el) : null;
   const caret = at && /^(INPUT|TEXTAREA)$/.test(el.tagName || '') && el.type !== 'number' ? [el.selectionStart, el.selectionEnd] : null;
+  leaveFile();
   render();
   const now = at && (!document.activeElement || document.activeElement === document.body) ? $(at) : null;
   now?.focus({ preventScroll: true });
   if (now && caret?.[0] != null) try { now.setSelectionRange(...caret); } catch {}
+  backToFile();
 }
 
 async function saveRawConfig() {
@@ -1034,6 +1052,7 @@ async function refreshSettings() {
   takeSettings(now);
   settleDrafts();
   if (S.route === 'config' || S.route === 'models') configRepaint(); else configMarks();
+  if (S.side?.kind === 'client') renderSide();
 }
 
 function configError(path, message) {

@@ -1599,6 +1599,7 @@
       "Nothing was changed. Look at it again first.": "没有更改任何内容。请先再次查看。",
       "Counted at API prices, by the month of the computer Fusebox runs on.": "按 API 价格计算，月份以运行 Fusebox 的计算机为准。",
       "What it sends and gets back, by the day of that computer. Reading from the cache doesn’t count.": "发送和收到的 token，日期以该计算机为准。从缓存读取的不计入。",
+      "Days and months here go by the clock of this computer. Budgets go by the clock of the one Fusebox runs on, so the amount on Clients can differ.": "这里的日期和月份以本机时钟为准。预算以运行 Fusebox 的计算机的时钟为准，因此“客户端”页上的金额可能不同。",
       "Days and months here go by the clock of the computer Fusebox runs on, as budgets do. Activity goes by the clock of this one, so its amounts can differ.": "这里的日期和月份以运行 Fusebox 的计算机的时钟为准，预算也是如此。“活动”以本机时钟为准，因此金额可能不同。",
       "See spending today": "查看今天的花费",
       "See spending this month": "查看本月的花费",
@@ -2269,6 +2270,7 @@
       [/^· last saved (.+)$/, '· 上次保存 $1'],
       [/^It was split into (\d+) parts\.$/, '它被分成了 $1 份。'],
       // Clients and Settings
+      [/^(\S+) was changed somewhere else, so your correction was not saved\.$/, '$1 已在别处被更改，因此您的更正未保存。'],
       [/^“(.+)” was changed somewhere else( too)?\.$/, (m, a) => `“${T(a)}”也在别处被更改。`],
       [/^“(.+)” was changed to (.+) somewhere else\.$/, (m, a, b) => `“${T(a)}”已在别处改为 ${b}。`],
       [/^“(.+)” was emptied somewhere else\.$/, (m, a) => `“${T(a)}”已在别处被清空。`],
