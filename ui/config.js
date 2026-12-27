@@ -49,7 +49,7 @@ function configHelp(path, text) {
 // What the server says can name a client, an address, a folder or a link. While those are
 // hidden, so are they in there.
 const IN_TEXT = /https?:\/\/[^\s"'”)]+|\b\d{1,3}(?:\.\d{1,3}){3}(?:\/\d+)?\b|(?:~|\b[A-Za-z]:)?[\\/][\w.@-]+[\\/][^\s"'”):]*/g;
-function privateText(text) {
+function privateError(text) {
   if (!S.private) return String(text ?? '');
   let out = String(hideEmails(text) ?? '').replace(IN_TEXT, HIDDEN);
   for (const c of configGet(['named-clients']) || []) for (const name of [c.label, c.id]) {
@@ -583,7 +583,7 @@ function configWebhooksHTML() {
   const rows = hooks.map((url, i) => {
     const result = w.results[url];
     return `<div class="hook-row"><span class="cell2"><span>${esc(webhookKind(url) || 'Webhook')}</span><span class="mono meta">${esc(S.private ? HIDDEN : webhookHost(url))}</span></span>
-      <span class="hook-result ${result?.ok ? 'ok' : result ? 'err' : ''}" role="status">${esc(result ? privateText(result.text) : '')}</span>
+      <span class="hook-result ${result?.ok ? 'ok' : result ? 'err' : ''}" role="status">${esc(result ? privateError(result.text) : '')}</span>
       <span class="actions"><button type="button" class="btn sm" data-config-act="hook-test" data-index="${i}"${w.testing === url ? ' disabled' : ''}>${w.testing === url ? 'Sending…' : 'Send test'}</button>
       <button type="button" class="btn sm danger" data-config-act="remove" data-path="${configPath(['notifications', 'webhooks', i])}" aria-label="Remove the ${esc(webhookKind(url) || 'webhook')} destination">Remove</button></span></div>`;
   }).join('');
@@ -904,7 +904,7 @@ function configFootHTML() {
   const f = configFootState();
   if (!f.msg) return '';
   const off = c.busy ? ' disabled' : '';
-  return `<span class="msg ${f.msg.kind}" role="status">${f.msg.lines ? f.msg.lines.map((l) => `<span>${esc(l)}</span>`).join(' ') : esc(f.msg.server ? privateText(f.msg.text) : f.msg.text)}</span><span class="grow"></span>
+  return `<span class="msg ${f.msg.kind}" role="status">${f.msg.lines ? f.msg.lines.map((l) => `<span>${esc(l)}</span>`).join(' ') : esc(f.msg.server ? privateError(f.msg.text) : f.msg.text)}</span><span class="grow"></span>
     ${f.msg.reload ? `<button type="button" class="btn" data-config-act="confirm-reload"${off}>Read the file again</button>` : ''}
     ${f.dirty ? `<button type="button" class="linkbtn" data-config-act="changes"${off}>See changes</button><button type="button" class="btn" data-config-act="discard"${off}>Undo</button>
     <button type="button" class="btn primary" data-config-act="save" title="${MOD}S"${off}>${c.busy ? 'Saving…' : 'Save'}</button>`

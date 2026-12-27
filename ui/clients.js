@@ -387,7 +387,7 @@ function clientBodyHTML(id) {
 function failedHTML(part) {
   const f = S.config.named.failed;
   if (f?.part !== part) return '';
-  return `<p class="note err" role="alert">${f.lines ? f.lines.map((l) => `<span>${esc(l)}</span>`).join(' ') : esc(privateText(f.text))}</p>`;
+  return `<p class="note err" role="alert">${f.lines ? f.lines.map((l) => `<span>${esc(l)}</span>`).join(' ') : esc(privateError(f.text))}</p>`;
 }
 const busyAttr = () => (S.config.busy ? ' disabled' : '');
 
@@ -400,7 +400,7 @@ function freshHTML() {
   const f = S.config.named.fresh;
   if (!f) return '';
   if (f.state === 'works') return '<p class="client-first ok" role="status">It works. The first request just arrived.</p>';
-  if (f.state === 'failed') return `<p class="client-first" role="status"><span class="warn">A request arrived with this key, but it failed.</span> <span class="note">${esc(privateText(f.error))}</span></p>`;
+  if (f.state === 'failed') return `<p class="client-first" role="status"><span class="warn">A request arrived with this key, but it failed.</span> <span class="note">${esc(privateError(f.error))}</span></p>`;
   return '<p class="client-first" role="status"><span class="pulse" aria-hidden="true"></span> <span>Waiting for the first request…</span></p>';
 }
 
