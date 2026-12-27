@@ -611,9 +611,10 @@ test('the page is drawn once; a read or an account change repaints only the sect
   const d = dashboard({ document, addEventListener() {}, setInterval() {}, render: () => writes.push('render'), accountById: (id) => d.context.S.accounts.find((a) => a.id === id) });
   const clients = Array.from({ length: 9 }, (_, i) => ({ id: `client-${i}`, observations: 1, tokens: {}, models: [] }));
   d.seed({ loaded: true, dim: 'account', folds: new Set(['clients']), summary: { combined: { totals: { observations: 1 }, trend: [], breakdowns: { account: [{ id: 'a', observations: 1 }], client: clients } } }, status: { health: {} } });
+  d.seed({ speed: {}, entrypoints: { trend: [{ date: '2026-10-28', group: 'cli', observations: 1 }] } });
   d.run('S.route = "usage"; usageHTML()');
   element('usage-results');
-  for (const name of ['head', 'notices', 'cost', 'where', 'tokens', 'days', 'clients', 'facts']) element(`usage-part-${name}`);
+  for (const name of ['head', 'notices', 'cost', 'where', 'tokens', 'costDetails', 'speed', 'days', 'clients', 'entrypoints', 'facts']) element(`usage-part-${name}`);
   d.run('bindUsage()');
   d.run('usageRender()');
   assert.deepEqual(writes, [], 'nothing changed, nothing is written');
@@ -631,6 +632,12 @@ test('the page is drawn once; a read or an account change repaints only the sect
   d.run('usageFoldOpen("tokens", true)');
   assert.deepEqual(writes, ['usage-part-tokens'], 'a fold is worked out once it opens');
   assert.match(elements.get('usage-part-tokens').innerHTML, /Tokens in/);
+  writes.length = 0;
+  // A filter change clears the summary. Speed and entrypoints can arrive first.
+  d.run('Usage.summary = null; Usage.loading = true; usageRender(undefined, ["costDetails", "speed", "entrypoints"])');
+  assert.deepEqual(writes, [], 'the folds keep their place while the new summary loads');
+  d.run('Usage.loading = false; usageRender(undefined, ["costDetails", "speed", "entrypoints"])');
+  assert.deepEqual(writes, ['usage-part-costDetails', 'usage-part-speed', 'usage-part-entrypoints'], 'a failed summary clears old results');
   elements.delete('usage-results');
   writes.length = 0;
   d.run('usageRender()');

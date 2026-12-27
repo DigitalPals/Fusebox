@@ -255,9 +255,9 @@ const USAGE_PARTS = {
   entrypoints: () => (Usage.summary && usageEntrypointData() ? usageFold('entrypoints', 'How Claude Code was started', usageEntrypointsHTML) : ''),
   facts: () => (Usage.summary ? usageFold('facts', 'What these numbers count', usageFactsHTML) : ''),
 };
-// What each section can't be drawn without. While that is on its way, what was there stays
-// (dimmed) rather than making the page jump.
-const USAGE_NEEDS = { cost: 'summary', where: 'summary', tokens: 'summary', days: 'summary', clients: 'summary', facts: 'summary', speed: 'speed', entrypoints: 'entrypoints' };
+// Keep each section in place while the summary loads. Speed and entrypoints
+// also need their own reads, which may finish before or after the summary.
+const USAGE_NEEDS = { cost: 'summary', where: 'summary', tokens: 'summary', costDetails: 'summary', days: 'summary', clients: 'summary', facts: 'summary', speed: 'speed', entrypoints: 'entrypoints' };
 // The numbers behind the page, folded. What is folded isn't worked out until it opens.
 function usageFold(id, title, body) {
   const open = Usage.folds.has(id);
@@ -1257,7 +1257,8 @@ function usageRender(focusSelector, parts) {
     // The forecast's explanation is inside the figure's section.
     const el = document.getElementById(`usage-part-${name === 'how' ? 'cost' : name}`), draw = USAGE_PARTS[name === 'how' ? 'cost' : name];
     if (!el || !draw) continue;
-    if (Usage.loading && USAGE_NEEDS[name] && !Usage[USAGE_NEEDS[name]] && usagePainted.get(el)) continue;
+    const need = USAGE_NEEDS[name];
+    if (Usage.loading && need && (!Usage.summary || !Usage[need]) && usagePainted.get(el)) continue;
     const html = draw();
     if (usagePainted.get(el) === html) continue;
     if (el.contains(active)) lost = true;
