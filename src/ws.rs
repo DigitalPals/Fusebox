@@ -1474,10 +1474,11 @@ async fn native_turn(
                 return Native::Fallback(reason);
             }
         }
+        let completed = matches!(kind, "response.completed" | "response.incomplete");
         let text = if drop_private && sequence.adjust(None, &mut v) { v.to_string().into() } else { text };
         let cf_1010 = error.as_ref().is_some_and(|(s, m)| proxy::cloudflare_signature_block(*s, m));
         if error.is_none()
-            && matches!(kind, "response.completed" | "response.incomplete")
+            && completed
             && let Some(response) = v.get_mut("response")
         {
             capture(app, headers, sess, response, full, &aggregate);
