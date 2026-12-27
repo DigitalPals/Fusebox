@@ -42,7 +42,7 @@ In particular, API-token estimates do not describe Claude Pro/Max/Ultra, ChatGPT
 Open **Cache savings and speed premiums** on Activity to compare calls in the selected range and filters. Both figures use the API rates saved with each call. They explain the estimate and do not change totals or budgets.
 
 - **Cache savings** compares the price of reading cached tokens with the price of the same number of fresh input tokens at the call's speed. It excludes cache writes.
-- **Speed premium** compares the token cost at Fast or Ultrafast with the price of the same tokens at standard speed. Each speed uses its own long-prompt rules. Server tool fees stay out of this comparison.
+- **Speed premium** compares the token cost at Fast or Ultrafast with the price of the same tokens at standard speed. Each speed uses its own long-prompt rules. Older estimates that assumed the standard rate have zero speed premium. Server tool fees stay out of this comparison.
 
 Each figure shows its coverage when only some calls can be compared. A missing rate, a reported cost with no saved rates, or a call kept only as totals can leave a comparison unavailable. A known zero means the comparison was possible and the price difference was zero.
 

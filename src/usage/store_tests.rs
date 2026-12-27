@@ -1349,6 +1349,40 @@ async fn t3_repair_and_explicit_refresh_preserve_evidence_unknowns_and_audit() {
 }
 
 #[tokio::test]
+async fn startup_repairs_previously_unknown_antigravity_aliases_once() {
+    let path = path("alias-reprice");
+    let store = Store::open(&path, 8, 3650, None).unwrap();
+    store.call(|c| {
+        let mut alias = event("antigravity", "agy");
+        alias.provider = "antigravity".into();
+        alias.actual_model = Some("gemini-4-neon-b".into());
+        // Before the alias existed the catalogue had no usable price for it.
+        let raw: String = c.query_row("SELECT value FROM usage_meta WHERE key='catalogue'", [], |r| r.get(0))?;
+        let mut old: Catalogue = serde_json::from_str(&raw)?;
+        old.rates.retain(|rate| !rate.models.iter().any(|m| m == "gemini-4-neon"));
+        c.execute("UPDATE usage_meta SET value=?1 WHERE key='catalogue'", [serde_json::to_string(&old)?])?;
+        insert_batch(c, &[alias])?;
+        c.execute("UPDATE usage_meta SET value=?1 WHERE key='catalogue'", [&raw])?;
+        // Simulate a database already checked through this row by the old rules.
+        let old_rules = "1";
+        let old_id = hex::encode(Sha256::digest(format!("{raw}\0{old_rules}\0{}", env!("FUSEBOX_VERSION")).as_bytes()));
+        c.execute("UPDATE usage_meta SET value=?1 || ':' || (SELECT id FROM usage_writer_sessions ORDER BY rowid DESC LIMIT 1) || ':' || (SELECT MAX(id) FROM usage_observations) WHERE key='reprice_checked'", [old_id])?;
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(store.reference_summary(all()).await.unwrap()["combined"]["totals"]["unpriced"], 1);
+    store.shutdown().await.unwrap();
+    drop(store);
+    for expected in [1, 0] {
+        let store = Store::open(&path, 8, 3650, None).unwrap();
+        assert_eq!(store.startup_repriced(), expected);
+        let totals = &store.reference_summary(all()).await.unwrap()["combined"]["totals"];
+        assert_eq!(totals["unpriced"], 0);
+        assert!(totals["estimated_cost_nanos"].as_i64().unwrap() > 0);
+        store.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn startup_reprice_prices_old_unpriced_rows_once_and_keeps_priced_rows() {
     let p = path("reprice");
     let store = Store::open(&p, 8, 3650, None).unwrap();

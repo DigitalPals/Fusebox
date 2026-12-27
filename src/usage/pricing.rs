@@ -4,6 +4,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+const ANTIGRAVITY_GEMINI_ALIAS: &str = "antigravity_gemini_price_alias";
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalogue {
@@ -381,10 +383,18 @@ impl Catalogue {
                 &rebuilt
             }
         };
-        // Custom identifiers retain their exact match before display-only aliases are normalized.
-        let exact = Index::get(&index.exact, &o.provider, actual_model)
-            .or_else(|| Index::get(&index.exact, provider, actual_model));
-        let candidates = exact
+        // A rate for the reported variant beats the alias, including
+        // normal display differences in case, whitespace or context suffix.
+        let direct = if assumption == Some(ANTIGRAVITY_GEMINI_ALIAS) {
+            let name = normalize_model(actual_model);
+            Index::get(&index.exact, &o.provider, actual_model)
+                .or_else(|| Index::get(&index.exact, provider, actual_model))
+                .or_else(|| Index::get(&index.normalized, &o.provider, &name))
+                .or_else(|| Index::get(&index.normalized, provider, &name))
+        } else {
+            None
+        };
+        let candidates = direct
             .or_else(|| Index::get(&index.exact, provider, &mapped))
             .or_else(|| Index::get(&index.normalized, provider, &model))
             .unwrap_or(&[]);
@@ -403,7 +413,7 @@ impl Catalogue {
         if keep_rate {
             snapshot.rate = Some(rate.clone());
         }
-        if let Some(assumption) = assumption.filter(|_| exact.is_none()) {
+        if let Some(assumption) = assumption.filter(|_| direct.is_none()) {
             snapshot.assumptions.push(assumption.into());
             snapshot.partial = true;
         }
@@ -781,7 +791,7 @@ impl Snapshot {
             i64::try_from(rounded * value.signum()).ok()
         })();
         let speed_premium = match self.service_tier.as_str() {
-            "standard" | "default" => Some(0),
+            "standard" | "default" | "standard (assumed)" | "auto" => Some(0),
             "fast" | "priority" | "ultrafast" if read_known || tokens.cache_read == Some(0) => (|| {
                 let (paid, standard) = if t3 {
                     (actual.total(tokens, [n, d])?, T3Rates::of(rate, long).total(tokens, [1, 1])?)
@@ -819,7 +829,7 @@ fn rate_key<'a>(provider: &'a str, model: &str) -> (&'a str, String, Option<&'st
                 _ => None,
             };
             if let Some(alias) = alias {
-                return ("google", alias.into(), Some("antigravity_gemini_price_alias"));
+                return ("google", alias.into(), Some(ANTIGRAVITY_GEMINI_ALIAS));
             }
             let base = ["-thinking", "-xhigh", "-high", "-medium", "-low", "-max"]
                 .iter()
@@ -1076,6 +1086,12 @@ mod tier_tests {
         let details = saved.comparisons(&o.tokens, true);
         assert_eq!(details.cache_savings, Some(200 * 1900 * 2 * 11 / 10));
         assert_eq!(details.speed_premium, Some((1000 * 2000 + 200 * 100 + 100 * 5000 + 100 * 10_000) * 11 / 10));
+
+        for tier in [None, Some("auto".to_owned())] {
+            o.service_tier = tier;
+            let standard = c.price(&o);
+            assert_eq!(standard.comparisons(&o.tokens, true).speed_premium, Some(0));
+        }
 
         let mut t3 = Catalogue::load(None).unwrap();
         let rate = t3.rates.iter_mut().find(|r| r.models.iter().any(|m| m == "gpt-6.1-sol")).unwrap();
@@ -1363,9 +1379,11 @@ mod tier_tests {
             rate.models = vec!["gemini-4-neon-b".into()];
             rate.input_nanos_per_token = 12345;
             custom.rates.push(rate);
-            let price = custom.price(&priced("gemini-4-neon-b"));
-            assert_eq!(price.rate.unwrap().input_nanos_per_token, 12345);
-            assert!(!price.assumptions.iter().any(|a| a == "antigravity_gemini_price_alias"));
+            for id in ["gemini-4-neon-b", " Gemini-4-Neon-B ", "gemini-4-neon-b[1m]"] {
+                let price = custom.price(&priced(id));
+                assert_eq!(price.rate.unwrap().input_nanos_per_token, 12345);
+                assert!(!price.assumptions.iter().any(|a| a == "antigravity_gemini_price_alias"));
+            }
         }
         assert_eq!(c.price(&priced("gemini-4-neon-z")).basis, "unknown_model");
         assert_eq!(c.price(&event("gemini", "gemini-4-neon-b")).basis, "unknown_model");
@@ -1439,9 +1457,11 @@ mod tier_tests {
             assert_eq!(t3.price(&o).cost_nanos, Some(above), "{name}");
         }
         // Claude on Antigravity is an estimate at Anthropic's price for the same model.
-        for (antigravity, anthropic) in
-            [("claude-opus-5-5-max", "claude-opus-5-5"), ("claude-opus-4-6-thinking", "claude-opus-4-6")]
-        {
+        for (antigravity, anthropic) in [
+            ("claude-opus-5-5", "claude-opus-5-5"),
+            ("claude-opus-5-5-max", "claude-opus-5-5"),
+            ("claude-opus-4-6-thinking", "claude-opus-4-6"),
+        ] {
             let resold = google("antigravity", antigravity, "2026-11-20");
             let direct = google("anthropic", anthropic, "2026-11-20");
             for catalogue in [&provider, &t3] {
