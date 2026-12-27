@@ -20,7 +20,7 @@ Point Claude Code, Codex, your editor or any SDK at one URL and stop caring whic
 
 <br>
 
-<img src="assets/screenshots/overview.png" alt="Fusebox dashboard: an hour of load and every subscription's 5-hour and weekly limits with its plan" width="100%">
+<img src="assets/screenshots/overview.png" alt="Fusebox home page: what needs attention, today's cost with a forecast for the rest of the day, and what is left of every subscription" width="100%">
 
 <br>
 
@@ -32,7 +32,7 @@ Point Claude Code, Codex, your editor or any SDK at one URL and stop caring whic
 - **Many accounts, no babysitting.** Each new coding session goes to the account with the most quota left and stays there, so its prompt cache keeps paying off. Used-up accounts sit out until they reset, failed requests move to the next account (even mid-stream), and sign-ins refresh themselves.
 - **A key per tool.** Each machine or tool gets its own key, with its own models, request rate, daily tokens, monthly budget and end date. Model groups give one name to several models that back each other up.
 - **Images, video and WebSockets.** Image generation and edits, xAI video, and Codex's WebSocket sessions, relayed natively.
-- **A dashboard you'll actually open.** Live 5-hour and weekly limits for every subscription, a request log that explains each routing decision, cost per client, and a config editor. It works on a phone, and installs as an app with push notifications.
+- **A dashboard you'll actually open.** What is left of every subscription, a forecast of today’s cost and of each limit, a request log that explains each routing decision, a key and cost per client, and every setting in plain words. It works on a phone, and installs as an app with push notifications.
 - **Drop-in for CLIProxyAPI.** Same credential files, `config.yaml`, Docker paths and flags.
 
 ## Install
@@ -116,38 +116,32 @@ Everything is served from the binary at `/`, with no external requests.
 
 <table>
 <tr>
-<td width="50%" valign="top"><img src="assets/screenshots/accounts.png" alt="Accounts page: subscriptions with segmented quota meters, a cooling account, API keys and a breaker per account"></td>
-<td width="50%" valign="top"><img src="assets/screenshots/account.png" alt="One Claude account's page: its 5-hour and weekly windows with the clients that used each, its plan, its hour of load and its pinned coding sessions"></td>
+<td width="50%" valign="top"><img src="assets/screenshots/account.png" alt="One Claude account in the side panel: what is left of each limit, when it resets and what it will likely reach by then, and who used it"></td>
+<td width="50%" valign="top"><img src="assets/screenshots/activity.png" alt="Activity page: the cost of this month by day, split by model, with the output speed of each model"></td>
 </tr>
 <tr>
-<td valign="top"><b>Accounts:</b> 5-hour and weekly quota as segmented meters with an even-pace mark, when each resets, cooldowns per model, and a switch for each account.</td>
-<td valign="top"><b>Each account:</b> its windows and which clients used them, its plan and renewal date, its hour of load, and the coding sessions pinned to it.</td>
+<td valign="top"><b>Each account:</b> what is left, what it will likely reach before the reset, which clients used it, and its plan, renewal date and conversations.</td>
+<td valign="top"><b>Activity:</b> what your traffic would cost at API list prices, by day, model, client, account and provider, and how fast each model answers.</td>
 </tr>
 <tr>
-<td valign="top"><img src="assets/screenshots/requests.png" alt="Live request log with one row expanded to show why the request went to its account"></td>
-<td valign="top"><img src="assets/screenshots/usage.png" alt="Usage page: a week of estimated cost by day and provider"></td>
+<td width="50%" valign="top"><img src="assets/screenshots/requests.png" alt="List of requests with one opened in the side panel to show why it went to its account"></td>
+<td width="50%" valign="top"><img src="assets/screenshots/clients.png" alt="Clients page: five computers and tools with their own key, last use, cost this month and limits"></td>
 </tr>
 <tr>
-<td valign="top"><b>Requests:</b> every request as it happens. Click one to see why it went to that account, which key sent it and from where.</td>
-<td valign="top"><b>Usage:</b> what your traffic would cost at API list prices, by day, provider, model, account and client.</td>
+<td valign="top"><b>Requests:</b> every request as it happens. Open one to see why it went to that account, which key sent it and from where.</td>
+<td valign="top"><b>A key for every client:</b> name a computer or tool, and Fusebox makes its key, shows the lines to paste, and says when the first request arrives.</td>
 </tr>
 <tr>
-<td colspan="2"><img src="assets/screenshots/usage-speed.png" alt="Output speed by model: tokens a second and time to first token per model, Codex Fast and Standard apart, and speed by day"></td>
+<td width="50%" valign="top"><img src="assets/screenshots/models.png" alt="Models page: every model with the accounts that can answer it"></td>
+<td width="50%" valign="top"><img src="assets/screenshots/sign-in.png" alt="Connect an account panel listing Claude, ChatGPT, Antigravity, Grok, Kimi, Meta, Devin and Vertex AI"></td>
 </tr>
 <tr>
-<td colspan="2"><b>How fast each model answers:</b> output speed and time to first token per model, from the calls Fusebox served, with Codex Fast and Standard apart.</td>
-</tr>
-<tr>
-<td valign="top"><img src="assets/screenshots/clients.png" alt="Config, Clients: the endpoint, a shared key from before waiting to be named, and five clients with their own keys, last use and limits"></td>
-<td valign="top"><img src="assets/screenshots/sign-in.png" alt="Connect an account panel listing Claude, ChatGPT, Antigravity, Grok, Kimi, Meta, Devin and Vertex AI"></td>
-</tr>
-<tr>
-<td valign="top"><b>A key for every client:</b> name a machine or tool, and Fusebox makes its key and shows its setup, last use and limits.</td>
+<td valign="top"><b>Models:</b> what your apps can ask for, who answers next and why, rules per model, and a place to try one.</td>
 <td valign="top"><b>Connect anything:</b> browser sign-in, device codes, or a Vertex service account. On a server, approve in your browser and paste the URL it lands on.</td>
 </tr>
 </table>
 
-There is also a Models page with the route order for every model, a playground that can show what Fusebox would send without sending it, a privacy button that hides emails and keys for screenshots, a command palette (<kbd>⌘K</kbd>), light and dark themes, and English and Chinese. See [the dashboard](docs/dashboard.md) for all of it.
+There is also one search box for every account, client, model and setting (<kbd>⌘K</kbd>), a privacy button that hides emails and keys for screenshots, light and dark themes, and English and Chinese. See [the dashboard](docs/dashboard.md) for all of it.
 
 <sub>Screenshots use sample data.</sub>
 
