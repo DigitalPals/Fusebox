@@ -80,3 +80,15 @@ test('what is said in passing hides the same', () => {
   d.raw('toast(__t)');
   for (const [kind, value] of Object.entries(SECRETS)) assert.ok(!toast.textContent.includes(value), kind);
 });
+
+test('a provider that is gone, a proxy’s login and the rarer errors hide too', () => {
+  const d = world();
+  d.raw('S.accounts = S.accounts.filter((a) => a.id !== "k")');
+  assert.equal(d.call('goneAccount', 'OpenRouter Corp sk-or-v…9999'), '••••••••');
+  assert.equal(d.call('goneAccount', 'maya@quietloop.dev'), '••••••@••••••');
+  d.raw("S.config.values['openai-compatibility'] = [{ name: 'OpenRouter Corp' }]");
+  for (const t of ['OpenRouter Corp refused it', 'dial socks5://alice:secret@proxy.corp.example:1080 failed']) assert.doesNotMatch(d.call('privateText', t), /OpenRouter|alice|secret|corp\.example/);
+  d.context.__t = ERROR;
+  d.raw("S.config.identitiesError = __t; S.config.identities = null; S.config.raw = { text: null, failed: __t }");
+  for (const fn of ['clientIdentitiesHTML()', 'configYamlHTML()']) assert.ok(!readable(d.run(fn)).includes('/home/maya'), fn);
+});
