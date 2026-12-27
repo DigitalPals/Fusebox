@@ -76,5 +76,5 @@ test('timezone boundary checks invalidate local formatter and minute-label cache
       assert.equal(run('clock(' + minute * 60000 + ')'), new Date(minute * 60000).toLocaleTimeString('en-GB', { hour12: false }));
     }
   `;
-  execFileSync(process.execPath, ['-e', script], { env: { ...process.env, TZ: 'UTC' }, encoding: 'utf8' });
+  execFileSync(process.execPath, ['-'], { input: script, env: { ...process.env, TZ: 'UTC' }, encoding: 'utf8' });
 });
