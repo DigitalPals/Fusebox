@@ -118,6 +118,12 @@ function cycleTheme() {
 }
 LIGHT.addEventListener('change', () => { applyTheme(); if (S.route === 'usage') usageThemeChanged(); });
 applyTheme();
+// Pasted secrets show as dots while names are hidden (`.veil` in style.css).
+function veil() {
+  const root = document.documentElement;
+  if (S.private) root.dataset.private = ''; else delete root.dataset.private;
+}
+veil();
 
 const PROVIDER = {
   claude: 'Claude', codex: 'Codex', gemini: 'Gemini', vertex: 'Vertex AI', antigravity: 'Antigravity',
@@ -755,8 +761,9 @@ function renderLive() {
     el.className = `live${down ? ' down' : ''}`;
     el.innerHTML = down ? '<span class="dot s6 err"></span>Reconnecting' : S.live === 'live' ? '<span class="dot s6 ok"></span>Live' : '';
   }
-  const dot = $('#mbar [data-live-dot]');
-  if (dot) dot.className = `dot s6 ${down ? 'err' : 'ok'}`;
+  const dot = $('#mbar [data-live-dot]'), word = $('#mbar [data-live-word]');
+  if (dot) dot.className = `dot s6 ${down ? 'err' : S.live === 'live' ? 'ok' : 'idle'}`;
+  if (word) word.hidden = !down;
 }
 
 function renderPrivacy() {
@@ -799,10 +806,9 @@ function renderChrome() {
   const searchBtn = `<button class="icon-btn" type="button" data-act="palette" aria-label="Find anything" aria-haspopup="dialog">${ICON.search}</button>`;
   const privacyBtn = '<button class="icon-btn" type="button" data-act="privacy" data-privacy></button>';
   const refreshBtn = `<button class="icon-btn" type="button" data-act="refresh-page" aria-label="Refresh page" title="Refresh page" ${pageRefreshBusy ? 'disabled' : ''}>${ICON.refresh}</button>`;
-  const down = S.live === 'offline' ? '<span class="live down">Reconnecting</span>' : '';
   // The page names itself in its heading, so the header carries the name of the app.
-  const lead = `${WORDMARK}<span class="dot s6 ${S.live === 'offline' ? 'err' : 'ok'}" data-live-dot aria-hidden="true"></span>`;
-  $('#mbar').innerHTML = `${lead}${down}<span class="grow"></span>${ready ? searchBtn : ''}${refreshBtn}${privacyBtn}`;
+  const lead = `${WORDMARK}<span class="dot s6" data-live-dot aria-hidden="true"></span><span class="live down" data-live-word hidden>Reconnecting</span>`;
+  $('#mbar').innerHTML = `${lead}<span class="grow"></span>${ready ? searchBtn : ''}${refreshBtn}${privacyBtn}`;
   $('.bar .search').hidden = !ready;
   for (const el of $$('[data-endpoint]')) el.textContent = location.host;
   for (const el of $$('[data-copy-endpoint]')) el.dataset.text = location.origin;
@@ -2032,7 +2038,7 @@ function loginPanelHTML() {
     <form class="field" data-form="paste">
       <label for="paste-url">Signed in from another device? Paste the address the browser was sent to</label>
       <div class="inline">
-        <input id="paste-url" type="text" name="input" placeholder="${esc(info.example)}" autocomplete="off" spellcheck="false" ${L && L.state ? '' : 'disabled'}>
+        <input id="paste-url" class="veil" type="text" name="input" placeholder="${esc(info.example)}" autocomplete="off" spellcheck="false" ${L && L.state ? '' : 'disabled'}>
         <button class="btn" type="submit" ${L && L.state ? '' : 'disabled'}>Connect</button>
       </div>
       <small>After you approve, that localhost page won't load when the browser runs elsewhere. Copy its full address from the address bar.</small>
@@ -2065,7 +2071,7 @@ function vertexPanelHTML() {
     <h3>Add a Vertex AI service account</h3>
     <p>Paste a Google Cloud service account key (JSON) with the Vertex AI User role. It is saved to the auth directory.</p>
     <div class="grid">
-      <label class="field wide"><span>Service account key</span><textarea name="json" rows="6" spellcheck="false" placeholder='{ "type": "service_account", "project_id": "…", "private_key": "…", "client_email": "…" }' required></textarea></label>
+      <label class="field wide"><span>Service account key</span><textarea class="veil" name="json" rows="6" spellcheck="false" placeholder='{ "type": "service_account", "project_id": "…", "private_key": "…", "client_email": "…" }' required></textarea></label>
       <label class="field"><span>Region</span><input type="text" name="location" placeholder="us-central1" autocomplete="off" spellcheck="false"><small>Use global for the newest models.</small></label>
     </div>
     <div class="actions"><button class="btn primary" type="submit">Add service account</button><button class="btn ghost" type="button" data-act="open-panel" data-panel="connect">Choose another</button></div>
@@ -2658,13 +2664,18 @@ function hidePrivateAddress() {
 }
 
 function applyPrivacy() {
+  veil();
   // What was shown on purpose is hidden again with the rest.
   S.config.named.shown = {};
   hidePrivateAddress();
+  // What was typed to find something can be a name or an email.
+  if (S.private && S.palette) Object.assign(S.palette, { q: '', i: 0 });
+  if (typeof settingsPrivacy === 'function') settingsPrivacy();
+  if (typeof modelsPrivacy === 'function') modelsPrivacy();
   const paste = $('#paste-url')?.value;
   render();
   renderSide({ force: true });
-  if (S.palette) renderPalette();
+  if (S.palette) { renderPalette(true); $('#pal-q')?.focus(); }
   if (paste && $('#paste-url')) $('#paste-url').value = paste;
 }
 function togglePrivacy() {
@@ -3072,7 +3083,8 @@ function onRoute() {
     if (sideKey(side) === sideKey(S.side)) return;
     if (!side) return closeSide({ route: true });
     closeSide({ route: true });
-    return openSide(side.kind, side.id, { route: true });
+    openSide(side.kind, side.id, { route: true });
+    return hidePrivateAddress();
   }
   closeResetModal();
   closeLayers();
@@ -3092,6 +3104,7 @@ function onRoute() {
   view.focus({ preventScroll: true });
   window.scrollTo(0, 0);
   if (side) openSide(side.kind, side.id, { route: true });
+  hidePrivateAddress(); // also for an address from before names were hidden
 }
 
 // Countdowns, "ago" times, reset deadlines and expiring quota windows, once a second in
@@ -3139,7 +3152,7 @@ async function pollOverview() {
 }
 setInterval(() => { if (!document.hidden && Date.now() - overviewAt >= 30000) pollOverview(); }, 60000);
 
-setInterval(() => { if (!document.hidden && S.overview && !S.locked) { loadForecast(); if (S.route === 'overview') loadHomeClients(); } }, 30000);
+setInterval(() => { if (!document.hidden && S.overview && !S.locked) { expireForecast(); loadForecast(); if (S.route === 'overview') loadHomeClients(); } }, 30000);
 
 window.addEventListener('beforeunload', (e) => {
   if (!pageRefreshDiscard && (configDirty() || rawDirty())) e.preventDefault();
@@ -3168,6 +3181,7 @@ async function boot() {
   const { side, query } = parseHash();
   routedQuery = query.toString();
   if (side && !S.side) openSide(side.kind, side.id, { route: true });
+  hidePrivateAddress();
   if (!ws || ws.readyState > 1) connectLive();
   if (pushAskable() && !S.push.loaded && !S.push.loading) loadPush();
 }

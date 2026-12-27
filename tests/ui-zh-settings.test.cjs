@@ -41,7 +41,7 @@ function load() {
   const soon = new Date(Date.now() + 3 * 864e5).toISOString();
   const clients = [{ id: 'aa', label: '甲', key: 'fbx_abcdefghijklmnop', 'usd-per-month': 100, 'tokens-per-day': 5000, models: ['x'] }, { id: 'bb', label: '乙', key: 'fbx_bbbbbbbbbbbbbbbb', expires: '2001-01-31' }, { id: 'cc', label: '丙', key: 'fbx_cccccccccccccccc', addresses: ['10.0.0.1'] }, { id: 'dd', label: '丁', key: 'fbx_dddddddddddddddd', 'usd-per-month': 5 }];
   const u = (more) => ({ tokens_today: 10, usd_month: 3, unpriced_month: 0, unknown_tokens_today: 0, accounting: 'ready', ...more });
-  const context = {
+  const context = { AbortController, setTimeout: () => 0, clearTimeout() {},
     S: { private: false, route: 'config', theme: 'system', side: { kind: 'client', id: 'aa' }, accounts: [{ id: 'a', label: '戊', window_starter_supported: true, disabled: true }], models: [], push: { loaded: true, status: { subscriptions: [] } },
       forecast: { ready: true, clients: { aa: { so_far: 3e9, likely: 9e9, out_at: soon }, cc: { so_far: 3e9, likely: 9e9 } } }, forecastAt: Date.now(),
       config: { values: { host: '127.0.0.1', port: 8317, tls: { enable: true }, routing: 'smart-quota', 'session-affinity': true, 'banked-resets': true, 'banked-reset-policy': { 'auto-redeem': false, 'expiry-priority-hours': 168 }, 'management-key': 'k',

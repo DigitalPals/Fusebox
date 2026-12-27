@@ -1936,6 +1936,10 @@
       "in": "输入",
       "no reading": "没有读数",
       "Anthropic, OpenAI, Gemini, OpenRouter and others": "Anthropic、OpenAI、Gemini、OpenRouter 等",
+      "Nothing can take work right now": "目前没有账号可以接受任务",
+      "Weekly reset first": "每周额度最先重置",
+      "Its requests are refused until next month.": "它的请求在下个月之前都会被拒绝。",
+      "Its requests are refused until midnight, server time.": "它的请求在服务器时间午夜之前都会被拒绝。",
     },
     patterns: [
       // Watch-only Antigravity accounts
@@ -2291,6 +2295,7 @@
       [/^(Upstream model|Alias|Model pattern|Header name) (\d+)$/, (m, a, n) => `${{ 'Upstream model': '上游模型', Alias: '别名', 'Model pattern': '模型规则', 'Header name': '标头名称' }[a]} ${n}`],
       [/^(.+) has used its tokens for today$/, '$1 已用完今天的 token'],
       [/^Weekly, (.+)$/, '每周，$1'],
+      [/^The first is back about (.+)\.$/, (m, t) => `最早在 ${day(t)} 左右恢复。`],
     ],
     sentenceJoin: '',
   };

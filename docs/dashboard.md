@@ -10,17 +10,17 @@ Sharing a screenshot or your screen? The eye button (or <kbd>.</kbd>) hides ever
 
 The first line says whether anything needs you. Under it is what is happening now: today's cost and where it is heading, requests in progress, the last hour, and how many failed.
 
-**What needs you** lists only what waits for a person: an account that was signed out or put on hold, a key out of credit, runs of failed requests, a client that has used its budget. Each has a button that starts solving it, and ✕ hides it everywhere until it is solved. An account that is paused until its limit resets isn't listed, because it comes back by itself; its own row says until when.
+**What needs you** lists only what waits for a person: an account that was signed out or put on hold, a key out of credit, runs of failed requests, a client that has used its budget. Each has a button that starts solving it, and ✕ hides it until it is solved: everywhere, or in this browser only for a client's budget. An account that is paused until its limit resets isn't listed, because it comes back by itself; its own row says until when.
 
-**Subscriptions** shows the 5-hour and weekly limit of every account: what is left, when it resets, and what is likely to happen before then. The solid part of a bar is likely left at the reset; the striped part is likely used by then. "Runs out about Mon 14:00" means it likely won't last. Sort by what runs out first, what resets first, or your own order. **Connect an account** is under the list.
+**Subscriptions** shows the 5-hour and weekly limit of every account: what is left, when it resets, and what is likely to happen before then. The solid part of a bar is likely left at the reset; the striped part is likely used by then. "Runs out about Mon 14:00" means it likely won't last. Sort by what runs out first, by the next weekly reset, or by your own order. **Connect an account** is under the list.
 
 **Today** adds up today's cost beside a usual day and shows where it is heading.
 
-Until the first request arrives, Home shows two steps instead: connect a subscription or key, and point a tool at Fusebox.
+With no account connected, Home shows two steps instead: connect a subscription or key, and point a tool at Fusebox. Once there is an account you see Home, with the second step on it until the first request arrives.
 
 ### How the forecast works
 
-What is still to come is what you usually use in the hours that are left, from your last seven days of the same kind (work days or weekend days). The later it gets, the more today's own pace counts, so the forecast gets better during the day. A limit keeps being used as fast as it has been in its own window, following the same daily rhythm; the weeks before it help while it has just begun. A client's budget and the month are worked out the same way.
+What is still to come is what you usually use in the hours that are left, from your last seven days of the same kind (work days or weekend days), or your last seven days of any kind while there are fewer than three of that kind. The later it gets, the more today's own pace counts, so the forecast gets better during the day. A limit keeps being used as fast as it has been in its own window, following the same daily rhythm; the weeks before it help while it has just begun. A client's budget and the month are worked out the same way.
 
 It needs three full days of history. It is an estimate: it doesn't know about holidays or a new project, and work outside Fusebox makes it less exact. The tooltip of a limit and the shaded part of a chart show the range. Other tools can read it from [the management API](api.md#usage-forecast). Fusebox can also [notify you](notifications.md) when a limit will likely run out before it resets; that is off by default.
 

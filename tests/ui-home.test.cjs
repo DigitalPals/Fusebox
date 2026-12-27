@@ -377,3 +377,41 @@ test('failed reads keep a forecast for ten minutes, not for good', async () => {
   d.at(Date.parse(NOW) + 11 * 60e3); await d.raw('loadForecast(true)');
   assert.equal(d.run('S.forecast.ready'), false);
 });
+
+test('everything paused is not “everything is running”', () => {
+  const d = home([sub('a', [five(100)], { cooldowns: { '*': FIVE }, cooldown_kinds: { '*': 'quota' } }), sub('b', [week(100)], { cooldowns: { '*': FRI }, cooldown_kinds: { '*': 'quota' } })]);
+  assert.match(text(d.run('homeHeadHTML()')), /^Nothing can take work right now 0 of 2 subscriptions can take work\. The first is back about 19:09\./);
+  // An API key that works still takes requests.
+  d.set({ accounts: [...d.run('S.accounts'), { id: 'k', label: 'key', provider: 'gemini', kind: 'api-key', disabled: false, cooldowns: {}, counters: count }] });
+  assert.equal(d.run('homeTitle()'), 'Everything is running');
+});
+
+test('an address from before names were hidden is cleaned when it is opened again', () => {
+  const d = home([sub('maya', [week(5)])], { private: true });
+  d.context.location.hash = '#/accounts/maya';
+  d.raw('onRoute()');
+  assert.equal(d.context.location.hash, '#/home');
+  assert.equal(d.run('S.side.id'), 'maya', 'its panel opens all the same');
+  d.context.location.hash = '#/requests?acc=maya';
+  d.raw('onRoute()');
+  assert.equal(d.context.location.hash, '#/requests');
+  assert.equal(d.run('S.reqAcc'), 'maya');
+});
+
+test('hiding names clears what was typed to find something, and veils pasted secrets', () => {
+  const d = home([sub('maya', [week(5)])]);
+  d.raw(`S.palette = { q: 'maya@quietloop.dev', i: 2 }; togglePrivacy()`);
+  assert.equal(d.run('S.palette.q'), '');
+  assert.equal(d.context.document.documentElement.dataset.private, '');
+  assert.match(d.run('vertexPanelHTML()'), /<textarea class="veil"/);
+  d.raw('togglePrivacy()');
+  assert.equal(d.context.document.documentElement.dataset.private, undefined);
+});
+
+test('an old forecast goes even while a new read hangs', () => {
+  const d = home([sub('a', [week(5)])], { forecast: { ready: true, limits: {}, clients: {} } });
+  d.raw('S.forecastTried = 0; loadForecast()'); // never answers
+  d.at(Date.parse(NOW) + 11 * 60e3);
+  d.raw('expireForecast()');
+  assert.equal(d.run('S.forecast.ready'), false);
+});

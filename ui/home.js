@@ -123,13 +123,20 @@ function loadForecast(force = false) {
   if (!force && Date.now() - S.forecastTried < FORECAST_EVERY) return null;
   S.forecastTried = Date.now();
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  forecastLoading = api(`/usage/forecast?timezone=${encodeURIComponent(zone)}`).catch(() => null).then((f) => {
-    // A failed read keeps the last forecast for ten minutes rather than blinking away.
-    if (f) S.forecastAt = Date.now();
-    if (f || Date.now() - S.forecastAt > 10 * FORECAST_EVERY) S.forecast = f || { ready: false, reason: 'unavailable', limits: {}, clients: {} };
-    forecastShown();
-  }).finally(() => { forecastLoading = null; });
+  const stop = new AbortController();
+  const late = setTimeout(() => stop.abort(), 20000);
+  forecastLoading = api(`/usage/forecast?timezone=${encodeURIComponent(zone)}`, { signal: stop.signal }).catch(() => null).then((f) => {
+    if (f) Object.assign(S, { forecast: f, forecastAt: Date.now() });
+    if (f || !S.forecast) { S.forecast ||= NO_FORECAST(); forecastShown(); } else expireForecast();
+  }).finally(() => { clearTimeout(late); forecastLoading = null; });
   return forecastLoading;
+}
+const NO_FORECAST = () => ({ ready: false, reason: 'unavailable', limits: {}, clients: {} });
+// Without a new one the last forecast stays for ten minutes, rather than blinking away.
+function expireForecast() {
+  if (!S.forecast?.ready || Date.now() - S.forecastAt <= 10 * FORECAST_EVERY) return;
+  S.forecast = NO_FORECAST();
+  forecastShown();
 }
 function forecastShown() {
   if (S.locked || !S.overview) return;
@@ -252,7 +259,7 @@ function firstOut(a) {
   return outs.length ? Math.min(...outs) : null;
 }
 
-const HOME_SORTS = [['out', 'Runs out first'], ['reset', 'Resets first'], ['order', 'My order']];
+const HOME_SORTS = [['out', 'Runs out first'], ['reset', 'Weekly reset first'], ['order', 'My order']];
 function sortedSubs(list) {
   const week = (a) => windowOf(a, false);
   const rank = (a) => {
@@ -334,7 +341,7 @@ function clientNeeds() {
     const title = !spent ? `${name} is refused: its budget can’t be counted` : b.action?.scope === 'day' ? `${name} has used its tokens for today` : `${name} has used its budget for this month`;
     const more = b.action?.kind === 'collection' ? { act2: 'usage-history', button2: 'Open usage history' } : { act2: 'client-spending', button2: 'See spending', scope: b.action?.scope || 'month' };
     const key = `budget:${client.id}:${b.kind}:${b.action?.scope || ''}`;
-    return { key, local: true, hidden: hidden.includes(key), title, detail: spent ? b.detail : [b.reasons.join('. '), b.detail].filter(Boolean).join('. '), act: 'open-client', id: client.id, button: spent ? 'Change budget' : 'Open the client', ...more };
+    return { key, local: true, hidden: hidden.includes(key), title, detail: spent ? `Its requests are refused until ${b.action?.scope === 'day' ? 'midnight, server time' : 'next month'}.` : `${b.reasons.join('. ')}.`, act: 'open-client', id: client.id, button: spent ? 'Change budget' : 'Open the client', ...more };
   }).filter(Boolean);
 }
 // Hiding one of these is this browser's own, and ends when the client is let through again.
@@ -374,10 +381,17 @@ function needsHTML() {
 // ---------------------------------------------------------------- home
 
 const COUNT_WORDS = ['', 'one thing needs', 'two things need', 'three things need', 'four things need'];
+const anyRunning = () => (S.accounts || []).some((a) => !a.disabled && !a.watch && running(a));
+// When the first paused account comes back by itself.
+function nextBack() {
+  const at = (S.accounts || []).filter((a) => !a.disabled && paused(a) && !acctState(a).resetUnknown).map((a) => acctState(a).until).sort((x, y) => Date.parse(x) - Date.parse(y));
+  return at[0] || null;
+}
 function homeTitle() {
   if (S.live === 'offline') return 'Fusebox isn’t answering';
   const n = needsList().length;
   if (!(S.accounts || []).some((a) => !a.disabled)) return 'No account to work with yet';
+  if (!anyRunning()) return 'Nothing can take work right now';
   if (!n) return 'Everything is running';
   return `Running, but ${COUNT_WORDS[n] || `${n} things need`} you`;
 }
@@ -386,8 +400,9 @@ function homeHeadHTML() {
   const subs = (S.accounts || []).filter((a) => !a.disabled && metered(a) && !a.watch);
   const up = subs.filter(running).length;
   const first = subs.filter(running).map((a) => ({ a, at: firstOut(a) })).filter((x) => x.at).sort((x, y) => x.at - y.at)[0];
+  const back = subs.length && !up ? nextBack() : null;
   const lead = S.live === 'offline' ? '<p class="lead">Trying to reach it again. What you see is from before.</p>'
-    : subs.length ? `<p class="lead"><span>${up} of ${plural(subs.length, 'subscription')} can take work.</span>${first ? ` <span>${esc(acctLabel(first.a))} will likely be the first to run out, about ${esc(dayTime(first.at))}.</span>` : ''}</p>` : '';
+    : subs.length ? `<p class="lead"><span>${up} of ${plural(subs.length, 'subscription')} can take work.</span>${back ? ` <span>The first is back about ${esc(dayTime(back))}.</span>` : ''}${first ? ` <span>${esc(acctLabel(first.a))} will likely be the first to run out, about ${esc(dayTime(first.at))}.</span>` : ''}</p>` : '';
   return `<div><h1 class="h-page">${esc(homeTitle())}</h1>${lead}<p class="live-line" id="home-live">${homeLiveHTML()}</p></div>`;
 }
 
@@ -493,6 +508,7 @@ function patchHomeLive() {
 // A line that is known up to now and likely after it, with the range it may take. The
 // numbers live beside it (CHARTS) for the pointer and the arrow keys to read out.
 const CHARTS = {};
+const CHART_AT = {}; // where the pointer or the arrow keys were, so a repaint keeps it
 function pointAt(points, x) {
   if (points.length && x <= points[0][0]) return points[0][1];
   for (let i = 1; i < points.length; i++) {
@@ -524,7 +540,7 @@ function chartHover(plot, part) {
   const c = CHARTS[plot.parentElement.dataset.chart];
   if (!c) return;
   const f = Math.max(0, Math.min(1, part));
-  plot.dataset.at = f;
+  CHART_AT[c.id] = f;
   const tip = $('.ttip', plot.parentElement), hair = $('.thair', plot);
   tip.textContent = c.tip(c.from + f * (c.to - c.from));
   tip.hidden = hair.hidden = false;
@@ -547,11 +563,15 @@ document.addEventListener('pointerout', (e) => {
   if (plot && !plot.contains(e.relatedTarget)) chartLeave(plot);
 });
 document.addEventListener('focusout', (e) => { if (e.target.matches?.('.tplot')) chartLeave(e.target); });
+document.addEventListener('focusin', (e) => {
+  const at = e.target.matches?.('.tplot') && CHART_AT[e.target.parentElement.dataset.chart];
+  if (at != null && at !== false) chartHover(e.target, at);
+});
 document.addEventListener('keydown', (e) => {
   if (!e.target.matches?.('.tplot') || !/^Arrow(Left|Right)$/.test(e.key)) return;
   e.preventDefault();
   const c = CHARTS[e.target.parentElement.dataset.chart];
-  const from = e.target.dataset.at ?? (c.now - c.from) / (c.to - c.from);
+  const from = CHART_AT[c.id] ?? (c.now - c.from) / (c.to - c.from);
   chartHover(e.target, Number(from) + (e.key === 'ArrowRight' ? 0.04 : -0.04));
 });
 
