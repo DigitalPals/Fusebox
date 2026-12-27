@@ -13,6 +13,7 @@ const namedIdle = () => ({
   fresh: null,    // the client just made: { id, state: 'waiting' | 'works' | 'failed', error }
   replaced: null, // the client whose key was just replaced
   confirm: null,  // what is being asked: 'replace' or 'remove'
+  asked: null,    // the client (or key) as it was when that was asked
   failed: null,   // a save that didn't work: { part, text } or, in our own words, { part, lines }
   note: '',       // something worth knowing about the last save
 });
@@ -53,23 +54,46 @@ const dayMonth = (when) => new Date(when).toLocaleDateString('en-GB', LONG_DATE)
 // /api/clients/usage), Activity and the forecast by those of this browser.
 const budgetPeriod = () => S.config.clientUsage?.period || null;
 const monthNow = () => new Date(budgetPeriod() ? `${budgetPeriod().day}T12:00:00` : Date.now()).toLocaleDateString('en-GB', { month: 'long' });
+// Whether the forecast is today's and about the month the budgets count.
+const forecastCounts = () => !!dayForecast() && (!budgetPeriod() || budgetPeriod().day.slice(0, 7) === dayForecast().date.slice(0, 7));
 const startsMonth = (ms) => { const d = new Date(ms); return d.getDate() === 1 && !d.getHours() && !d.getMinutes(); };
 const otherClock = () => { const p = budgetPeriod(); return !!p && !(startsMonth(p.month_start_ms) && startsMonth(p.month_end_ms)); };
 
 // ---------------------------------------------------------------- what is being typed
 
-// By client, then by field: { text, base }. `base` is what was saved when the typing began:
-// when that is no longer so at the save, someone else changed the same field.
+// By client: { who, name, fields: { field: { text, base } } }. `who` is the key it had: an id
+// can be used again for another client, which these aren't for. `base` is what was saved when
+// the typing began: when that is no longer so at the save, someone else changed the field.
 const clientDrafts = {};
 const draftKey = (id) => (sharedKeyOf(id) != null ? `key:${sharedKeyOf(id)}` : id);
-const draftsOf = (id) => clientDrafts[draftKey(id)] || {};
+const whoOf = (id) => namedClient(id)?.key ?? sharedKeyOf(id);
+function draftsOf(id) {
+  const d = clientDrafts[draftKey(id)];
+  return d && d.who === whoOf(id) ? d.fields : {};
+}
 const hasDraft = (id, fields = null) => Object.keys(draftsOf(id)).some((f) => !fields || fields.includes(f));
+
+// Drafts whose client is gone, or has another key and so may be another client: they are
+// dropped, and said once (lostHTML).
+let lostDrafts = [];
+function settleDrafts() {
+  if (!S.config.values) return;
+  for (const [key, d] of Object.entries(clientDrafts)) {
+    const there = key.startsWith('key:') ? sharedKeys().includes(key.slice(4)) : namedClient(key);
+    if (there && (there === true || there.key === d.who)) continue;
+    delete clientDrafts[key];
+    lostDrafts.push({ id: key, name: d.name, gone: !there });
+    if (S.route !== 'clients' && S.side?.kind !== 'client') toast('Something you typed for a client was not saved. See Clients.');
+  }
+}
+const lostHTML = (id = null) => lostDrafts.filter((x) => id == null || x.id === id).map((x) => `<p class="notice warn" role="alert"><span class="grow">${x.name ? `<span data-no-i18n>${esc(namedName({ label: x.name }))}</span> ` : '<span>A key without a name</span> '}<span>${x.gone ? 'was removed; what you typed for it was not saved.' : 'has another key now, so it may be another client; what you typed for it was not saved.'}</span></span><button class="btn sm" type="button" data-config-act="named-note-ok">OK</button></p>`).join('');
 
 // A field as it is saved, in the words of its input.
 function savedText(id, field) {
   const client = namedClient(id);
-  if (!client) return '';
-  if (field === 'label') return client.label || client.id;
+  return !client ? '' : field === 'label' ? client.label || client.id : fieldValue(client, field);
+}
+function fieldValue(client, field) {
   const kind = LIMITS.find(([key]) => key === field)?.[3];
   const value = client[field];
   return kind === 'list' ? (value || []).join(', ')
@@ -79,18 +103,27 @@ function savedText(id, field) {
 const fieldText = (id, field) => draftsOf(id)[field]?.text ?? savedText(id, field);
 
 function setDraft(id, field, text) {
-  const key = draftKey(id);
+  settleDrafts();
   const base = draftsOf(id)[field]?.base ?? savedText(id, field);
-  if (text !== base) { (clientDrafts[key] ||= {})[field] = { text, base }; return; }
-  dropDraft(id, [field]);
+  if (text === base) return dropDraft(id, [field]);
+  const d = (clientDrafts[draftKey(id)] ||= { who: whoOf(id), name: namedClient(id) ? namedClient(id).label || id : '', fields: {} });
+  d.fields[field] = { text, base };
 }
 function dropDraft(id, fields = null) {
-  const key = draftKey(id);
-  for (const f of fields || Object.keys(clientDrafts[key] || {})) if (clientDrafts[key]) delete clientDrafts[key][f];
-  if (clientDrafts[key] && !Object.keys(clientDrafts[key]).length) delete clientDrafts[key];
+  const d = clientDrafts[draftKey(id)];
+  if (!d) return;
+  for (const f of fields || Object.keys(d.fields)) delete d.fields[f];
+  if (!Object.keys(d.fields).length) delete clientDrafts[draftKey(id)];
 }
 
 const HIDES = new Set(['label', 'addresses']); // fields whose content hides with names and addresses
+const fieldName = (f) => (f === 'label' ? 'Name' : LIMITS.find(([key]) => key === f)[1]);
+// What someone else did, in words made as they are shown: a name in them hides with the rest.
+function clientLine(l) {
+  if (typeof l === 'string') return l;
+  return !l.now ? `“${fieldName(l.field)}” was emptied somewhere else.` : S.private && HIDES.has(l.field) ? `“${fieldName(l.field)}” was changed somewhere else.` : `“${fieldName(l.field)}” was changed to ${l.now} somewhere else.`;
+}
+
 // Stops a save of fields that someone else changed since they were typed in, once: the draft
 // stays, and now stands against what is saved.
 function draftClash(id, fields) {
@@ -98,15 +131,34 @@ function draftClash(id, fields) {
   for (const f of fields) {
     const d = draftsOf(id)[f], now = savedText(id, f);
     if (!d || now === d.base) continue;
-    const name = f === 'label' ? 'Name' : LIMITS.find(([key]) => key === f)[1];
-    if (now !== d.text) lines.push(!now ? `“${name}” was emptied somewhere else.` : S.private && HIDES.has(f) ? `“${name}” was changed somewhere else.` : `“${name}” was changed to ${now} somewhere else.`);
+    if (now !== d.text) lines.push({ field: f, now });
     d.base = now;
   }
   if (lines.length) throw new ClashError([...lines, 'Save again to use yours, or undo to keep theirs.']);
 }
 
+// Everything done to a client is done to the one that was on screen: stops when its id is
+// gone or belongs to another key by now.
+const GONE = 'This client was removed somewhere else.', OTHER = 'It has another key now, so it may be another client.';
+function mustBe(id, who) {
+  if (whoOf(id) == null) throw new ClashError([GONE], true);
+  if (whoOf(id) !== who) throw new ClashError([OTHER, 'Nothing was changed. Look at it again first.'], true);
+}
+// A question is about what was there when it was asked. After any other change to it nothing
+// is done, and it is asked again about what is there now.
+function sameAsAsked(id) {
+  const n = S.config.named;
+  const was = n.asked, now = configClone(namedClient(id) ?? sharedKeyOf(id) ?? null);
+  if (configEqual(was, now)) return;
+  if (now == null) throw new ClashError([GONE], true);
+  n.asked = now;
+  const text = (client, f) => (f === 'label' ? client.label || client.id : fieldValue(client, f));
+  const fields = isMap(was) && isMap(now) ? ['label', ...LIMITS.map(([key]) => key)].filter((f) => text(was, f) !== text(now, f)).map((f) => ({ field: f, now: text(now, f) })) : [];
+  throw new ClashError(['It was changed somewhere else after you were asked.', ...fields, ...((was?.key ?? was) === (now.key ?? now) ? [] : [OTHER]), 'Nothing was done. Look at it again, then decide.']);
+}
+
 // Closing the page would lose them.
-const draftsWaiting = () => Object.keys(clientDrafts).some((key) => (key.startsWith('key:') ? sharedKeys().includes(key.slice(4)) : !!namedClient(key)));
+const draftsWaiting = () => Object.keys(clientDrafts).length > 0;
 window.addEventListener?.('beforeunload', (e) => { if (draftsWaiting()) e.preventDefault(); });
 // Hiding names and keys in another tab hides them here too, also in an open panel. The other
 // listeners (app.js) take over the choice first.
@@ -175,10 +227,11 @@ function clientEnded(client) {
 // what is known a lower bound.
 function clientMoney(client) {
   const u = S.config.clientUsage?.clients?.[client.id];
-  const f = S.forecast?.ready ? S.forecast.clients?.[client.id] : null;
+  const f = forecastCounts() ? S.forecast.clients?.[client.id] : null;
   const known = u && !['disabled', 'refreshing', 'stale', 'unavailable'].includes(u.accounting);
   const used = known ? Number(u.usd_month || 0) : f ? f.so_far / 1e9 : null;
-  // The forecast says what is still to come; what was counted so far is the budget's.
+  // The forecast says what is still to come this month, by the calendar here; what was counted
+  // so far is the budget's. In the hours that those are two months it says nothing.
   const likely = f && used != null ? used + Math.max(0, f.likely - f.so_far) / 1e9 : null;
   const out = f?.out_at && Date.parse(f.out_at) > Date.now() ? f.out_at : null;
   return { used, likely, out, unpriced: known ? Number(u.unpriced_month || 0) : 0, tokens: known ? Number(u.tokens_today || 0) : null, unknown: known ? Number(u.unknown_tokens_today || 0) : 0 };
@@ -223,6 +276,7 @@ function clientsHTML() {
   if (waiting) return waiting;
   loadClientUsage();
   loadForecast();
+  settleDrafts();
   const open = !sharedKeys().length && !namedClients().length;
   return `<div class="page-head"><div><h1 class="h-page">Clients</h1><p class="lead">The computers and tools that use Fusebox. Each has its own key, so you can see what it uses and set a budget.</p></div><span class="grow"></span>
       <button class="btn primary" type="button" data-act="open-side" data-kind="new-client" data-id="">Add a client</button></div>
@@ -233,7 +287,7 @@ function clientsHTML() {
     <div id="clients-now">${connectedHTML()}</div>`;
 }
 
-const clientsNoteHTML = () => (S.config.named.note ? `<p class="notice" role="status">${esc(S.config.named.note)}</p>` : '');
+const clientsNoteHTML = () => lostHTML() + (S.config.named.note ? `<p class="notice" role="status"><span class="grow">${esc(S.config.named.note)}</span><button class="btn sm" type="button" data-config-act="named-note-ok">OK</button></p>` : '');
 
 function clientsListHTML() {
   const used = S.config.clientUsage?.last_used || {};
@@ -249,7 +303,7 @@ function clientsListHTML() {
     return `<li>${row(client.id, esc(namedName(client)), sub, clientUseHTML(client))}</li>`;
   });
   const unnamed = shared.map((key, i) => `<li>${row(`~${i}`, `<span>Key without a name</span> <span class="mono dim">${esc(configMask(key))}</span>`, `${unsaved(`~${i}`)}<span>${lastUsed(sharedUsed[i])}</span>`, '<span class="dim">Give it a name to track it and set a budget</span>')}</li>`);
-  return `<div class="sec-head"><h2 class="h-sec">${plural(list.length + shared.length, 'key')}</h2><span class="grow"></span><span class="meta">${S.forecast?.ready ? `${monthNow()} so far, and the likely total` : `${monthNow()} so far`}</span></div>
+  return `<div class="sec-head"><h2 class="h-sec">${plural(list.length + shared.length, 'key')}</h2><span class="grow"></span><span class="meta">${forecastCounts() ? `${monthNow()} so far, and the likely total` : `${monthNow()} so far`}</span></div>
     <ul class="card client-list">${named.join('')}${unnamed.join('')}</ul>
     ${otherClock() ? `<p class="note">${OTHER_CLOCK}</p>` : ''}`;
 }
@@ -293,13 +347,16 @@ function clientSidePaint() {
 }
 
 // What clients used today and this month, when and from where each key was last used, and
-// who is connected; read again now and then while it shows.
+// who is connected, with the budgets as they are saved now; read again now and then while it
+// shows, here and on Home. Edits that aren't saved yet stay.
 async function loadClientUsage(force = false) {
   const c = S.config;
   if (S.locked || (!force && c.clientUsageAt && Date.now() - c.clientUsageAt < 15000)) return;
   c.clientUsageAt = Date.now();
   try {
-    c.clientUsage = await api('/clients/usage');
+    // The caps those amounts count against may have been changed in another tab or by a tool.
+    const [usage] = await Promise.all([api('/clients/usage'), refreshSettings()]);
+    c.clientUsage = usage;
     // A removed client of the same name may have left a last use behind: only a newer one counts.
     const f = c.named.fresh, at = f && (c.clientUsage.last_used?.[f.id] || null);
     if (f && f.before === undefined) f.before = at;
@@ -307,9 +364,6 @@ async function loadClientUsage(force = false) {
     clientsChanged();
     patchChanged('client-fresh', freshHTML);
     renderSide();
-    // Another tool (Whombat, for one) can add clients of its own: read the settings again.
-    const known = Object.keys(c.clientUsage.clients || {});
-    if (c.values && !configDirty() && !rawDirty() && !c.busy && known.some((id) => !namedClient(id))) await loadConfig(true);
   } catch { /* the list still shows without it */ }
 }
 const clientShows = () => S.route === 'clients' || S.side?.kind === 'client';
@@ -346,14 +400,14 @@ SIDES.client = {
     return at ? `<span>Used ${liveAgo(at)}</span>${from ? ` <span>from <span class="mono">${esc(addrText(from.ip))}</span></span>` : ''}` : 'Not used yet';
   },
   open: () => {
-    Object.assign(S.config.named, { confirm: null, failed: null });
+    Object.assign(S.config.named, { confirm: null, asked: null, failed: null });
     if (!S.config.values) loadConfig();
     loadClientUsage();
     loadForecast();
   },
   close: (id) => {
     const n = S.config.named;
-    Object.assign(n, { confirm: null, failed: null, shown: {}, replaced: null });
+    Object.assign(n, { confirm: null, asked: null, failed: null, shown: {}, replaced: null });
     if (n.fresh?.id === id) n.fresh = null;
     if (S.setupOrigin) { setupFor(null); refreshSetups(); } // a setup on the page behind it has the usual address
     clientsChanged(); // what is typed and not saved shows in the list
@@ -372,7 +426,7 @@ function clientBodyHTML(id) {
   const set = LIMITS.filter(([key]) => !BUDGET.has(key) && client[key] != null && client[key] !== '').length;
   const setup = clientSetupHTML(client);
   const label = (text, meta = '') => `<span>${text}${meta ? ` <span class="dim">${meta}</span>` : ''}</span>`;
-  return `<div class="side-parts">${fresh ? `<div id="client-fresh">${freshHTML()}</div>${setup}` : ''}${n.note ? `<p class="notice">${esc(n.note)}</p>` : ''}
+  return `<div class="side-parts">${fresh ? `<div id="client-fresh">${freshHTML()}</div>${setup}` : ''}${lostHTML(id)}${n.note ? `<p class="notice">${esc(n.note)}</p>` : ''}
     ${clientBudgetHTML(client)}
     ${foldHTML('client|limits', label('More limits', set ? `${set} set` : ''), clientLimitsHTML(client))}
     ${fresh ? '' : setup}
@@ -387,7 +441,7 @@ function clientBodyHTML(id) {
 function failedHTML(part) {
   const f = S.config.named.failed;
   if (f?.part !== part) return '';
-  return `<p class="note err" role="alert">${f.lines ? f.lines.map((l) => `<span>${esc(l)}</span>`).join(' ') : esc(privateError(f.text))}</p>`;
+  return `<p class="note err" role="alert" data-failed="${part}">${f.lines ? f.lines.map((l) => `<span>${esc(clientLine(l))}</span>`).join(' ') : esc(privateError(f.text))}</p>`;
 }
 const busyAttr = () => (S.config.busy ? ' disabled' : '');
 
@@ -605,20 +659,24 @@ async function saveClients(make, said, part = '', then = () => {}) {
     const result = await configPatch(make);
     ok = true;
     if (result.rewritten) n.note = 'The layout of config.yaml couldn’t be kept, so its comments are gone. The original is in config.yaml.bak.';
+    n.confirm = null;
     then();
     toast(said);
   } catch (e) {
-    n.failed = e.lines ? { part, lines: e.lines } : e.status === 409 ? { part, lines: ['The settings are being changed somewhere else as well. Try again.'] } : { part, text: e.message };
+    // What was typed for a client that isn't there any more is said by itself (settleDrafts).
+    const typed = e.other && PART_FIELDS[part] && S.side && !hasDraft(S.side.id);
+    if (e.other && S.side?.kind === 'client' && whoOf(S.side.id) == null) { if (!typed) n.note = e.lines[0]; } else n.failed = typed ? null : e.lines ? { part, lines: e.lines } : e.status === 409 ? { part, lines: ['The settings are being changed somewhere else as well. Try again.'] } : { part, text: e.message };
   }
+  settleDrafts();
   c.busy = false; clientsPaint(); back();
   if (ok) { refreshAccounts(); loadClientUsage(true); }
   return ok;
 }
 
 // The clients with one changed: `undefined` takes a field out. Fields the dashboard doesn't
-// know (now or later) stay as they are.
-function namedEdit(id, change) {
-  if (!namedClient(id)) throw new ClashError(['This client was removed somewhere else.']);
+// know (now or later) stay as they are. `who` is the key it had on screen.
+function namedEdit(id, change, who) {
+  mustBe(id, who);
   return { 'named-clients': namedClients().map((x) => {
     const copy = configClone(x);
     if (x.id !== id) return copy;
@@ -665,26 +723,46 @@ async function saveLimits(form) {
   const { change, key, error } = readLimits(form, id);
   if (error) { n.failed = { part, lines: [error] }; clientSidePaint(); return $(`#limit-${key}`)?.focus(); }
   const fields = Object.keys(change);
-  if (!fields.length) return;
+  if (!fields.length) return settledPart(part);
+  const who = whoOf(id);
+  const sent = Object.fromEntries(fields.map((f) => [f, draftsOf(id)[f]?.text]));
   const make = () => {
+    mustBe(id, who);
     draftClash(id, fields);
     // Without a monthly budget there is nothing for Codex to show.
-    return namedEdit(id, 'usd-per-month' in change && !change['usd-per-month'] ? { ...change, 'codex-usage': undefined } : change);
+    return namedEdit(id, 'usd-per-month' in change && !change['usd-per-month'] ? { ...change, 'codex-usage': undefined } : change, who);
   };
   if (!await saveClients(make, 'Saved', part)) return;
-  dropDraft(id, fields);
+  keepNewer(id, sent);
   clientSidePaint();
+}
+
+// Drops what was just saved. Anything typed since is a new edit of the saved value.
+function keepNewer(id, sent) {
+  for (const [f, text] of Object.entries(sent)) {
+    const d = draftsOf(id)[f];
+    if (d && d.text !== text) { d.base = savedText(id, f); setDraft(id, f, d.text); } else dropDraft(id, [f]);
+  }
+}
+
+// Nothing is unsaved in a part any more, so what was said about it is over too.
+function settledPart(part) {
+  const n = S.config.named;
+  if (n.failed?.part !== part) return;
+  n.failed = null;
+  $(`#side-body [data-failed="${part}"]`)?.remove();
 }
 
 async function renameNamedClient(form) {
   const n = S.config.named;
   const { id } = form.dataset;
-  if (!namedClient(id) || !hasDraft(id, ['label'])) return;
+  if (!namedClient(id) || !hasDraft(id, ['label'])) return settledPart('name');
+  const who = whoOf(id), sent = { label: draftsOf(id).label.text };
   const label = form.elements.label.value.trim();
   const check = () => { const problem = namedLabelProblem(label, namedClients(), id); if (problem) throw new ClashError([problem]); };
   try { check(); } catch (e) { n.failed = { part: 'name', lines: e.lines }; clientSidePaint(); return $('#client-label')?.focus(); }
-  if (!await saveClients(() => { draftClash(id, ['label']); check(); return namedEdit(id, { label }); }, 'Saved', 'name')) return;
-  dropDraft(id, ['label']);
+  if (!await saveClients(() => { mustBe(id, who); draftClash(id, ['label']); check(); return namedEdit(id, { label }, who); }, 'Saved', 'name')) return;
+  keepNewer(id, sent);
   clientSidePaint();
 }
 
@@ -716,24 +794,25 @@ async function nameSharedKey(form) {
 // A new key under the same id, so the client keeps its name, limits and history.
 async function replaceNamedKey(id) {
   const n = S.config.named;
-  const before = namedClient(id)?.key;
   const key = generateClientKey();
-  const make = () => {
-    if (namedClient(id) && namedClient(id).key !== before) throw new ClashError(['This key was just replaced somewhere else. Replace it again only if that wasn’t you.']);
-    return namedEdit(id, { key });
-  };
-  if (before == null || !await saveClients(make, 'Key replaced', 'key')) return;
-  Object.assign(n, { confirm: null, replaced: id });
+  if (!namedClient(id) || !n.asked) return;
+  const make = () => { sameAsAsked(id); return namedEdit(id, { key }, n.asked.key); };
+  if (!await saveClients(make, 'Key replaced', 'key', () => { if (clientDrafts[id]) clientDrafts[id].who = key; })) return;
+  n.replaced = id;
   if (!S.private) n.shown[id] = true;
   clientSidePaint();
   $('#side-body [data-toast="Key copied"]')?.focus();
 }
 
 async function removeClient(id) {
-  const key = sharedKeyOf(id), draft = draftKey(id);
-  const make = () => (key != null ? { 'api-keys': sharedKeys().filter((k) => k !== key) } : { 'named-clients': namedClients().filter((x) => x.id !== id) });
-  if (!await saveClients(make, 'Removed', 'remove')) return;
-  delete clientDrafts[draft];
+  const n = S.config.named;
+  if (n.asked == null) return;
+  const draft = draftKey(id);
+  const make = () => {
+    sameAsAsked(id);
+    return isMap(n.asked) ? { 'named-clients': namedClients().filter((x) => x.id !== id) } : { 'api-keys': sharedKeys().filter((k) => k !== n.asked) };
+  };
+  if (!await saveClients(make, 'Removed', 'remove', () => { delete clientDrafts[draft]; })) return;
   // The next key without a name takes this one's place in the file, so close this panel.
   if (S.side?.kind === 'client' && S.side.id === id) closeSide();
 }
@@ -744,9 +823,11 @@ async function toggleNamedCodexUsage(id) {
   const on = !client['codex-usage'];
   const budget = () => Number(namedClient(id)?.['usd-per-month']) > 0;
   if (on && !budget()) return;
+  const who = whoOf(id);
   const make = () => {
-    if (on && namedClient(id) && !budget()) throw new ClashError(['Its monthly budget was taken off somewhere else.']);
-    return namedEdit(id, { 'codex-usage': on || undefined }); // off leaves the field out rather than writing false
+    mustBe(id, who);
+    if (on && !budget()) throw new ClashError(['Its monthly budget was taken off somewhere else.']);
+    return namedEdit(id, { 'codex-usage': on || undefined }, who); // off leaves the field out rather than writing false
   };
   if (await saveClients(make, 'Saved', 'switch')) refreshSetups();
 }
@@ -772,7 +853,8 @@ function openClientRequests(id) {
 function namedAction(act, id, button = null) {
   const n = S.config.named;
   const focus = (a) => $(`#side-body [data-config-act="${a}"]`)?.focus();
-  const ask = (what, then) => { Object.assign(n, { confirm: what, failed: null }); clientSidePaint(); focus(then); };
+  const ask = (what, then) => { Object.assign(n, { confirm: what, asked: what ? configClone(namedClient(id) ?? sharedKeyOf(id) ?? null) : null, failed: null }); clientSidePaint(); focus(then); };
+  if (act === 'named-note-ok') { lostDrafts = []; n.note = ''; return clientsPaint(); }
   if (act === 'named-usage') return openNamedClientUsage(id, button?.dataset?.scope || 'month');
   if (act === 'named-collection') return openUsageCollection();
   if (act === 'named-requests') return openClientRequests(id);
@@ -798,7 +880,8 @@ function namedAction(act, id, button = null) {
   if (act === 'named-trust-identity') {
     const client = namedClient(id);
     const on = !client?.['trust-client-identity'];
-    return client && saveClients(() => namedEdit(id, { 'trust-client-identity': on }), 'Saved', 'switch');
+    const who = whoOf(id);
+    return client && saveClients(() => namedEdit(id, { 'trust-client-identity': on }, who), 'Saved', 'switch');
   }
 }
 
@@ -822,5 +905,7 @@ document.addEventListener('input', (e) => {
     const typed = hasDraft(id, PART_FIELDS[part]);
     form.querySelector('[type="submit"]').classList.toggle('primary', typed);
     form.querySelector('[data-config-act="named-undo"]').hidden = !typed;
+    if (!typed) settledPart(part);
+    clientsChanged(); // the mark in the list
   }
 });

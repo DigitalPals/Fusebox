@@ -443,3 +443,148 @@ test('names of keys, chats and folders hide with the rest, and nothing can be sh
   page.run('configHTML()');
   assert.equal(page.config.reveal, false, 'the file that was shown on purpose hides again the next time');
 });
+
+// ---- slow answers
+
+// A server that answers when it is told to.
+function slow(change = {}, saved = {}) {
+  const waiting = [];
+  const page = live(change, { values: saved, extra: { api: (at, opts = {}) => new Promise((done, fail) => waiting.push({ at, body: opts.body ? JSON.parse(opts.body) : null, done, fail })) } });
+  page.waiting = waiting;
+  page.answer = async (values, revision = 'r1') => { const w = waiting.shift(); w.done(w.at === '/config' ? values : { values: { ...clone(SAVED), ...saved, ...values }, defaults: {}, revision }); await new Promise(setImmediate); return w; };
+  return page;
+}
+
+test('nothing can be typed or saved while the file is read again on request', async () => {
+  const page = slow();
+  page.run('bindConfig()');
+  const form = page.run("$('#config-form')");
+  assert.equal(form.inert, false);
+  const read = page.run('loadConfig()');
+  assert.equal(form.inert, true, 'the fields are locked');
+  page.config.values.routing = 'round-robin';
+  await page.run('saveConfig()');
+  assert.equal(page.waiting.length, 1, 'and nothing is saved over what is being read');
+  await page.answer({ routing: 'fill-first' });
+  await read;
+  page.run('configMarks()');
+  assert.equal(form.inert, false);
+  // A read nobody asked for keeps what was typed since, and a reload by hand comes after it.
+  const quiet = page.run('loadConfig(true)');
+  page.config.values.debug = true;
+  const asked = page.run('loadConfig()');
+  await page.answer({ routing: 'least-used' }, 'r2');
+  await quiet;
+  assert.equal(page.config.values.debug, true);
+  await page.answer({ routing: 'least-used' }, 'r3');
+  await asked;
+  assert.equal(page.config.values.debug, false);
+});
+
+test('“Read the file again” after a refused save asks before it drops an edit', () => {
+  for (const raw of [true, false]) {
+    const page = live(raw ? {} : { routing: 'round-robin' });
+    const asked = [];
+    page.S.config.raw = raw ? { text: 'port: 1', saved: 'port: 2', revision: 'r0' } : { text: null, saved: null };
+    page.run("configFailed(Object.assign(new Error('The config changed since you opened it.'), { status: 409 }))");
+    const button = /data-config-act="(\w[\w-]*)"[^>]*>Read the file again/.exec(page.run('configFootHTML()'))[1];
+    page.run('globalThis.__read = loadConfig; loadConfig = () => { __reads.push(1); }; globalThis.__reads = []');
+    const press = (act) => page.fire('document', 'click', { target: { closest: (sel) => (sel === '[data-config-act]' ? { dataset: { configAct: act } } : null) } });
+    press(button);
+    assert.equal(page.run('__reads.length'), 0, 'not yet');
+    assert.match(page.text('configFootHTML()'), /drops your unsaved changes\. +Keep editing +Read it and drop them/);
+    press('cancel-reload');
+    assert.equal(raw ? page.config.raw.text : page.config.values.routing, raw ? 'port: 1' : 'round-robin');
+    press(button);
+    press('confirm-reload');
+    assert.equal(page.run('__reads.length'), 1);
+    assert.deepEqual(asked, []);
+  }
+});
+
+test('what is typed while a save is on its way stays as an unsaved change, for every control', async () => {
+  const type = {
+    'background-model': [(p) => p.run("configSet(['background-model'], 'second')"), 'first', 'second', (v) => v['background-model']],
+    'oauth-model-alias': [(p) => p.run("configSet(['oauth-model-alias', 'claude'], [{ name: 'a', alias: 'b2' }])"), { claude: [{ name: 'a', alias: 'b1' }] }, { claude: [{ name: 'a', alias: 'b2' }] }, (v) => v['oauth-model-alias']],
+    notifications: [(p) => p.run("configSet(['notifications', 'renewals'], true); configSet(['notifications', 'account-errors'], true)"), events({ renewals: false }), events({ renewals: true, 'account-errors': true }), (v) => v.notifications],
+    'proxy-url': [(p) => p.run("configSet(['proxy-url'], '')"), 'http://p:1', '', (v) => v['proxy-url']], // back to what it was before the save
+  };
+  for (const [key, [edit, first, second, read]] of Object.entries(type)) {
+    const page = slow({ [key]: clone(first) });
+    page.S.route = key.includes('model') ? 'models' : 'config';
+    const saving = page.run('saveConfig()');
+    edit(page);
+    const sent = await page.answer({ [key]: clone(first) });
+    await saving;
+    assert.deepEqual(sent.body.changes, { [key]: first }, key);
+    assert.deepEqual(clone(read(page.config.saved)), first, `${key}: the first is saved`);
+    assert.deepEqual(clone(read(page.config.values)), second, `${key}: the second is still here`);
+    assert.match(page.text('configFootHTML()'), /not saved/);
+  }
+  // A new row the server numbered as it saved it isn't an edit.
+  const page = slow({ 'gemini-api-key': [{ 'api-key': 'k' }] });
+  const saving = page.run('saveConfig()');
+  await page.answer({ 'gemini-api-key': [{ 'api-key': 'k', _id: ['gemini-api-key', 0] }] });
+  await saving;
+  assert.equal(page.run('configDirty()'), false);
+});
+
+test('what is typed while the changes are looked up is in the sheet, not slipped in after it', async () => {
+  const page = live({ port: 9000 }, { extra: { api: (at, opts) => { const b = JSON.parse(opts.body); page.asked.push(b.changes); return new Promise((done) => { page.done = () => done({ before: 'a', after: JSON.stringify(b.changes) }); }); } } });
+  page.asked = [];
+  const asked = page.run('saveConfig()');
+  page.run("configSet(['routing'], 'round-robin')");
+  page.done();
+  await new Promise(setImmediate);
+  assert.equal(page.config.review, null);
+  page.done();
+  await asked;
+  assert.deepEqual(clone(page.asked), [{ port: 9000 }, { port: 9000, routing: 'round-robin' }]);
+  assert.match(page.text('configReviewHTML()'), /round-robin/);
+});
+
+// ---- a setting the file doesn't have
+
+test('a switch turned on and off again is no change, and an unused setting is never written', async () => {
+  const flip = (page, path, on) => page.fire('document', 'click', { target: { closest: (sel) => (sel === '[data-config-act]' ? { dataset: { configAct: 'switch', path: JSON.stringify(path) }, getAttribute: () => String(on) } : null) } });
+  const early = ['notifications', 'runs-out-early'];
+  const page = live({}, { extra: {} });
+  page.config.defaults = clone(SAVED); // as the server gives them: it leaves this one out while it is off
+  flip(page, early, false);
+  assert.equal(page.config.values.notifications['runs-out-early'], true);
+  assert.equal(page.run('changedSettings().length'), 1);
+  flip(page, early, true);
+  assert.equal(page.run('changedSettings().length'), 0);
+  assert.ok(!('runs-out-early' in page.config.values.notifications));
+  // However it got there, "off" goes along with no other change.
+  page.config.values.notifications = events({ 'runs-out-early': false, renewals: false });
+  assert.deepEqual(page.json('changedSettings().map((x) => x.row.key)'), ['notifications.renewals']);
+  await page.run('saveConfig()');
+  assert.deepEqual(page.sent.at(-1).changes, { notifications: events({ renewals: false }) });
+  // Switched off after it was on, the line goes rather than saying false.
+  const on = live({}, { values: { notifications: events({ 'runs-out-early': true }) } });
+  on.config.defaults = clone(SAVED);
+  flip(on, early, true);
+  await on.run('saveConfig()');
+  assert.deepEqual(on.sent.at(-1).changes, { notifications: SAVED.notifications });
+  // Three answers stay three: "not set" isn't "no" for who may open the dashboard.
+  const access = live();
+  access.config.defaults = clone(SAVED);
+  flip(access, ['management-allow-remote'], true);
+  assert.deepEqual(access.json('configChanges()'), { 'management-allow-remote': false });
+  flip(access, ['management-allow-remote'], false);
+  assert.deepEqual(access.json('configChanges()'), {});
+  assert.equal(access.config.values['management-allow-remote'], null);
+});
+
+test('hiding names clears what was searched for', () => {
+  const page = settings();
+  Object.assign(page.config, { q: 'maya@box.test', reveal: true });
+  page.run('settingsPrivacy()');
+  assert.equal(page.config.q, 'maya@box.test', 'showing them again clears nothing');
+  page.S.private = true;
+  page.run('settingsPrivacy()');
+  assert.equal(page.config.q, '');
+  assert.equal(page.config.reveal, false);
+  assert.ok(!page.run('configHTML()').includes('maya'));
+});
