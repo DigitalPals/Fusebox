@@ -62,7 +62,7 @@ Rather do it yourself? [docs/install.md](docs/install.md) has every step: the bi
 
 ## Connect your tools
 
-**Config → Clients** in the dashboard writes this setup for you, with the right key and model, for Claude Code, Codex, OpenCode, Gemini CLI, Aider, Continue, Zed, Cline, Roo Code, Cursor and more.
+The **Clients** page of the dashboard writes this setup for you, with the right key and model, for Claude Code, Codex, OpenCode, Gemini CLI, Aider, Continue, Zed, Cline, Roo Code, Cursor and more.
 
 **Claude Code**
 

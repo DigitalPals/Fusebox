@@ -362,8 +362,8 @@ historical record.
   Ordinary token refresh preserves sessions, connections and the selected Codex
   workspace; actual identity replacement invalidates that reuse.
 
-**Config → Clients → More** toggles learning for each named client.
-**Config → Connections → Client identities** inspects and resets saved profiles;
+A client's panel on **Clients**, under **More limits**, toggles learning for each named client.
+**Settings, Advanced, Reaching providers** inspects and resets saved profiles;
 `GET /api/client-identities` and `POST /api/client-identities/reset` use management
 authentication. Reset retains configured versions. See [provider identity](provider-identity.md)
 for configuration examples, header precedence and the limits of these controls.

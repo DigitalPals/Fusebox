@@ -96,7 +96,7 @@ show it as **Antigravity · Ultra**.
 
 The account reads **Ready** (or **Serving N** while T3 Code runs are active), **Waiting** (before the first reading), **Stale** (no reading
 for 20 minutes), **No reading** (`agy` didn't answer), **agy signed out** or **Collector
-revoked**. The last two also appear in the faults menu.
+revoked**. The last two also appear on Home, under what needs you.
 
 ## What is sent
 

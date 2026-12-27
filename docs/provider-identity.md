@@ -91,7 +91,7 @@ client-identities:
   codex: 0.167.0
 ```
 
-**Config → Clients → More → Allow identity learning** enables trust;
+**Learn from this client**, in a client's panel under **More limits**, enables trust;
 **Stop identity learning** disables it. Use this for clients you control: the
 learned version/runtime profile is shared across clients and accounts, not
 isolated to the client that taught it. Stopping learning or removing trust does
@@ -112,7 +112,7 @@ observations without trusted provenance and invalid/stale profiles are ignored.
 These are locally recorded trust decisions, not provider attestation that the
 client is authentic or that its claimed release has been reviewed.
 
-**Config → Connections → Client identities** shows effective, bundled,
+**Settings, Advanced, Reaching providers** shows effective, bundled,
 configured and observed versions, runtime values and their sources. **Refresh
 profiles** reloads that view. **Reset learned profiles** clears learned versions
 and runtime profiles and saves the cleared state, retaining `client-identities`

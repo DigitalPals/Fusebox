@@ -20,7 +20,7 @@ function clients(values, { private: hidden = false, usage = null, forecast = nul
   const toasts = [];
   const url = new URL(origin);
   const location = { hash: '#/clients', origin, host: url.host, hostname: url.hostname, port: url.port, protocol: url.protocol };
-  const context = {
+  const context = { renderFaults() {},
     S: {
       private: hidden, route: 'clients', side: null, sideBack: [], forecast, forecastAt: Date.now(), overview: { client_keys: [], named_clients: 0 },
       config: { values, saved: JSON.parse(JSON.stringify(values)), busy: false, errors: {}, opens: {}, secrets: {}, raw: { text: null, saved: null }, clientUsage: usage, clientUsageAt: Date.now(), review: null, restart_fields: [], ignored: [] },

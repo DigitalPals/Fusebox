@@ -7,11 +7,11 @@ The dashboard can be installed as an app and send push notifications when someth
 - **HTTPS**, or the dashboard on `localhost`. Browsers only allow service workers and push in a secure context. On a server, use Fusebox's own `tls` setting or a proxy such as `tailscale serve`, nginx or Caddy; see [HTTPS with Tailscale, nginx or Caddy](install.md#https-with-tailscale-nginx-or-caddy). A self-signed certificate only works on devices that trust it.
 - **A `management-key`** whenever a proxy is in front of Fusebox.
 - **On iPhone and iPad** (iOS 16.4 or later), the dashboard added to the Home Screen: in Safari tap **Share**, then **Add to Home Screen**, and open Fusebox from its icon. Safari tabs can't receive push notifications on iOS. The installed app keeps its own storage, so it asks for the management key once.
-- **Elsewhere**, any current Chrome, Edge, Firefox or Safari. Installing is optional on Android and desktops, but the app gets its own window and a fault count on its icon.
+- **Elsewhere**, any current Chrome, Edge, Firefox or Safari. Installing is optional on Android and desktops, but the app gets its own window and a count of what needs you on its icon.
 
 ## Turning them on
 
-Open **Config, Notifications** on the device that should get them and click **Turn on**, then allow notifications when the browser asks. **Send test** checks the whole path. The overview also asks, on a device that can get notifications and has them off: **Turn on** does the same, **Not now** hides the question on that device for 30 days, and turning notifications off under Config stops it asking. Each device is turned on separately; the section lists the others, and **Remove** stops notifications to one of them.
+Open **Settings, Notifications** on the device that should get them and click **Turn on**, then allow notifications when the browser asks. **Send test** checks the whole path. Home also asks, on a device that can get notifications and has them off: **Turn on** does the same, **Not now** hides the question on that device for 30 days, and turning notifications off in Settings stops it asking. Each device is turned on separately; the section lists the others, and **Remove** stops notifications to one of them.
 
 The events are shared by every device and saved in `config.yaml`:
 
@@ -29,7 +29,7 @@ notifications:
 
 ## What is sent, and when
 
-Fusebox checks every 30 seconds, using the rules behind the dashboard's faults button. A fault must still be there at the next check before it is sent, so a blip doesn't notify, and each fault is sent once until it clears. Faults that were already there when notifications were turned on aren't sent. Restarting Fusebox doesn't send anything again.
+Fusebox checks every 30 seconds, using the same rules as the dashboard. A fault must still be there at the next check before it is sent, so a blip doesn't notify, and each fault is sent once until it clears. Faults that were already there when notifications were turned on aren't sent. Restarting Fusebox doesn't send anything again.
 
 - **Sign-in expired:** "Claude sign-in expired", with the account. Opens its page.
 - **Provider out of capacity:** "Every Claude account is used up" with when the first one is back, or "No Claude account can take requests" when sign-ins have expired too. When a provider has run out, its accounts' own limit notifications are left out. "Claude is back" follows when an account can take requests again.
@@ -40,11 +40,11 @@ Fusebox checks every 30 seconds, using the rules behind the dashboard's faults b
 - **Subscription renewals:** sent by the 30-second check, two days before a ChatGPT subscription charges again (`renewals`), a day before (`renewals-day-before`, off by default), or both: "Codex subscription renews on Friday", with the date and time ChatGPT gives. A cancelled subscription sends "Codex subscription ends tomorrow" instead. Each date is sent once for each of these, also across restarts, and also for disabled accounts, which are still charged. A date first seen less than a day ahead gets only the day-before reminder. Opens the account's page, whose sign-in card shows the next date as **Renews** (or **Ends**). Claude and Meta don't give a billing date (Claude's profile only says when the subscription started, plan changes move the billing day, and its billing endpoints don't accept the sign-in's token), so their sign-in card has **Set billing date**: the reminder then comes before that day each month (each year for a yearly Claude Pro plan), in the morning, without a time. A day set before the account's plan changed sends none until it is saved again. The endpoint is `POST /api/accounts/{id}/billing` with `{"date": "2026-11-23", "period": "monthly" | "yearly", "ends": false}`, or `{"date": null}` to remove it.
 - **Limit likely to run out** (`runs-out-early`, off by default): "ops@example.com: weekly limit will likely run out · Claude · about Mon 14:00, before it resets Fri 02:40. New work then goes to your other Claude accounts." It comes from the [forecast](api.md#usage-forecast), for the 5-hour and weekly limits of accounts that are switched on and signed in, a model's own weekly limit included. Fusebox looks every ten minutes and sends it when the forecast holds for two looks in a row, at least 20% is used, and it would run out at least an hour before a weekly reset or 15 minutes before a 5-hour one. Each window is sent once, also across restarts. Switching it on sends what is already forecast, once, after those two looks. The last sentence is left out when no other account of that provider can take requests now. Times are the server's local time. It opens the account's page, isn't listed as a fault and doesn't count on the app's icon. It needs usage tracking and three days of history. Before going back to a release without this setting, remove the `runs-out-early` line from `config.yaml`, also when it says `false`: older releases refuse to load notification settings they don't know. The dashboard writes the line when you change it, or with your first change to any notification.
 
-New-reset detection requires **Banked resets** under Config, Connections. It uses the existing inventory checks every 30 minutes and manual refreshes, so a new reset normally notifies within about 30 minutes while the provider is reachable. The first successful inventory read for a subscription establishes a quiet baseline. Receipt history is saved with the reset journal, shared by duplicate credential files and preserved across restarts. Failed reads and changes in whether a reset is usable do not create receipt notifications. Observations continue while the notification switch is off or no device/webhook is listening, so turning notifications on does not announce resets already observed.
+New-reset detection requires **Banked resets** in Settings (**Show saved resets**). It uses the existing inventory checks every 30 minutes and manual refreshes, so a new reset normally notifies within about 30 minutes while the provider is reachable. The first successful inventory read for a subscription establishes a quiet baseline. Receipt history is saved with the reset journal, shared by duplicate credential files and preserved across restarts. Failed reads and changes in whether a reset is usable do not create receipt notifications. Observations continue while the notification switch is off or no device/webhook is listening, so turning notifications on does not announce resets already observed.
 
 Grant identities and allocation increases detect new resets even when another reset is spent between reads. Codex sometimes returns only a count or partial credit details; Fusebox detects net count increases and avoids announcing those credits again when their details arrive. With count-only data, simultaneous receipt and spending can hide each other. A reset received and spent entirely between checks can also go unseen. Delivery uses the same best-effort push and webhook behavior as other events.
 
-Rate limits are never sent; they come and go too quickly. The app's icon shows the number of faults the dashboard shows.
+Rate limits are never sent; they come and go too quickly. The app's icon shows how many things need you, as Home counts them; pauses that end by themselves don't count.
 
 ## Coming from the iPhone or Android app
 
@@ -52,7 +52,7 @@ The native apps and their push relay are no longer supported. Fusebox leaves the
 
 ## Chat and webhooks
 
-The same notifications can go to chat. Under **Config, Notifications**, paste the URL a service gives you into **Chat and webhooks** and press **Add**; **Send test** sends a test message at once, saved or not. The events chosen below apply to devices and webhooks alike, and the list is saved in `config.yaml`:
+The same notifications can go to chat. In **Settings, Notifications**, paste the URL a service gives you under **Chat and webhooks** and press **Add**; **Send test** sends a test message at once, saved or not. The events chosen below apply to devices and webhooks alike, and the list is saved in `config.yaml`:
 
 ```yaml
 notifications:
@@ -83,7 +83,7 @@ Desktop widgets and scripts can read the same faults through the management API,
 
 ### Dismissing faults
 
-The ✕ beside a fault in the dashboard's faults menu dismisses it everywhere: on every dashboard, and from the app badge. It stays hidden until it clears (gone for a minute, so a fault that flickers stays dismissed) or until a warning becomes an error. If it trips again after that, it shows again. Dismissing hides a fault from the lists only. Notifications already sent stay sent, and `fusebox_faults` in `/metrics` still counts it. Dismissals are kept in `<auth-dir>/.web-push.state` and survive a restart. The menu's **Show again** brings every dismissed fault back.
+The ✕ beside a message on Home hides it everywhere: on every dashboard, and from the app's icon. It stays hidden until it clears (gone for a minute, so a fault that flickers stays dismissed) or until a warning becomes an error. If it trips again after that, it shows again. Dismissing hides a fault from the lists only. Notifications already sent stay sent, and `fusebox_faults` in `/metrics` still counts it. Dismissals are kept in `<auth-dir>/.web-push.state` and survive a restart. The menu's **Show again** brings every dismissed fault back.
 
 - `POST /api/faults/dismiss` with `{"key": "<fault key>"}` dismisses a current fault (404 when it has already cleared).
 - `POST /api/faults/restore` with `{"key": "<fault key>"}` shows one fault again; `{}` shows them all.
