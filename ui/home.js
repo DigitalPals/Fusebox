@@ -357,7 +357,7 @@ function showNeeds() {
   renderFaults();
 }
 
-// Clients' budgets need the settings and the running totals; read while Home shows them.
+// Clients' budgets need the settings and the running totals.
 let homeClients = null;
 function loadHomeClients() {
   if (homeClients || !S.overview?.named_clients || S.locked || typeof loadClientUsage !== 'function') return;

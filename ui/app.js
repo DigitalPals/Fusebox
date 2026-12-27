@@ -3152,7 +3152,7 @@ async function pollOverview() {
 }
 setInterval(() => { if (!document.hidden && Date.now() - overviewAt >= 30000) pollOverview(); }, 60000);
 
-setInterval(() => { if (!document.hidden && S.overview && !S.locked) { expireForecast(); loadForecast(); if (S.route === 'overview') loadHomeClients(); } }, 30000);
+setInterval(() => { if (!document.hidden && S.overview && !S.locked) { expireForecast(); loadForecast(); loadHomeClients(); } }, 30000);
 
 window.addEventListener('beforeunload', (e) => {
   if (!pageRefreshDiscard && (configDirty() || rawDirty())) e.preventDefault();
@@ -3176,7 +3176,9 @@ async function boot() {
     return;
   }
   render();
+  // Every page's Home tab counts what needs you: accounts, and clients held up by a budget.
   loadForecast();
+  loadHomeClients();
   // The panel an address names opens once its page is there.
   const { side, query } = parseHash();
   routedQuery = query.toString();
