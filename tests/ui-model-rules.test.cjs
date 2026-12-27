@@ -164,7 +164,8 @@ test('unsaved settings keep the version they were made to, so saving them can’
   file.change((v) => { v['background-model'] = 'theirs'; });
   await addTo(d, 'best', 'claude-haiku-5-5');
   assert.deepEqual(file.values['model-groups'].best, ['claude-opus-5-6', 'claude-haiku-5-5'], 'the fallback itself is saved');
-  await assert.rejects(d.raw('patchSettings(configChanges())'), /changed since you opened it/, 'the save bar is refused');
+  await d.raw('commitConfig(Object.keys(configChanges()))');
+  assert.match(text(d.raw('configFootHTML()')), /“Claude Code’s background work” was changed somewhere else too/, 'the save bar says so first');
   assert.equal(file.values['background-model'], 'theirs');
   assert.equal(d.run('S.config.values["background-model"]'), 'mine');
   // And what is shown elsewhere on the page is the newest.
@@ -214,7 +215,8 @@ test('adding and removing a model leave the rest of the list, and unsaved rows, 
   await settle();
   assert.deepEqual(file.values['extra-models'].claude, ['claude-a', 'claude-z', 'claude-b']);
   assert.deepEqual(d.run('S.config.values["extra-models"]'), { claude: ['claude-a', 'claude-b'], codex: ['typed'] });
-  await assert.rejects(d.raw('patchSettings(configChanges())'), /changed since you opened it/, 'the unsaved rows can’t drop claude-z');
+  await d.raw('commitConfig(Object.keys(configChanges()))');
+  assert.match(text(d.raw('configFootHTML()')), /“Added models” was changed somewhere else too/, 'the unsaved rows can’t drop claude-z');
   assert.deepEqual(file.values['extra-models'].claude, ['claude-a', 'claude-z', 'claude-b']);
 });
 
