@@ -69,7 +69,11 @@ const S = {
   reqSess: null,
   openReq: null,
   modelFilter: '',
-  addModel: null, // { provider, picked, model, msg, err } while the Add model form is open
+  addModel: null, // { provider, picked, model, msg, err } while the Add a model panel is open
+  modelUse: null, // model id -> its requests and speed in the last 30 days (models.js)
+  modelUseAt: 0,
+  modelRulesError: null, // why the configuration couldn't be read for the Models page
+  fallback: null, // the fallback being edited in its panel (models.js)
   drawer: null, // the account in the side panel
   palette: null, // { q, i, opener }
   panel: null, // 'connect' | 'key' | 'vertex' | provider being signed in to
@@ -89,7 +93,7 @@ const S = {
     msg: null, busy: false, loading: false, section: 'clients', provider: 'claude', oauthProvider: 'claude',
     errors: {}, opens: {}, secrets: {}, reloadConfirm: false, reveal: false, raw: { text: null, saved: null, revision: '', loading: false }, named: namedIdle(),
     webhooks: { draft: '', error: '', testing: null, results: {} }, review: null, clientUsage: null, clientUsageAt: 0 },
-  play: null, // the open "Try a model" card (playground.js): its mode, drafts and last result
+  play: null, // what is being tried in a model's panel (playground.js): drafts and last result
   theme: store.get('theme') || 'system', // 'system' | 'light' | 'dark'
 };
 
@@ -371,18 +375,21 @@ function reloadRequests() {
 function requestsArrived() {
   if (S.locked || !S.overview) return;
   if (S.route === 'requests') refreshRequests();
-  else if (S.route === 'models') patch('models-root', modelsBodyHTML);
+  else if (S.route === 'models') patchModelList();
+  if (S.side?.kind === 'model') renderSide();
   if (!S.faultList) renderFaults();
 }
 
 // Route order follows account state and the model list, so it is fetched while the
-// Models page shows and marked stale otherwise.
+// Models page or a model's panel shows and marked stale otherwise.
+const showsRoutes = () => S.route === 'models' || S.side?.kind === 'model';
 let routesLoading = null;
 function loadRoutes() {
   if (routesLoading || S.locked) return;
   routesLoading = api('/routes').then((routes) => {
     Object.assign(S, { routes, routesStale: false });
     if (S.route === 'models') patchModels();
+    if (S.side?.kind === 'model') renderSide();
   }).catch(() => {}).finally(() => { routesLoading = null; });
 }
 
@@ -410,7 +417,7 @@ async function runRefresh() {
       clearTimeout(refreshTimer); refreshTimer = 0;
       const { accounts: acc, models: mod } = refreshing;
       refreshing.accounts = refreshing.models = false;
-      const routes = S.route === 'models';
+      const routes = showsRoutes();
       if (!routes) S.routesStale = true;
       const controller = new AbortController();
       const deadline = setTimeout(() => controller.abort(), 30000);
@@ -626,9 +633,8 @@ function flushRequests() {
     if (S.paused) patchChanged('req-pause', pauseHTML);
     else if (many) refreshRequests();
     else insertRequests(logs);
-  } else if (S.route === 'models') {
-    patchModelFailures();
   }
+  if (showsRoutes()) patchModelFailures();
   if (on(S.drawer)) loadActivity(S.drawer);
 }
 
@@ -758,13 +764,6 @@ function refreshViews() {
     clientsChanged();
   }
   renderSide();
-}
-
-function patchModels() {
-  patch('models-head', modelsHeadHTML);
-  if (!S.addModel) patch('models-panel', modelsPanelHTML);
-  patch('models-root', modelsBodyHTML);
-  patch('models-groups', groupsCardHTML);
 }
 
 function renderLive() {
@@ -1444,7 +1443,6 @@ function refreshSetups() {
 
 // ---------------------------------------------------------------- request rows
 
-const ROUTING_LABEL = { 'least-used': 'Most quota remaining', 'smart-quota': 'Smart quota balancing', 'round-robin': 'Round robin', 'fill-first': 'Fill first' };
 const ROUTING_REASON = {
   expiring_reset: 'Expiring reset',
   new_session: 'New session',
@@ -1633,8 +1631,8 @@ function paletteItems(q) {
     add('Accounts', 'account', a.id, acctLabel(a), [serviceName(a), accountStateText(a)[0]].filter(Boolean).join(' · '), { logo: acctLogo(a, 16) });
   }
   for (const c of S.config.values?.['named-clients'] || []) add('Clients', 'client', c.id, namedName(c), 'Client');
-  for (const name of Object.keys(S.routes?.groups || {})) add('Models', 'page', 'models', name, 'Fallback', { words: 'group' });
-  for (const m of S.models) add('Models', 'model', m.id, m.id, 'Model');
+  for (const name of Object.keys(fallbacks())) add('Models', 'model', name, name, 'Fallback', { words: 'group' });
+  for (const m of S.models) if (!isFallback(m.id)) add('Models', 'model', m.id, m.id, m.provider === 'fusebox' ? 'Fallback' : 'Model');
   if (typeof settingsIndex === 'function') for (const s of settingsIndex()) add('Settings', 'hash', s.hash, s.label, s.hint || 'Setting', { words: s.words });
   if (!q) return items.filter((x) => x.group === 'Pages' || ['connect', 'add-client', 'play', 'privacy', 'clear'].includes(x.ref)).slice(0, 11);
   const needle = plain(q);
@@ -1715,9 +1713,7 @@ function runPalette(i) {
     case 'copyurl': return copyText(location.origin).then(() => toast('Endpoint copied'));
     case 'theme': return cycleTheme();
     case 'language': return window.fuseboxLanguage?.set(window.fuseboxLanguage.current === 'zh' ? 'en' : 'zh');
-    case 'play':
-      if (S.route !== 'models') location.hash = '#/models';
-      return setTimeout(() => { if (!S.play) openPlay(); else $('#play-prompt')?.focus(); }, 50);
+    case 'play': return openPlay();
     case 'clear': return accountAction('reset', it.id).then(() => toast('Pause ended'));
   }
 }
@@ -2632,383 +2628,6 @@ function syncRequestsHash() {
   if (location.hash !== hash) history.replaceState(null, '', hash);
 }
 
-// ---------------------------------------------------------------- models
-
-const FAMILIES = [
-  ['claude', 'Claude', 'claude', /^claude-/],
-  ['gpt', 'GPT & Codex', 'codex', /^(gpt-|codex-|o\d|chatgpt-)/],
-  ['gemini', 'Gemini', 'gemini', /^(gemini-|gemma-|imagen-|veo-|text-embedding)/],
-  ['grok', 'Grok', 'xai', /^grok-/],
-  ['kimi', 'Kimi', 'kimi', /^(kimi-|moonshot-)/],
-  ['muse', 'Meta', 'meta', /^muse-/],
-  ['swe', 'Devin', 'devin', /^swe-/],
-];
-
-const routeSteps = (id) => (S.routes?.models || {})[id] || [];
-const modelInfo = (id) => S.models.find((m) => m.id === id) || {};
-// `team/model` reaches only the accounts with the team/ prefix; the model is `model`.
-const modelPrefix = (id) => modelInfo(id).prefix;
-const unprefixed = (id) => { const p = modelPrefix(id); return p ? id.slice(p.length + 1) : id; };
-
-function modelFamilies() {
-  const fams = new Map();
-  for (const m of S.models) {
-    const steps = routeSteps(m.id);
-    let key, name, logoKey, group;
-    if (m.provider === 'openai-compat') {
-      const acct = steps.map((s) => accountById(s.account)).find(Boolean);
-      group = acct?.group || 'Compatible';
-      key = `compat:${group}`; name = group; logoKey = ['openai-compat', group];
-    } else {
-      const base = m.id.includes('/') ? m.id.slice(m.id.indexOf('/') + 1) : m.id;
-      const f = FAMILIES.find(([, , , re]) => re.test(base.toLowerCase()));
-      if (f) { key = f[0]; name = f[1]; logoKey = [f[2], null]; } else { key = 'other'; name = 'Other'; logoKey = ['compat', null]; }
-    }
-    if (!fams.has(key)) fams.set(key, { key, name, logoKey, ids: [], compat: m.provider === 'openai-compat' });
-    fams.get(key).ids.push(m.id);
-  }
-  const order = (f) => { const i = FAMILIES.findIndex(([k]) => k === f.key); return i >= 0 ? i : f.key === 'other' ? 999 : 100; };
-  return [...fams.values()].sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name));
-}
-
-function famPattern(f) {
-  if (f.compat) return 'openai-compatibility';
-  const pats = [...new Set(f.ids.map((id) => {
-    const base = id.includes('/') ? id.slice(id.indexOf('/') + 1) : id;
-    const m = base.match(/^[a-z]+\d*-/i);
-    return m ? `${m[0].toLowerCase()}*` : base;
-  }))];
-  return pats.slice(0, 3).join(', ') + (pats.length > 3 ? ', …' : '');
-}
-
-// The family's route: its most widely served id's order, then accounts that only serve other ids.
-function famRoute(f) {
-  const rep = f.ids.reduce((best, id) => (routeSteps(id).length > routeSteps(best).length ? id : best), f.ids[0]);
-  const rows = routeSteps(rep).map((s) => ({ ...s }));
-  const seen = new Set(rows.map((r) => r.account));
-  const models = new Set(), coverage = new Map();
-  for (const id of f.ids) {
-    const model = unprefixed(id);
-    models.add(model);
-    for (const s of routeSteps(id)) {
-      if (!seen.has(s.account)) { seen.add(s.account); rows.push({ ...s, next: false }); }
-      if (!coverage.has(s.account)) coverage.set(s.account, new Set());
-      coverage.get(s.account).add(model);
-    }
-  }
-  // Coverage counts models, so an account's prefixed copies don't make the others look partial.
-  // Accumulate it while visiting routes, instead of rescanning all routes for every account.
-  for (const r of rows) r.serves = coverage.get(r.account).size;
-  return { rep, models: models.size, rows: rows.filter((r) => accountById(r.account)) };
-}
-
-function failuresByModel() {
-  const hourAgo = Date.now() - 3600e3;
-  const out = {};
-  for (const r of S.requests) {
-    if (Date.parse(r.ts) < hourAgo) break;
-    if (isErr(r)) (out[r.model] ||= []).push(r);
-  }
-  return out;
-}
-
-function routeStepText(step, a) {
-  const st = acctState(a);
-  if (a.watch) return { txt: 'Watch only · skipped', short: 'Watch only', cls: 'off' };
-  if (step.state === 'disabled' || a.disabled) return { txt: 'Disabled · skipped', short: 'Disabled', cls: 'off' };
-  if (step.state === 'account_on_hold' || st.accountOnHold) return { txt: 'Account on hold · skipped', short: 'On hold', cls: 'err' };
-  // Held out until a sign-in, even after its error was cleared or the account reset.
-  if (step.state === 'signin') return { txt: 'Sign-in expired · skipped', short: 'Sign-in expired', cls: 'err' };
-  if (step.state === 'held' || st.hold) {
-    const short = st.hold?.kind === 'verify' ? 'Verify with Google' : 'Suspended by Google';
-    return { txt: `${short} · skipped`, short, cls: 'err' };
-  }
-  if (step.state === 'cooling' || st.cls === 'cooling') {
-    if (st.resetUnknown) return { txt: 'Quota used up · Reset time unknown', short: 'Quota used up', cls: 'warn' };
-    const until = step.until || st.until;
-    return { txt: `Cooling · back ${when(until)}`, short: `Back ${hm(until)}`, cls: 'warn' };
-  }
-  if (st.cls === 'error') return st.signin ? { txt: 'Sign-in expired', short: 'Sign-in expired', cls: 'err' } : { txt: 'Error', short: 'Error', cls: 'err' };
-  if (step.banked_reset_expires_at) return { txt: `Reset expires ${when(step.banked_reset_expires_at)}`, short: 'Expiring reset', cls: 'warn' };
-  const w = windowOf(a, true) || windowOf(a, false);
-  const q = quotaOf(w);
-  if (q) {
-    const pct = `${quotaPercent(q.remaining)} left`;
-    return { txt: `${pct} · ${windowTitle(w).toLowerCase()}`, short: pct, cls: 'q' };
-  }
-  if (step.fallback) return { txt: 'Fallback', short: 'Fallback', cls: '' };
-  return { txt: 'Ready', short: 'Ready', cls: '' };
-}
-
-function modelsHTML() {
-  const search = `<div class="searchbox"${mob() ? ' style="flex:none;height:44px;padding:0 12px"' : ' style="flex:0 1 280px"'}>${ICON.search}<label class="sr-only" for="model-filter">Find a model</label><input id="model-filter" type="text" placeholder="Find a model" value="${esc(S.modelFilter)}" autocomplete="off" spellcheck="false"${mob() ? ' style="font-size:14px"' : ''}>${S.modelFilter && !mob() ? '<button class="clear" type="button" data-act="clear-model-filter" aria-label="Clear">×</button>' : ''}</div>`;
-  const play = `<button class="btn" type="button" data-act="open-play" aria-expanded="${!!S.play}">Try a model</button>`;
-  const panels = `<div id="models-panel" style="display:contents">${modelsPanelHTML()}</div><div id="models-play" style="display:contents">${playHTML()}</div>`;
-  if (mob()) return `${search}<div id="models-head">${modelsHeadHTML()}</div>${panels}<div id="models-root" style="display:contents">${modelsBodyHTML()}</div><div id="models-groups" style="display:contents">${groupsCardHTML()}</div><div class="acct-actions">${play}</div>`;
-  const add = `<button class="btn" type="button" id="add-model-btn" data-act="add-model" aria-expanded="${!!S.addModel}">Add model</button>`;
-  return `<div class="page-head"><div><h1 class="h-page">Models</h1><p class="meta" id="models-count">${modelsCountText()}</p></div><span class="grow"></span>${play}${add}${search}</div>
-    <div id="models-head">${modelsHeadHTML()}</div>${panels}<div id="models-root">${modelsBodyHTML()}</div><div id="models-groups">${groupsCardHTML()}</div>`;
-}
-
-// Model groups from config: each name, how it uses its models, and where Claude Code's
-// background calls go.
-function groupsCardHTML() {
-  const groups = Object.entries(S.routes?.groups || {});
-  const background = S.routes?.background_model;
-  if (!groups.length && !background) return '';
-  const line = (name, how, models, sep) => `<div class="group-line">${name}<span class="meta">${how}</span><span class="chipset">${models.map((m) => `<span class="idchip static">${esc(m)}</span>`).join(`<span class="sep-mark" aria-hidden="true">${sep}</span>`)}</span></div>`;
-  return `<section class="card groups" aria-label="Model groups">
-    <div class="card-head"><span class="label">Model groups</span><a class="link" href="#/config/routing">Change in Config →</a></div>
-    ${groups.map(([name, g]) => line(`<button class="idchip" type="button" data-act="copy-model" data-id="${esc(name)}" title="Copy ${esc(name)}">${esc(name)}</button>`, g.balance ? 'spreads sessions across' : 'tries in order', g.models, g.balance ? '·' : '→')).join('')}
-    ${background ? line('<span class="idchip static">Claude Code background calls</span>', 'go to', [background], '') : ''}</section>`;
-}
-
-// The playground ("Try a model") is in playground.js.
-
-const MODEL_EXAMPLE = {
-  claude: 'claude-opus-6', codex: 'gpt-7', gemini: 'gemini-4-pro', vertex: 'gemini-4-pro', antigravity: 'gemini-4-pro',
-  kimi: 'kimi-k4', xai: 'grok-5', meta: 'muse-spark-2', devin: 'swe-2',
-};
-
-// Providers a model can be added for: the connected ones (compatible providers list their own).
-function addModelProviders() {
-  const have = new Set((S.accounts || []).map((a) => a.provider));
-  return Object.keys(MODEL_EXAMPLE).filter((p) => have.has(p));
-}
-
-function guessProvider(id) {
-  const f = FAMILIES.find(([, , , re]) => re.test(id.trim().toLowerCase()));
-  return f && addModelProviders().includes(f[2]) ? f[2] : null;
-}
-
-function modelsPanelHTML() {
-  return `${removedNoteHTML()}${addModelHTML()}`;
-}
-
-// Models someone added that Fusebox has since learned, and so took off the list.
-function removedNoteHTML() {
-  const seen = Date.parse(store.get('removedSeen') || '') || 0;
-  const list = (S.routes?.removed_models || []).filter((r) => Date.parse(r.at) > seen && Date.now() - Date.parse(r.at) < 7 * 864e5);
-  if (!list.length) return '';
-  const names = list.map((r) => r.model).join(', ');
-  return `<div class="card fam-note models-note"><span>Fusebox now knows ${esc(names)}, so ${list.length === 1 ? 'it was' : 'they were'} removed from the models you added.</span><span class="grow"></span><button class="btn sm" type="button" data-act="dismiss-removed">Dismiss</button></div>`;
-}
-
-function addModelHTML() {
-  const m = S.addModel;
-  if (!m) return mob() ? '<button class="btn" type="button" data-act="add-model">Add model</button>' : '';
-  const provs = addModelProviders();
-  const p = provs.includes(m.provider) ? m.provider : provs[0];
-  const lists = (S.accounts || []).some((a) => ['claude', 'codex'].includes(a.provider) && a.kind !== 'api-key');
-  return `<form class="panel models-add" data-form="add-model" aria-label="Add a model">
-    <h3>Add a model</h3>
-    <p>For a model released after this version of Fusebox. It is listed and served right away, and taken off this list once Fusebox or the provider's own model list knows it.</p>
-    ${provs.length ? `<div class="seg" role="group" aria-label="Provider">${provs.map((id) => `<button type="button" data-act="add-model-provider" data-id="${id}" aria-pressed="${p === id}">${logo(id, null, null, 14)}${esc(PROVIDER[id])}</button>`).join('')}</div>` : '<p class="msg err">Connect an account first.</p>'}
-    <div class="grid"><label class="field wide"><span>Model id</span><input type="text" name="model" value="${esc(m.model || '')}" placeholder="${esc(MODEL_EXAMPLE[p] || '')}" autocomplete="off" spellcheck="false" required><small>Exactly as the provider writes it; clients ask for this name.</small></label></div>
-    <div class="actions"><button class="btn primary" type="submit"${provs.length ? '' : ' disabled'}>Add model</button><button class="btn ghost" type="button" data-act="close-add-model">Cancel</button>
-      ${lists ? '<span class="grow"></span><button class="btn" type="button" data-act="check-models">Check Claude and Codex for new models</button>' : ''}</div>
-    <p class="msg${m.err ? ' err' : ''}" id="add-model-msg" aria-live="polite">${esc(m.msg || '')}</p>
-  </form>`;
-}
-
-function patchModelsPanel() {
-  patch('models-panel', modelsPanelHTML);
-  $('#add-model-btn')?.setAttribute('aria-expanded', String(!!S.addModel));
-}
-
-function openAddModel(provider) {
-  S.addModel = { provider: provider || null, picked: !!provider, model: S.addModel?.model || '' };
-  patchModelsPanel();
-  const input = $('#models-panel input[name="model"]');
-  input?.focus();
-  input?.scrollIntoView({ block: 'nearest' });
-}
-
-async function submitAddModel(form) {
-  const m = S.addModel;
-  const provider = addModelProviders().includes(m.provider) ? m.provider : addModelProviders()[0];
-  const model = form.elements.model.value.trim();
-  const btn = form.querySelector('button[type="submit"]');
-  btn.disabled = true;
-  try {
-    await api('/models/added', { method: 'POST', body: JSON.stringify({ provider, model }) });
-    S.addModel = null;
-    S.modelFilter = '';
-    toast(`Added ${model}`);
-    patchModelsPanel();
-    refreshAccounts();
-  } catch (e) {
-    Object.assign(m, { model, msg: e.message, err: true });
-    patchModelsPanel();
-  }
-}
-
-async function checkModels(btn) {
-  btn.disabled = true;
-  btn.textContent = 'Checking…';
-  const m = S.addModel;
-  try {
-    const r = await api('/models/check', { method: 'POST' });
-    let msg = r.new.length ? `New: ${r.new.join(', ')}.`
-      : r.asked ? `Asked ${plural(r.asked, 'account')}; nothing new.` : 'Every account was checked in the last 10 minutes.';
-    if (r.in_progress) {
-      const pending = 'Some accounts are still being checked; results will appear automatically.';
-      msg = r.asked || r.new.length ? `${msg} ${pending}` : pending;
-    }
-    if (m) Object.assign(m, { msg, err: false, model: $('#models-panel input[name="model"]')?.value || m.model });
-    refreshAccounts();
-  } catch (e) {
-    if (m) Object.assign(m, { msg: e.message, err: true });
-  }
-  patchModelsPanel();
-}
-
-async function removeModel(id, provider) {
-  try {
-    await api('/models/added', { method: 'DELETE', body: JSON.stringify({ provider, model: id }) });
-    toast(`Removed ${id}`);
-    refreshAccounts();
-  } catch (e) {
-    toast(e.message);
-  }
-}
-
-function modelsCountText() {
-  if (!S.routes) return '';
-  const accounts = new Set(Object.values(S.routes?.models || {}).flatMap((steps) => steps.map((s) => s.account)));
-  return `${plural(S.models.length, 'model id')} from ${plural(accounts.size, 'account')}. Clients ask for a model by name; Fusebox picks the account. Click an id to copy it.`;
-}
-
-function modelsHeadHTML() {
-  const r = S.routes || S.overview;
-  const n = r.request_retry || 1;
-  if (mob()) {
-    const short = { 'least-used': 'Most quota left', 'smart-quota': 'Smart balancing', 'round-robin': 'Round robin', 'fill-first': 'Fill first' }[r.routing] || '';
-    return `<a class="card routing-link" href="#/config/routing"><span class="label">Routing</span><span class="grow">${esc(short)}${r.session_affinity ? ' · sessions stay put' : ''}</span><span class="dim" aria-hidden="true">›</span></a>`;
-  }
-  return `<div class="card routing-strip"><span class="label">Routing</span><span>${esc(ROUTING_LABEL[r.routing] || r.routing)}</span>
-    ${r.session_affinity ? '<span class="sep" aria-hidden="true"></span><span class="fg2">Sessions stay on one account</span>' : ''}
-    <span class="sep" aria-hidden="true"></span><span class="fg2">${n === 1 ? '1 account per request' : `Up to ${n} accounts per request`}</span>
-    <span class="grow"></span><a class="link" href="#/config/routing">Change in Config →</a></div>`;
-}
-
-function modelsBodyHTML() {
-  const count = $('#models-count');
-  if (count) count.textContent = modelsCountText();
-  // Route order arrives on its own the first time the page opens (loadRoutes).
-  if (!S.routes) return skeletonHTML();
-  const q = S.modelFilter.trim().toLowerCase();
-  const fails = failuresByModel();
-  modelFails = failureMarks(fails);
-  const fams = modelFamilies().map((f) => famView(f, fails, q)).filter((f) => f.chips.length);
-  if (!fams.length) {
-    const empty = q ? `No model matches “${esc(S.modelFilter)}”.` : 'No models yet. Connect an account to see what it serves.';
-    return mob() ? `<p class="empty-line">${empty}</p>` : `<div class="card rivets table"><div class="empty" style="border-top:0">${empty}</div></div>`;
-  }
-  if (mob()) return fams.map((f) => famHTML(f, q)).join('');
-  return `<div class="card rivets table fams" role="table" aria-label="Model families">
-    <div class="th" role="row"><span>Family</span><span>Model ids</span><span class="c-route-h">Route order · left</span></div>
-    ${fams.map((f) => famHTML(f, q)).join('')}</div>`;
-}
-
-// One family with its route, the ids that match the filter and what is wrong with it.
-function famView(f, fails, q) {
-  const route = famRoute(f);
-  // A failed request doesn't take an account out of rotation; an expired sign-in or hold does.
-  const usable = route.rows.some((r) => r.state === 'ready' && !acctState(accountById(r.account)).signin && !acctState(accountById(r.account)).accountOnHold);
-  const chips = f.ids.map((id) => {
-    const { prefix, added, provider } = modelInfo(id);
-    const base = unprefixed(id);
-    const target = routeSteps(id).map((s) => s.upstream).find((u) => u && u.toLowerCase() !== base.toLowerCase() && !(f.key === 'kimi' && !f.compat));
-    const only = prefix ? routeSteps(id).map((s) => accountById(s.account)).filter(Boolean) : [];
-    const bad = (fails[id] || []).length >= 3;
-    return { id, prefix, added, provider, base, only, target, bad, match: !q || `${id} ${target || ''}`.toLowerCase().includes(q) };
-  }).filter((c) => c.match);
-  let note = null;
-  const worst = Object.entries(fails).filter(([m, l]) => f.ids.includes(m) && l.length >= 3).sort((x, y) => y[1].length - x[1].length)[0];
-  if (worst) {
-    const [m, l] = worst;
-    const e = l[0].error ? `, ${String(hideEmails(l[0].error)).replace(/^\d{3}[^:]*:\s*/, '').slice(0, 90).replace(/[.\s]+$/, '')}` : '';
-    note = { cls: 'err', text: `${m} failed ${l.length} times in the last hour: ${l[0].status}${e}.`, act: 'View requests', data: `data-act="view-model" data-id="${esc(m)}"` };
-  } else if (!usable && route.rows.length) {
-    const signin = route.rows.map((r) => accountById(r.account)).find((a) => acctState(a).signin);
-    const onHold = route.rows.some((r) => r.state === 'account_on_hold' || acctState(accountById(r.account)).accountOnHold);
-    const cooling = route.rows.filter((r) => r.state === 'cooling' && r.until).sort((x, y) => Date.parse(x.until) - Date.parse(y.until))[0];
-    if (signin) note = { cls: 'err', text: 'Unavailable until the account signs in again.', act: 'Sign in', data: `data-act="signin-again" data-id="${esc(signin.id)}"` };
-    else if (onHold) note = { cls: 'err', text: 'Unavailable while the account is on hold. Check claude.ai and reconnect once cleared.' };
-    else if (cooling) note = { cls: 'warn', text: `Every account for these models is cooling down. Back at ${when(cooling.until)}.` };
-    else note = { cls: '', text: 'Every account that serves these models is turned off.' };
-  }
-  return { ...f, route, chips, note, off: !usable };
-}
-
-function famHTML(f, q) {
-  const onlyText = (c) => (c.only.length === 1 ? acctLabel(c.only[0]) : plural(c.only.length, 'account'));
-  const chipTitle = (c) => [
-    c.prefix ? `${c.id} only goes to ${c.only.length ? c.only.map(acctLabel).join(', ') : `accounts with the ${c.prefix}/ prefix`}` : '',
-    c.target ? `${c.prefix ? c.base : c.id} is an alias for ${c.target}` : '',
-    modelCapabilitiesText(modelInfo(c.id)),
-    c.bad ? `${c.id} is failing` : '',
-    c.added ? 'You added this model; it goes once Fusebox knows it' : '',
-  ].filter(Boolean).join('. ') || `Copy ${c.id}`;
-  const idChipHTML = (c) => `<button class="idchip${c.target ? ' alias' : ''}${c.added ? ' added' : ''}${c.bad ? ' bad' : ''}${f.off ? ' off' : ''}${q ? ' hit' : ''}" type="button" data-act="copy-model" data-id="${esc(c.id)}" title="${esc(chipTitle(c))}">${c.prefix ? `<span><span class="pfx">${esc(c.prefix)}/</span>${esc(c.base)}</span>` : esc(c.id)}${c.target ? `<span class="to">→ ${esc(c.target)}</span>` : ''}${c.prefix && c.only.length ? `<span class="to">only ${esc(onlyText(c))}</span>` : ''}${c.added ? '<span class="tag">added</span>' : ''}${c.bad ? '<span class="dot s6 err"></span>' : ''}</button>`;
-  const chipHTML = (c) => (c.added ? `<span class="idchip-pair">${idChipHTML(c)}<button class="idchip-x" type="button" data-act="remove-model" data-id="${esc(c.id)}" data-provider="${esc(c.provider)}" aria-label="Remove ${esc(c.id)}" title="Remove ${esc(c.id)}">×</button></span>` : idChipHTML(c));
-  // Families of a provider that takes added models end with a "+ Add" chip.
-  const addChip = !q && !f.compat && addModelProviders().includes(f.logoKey[0]) ? `<button class="idchip add" type="button" data-act="add-model" data-provider="${f.logoKey[0]}" title="Add a ${esc(f.name)} model Fusebox doesn't list yet">+ Add</button>` : '';
-  const stepHTML = (r, i, short) => {
-    const a = accountById(r.account);
-    const t = routeStepText(r, a);
-    const sub = `${provName(a)}${planName(a) ? ` ${planName(a)}` : ''}${r.serves < f.route.models ? ` · ${r.serves} of ${f.route.models} models` : ''}`;
-    return `<button class="rstep" type="button" data-act="open-acc" data-id="${esc(a.id)}"><span class="idx">${i + 1}</span><span class="dot s7 ${acctState(a).dot}"></span>${acctLogo(a, 15)}
-      <span class="nm"><span${a.disabled ? ' class="off"' : ''}>${esc(acctLabel(a))}</span>${short ? '' : `<span>${esc(sub)}</span>`}</span>
-      <span class="txt ${t.cls}">${r.next ? '<span class="next-tag">Next</span>' : ''}${esc(short ? t.short : t.txt)}</span></button>`;
-  };
-  const countLabel = q ? `${f.chips.length} of ${f.ids.length} ids` : plural(f.ids.length, 'id');
-  const note = f.note ? `<div class="fam-note ${f.note.cls}"><span>${esc(f.note.text)}</span>${f.note.act ? `<button class="btn sm" type="button" ${f.note.data}>${esc(f.note.act)}</button>` : ''}</div>` : '';
-  const chips = `<div class="chipset" style="gap:6px">${f.chips.map(chipHTML).join('')}${addChip}</div>${note}`;
-  if (mob()) {
-    return `<section class="card m-fam" data-fam="${esc(f.key)}" aria-label="${esc(f.name)}">
-      <div class="m-fam-head">${logo(f.logoKey[0], f.logoKey[1], null, 18)}<span class="nm">${esc(f.name)}</span><span class="pat">${esc(famPattern(f))}</span><span class="grow"></span><span class="meta" style="font-size:12px">${countLabel}</span></div>
-      ${f.route.rows.length ? `<div class="m-route">${f.route.rows.map((r, i) => stepHTML(r, i, true)).join('')}</div>` : ''}
-      ${chips}</section>`;
-  }
-  return `<div class="fam" role="row" data-fam="${esc(f.key)}">
-      <div class="fam-name">${logo(f.logoKey[0], f.logoKey[1])}<div class="cell2"><span>${esc(f.name)}</span><span class="pat">${esc(famPattern(f))}</span><span class="meta" style="font-size:12px">${countLabel}</span></div></div>
-      <div class="fam-ids">${chips}</div>
-      <div class="route-col"><span class="capsm">Route order · left</span>${f.route.rows.map((r, i) => stepHTML(r, i, false)).join('') || '<span class="dim" style="font-size:12px">No account serves these right now.</span>'}</div>
-    </div>`;
-}
-
-// What the model list shows of the last hour's failures: each model failing three or
-// more times, with how often and its latest error.
-let modelFails = new Map();
-function failureMarks(fails) {
-  const marks = new Map();
-  for (const [m, l] of Object.entries(fails)) if (l.length >= 3) marks.set(m, `${l.length}\u0000${l[0].status}\u0000${l[0].error || ''}`);
-  return marks;
-}
-
-// A live request reaches the model list only through those failures: when they change,
-// only the families of the models concerned are redrawn.
-function patchModelFailures() {
-  const root = $('#models-root');
-  if (!root || !S.routes) return;
-  const fails = failuresByModel();
-  const marks = failureMarks(fails);
-  const changed = new Set([...marks.keys(), ...modelFails.keys()].filter((m) => marks.get(m) !== modelFails.get(m)));
-  if (!changed.size) return;
-  const q = S.modelFilter.trim().toLowerCase();
-  for (const f of modelFamilies()) {
-    if (!f.ids.some((id) => changed.has(id))) continue;
-    const v = famView(f, fails, q);
-    if (!v.chips.length) continue;
-    const el = root.querySelector(`[data-fam="${CSS.escape(f.key)}"]`);
-    if (!el) return patch('models-root', modelsBodyHTML);
-    replaceHTML(el, famHTML(v, q));
-  }
-  modelFails = marks;
-}
-
 // ---------------------------------------------------------------- notifications
 
 // Push notifications for this device (Config, Notifications). The server decides what
@@ -3412,21 +3031,6 @@ document.addEventListener('click', (e) => {
     case 'cancel-page-refresh': return $('#page-refresh-modal').close();
     case 'copy': return copy(el);
     case 'copy-model': return copyText(id).then(() => toast(`Copied ${id}`));
-    case 'add-model': return openAddModel(el.dataset.provider);
-    case 'close-add-model': S.addModel = null; return patchModelsPanel();
-    case 'add-model-provider':
-      Object.assign(S.addModel, { provider: id, picked: true, model: $('#models-panel input[name="model"]')?.value || '' });
-      patchModelsPanel();
-      return $('#models-panel input[name="model"]')?.focus();
-    case 'check-models': return checkModels(el);
-    case 'open-play': return openPlay();
-    case 'close-play': return closePlay();
-    case 'stop-play': return stopPlay();
-    case 'play-mode': return setPlayMode(id);
-    case 'remove-model': return removeModel(id, el.dataset.provider);
-    case 'dismiss-removed':
-      store.set('removedSeen', (S.routes?.removed_models || []).map((r) => r.at).sort().pop() || new Date().toISOString());
-      return patchModelsPanel();
     case 'privacy': return togglePrivacy();
     case 'push-later': return pushLater();
     case 'push-on': case 'push-off': case 'push-test': case 'push-remove': return pushAction(act, id);
@@ -3507,18 +3111,6 @@ document.addEventListener('click', (e) => {
     case 'clear-filter':
       S.filter = '';
       return refreshRequests() || $('#req-filter')?.focus();
-    case 'clear-model-filter':
-      S.modelFilter = '';
-      $('#model-filter').value = '';
-      patch('models-root', modelsBodyHTML);
-      return $('#model-filter')?.focus();
-    case 'view-model':
-      S.filter = id;
-      S.reqAcc = null;
-      S.reqSess = null;
-      S.reqChip = 'errors';
-      location.hash = '#/requests';
-      return;
     case 'download-setup':
       return downloadSetup(el.dataset.text, el.dataset.filename);
     case 'snippet':
@@ -3588,15 +3180,6 @@ document.addEventListener('input', (e) => {
     const base = visibleRequests();
     patch('req-tools', reqToolsHTML, base);
     patch('req-list', reqListHTML, base);
-  } else if (e.target.closest('form[data-form="add-model"]') && S.addModel) {
-    // Pick the provider from the name until one is chosen by hand.
-    S.addModel.model = e.target.value;
-    const guess = !S.addModel.picked && guessProvider(e.target.value);
-    if (guess && guess !== S.addModel.provider) {
-      S.addModel.provider = guess;
-      for (const b of $$('[data-act="add-model-provider"]')) b.setAttribute('aria-pressed', String(b.dataset.id === guess));
-      e.target.placeholder = MODEL_EXAMPLE[guess] || '';
-    }
   } else if (e.target.classList.contains('setup-model-select')) {
     S.setupModels[e.target.dataset.setupScope] = e.target.value;
     const id = e.target.id;
@@ -3617,9 +3200,6 @@ document.addEventListener('input', (e) => {
     store.set('snippet', S.snippet);
     refreshSetups();
     document.getElementById(select)?.focus();
-  } else if (e.target.id === 'model-filter') {
-    S.modelFilter = e.target.value;
-    patch('models-root', modelsBodyHTML);
   } else if (e.target.id === 'pal-q' && S.palette) {
     S.palette.q = e.target.value;
     S.palette.i = 0;
@@ -3683,7 +3263,6 @@ document.addEventListener('submit', async (e) => {
   const kind = form.dataset.form;
   if (kind === 'paste') return submitPaste(form);
   if (kind === 'key') return submitKey(form);
-  if (kind === 'add-model') return submitAddModel(form);
   if (kind === 'billing') return saveBilling(form.dataset.id, form.elements.date.value);
   if (kind === 'vertex') return submitVertex(form);
   if (kind === 'unlock') {

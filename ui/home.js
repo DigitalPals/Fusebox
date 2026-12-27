@@ -55,7 +55,7 @@ function backSide() {
 
 function closeSide({ route = false } = {}) {
   if (!S.side) return;
-  SIDES[S.side.kind].close?.(S.side.id);
+  for (const s of [...S.sideBack, S.side]) SIDES[s.kind].close?.(s.id);
   S.sideBack = [];
   showSide(null);
   if (!route && parseHash().side) history.replaceState(null, '', PAGE_HASH[S.route] || '#/home');

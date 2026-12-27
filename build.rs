@@ -121,7 +121,7 @@ fn link_probe(args: &[&str]) -> bool {
 /// until it changes. Assets are listed after every asset they name.
 fn build_assets() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    let mut declarations = String::from("static ASSETS: [(&str, Asset); 11] = [\n");
+    let mut declarations = String::new();
     let mut versions: Vec<(String, String)> = Vec::new();
     for (path, file, content_type) in [
         ("app.js", "app.js", "text/javascript; charset=utf-8"),
@@ -129,6 +129,7 @@ fn build_assets() {
         ("playground.js", "playground.js", "text/javascript; charset=utf-8"),
         ("config.js", "config.js", "text/javascript; charset=utf-8"),
         ("home.js", "home.js", "text/javascript; charset=utf-8"),
+        ("models.js", "models.js", "text/javascript; charset=utf-8"),
         ("i18n-zh.js", "i18n-zh.js", "text/javascript; charset=utf-8"),
         ("i18n.js", "i18n.js", "text/javascript; charset=utf-8"),
         ("style.css", "style.css", "text/css; charset=utf-8"),
@@ -161,7 +162,9 @@ fn build_assets() {
             versions.push((format!("/ui/{file}"), version));
         }
     }
-    declarations.push_str("];\n");
+    // The page itself is the one asset without a versioned address.
+    let count = versions.len() + 1;
+    let declarations = format!("static ASSETS: [(&str, Asset); {count}] = [\n{declarations}];\n");
     write_changed(&out.join("ui-assets.rs"), declarations.as_bytes());
 }
 
