@@ -253,7 +253,7 @@ fn compression_rejected(status: u16, body: &str) -> bool {
 const CLAUDE_GZIP_MIN_BYTES: usize = 4096;
 
 /// Anthropic's own Messages endpoint. Gateways and other base URLs may not take gzip.
-fn is_official_claude_messages_url(url: &str) -> bool {
+pub(crate) fn is_official_claude_messages_url(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| {
         u.scheme() == "https"
             && u.username().is_empty()
@@ -267,11 +267,7 @@ fn is_official_claude_messages_url(url: &str) -> bool {
 
 /// Whether `acct` targets Anthropic's official API (no custom gateway `base_url`).
 fn uses_official_claude_base(acct: &Account) -> bool {
-    let (_, base, _, _) = upstream::creds(acct);
-    match base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None => true,
-        Some(url) => is_official_claude_messages_url(&format!("{}/v1/messages", url.trim_end_matches('/'))),
-    }
+    upstream::is_anthropic_base(upstream::creds(acct).1.as_deref())
 }
 
 fn uses_official_codex_base(acct: &Account) -> bool {
@@ -3458,6 +3454,14 @@ pub(crate) fn plan_attempt(
     let advisor_owners = input.advisor_owners.filter(|_| provider == Provider::Claude && passthrough);
     if advisor_owners.is_some()
         && raw_native.and_then(|raw| raw.raw("messages")).is_some_and(upstream::raw_may_have_advisor_blocks)
+    {
+        deferred.retain(|field| *field != "messages");
+    }
+    // So are empty text blocks, for Anthropic itself.
+    if deferred.contains(&"messages")
+        && provider == Provider::Claude
+        && raw_native.and_then(|raw| raw.raw("messages")).is_some_and(upstream::raw_may_have_empty_text)
+        && uses_official_claude_base(acct)
     {
         deferred.retain(|field| *field != "messages");
     }
@@ -8029,6 +8033,75 @@ mod fast_relay_tests {
         assert_eq!(app.advisor_owners.lookup("srvtoolu_streamed").as_deref(), Some("account-c"));
         assert_eq!(app.advisor_owners.lookup("srvtoolu_other_tool"), None);
         server.abort();
+    }
+
+    #[test]
+    fn unparsed_claude_messages_lose_empty_text_blocks_only_for_anthropic() {
+        let key = |api_key: &str, base: Option<&str>| crate::config::KeyEntry {
+            api_key: api_key.into(),
+            base_url: base.map(String::from),
+            ..Default::default()
+        };
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            claude_api_key: vec![key("anthropic", None), key("gateway", Some("https://gateway.example"))],
+            ..Default::default()
+        };
+        let app = App::new(cfg.clone(), "/nonexistent/config.yaml".into());
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", "claude-cli/2.1.351 (external, cli)".parse().unwrap());
+        let tool = json!({"type":"tool_use","id":"call_1","name":"edit","input":{"text":""}});
+        let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]});
+        let whole = json!([
+            {"role":"user","content":"Say hello."},
+            {"role":"assistant","content":[{"type":"text","text":""}]},
+            {"role":"user","content":[{"type":"text","text":" "},{"type":"text","text":"Try again."}]},
+            {"role":"assistant","content":[{"type":"text","text":""}, tool.clone()]},
+            result.clone()
+        ]);
+        let cleaned = json!([
+            {"role":"user","content":"Say hello."},
+            {"role":"user","content":[{"type":"text","text":" "},{"type":"text","text":"Try again."}]},
+            {"role":"assistant","content":[tool]},
+            result
+        ]);
+        for stream in [false, true] {
+            let body = json!({"model":"claude-opus-5-5","max_tokens":16,"stream":stream,"messages":whole});
+            let raw = LazyBody::parse(bytes::Bytes::from(body.to_string())).unwrap();
+            assert!(raw.raw("messages").is_some(), "the fast path leaves messages unparsed");
+            let requested = crate::cache::Requested::of(&body);
+            for (account, want) in [("anthropic", &cleaned), ("gateway", &whole)] {
+                let input = PlanInput {
+                    format: Format::Claude,
+                    body: std::borrow::Cow::Borrowed(&body),
+                    raw_body: Some(&raw),
+                    headers: &headers,
+                    stream,
+                    model: "claude-opus-5-5",
+                    suffix: None,
+                    cfg: &cfg,
+                    requested_cache: &requested,
+                    cache_key: None,
+                    cache_scope: "none",
+                    residency: false,
+                    advisor_owners: Some(&app.advisor_owners),
+                    ag_signatures: None,
+                };
+                let plan = plan_attempt(
+                    input,
+                    &by_key(&app, account),
+                    "claude-opus-5-5",
+                    "sess-1",
+                    &mut PlanMemo::default(),
+                    &mut Default::default(),
+                )
+                .unwrap_or_else(|_| panic!("planned"));
+                let mut expected = body.clone();
+                expected["messages"] = want.clone();
+                let sent: Value = serde_json::from_slice(&plan.wire.payload).unwrap();
+                assert_eq!(sent, expected, "{account} stream={stream}");
+            }
+        }
     }
 
     #[test]
