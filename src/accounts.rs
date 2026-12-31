@@ -709,6 +709,8 @@ pub struct AccountState {
     pub google_hold: Option<crate::antigravity::Hold>,
     /// A watch-only account's latest reading from its collector (see [`crate::watch`]).
     pub watch: Option<crate::watch::View>,
+    /// When a newly issued short-lived token is worth renewing again.
+    pub(crate) refresh_delay: Option<crate::oauth::RefreshDelay>,
     /// After `invalid_client`, no refresh before this time; and how many came in a row.
     pub refresh_backoff: Option<(DateTime<Utc>, u32)>,
     /// The access token (SHA-256) whose missing refresh token was already reported.
@@ -770,6 +772,7 @@ impl AccountState {
         self.siwc_generation += 1;
         self.google_hold = None;
         self.watch = None;
+        self.refresh_delay = None;
         self.refresh_backoff = None;
         self.account_uuid_backoff = None;
         self.account_uuid_in_flight = false;

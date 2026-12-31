@@ -1010,10 +1010,56 @@ pub async fn ensure_fresh_for_token(
     result
 }
 
-/// What a refresh comes to without asking the token endpoint: `None` unless the account's
-/// refresh token was refused for good, or `invalid_client` asked Fusebox to wait. The
-/// account then serves on while its access token lasts, unless the caller (`force`) has
-/// just seen that token refused.
+const REFRESH_LEAD: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Successful renewal can leave the new token inside the next check's lead.
+/// Wait half its lifetime (at least 30 seconds, capped at expiry). Bind the
+/// delay to that exact token pair so a file replacement takes effect at once.
+#[derive(Debug, Clone)]
+pub(crate) struct RefreshDelay {
+    access: [u8; 32],
+    refresh: [u8; 32],
+    expires: chrono::DateTime<Utc>,
+    until: chrono::DateTime<Utc>,
+}
+
+impl RefreshDelay {
+    pub(crate) fn new(
+        access: &str,
+        refresh: &str,
+        expires: Option<chrono::DateTime<Utc>>,
+        lead: chrono::Duration,
+    ) -> Option<Self> {
+        let now = Utc::now();
+        let expires = expires?;
+        let life = expires - now;
+        if life <= chrono::Duration::zero() || life > lead || access.is_empty() {
+            return None;
+        }
+        Some(Self {
+            access: crate::accounts::token_digest(access),
+            refresh: crate::accounts::token_digest(refresh),
+            expires,
+            until: now + (life / 2).max(chrono::Duration::seconds(30)).min(life),
+        })
+    }
+
+    pub(crate) fn active(
+        &self,
+        access: &str,
+        refresh: &str,
+        expires: Option<chrono::DateTime<Utc>>,
+        now: chrono::DateTime<Utc>,
+    ) -> bool {
+        now < self.until
+            && Some(self.expires) == expires
+            && self.access == crate::accounts::token_digest(access)
+            && self.refresh == crate::accounts::token_digest(refresh)
+    }
+}
+
+/// Check provider holds, recent renewals and failure backoff before and after
+/// acquiring the refresh lock. A refused token bypasses the proactive delay.
 fn refresh_gate(acct: &Account, force: bool) -> Option<Result<()>> {
     let now = Utc::now();
     let mut st = acct.state.lock();
@@ -1031,6 +1077,14 @@ fn refresh_gate(acct: &Account, force: bool) -> Option<Result<()>> {
             st.report_held_out();
         }
         return Some(Err(anyhow!(message)));
+    }
+    if serving
+        && st
+            .refresh_delay
+            .as_ref()
+            .is_some_and(|delay| delay.active(&o.access_token, &o.refresh_token, o.expires_at, now))
+    {
+        return Some(Ok(()));
     }
     let (until, _) = st.refresh_backoff.filter(|(until, _)| *until > now)?;
     if serving {
@@ -1442,6 +1496,8 @@ pub(crate) fn publish_refreshed(acct: &Account, mut credential: OAuth, extra: Ve
         } else {
             state.update_identity(identity);
         }
+        state.refresh_delay =
+            RefreshDelay::new(&credential.access_token, &credential.refresh_token, credential.expires_at, REFRESH_LEAD);
         if acct.path.is_some() {
             *pending = Some(PendingOAuthSave {
                 credential,
@@ -1544,7 +1600,7 @@ pub async fn refresher(app: Arc<App>) {
                         return;
                     }
                     // `ensure_fresh` logs and shows its failures, once each.
-                    if let Err(e) = ensure_fresh(app, &acct, chrono::Duration::minutes(10), false).await {
+                    if let Err(e) = ensure_fresh(app, &acct, REFRESH_LEAD, false).await {
                         tracing::debug!(account = %acct.label, "token refresh: {e:#}");
                     }
                     // Sign in with ChatGPT renews on its own, only where it is on, and only
@@ -2110,6 +2166,43 @@ mod tests {
         let cfg =
             Config { auth_dir: directory.0.to_string_lossy().into(), proxy_url: "direct".into(), ..Default::default() };
         App::new(cfg, directory.0.join("config.yaml"))
+    }
+
+    #[tokio::test]
+    async fn short_lived_renewals_are_shared_until_due_unless_rejected_or_expired() {
+        let directory = Directory::new();
+        let endpoint = TokenEndpoint::new(vec![(
+            "FAKE_OK",
+            200,
+            json!({
+                "access_token":"FAKE_NEW", "refresh_token":"FAKE_OK", "expires_in":120
+            }),
+        )])
+        .await;
+        let app = signed_in(&directory, &endpoint, "FAKE_OK", chrono::Duration::minutes(3));
+        let account = app.pool.all().pop().unwrap();
+        let lead = chrono::Duration::minutes(5);
+        let (bg, request) =
+            tokio::join!(ensure_fresh(&app, &account, REFRESH_LEAD, false), ensure_fresh(&app, &account, lead, false));
+        bg.unwrap();
+        request.unwrap();
+        app.reload_accounts();
+        let account = app.pool.all().pop().unwrap();
+        ensure_ready(&app, &account).await.unwrap();
+        ensure_fresh_for_token(&app, &account, lead, true, Some("FAKE_ACCESS")).await.unwrap();
+        assert_eq!(endpoint.calls(), 1);
+        let delay = account.state.lock().refresh_delay.clone().unwrap();
+        let now = Utc::now();
+        assert!(delay.active("FAKE_NEW", "FAKE_OK", Some(delay.expires), now));
+        assert!(!delay.active("FAKE_NEW", "replacement", Some(delay.expires), now));
+        assert!(!delay.active("FAKE_NEW", "FAKE_OK", Some(delay.expires), now + chrono::Duration::seconds(61)));
+        ensure_fresh_for_token(&app, &account, lead, true, Some("FAKE_NEW")).await.unwrap();
+        assert_eq!(endpoint.calls(), 2);
+        if let Credential::OAuth(o) = &mut *account.cred.write() {
+            o.expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+        }
+        ensure_ready(&app, &account).await.unwrap();
+        assert_eq!(endpoint.calls(), 3);
     }
 
     #[tokio::test]
