@@ -4044,6 +4044,11 @@ mod tests {
         acct.exhaust(model, later, "subscription quota exhausted: try again later");
         assert_eq!(acct.snapshot()["last_error"], "subscription quota exhausted: try again later");
         assert_eq!(at(later), None, "the error ends when the limit renews");
+        // Reading the future error does not advance the account's clock. A
+        // shorter rate limit only takes over after the quota has really expired.
+        acct.rate_limit(model, now + chrono::Duration::seconds(15), "429: slow down");
+        assert_eq!(at(now).as_deref(), Some("subscription quota exhausted: try again later"));
+        acct.expire_pauses_for_test();
         acct.rate_limit(model, now + chrono::Duration::seconds(15), "429: slow down");
         assert_eq!(at(now).as_deref(), Some("429: slow down"));
         assert_eq!(at(now + chrono::Duration::seconds(15)), None);
