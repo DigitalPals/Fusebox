@@ -249,7 +249,7 @@ class Room:
         self.home, self.project = self.folder / "home", self.folder / "project"
         for folder in (self.home / "tmp", self.project):
             folder.mkdir(parents=True)
-        self.fusebox, self.options, self.running, self.seen = None, options, [], []
+        self.fusebox, self.options, self.running, self.desks = None, options, [], []
         kind = "claude" if client == "claude-code" else "codex"
         self.accounts = [Account(kind, owner, name) for owner in ("ada", "ben")]
         self.desk = None
@@ -258,7 +258,6 @@ class Room:
         """A Fusebox that knows nothing yet or, for a restart, what the last one saved: which
         account a session is on, and which accounts are spent."""
         if self.fusebox:
-            self.seen += self.record()
             self.fusebox.signal(signal.SIGTERM)
             self.fusebox.rest()
         self.stop_fusebox()
@@ -279,6 +278,7 @@ class Room:
             # The provider here can't read zstd; Rust tests cover compressed bodies.
             "codex-request-compression": False}))
         self.desk = self.provider.open(self.accounts, [CLIENT_KEY], script)
+        self.desks.append(self.desk)
         home = self.folder / "fusebox-home"
         home.mkdir(exist_ok=True)
         env = plain_env(home, SSL_CERT_FILE=str(self.options["certificates"] / "ca.pem"))
@@ -316,12 +316,12 @@ class Room:
         for process in self.running:
             process.stop()
         self.stop_fusebox()
-        (self.folder / "requests.json").write_text(json.dumps(self.seen + self.record(), indent=1))
+        (self.folder / "requests.json").write_text(json.dumps(self.record(), indent=1))
         (self.folder / "events.json").write_text(json.dumps([p.events for p in self.running], indent=1))
 
     def record(self):
         return [{"step": c.step, "main": c.main, "account": c.account.name, "transport": c.transport, "path": c.path, "answered": c.answered,
-                 "problems": c.problems, "headers": c.headers, "body": c.body} for c in (self.desk.calls if self.desk else ())]
+                 "problems": c.problems, "headers": c.headers, "body": c.body} for desk in self.desks for c in desk.calls]
 
     def run(self, command, env, stdin=False):
         process = Process([self.binary, *command], env, self.project, self.folder / "client.log", stdin)
@@ -334,12 +334,21 @@ class Room:
         check(count in (None, len(calls)), f"step {step} took {len(calls)} provider requests, not {count}")
         return calls
 
-    def genuine(self):
-        """Every main request must be this release's own, not one Fusebox made up for it."""
+    def problems(self):
+        return [problem for desk in self.desks for problem in desk.problems()]
+
+    def check_requests(self, transport):
+        """Check each run of Fusebox, including the requests before a restart."""
         product = "claude-cli" if self.client == "claude-code" else "codex_exec"
-        agents = {c.headers.get("user-agent", "") for c in self.desk.main()}
-        wrong = [a for a in agents if not a.startswith(f"{product}/{self.version} ")]
-        check(agents and not wrong, f"requests came as {sorted(agents)}, not as {product} {self.version}")
+        check(self.desks, "no provider saw this scenario")
+        for desk in self.desks:
+            calls = desk.main()
+            agents = {c.headers.get("user-agent", "") for c in calls}
+            wrong = [a for a in agents if not a.startswith(f"{product}/{self.version} ")]
+            check(agents and not wrong, f"requests came as {sorted(agents)}, not as {product} {self.version}")
+            # A refused socket turn may subsequently continue over HTTP.
+            check(calls[0].transport == transport, f"the first request did not go over {transport}")
+        check(not self.problems(), "provider rejected a request")
 
 
 def said(call):
@@ -688,13 +697,10 @@ def attempt(kind, scenario, transport, name, options, work, provider):
     room, started, error, dropped = Room(re.sub(r"\W+", "-", name).strip("-"), kind.client, options, work, provider), time.monotonic(), None, []
     try:
         scenario(kind(room, transport), room)
-        room.genuine()
-        # A socket's refused turn goes on over HTTP, on the other account.
-        check(room.desk.main()[0].transport == transport, f"the first request did not go over {transport}")
-        check(not room.desk.problems(), "")
+        room.check_requests(transport)
         dropped = room.dropped_headers()
     except Failed as failure:
-        error = "; ".join(filter(None, [str(failure), *room.desk.problems()]))
+        error = "; ".join(filter(None, [str(failure), *room.problems()]))
     except Exception:  # noqa: BLE001 - a fault in one scenario must not hide the others
         error = traceback.format_exc(limit=-3)
     finally:
@@ -744,8 +750,8 @@ def review(client, version, args):
               **({"only": args.only} if args.only else {})}
     # /tmp is covered during the run, so nothing it needs can be in there.
     base = Path(tempfile.gettempdir()).resolve()
-    with tempfile.TemporaryDirectory(prefix="client-compat-", dir="/var/tmp" if base.is_relative_to("/tmp") else base) as directory:
-        try:
+    try:
+        with tempfile.TemporaryDirectory(prefix="client-compat-", dir="/var/tmp" if base.is_relative_to("/tmp") else base) as directory:
             work = (args.keep / client["id"] if args.keep else Path(directory)).resolve()
             (work / "client/tmp").mkdir(parents=True)
             fusebox = args.fusebox.resolve()
@@ -766,9 +772,9 @@ def review(client, version, args):
             if not report["scenarios"]:
                 raise CannotRun(report.get("error", "no scenario ran"))
             report["status"] = "passed" if all(s["passed"] for s in report["scenarios"]) else "failed"
-        except (CannotRun, OSError, subprocess.SubprocessError) as error:
-            report["error"] = str(error)
-            print(f"{client['name']} {version} could not be run: {error}", flush=True)
+    except (CannotRun, OSError, subprocess.SubprocessError) as error:
+        report["error"] = str(error)
+        print(f"{client['name']} {version} could not be run: {error}", flush=True)
     passed = sum(s["passed"] for s in report["scenarios"])
     print(f"{client['name']} {version}: {report['status'].replace('_', ' ')}, {passed} of {len(report['scenarios'])} scenarios")
     if report["dropped_headers"]:

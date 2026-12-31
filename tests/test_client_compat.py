@@ -71,6 +71,29 @@ class ReleaseUnderReview(unittest.TestCase):
                                       "--fusebox", str(client), "--report", str(folder / "out"), *args])
             return status, json.loads((folder / "out/claude-code.json").read_text())
 
+    def test_a_restart_does_not_hide_earlier_request_problems(self):
+        with tempfile.TemporaryDirectory() as folder:
+            room = compat.Room("restart", "codex", {"version": "1.2.3", "binary": "codex"}, Path(folder), None)
+            for _ in range(2):
+                desk = provider.Desk([], [], None)
+                desk.calls.append(mock.Mock(main=True, step="turn", headers={"user-agent": "codex_exec/1.2.3 cli"},
+                                            transport="websocket", problems=[]))
+                room.desks.append(desk)
+            room.desk = room.desks[-1]
+            room.check_requests("websocket")
+            early = room.desks[0].calls[0]
+            early.problems = ["unexpected header"]
+            with self.assertRaisesRegex(compat.Failed, "provider rejected"):
+                room.check_requests("websocket")
+            early.problems = []
+            early.transport = "http"
+            with self.assertRaisesRegex(compat.Failed, "websocket"):
+                room.check_requests("websocket")
+            early.transport = "websocket"
+            early.headers["user-agent"] = "codex_exec/1.2.2 cli"
+            with self.assertRaisesRegex(compat.Failed, "1.2.2"):
+                room.check_requests("websocket")
+
     def test_another_release_than_the_one_named_is_never_reported_on(self):
         status, report = self.run_main(says="1.2.4 (Claude Code)", results={"scenarios": [{"name": "a", "passed": True}]})
         self.assertEqual((status, report["status"], report["scenarios"]), (2, "not_run", []))
