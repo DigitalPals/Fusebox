@@ -771,11 +771,15 @@ def review(client, version, args):
             report.update(json.loads((work / "results.json").read_text()))
             if not report["scenarios"]:
                 raise CannotRun(report.get("error", "no scenario ran"))
-        # A cleanup failure also makes the run incomplete.
-        report["status"] = "passed" if all(s["passed"] for s in report["scenarios"]) else "failed"
+            # A cleanup problem prevents a pass, but cannot undo a failure we saw.
+            if any(not s["passed"] for s in report["scenarios"]):
+                report["status"] = "failed"
+        if report["status"] != "failed":
+            report["status"] = "passed"
     except (CannotRun, OSError, subprocess.SubprocessError) as error:
         report["error"] = str(error)
-        print(f"{client['name']} {version} could not be run: {error}", flush=True)
+        what = "cleanup failed" if report["scenarios"] else "could not be run"
+        print(f"{client['name']} {version} {what}: {error}", flush=True)
     passed = sum(s["passed"] for s in report["scenarios"])
     print(f"{client['name']} {version}: {report['status'].replace('_', ' ')}, {passed} of {len(report['scenarios'])} scenarios")
     if report["dropped_headers"]:

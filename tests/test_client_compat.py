@@ -118,10 +118,14 @@ class ReleaseUnderReview(unittest.TestCase):
             if Path(directory.name).name.startswith("client-compat-"):
                 raise PermissionError("could not clean up")
 
+        good = {"name": "a", "passed": True}
+        bad = {"name": "b", "passed": False, "error": "lost session"}
         with mock.patch.object(tempfile.TemporaryDirectory, "__exit__", fail):
-            status, report = self.run_main(results={"scenarios": [{"name": "a", "passed": True}]})
-        self.assertEqual((status, report["status"]), (2, "not_run"))
-        self.assertIn("clean up", report["error"])
+            for scenarios, expected in [([good], (2, "not_run")), ([good, bad], (1, "failed"))]:
+                status, report = self.run_main(results={"scenarios": scenarios})
+                self.assertEqual((status, report["status"]), expected)
+                self.assertEqual(report["scenarios"], scenarios)
+                self.assertIn("clean up", report["error"])
 
     def test_only_releases_of_known_clients_are_run(self):
         for targets in ('[{"client":"codex","version":"1.0.0-alpha.1"}]', '[{"client":"grok-build","version":"1.0.0"}]', "{", '[{"client":"codex"}]'):
