@@ -872,11 +872,17 @@ impl Tracker {
         if log.attempts > 0
             && let Some(route) = log.routing_attempts.last_mut()
         {
-            route.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            route.elapsed_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             if route.failure.is_none() {
                 route.failure = route.status.and_then(|s| crate::diagnostics::failure_kind(s, None));
             }
         }
+    }
+
+    /// Neither the slot nor the failed account's timer should span the retry delay.
+    fn before_retry_wait(&mut self) {
+        self.slot = None;
+        Self::close_attempt(&mut self.log, self.attempt_started);
     }
 
     pub(crate) fn unavailable(&mut self, scope: &LimitScope) {
@@ -962,8 +968,14 @@ impl Tracker {
     }
 
     pub fn first_token(&mut self) {
+        let now = Instant::now();
         if self.log.ttft_ms.is_none() {
-            self.log.ttft_ms = Some(self.started.elapsed().as_millis() as u64);
+            self.log.ttft_ms = Some(now.duration_since(self.started).as_millis() as u64);
+        }
+        if let Some(attempt) = self.log.routing_attempts.last_mut()
+            && attempt.elapsed_ms.is_none()
+        {
+            attempt.ttft_ms.get_or_insert_with(|| now.duration_since(self.attempt_started).as_millis() as u64);
         }
         self.generation_started();
     }
@@ -1961,22 +1973,30 @@ fn blocked_accounts(
         } else if a.held_out_for(scope.codex_client) {
             "sign_in"
         } else if let Some(until) = a.cooling_until(model) {
+            let resolved = a.resolve(model);
+            let quota_model = resolved.as_deref().unwrap_or(model);
+            let (checking, unknown) = {
+                let state = a.state.lock();
+                (state.quota_refreshing, state.quota.reset_unknown(quota_model))
+            };
             let spent = a.spent_limit(model, until);
-            let back = spent.map_or(until, |(_, reset)| reset);
-            snapshot.earliest_retry = Some(snapshot.earliest_retry.map_or(back, |at| at.min(back)));
+            // The router rechecks these accounts after a short wait. That internal
+            // deadline is no evidence about when the provider will serve again.
+            if !checking && !unknown {
+                let back = spent.map_or(until, |(_, reset)| reset);
+                snapshot.earliest_retry = Some(snapshot.earliest_retry.map_or(back, |at| at.min(back)));
+            }
             if a.refusal().is_some() {
                 "refused"
             } else if a.paused_by_stall(model) {
                 "stalled"
             } else if !a.paused_by_limit(model) {
                 "paused"
-            } else if a.state.lock().quota_refreshing {
+            } else if checking {
                 "checking_quota"
             } else if spent.is_some() || a.exhausted_until(model).is_some() {
-                let resolved = a.resolve(model);
-                let claim = spent
-                    .map(|(name, _)| name)
-                    .or_else(|| a.state.lock().quota.blocking_window(resolved.as_deref().unwrap_or(model), until));
+                let claim =
+                    spent.map(|(name, _)| name).or_else(|| a.state.lock().quota.blocking_window(quota_model, until));
                 match claim {
                     Some("five_hour") => "five_hour",
                     Some(name) if name.starts_with("seven_day") => "seven_day",
@@ -4396,7 +4416,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     *n += 1;
                     last_error = Some((502, formats::error_body(call.format, 502, &msg)));
                     // No slot is held while the retry waits: other requests may use it.
-                    tracker.slot = None;
+                    tracker.before_retry_wait();
                     if !budget.wait(std::time::Duration::from_secs(1)).await {
                         break;
                     }
@@ -4653,7 +4673,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         status, retry_delay_seconds = wait.as_secs(), upstream_retry_after_seconds = upstream_wait,
                         "upstream busy; retrying");
                     last_error = Some((status, client_body));
-                    tracker.slot = None;
+                    tracker.before_retry_wait();
                     if !budget.wait(wait).await {
                         break;
                     }
@@ -4994,7 +5014,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                             tracing::info!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                                 status, retry_delay_seconds = wait.as_secs(), "upstream busy before its first token; retrying");
                             last_error = Some((status, formats::error_body(call.format, status, &message)));
-                            tracker.slot = None;
+                            tracker.before_retry_wait();
                             if !budget.wait(wait).await {
                                 break;
                             }
@@ -6829,6 +6849,28 @@ mod fast_relay_tests {
     }
 
     #[tokio::test]
+    async fn account_timing_excludes_retry_wait_and_previous_attempts() {
+        let (app, mut tracker) = tracker(Format::Responses);
+        let account = app.pool.all()[0].clone();
+        tracker.log.routing_attempts.push(RoutingAttempt::new(&account, "model-x"));
+        tracker.attempt_result(529, None);
+        tracker.before_retry_wait();
+        let elapsed = tracker.log.routing_attempts[0].elapsed_ms.unwrap();
+        // Simulate time passing while the tracker waits for the next selection.
+        tracker.started -= std::time::Duration::from_secs(30);
+        tracker.attempt_started -= std::time::Duration::from_secs(30);
+        Tracker::close_attempt(&mut tracker.log, tracker.attempt_started);
+        assert_eq!(tracker.log.routing_attempts[0].elapsed_ms, Some(elapsed));
+        tracker.log.routing_attempts.push(RoutingAttempt::new(&account, "model-x"));
+        tracker.attempt(&account);
+        tracker.first_token();
+        tracker.finish(200, &Usage::default(), None);
+        let served = &tracker.log.routing_attempts[1];
+        assert!(tracker.log.ttft_ms.unwrap() >= served.ttft_ms.unwrap() + 30_000);
+        assert!(tracker.log.latency_ms >= served.elapsed_ms.unwrap() + 30_000);
+    }
+
+    #[tokio::test]
     async fn unfinished_parallel_tools_never_emit_done_on_cancel_or_overflow() {
         for limit in [1024, 4096] {
             let (app, tracker) = tracker(Format::Responses);
@@ -7812,6 +7854,19 @@ mod fast_relay_tests {
         let report = blocked_accounts(&app, model, &scope, &[]).unwrap();
         assert_eq!(json!(report.counts), json!({"five_hour":1, "seven_day":1, "sign_in":1, "busy":1}));
         assert_eq!(report.earliest_retry, Some(first));
+        let hour = by_key(&app, "hour");
+        hour.state.lock().quota_refreshing = true;
+        let checking = blocked_accounts(&app, model, &scope, &[]).unwrap();
+        assert_eq!(checking.counts["checking_quota"], 1);
+        assert_eq!(checking.earliest_retry, Some(first + Duration::days(1)));
+        hour.state.lock().quota_refreshing = false;
+        hour.state.lock().set_quota(
+            vec![crate::quota::Window { name: "5h".into(), used: 100.0, resets_at: None, model: None }],
+            None,
+        );
+        assert_eq!(blocked_accounts(&app, model, &scope, &[]).unwrap().earliest_retry, Some(first + Duration::days(1)));
+        scope.pinned = Some(hour.id.clone());
+        assert_eq!(blocked_accounts(&app, model, &scope, &[]).unwrap().earliest_retry, None);
         scope.pinned = Some(restricted.id.clone());
         assert_eq!(blocked_accounts(&app, model, &scope, &[]).unwrap().earliest_retry, None);
     }
@@ -8251,39 +8306,52 @@ mod fast_relay_tests {
         ]);
         for stream in [false, true] {
             let body = json!({"model":"claude-opus-5-5","max_tokens":16,"stream":stream,"messages":whole});
-            let raw = LazyBody::parse(bytes::Bytes::from(body.to_string())).unwrap();
-            assert!(raw.raw("messages").is_some(), "the fast path leaves messages unparsed");
-            let requested = crate::cache::Requested::of(&body);
-            for (account, want) in [("anthropic", &cleaned), ("gateway", &whole)] {
-                let input = PlanInput {
-                    format: Format::Claude,
-                    body: std::borrow::Cow::Borrowed(&body),
-                    raw_body: Some(&raw),
-                    headers: &headers,
-                    stream,
-                    model: "claude-opus-5-5",
-                    suffix: None,
-                    cfg: &cfg,
-                    requested_cache: &requested,
-                    cache_key: None,
-                    cache_scope: "none",
-                    residency: false,
-                    advisor_owners: Some(&app.advisor_owners),
-                    ag_signatures: None,
-                };
-                let plan = plan_attempt(
-                    input,
-                    &by_key(&app, account),
-                    "claude-opus-5-5",
-                    "sess-1",
-                    &mut PlanMemo::default(),
-                    &mut Default::default(),
-                )
-                .unwrap_or_else(|_| panic!("planned"));
-                let mut expected = body.clone();
-                expected["messages"] = want.clone();
-                let sent: Value = serde_json::from_slice(&plan.wire.payload).unwrap();
-                assert_eq!(sent, expected, "{account} stream={stream}");
+            for encoded in [
+                body.to_string(),
+                serde_json::to_string_pretty(&body).unwrap(),
+                body.to_string().replace(r#""text":"""#, r#""text" : """#),
+            ] {
+                let compact = encoded == body.to_string();
+                let raw = LazyBody::parse(bytes::Bytes::from(encoded)).unwrap();
+                if compact {
+                    assert!(raw.raw("messages").is_some(), "the fast path leaves messages unparsed");
+                }
+                // The fast path only exposes compact fields. Other layouts are parsed.
+                if let Some(messages) = raw.raw("messages") {
+                    assert!(upstream::raw_may_have_empty_text(messages));
+                }
+                let requested = crate::cache::Requested::of(&body);
+                for (account, want) in [("anthropic", &cleaned), ("gateway", &whole)] {
+                    let input = PlanInput {
+                        format: Format::Claude,
+                        body: std::borrow::Cow::Borrowed(&body),
+                        raw_body: Some(&raw),
+                        headers: &headers,
+                        stream,
+                        model: "claude-opus-5-5",
+                        suffix: None,
+                        cfg: &cfg,
+                        requested_cache: &requested,
+                        cache_key: None,
+                        cache_scope: "none",
+                        residency: false,
+                        advisor_owners: Some(&app.advisor_owners),
+                        ag_signatures: None,
+                    };
+                    let plan = plan_attempt(
+                        input,
+                        &by_key(&app, account),
+                        "claude-opus-5-5",
+                        "sess-1",
+                        &mut PlanMemo::default(),
+                        &mut Default::default(),
+                    )
+                    .unwrap_or_else(|_| panic!("planned"));
+                    let mut expected = body.clone();
+                    expected["messages"] = want.clone();
+                    let sent: Value = serde_json::from_slice(&plan.wire.payload).unwrap();
+                    assert_eq!(sent, expected, "{account} stream={stream}");
+                }
             }
         }
     }

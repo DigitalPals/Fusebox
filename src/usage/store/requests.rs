@@ -81,7 +81,7 @@ impl Record {
                     "account_id": fingerprint(Some(&a.account_id)), "provider": a.provider,
                     "model": a.model.as_deref().map(model_id), "reason": a.reason,
                     "previous_account": fingerprint(a.previous_account.as_deref()),
-                    "attempt_id": a.attempt_id, "started_at": a.started_at, "elapsed_ms": a.elapsed_ms,
+                    "attempt_id": a.attempt_id, "started_at": a.started_at, "elapsed_ms": a.elapsed_ms, "ttft_ms": a.ttft_ms,
                     "destination": a.destination, "transport": a.transport, "status": a.status, "failure": a.failure,
                 })
             })
@@ -239,11 +239,30 @@ fn search(conn: &mut Connection, query: RequestQuery) -> Result<Value> {
     let term = query.q.trim().to_ascii_lowercase();
     let account = fingerprint(query.account.as_deref()).unwrap_or_default();
     let since = query.since.unwrap_or(0);
-    let filter = "FROM usage_requests WHERE started>=?1
+    // A status search includes retries. Never match token counts, timestamps,
+    // fragments of unrelated hashes or the names of JSON fields.
+    let matches = if term.len() == 3 && term.bytes().all(|b| b.is_ascii_digit()) {
+        "status=CAST(?4 AS INTEGER) OR (instr(detail,?4) AND EXISTS (
+            SELECT 1 FROM json_each(detail,'$.routing_attempts') a
+            WHERE json_extract(a.value,'$.status')=CAST(?4 AS INTEGER)))"
+    } else {
+        "?4='' OR instr(lower(model),?4) OR instr(lower(program),?4) OR instr(provider,?4)
+        OR instr(failure,?4) OR instr(replace(failure,'_',' '),?4)
+        OR CAST(json_extract(detail,'$.request_id') AS TEXT)=ltrim(?4,'#')
+        OR instr(json_extract(detail,'$.session_id'),?4)
+        OR instr(json_extract(detail,'$.logical_request_id'),?4)
+        OR instr(json_extract(detail,'$.routing_reason'),?4)
+        OR EXISTS (SELECT 1 FROM json_each(detail,'$.routing_attempts') a WHERE
+            instr(json_extract(a.value,'$.attempt_id'),?4) OR instr(json_extract(a.value,'$.provider'),?4)
+            OR instr(lower(json_extract(a.value,'$.model')),?4) OR instr(json_extract(a.value,'$.failure'),?4)
+            OR instr(replace(json_extract(a.value,'$.failure'),'_',' '),?4))"
+    };
+    let filter = format!(
+        "FROM usage_requests WHERE started>=?1
         AND (?2='' OR outcome=?2 OR (?2='retried' AND retries>0))
         AND (?3='' OR account=?3 OR instr(detail,?3))
-        AND (?4='' OR instr(lower(model),?4) OR instr(lower(program),?4) OR instr(provider,?4)
-             OR instr(failure,?4) OR CAST(status AS TEXT)=?4 OR instr(lower(detail),?4))";
+        AND ({matches})"
+    );
     let args = params![since, query.outcome, account, term];
     let mut items = Vec::new();
     {
@@ -295,8 +314,10 @@ fn search(conn: &mut Connection, query: RequestQuery) -> Result<Value> {
         Ok(groups)
     };
     let accounts = groups(format!(
-        "SELECT json_object('account_id',account,'requests',count(*),'latency_ms',round(avg(latency)),
-             'ttft_ms',round(avg(ttft)),'cache_percent',round(100.0*total(cached)/nullif(total(prompt),0),1),
+        "SELECT json_object('account_id',account,'requests',count(*),
+             'latency_ms',round(avg(json_extract(detail,'$.routing_attempts[#-1].elapsed_ms'))),
+             'ttft_ms',round(avg(json_extract(detail,'$.routing_attempts[#-1].ttft_ms'))),
+             'cache_percent',round(100.0*total(cached)/nullif(total(prompt),0),1),
              'cache_samples',count(cached)) {filter} AND outcome='success' AND account IS NOT NULL
              GROUP BY account ORDER BY count(*) DESC,account LIMIT 50"
     ))?;

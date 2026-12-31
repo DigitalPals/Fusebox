@@ -505,9 +505,26 @@ async fn request_history_keeps_only_safe_attempts_across_restarts() {
     assert_eq!(item["routing_attempts"][0]["status"], 503);
     assert_eq!(item["routing_attempts"][1]["status"], 200);
     assert!(item["routing_attempts"][0]["elapsed_ms"].is_number());
+    let last = &item["routing_attempts"][1];
+    assert_eq!(page["accounts"][0]["latency_ms"].as_f64(), last["elapsed_ms"].as_f64());
+    assert_eq!(page["accounts"][0]["ttft_ms"].as_f64(), last["ttft_ms"].as_f64());
     assert_eq!(page["accounts"][0]["cache_samples"], 1);
     assert_eq!(page["accounts"][0]["cache_percent"].as_f64(), Some(20.0));
     let store = app.usage.as_ref().unwrap();
+    for (q, expected) in [
+        ("503", 1),
+        ("200", 1),
+        ("429", 0),
+        ("cache", 0),
+        ("failure", 0),
+        ("unavailable", 0),
+        (item["session_id"].as_str().unwrap(), 1),
+        (item["logical_request_id"].as_str().unwrap(), 1),
+        (last["attempt_id"].as_str().unwrap(), 1),
+    ] {
+        let found = store.requests(store::RequestQuery { q: q.to_owned(), ..Default::default() }).await.unwrap();
+        assert_eq!(found["total"], expected, "search for {q}");
+    }
     let records = store.details(store::Query::default()).await.unwrap();
     for route in item["routing_attempts"].as_array().unwrap() {
         assert!(route["attempt_id"].is_string());
@@ -532,6 +549,27 @@ async fn request_history_keeps_only_safe_attempts_across_restarts() {
     ] {
         assert!(!raw.contains(private), "{private}");
     }
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn request_history_status_search_ignores_token_counts_and_times() {
+    use crate::{
+        ir::{Format, Usage},
+        proxy::Tracker,
+    };
+    let dir = Directory::new();
+    let app = App::new(config(&dir, "http://127.0.0.1:9", false), dir.0.join("config.yaml"));
+    let store = app.usage.as_ref().unwrap();
+    for (status, input) in [(200, 14290), (429, 1)] {
+        let mut tracker = Tracker::new(&app, Format::Claude, false, "http", "claude-sonnet-5-5");
+        tracker.finish(status, &Usage { input, ..Default::default() }, None);
+    }
+    store.flush().await.unwrap();
+    let found = store.requests(store::RequestQuery { q: "429".into(), ..Default::default() }).await.unwrap();
+    assert_eq!(found["total"], 1);
+    assert_eq!(found["outcomes"], json!({"failed":1}));
+    assert_eq!(found["items"][0]["status"], 429);
     store.shutdown().await.unwrap();
 }
 
