@@ -1577,7 +1577,7 @@ async fn native_turn(
     match error {
         Some((s, m)) => tracker.finish(s, &usage, Some(m)),
         None => {
-            acct.record_ok_for(tracker.epoch);
+            acct.record_ok_for(tracker.epoch, &model);
             tracker.finish(200, &usage, None)
         }
     }

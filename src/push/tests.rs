@@ -368,7 +368,7 @@ fn a_used_up_account_is_not_an_error_once_its_limit_renews() {
     account.exhaust("claude-sonnet-5-5", Utc::now() + Span::hours(1), spent);
     assert_eq!(kinds(), ["quota"]);
     // The limit renewed and no request has reached the account since.
-    account.exhaust("claude-sonnet-5-5", Utc::now() - Span::seconds(1), spent);
+    account.expire_pauses_for_test();
     assert!(kinds().is_empty(), "a renewed limit is not an account error");
     assert_eq!(account.snapshot()["last_error"], Value::Null);
     account.rate_limit("claude-sonnet-5-5", Utc::now() - Span::seconds(1), "429: slow down");

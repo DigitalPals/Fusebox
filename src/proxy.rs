@@ -1082,6 +1082,7 @@ impl Tracker {
             && let Some(a) = &self.acct
         {
             if let Some(message) = &self.log.error
+                && names_a_limit(status)
                 && quota_exhausted(a, &self.log.model, status, message)
             {
                 mark_quota_exhausted(a, self.epoch, &self.log.model, &reqwest::header::HeaderMap::new(), message);
@@ -1577,10 +1578,11 @@ fn xai_free_usage_exhausted(provider: Provider, body: &str) -> bool {
 /// A 429 is also used for burst limits. Move a pinned task only when quota
 /// headers or an explicit provider error confirm subscription exhaustion.
 pub fn quota_exhausted(acct: &Account, model: &str, status: u16, body: &str) -> bool {
-    if acct.exhausted_until(model).is_some() {
+    // A refused token is a problem of its own, whatever the quota.
+    if status != 401 && acct.exhausted_until(model).is_some() {
         return true;
     }
-    if status != 429 && status != 402 {
+    if !names_a_limit(status) {
         return false;
     }
     if status == 429 && xai_free_usage_exhausted(acct.provider, body) {
@@ -1606,6 +1608,13 @@ pub fn quota_exhausted(acct: &Account, model: &str, status: u16, body: &str) -> 
     ]
     .iter()
     .any(|s| b.contains(s))
+}
+
+/// Whether an answer with this status can say how long a limit lasts. Any other failure of
+/// an account whose quota is spent is taken for that (`quota_exhausted`), but its
+/// Retry-After, say an overloaded server's, is no wait for the quota.
+pub fn names_a_limit(status: u16) -> bool {
+    matches!(status, 402 | 429)
 }
 
 /// Codex answers "Codex is at capacity, please try again later" with a 429 when OpenAI
@@ -2022,9 +2031,7 @@ fn bench_stalled(
         acct.stall_for(epoch, model, Utc::now() + Duration::minutes(STALL_PAUSE_MINUTES), message);
         true
     } else {
-        if let Some(mut st) = acct.attempt_state(epoch) {
-            st.set_error(message);
-        }
+        acct.attempt_error(epoch, message, None);
         false
     }
 }
@@ -2193,10 +2200,17 @@ pub fn mark_quota_exhausted(
 ) {
     let xai_free = xai_free_usage_exhausted(acct.provider, body);
     let default_wait = if xai_free { Duration::hours(24) } else { Duration::minutes(5) };
-    let until = acct
-        .exhausted_until(model)
-        .or_else(|| if xai_free { xai_free_usage_reset_after(headers, body) } else { reset_after(headers, body) })
-        .unwrap_or_else(|| Utc::now() + default_wait);
+    // The usage window and the refusals of overlapping requests can each name a wait: the
+    // longest holds. OpenAI being short of servers meanwhile is no wait for the quota.
+    let running = acct.exhausted_until(model);
+    let named = if xai_free {
+        xai_free_usage_reset_after(headers, body)
+    } else if running.is_some() && at_capacity(429, body) {
+        None
+    } else {
+        claude_per_minute_until(acct.provider, headers, body).or_else(|| reset_after(headers, body))
+    };
+    let until = running.max(named).unwrap_or_else(|| Utc::now() + default_wait);
     let reason = format!("subscription quota exhausted: {}", error_message(body));
     if acct.provider == Provider::Antigravity
         && acct.watch.is_none()
@@ -2221,7 +2235,7 @@ fn observe_quota_value(acct: &Account, epoch: AttemptEpoch, model: &str, v: &Val
     let error = if v["response"]["error"].is_object() { &v["response"]["error"] } else { &v["error"] };
     if error.is_object() {
         let status = v["status"].as_u64().unwrap_or(429) as u16;
-        if quota_exhausted(acct, model, status, &error.to_string()) {
+        if names_a_limit(status) && quota_exhausted(acct, model, status, &error.to_string()) {
             mark_quota_exhausted(acct, epoch, model, &reqwest::header::HeaderMap::new(), &error.to_string());
         }
     }
@@ -2413,10 +2427,9 @@ fn bearer(headers: &[(String, String)]) -> Option<&str> {
     value.strip_prefix("Bearer ")
 }
 
-fn backoff(acct: &Account, epoch: AttemptEpoch) -> chrono::DateTime<Utc> {
-    let Some(mut st) = acct.attempt_state(epoch) else { return Utc::now() };
-    st.strikes = st.strikes.saturating_add(1);
-    let secs = (30u64 << (st.strikes - 1).min(6)).min(30 * 60);
+fn backoff(acct: &Account, epoch: AttemptEpoch, model: &str) -> chrono::DateTime<Utc> {
+    let Some(strikes) = acct.strike(epoch, model) else { return Utc::now() };
+    let secs = (30u64 << (strikes - 1).min(6)).min(30 * 60);
     Utc::now() + Duration::seconds(secs as i64)
 }
 
@@ -4451,7 +4464,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 return Reply::Error(status, body);
             }
             if quota_exhausted(&acct, &model, status, &text) {
-                mark_quota_exhausted(&acct, epoch, &model, &headers, &text);
+                if names_a_limit(status) {
+                    mark_quota_exhausted(&acct, epoch, &model, &headers, &text);
+                }
                 if let (Some((claim, resets)), Some(until)) =
                     (claimed_limit(&acct, &headers), acct.cooling_until(&model))
                 {
@@ -4532,8 +4547,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     // Quota exhaustion was handled above; this is a rate limit. A per-minute
                     // limit waits its own short Retry-After and names no subscription window.
                     let per_minute = claude_per_minute_until(provider, &headers, &text);
-                    let until =
-                        per_minute.or_else(|| reset_after(&headers, &text)).unwrap_or_else(|| backoff(&acct, epoch));
+                    let until = per_minute
+                        .or_else(|| reset_after(&headers, &text))
+                        .unwrap_or_else(|| backoff(&acct, epoch, &model));
                     acct.rate_limit_for(epoch, &model, until, &format!("429: {msg}"));
                     if per_minute.is_none()
                         && let Some((claim, resets)) = claimed_limit(&acct, &headers)
@@ -4980,7 +4996,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             last_error = Some((504, formats::error_body(call.format, 504, &msg)));
             continue;
         }
-        acct.record_ok_for(epoch);
+        acct.record_ok_for(epoch, &model);
         let account = acct.label.clone();
         let req = Arc::new(memo.parsed.take().unwrap_or_default());
 
