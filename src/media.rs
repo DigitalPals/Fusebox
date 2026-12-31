@@ -34,10 +34,27 @@ pub type Outcome = Result<Value, (u16, Value)>;
 struct MediaError {
     status: u16,
     body: Value,
-    request_fault: bool,
+    failure: MediaFailure,
+}
+
+#[derive(PartialEq)]
+enum MediaFailure {
+    Upstream,
+    Request,
+    UnreadableSuccess,
 }
 
 impl MediaError {
+    fn rejected(status: u16, body: Value, request_fault: bool) -> Self {
+        Self { status, body, failure: if request_fault { MediaFailure::Request } else { MediaFailure::Upstream } }
+    }
+
+    // A generation may have been billed even when we couldn't read or convert it.
+    fn unreadable(reason: &str) -> Self {
+        let (status, body) = fail(502, format!("{reason} (outcome unknown, request was not retried)"));
+        Self { status, body, failure: MediaFailure::UnreadableSuccess }
+    }
+
     fn into_pair(self) -> (u16, Value) {
         (self.status, self.body)
     }
@@ -45,7 +62,7 @@ impl MediaError {
 
 impl From<(u16, Value)> for MediaError {
     fn from((status, body): (u16, Value)) -> Self {
-        Self { status, body, request_fault: false }
+        Self { status, body, failure: MediaFailure::Upstream }
     }
 }
 
@@ -323,7 +340,7 @@ async fn send_checked(
         let text = crate::proxy::read_bounded_error_body(resp).await.unwrap_or_default();
         if crate::proxy::ambiguous_upstream_status(status) {
             let (_, body) = crate::proxy::ambiguous_upstream_error(Format::Chat, status, &text, true);
-            return Err(MediaError { status, body, request_fault: false });
+            return Err(MediaError { status, body, failure: MediaFailure::Upstream });
         }
         let cf_1010 = crate::proxy::cloudflare_signature_block(status, &text);
         let request_fault = cf_1010 || crate::proxy::request_scoped_status(acct.provider, status);
@@ -345,7 +362,7 @@ async fn send_checked(
         if cf_1010 && let Some(err) = error.get_mut("error").and_then(Value::as_object_mut) {
             err.insert("code".into(), "unauthorized_client".into());
         }
-        return Err(MediaError { status, body: error, request_fault });
+        return Err(MediaError::rejected(status, error, request_fault));
     }
     Ok(resp)
 }
@@ -363,7 +380,7 @@ async fn read_json_checked(resp: reqwest::Response) -> MediaOutcome {
         }
         if crate::proxy::ambiguous_upstream_status(status) {
             let (_, body) = crate::proxy::ambiguous_upstream_error(Format::Chat, status, &text, true);
-            return Err(MediaError { status, body, request_fault: false });
+            return Err(MediaError { status, body, failure: MediaFailure::Upstream });
         }
         let cf_1010 = crate::proxy::cloudflare_signature_block(status, &text);
         let request_fault = cf_1010 || status == 405;
@@ -371,10 +388,10 @@ async fn read_json_checked(resp: reqwest::Response) -> MediaOutcome {
         if cf_1010 && let Some(err) = error.get_mut("error").and_then(Value::as_object_mut) {
             err.insert("code".into(), "unauthorized_client".into());
         }
-        return Err(MediaError { status, body: error, request_fault });
+        return Err(MediaError::rejected(status, error, request_fault));
     }
-    let text = resp.text().await.unwrap_or_default();
-    serde_json::from_str(&text).map_err(|_| MediaError::from(fail(502, "upstream returned invalid JSON")))
+    let bytes = resp.bytes().await.map_err(|_| MediaError::unreadable("upstream response read failed"))?;
+    serde_json::from_slice(&bytes).map_err(|_| MediaError::unreadable("upstream returned invalid JSON"))
 }
 
 // ---------------------------------------------------------------------- images
@@ -474,29 +491,32 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
                     return Some(MediaError {
                         status,
                         body: formats::error_body(Format::Chat, status, &msg),
-                        request_fault: false,
+                        failure: MediaFailure::Upstream,
                     });
+                }
+                if !images.is_empty() {
+                    return Some(MediaError::unreadable("upstream failed after generating an image"));
                 }
                 let cf_1010 = crate::proxy::cloudflare_signature_block(status, &msg);
                 let mut body = formats::error_body(Format::Chat, status, &msg);
                 if cf_1010 && let Some(err) = body.get_mut("error").and_then(Value::as_object_mut) {
                     err.insert("code".into(), "unauthorized_client".into());
                 }
-                return Some(MediaError { status, body, request_fault: status == 400 || cf_1010 });
+                return Some(MediaError::rejected(status, body, status == 400 || cf_1010));
             }
             _ => {}
         }
         None
     };
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| MediaError::from(fail(502, format!("upstream stream error: {e}"))))?;
+        let chunk = chunk.map_err(|_| MediaError::unreadable("upstream image stream read failed"))?;
         for ev in dec.push(&chunk) {
             if let Some(err) = handle(ev.event.as_deref(), &ev.data, &mut images) {
                 return Err(err);
             }
         }
         if dec.failed() {
-            return Err(MediaError::from(fail(502, crate::sse::LIMIT_ERROR)));
+            return Err(MediaError::unreadable(crate::sse::LIMIT_ERROR));
         }
     }
     for ev in dec.finish() {
@@ -505,10 +525,10 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
         }
     }
     if dec.failed() {
-        return Err(MediaError::from(fail(502, crate::sse::LIMIT_ERROR)));
+        return Err(MediaError::unreadable(crate::sse::LIMIT_ERROR));
     }
     if images.is_empty() {
-        return Err(MediaError::from(fail(502, "the upstream did not return an image")));
+        return Err(MediaError::unreadable("the upstream did not return an image"));
     }
     let revised = meta.as_object_mut().and_then(|m| m.remove("revised_prompt"));
     let mut out = images_response(images, body, meta);
@@ -560,7 +580,7 @@ async fn imagen(app: &App, acct: &Account, headers: &HeaderMap, model: &str, bod
         })
         .collect();
     if images.is_empty() {
-        return Err(MediaError::from(fail(502, "Imagen returned no images (the prompt may have been filtered)")));
+        return Err(MediaError::unreadable("Imagen returned no images (the prompt may have been filtered)"));
     }
     Ok(images_response(images, body, json!({})))
 }
@@ -643,7 +663,7 @@ async fn gemini_image(
         images.extend(extract_gemini_images(&v));
     }
     if images.is_empty() {
-        return Err(MediaError::from(fail(502, "the model answered without an image")));
+        return Err(MediaError::unreadable("the model answered without an image"));
     }
     Ok(images_response(images, body, json!({})))
 }
@@ -775,16 +795,20 @@ where
                 tracker.finish(200, &usage, None);
                 return Ok(v);
             }
-            Err(MediaError { status, body, request_fault }) => {
+            Err(MediaError { status, body, failure }) => {
                 tracker.attempt_result(status, None);
                 tracker.observe_wire(&body);
                 if let Some(c) = tracker.usage_tap() {
                     c.headers(&HeaderMap::new(), status);
                 }
                 let msg = error_message(&body.to_string());
-                if crate::proxy::ambiguous_upstream_status(status) {
+                if failure == MediaFailure::UnreadableSuccess || crate::proxy::ambiguous_upstream_status(status) {
                     let failure =
-                        crate::diagnostics::Failure::classified(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME);
+                        crate::diagnostics::Failure::classified(if failure == MediaFailure::UnreadableSuccess {
+                            crate::diagnostics::UPSTREAM_RESULT_UNKNOWN
+                        } else {
+                            crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME
+                        });
                     tracker.diagnostic_failure(failure.clone());
                     tracing::warn!(
                         request_id = tracker.request_id(),
@@ -792,13 +816,13 @@ where
                         status,
                         failure_kind = failure.kind,
                         kind,
-                        "upstream timed out with unknown outcome; answering without a retry"
+                        "upstream outcome unknown, answering without a retry"
                     );
                     acct.attempt_error(tracker.epoch, format!("{status}: {msg}"), None);
                     tracker.finish(status, &Usage::default(), Some(msg));
                     return Err((status, body));
                 }
-                if request_fault || crate::proxy::request_scoped_status(acct.provider, status) {
+                if failure == MediaFailure::Request || crate::proxy::request_scoped_status(acct.provider, status) {
                     tracker.not_the_accounts_failure();
                     tracker.finish(status, &Usage::default(), Some(msg));
                     return Err((status, body));
@@ -973,8 +997,8 @@ pub async fn video_status(app: Arc<App>, headers: HeaderMap, id: String) -> Outc
         match rb.send().await {
             Ok(r) => match read_json_checked(r).await {
                 Ok(v) => return Ok(v),
-                Err(MediaError { status, body, request_fault }) => {
-                    if request_fault
+                Err(MediaError { status, body, failure }) => {
+                    if failure != MediaFailure::Upstream
                         || crate::proxy::request_scoped_status(acct.provider, status)
                         || crate::proxy::ambiguous_upstream_status(status)
                     {
@@ -1281,14 +1305,14 @@ mod tests {
         *mode.lock() = "spoof";
         let err = send_checked(&app, &acct, &format!("{origin}/responses"), &[], &json!({})).await.unwrap_err();
         assert_eq!(err.status, 500);
-        assert!(!err.request_fault);
+        assert!(err.failure == MediaFailure::Upstream);
 
         // 3. Redirects (3xx) are bounded and turned into 502 instead of parsed as success JSON.
         *mode.lock() = "redirect";
         let resp = app.http.for_account(&acct).post(format!("{origin}/responses")).send().await.unwrap();
         let err = read_json_checked(resp).await.unwrap_err();
         assert_eq!(err.status, 502);
-        assert!(!err.request_fault);
+        assert!(err.failure == MediaFailure::Upstream);
 
         // 4. Codex image SSE `image_content_policy_violation` returns 400 with zero failover or cooldown.
         for a in app.pool.all() {
@@ -1321,7 +1345,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ambiguous_524_and_504_never_replay_media_or_compact_while_ordinary_failover_works() {
+    async fn unknown_outcomes_never_replay_media_or_compact_while_ordinary_failover_works() {
         use axum::response::IntoResponse;
 
         let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1336,6 +1360,8 @@ mod tests {
                 async move {
                     calls.lock().push(("primary".into(), path));
                     match *mode.lock() {
+                        "invalid_json" => "{".into_response(),
+                        "empty" => axum::http::StatusCode::NO_CONTENT.into_response(),
                         "cf_524_html" => (
                             axum::http::StatusCode::from_u16(524).unwrap(),
                             [(axum::http::header::CONTENT_TYPE, "text/html")],
@@ -1399,8 +1425,8 @@ mod tests {
         };
         let app = App::new(cfg, "/nonexistent/config.yaml".into());
 
-        // 1. HTTP 524 and HTML 504 never fail over across accounts for image generate, edit, or compact.
-        for (case, want_status) in [("cf_524_html", 524), ("504_html", 504)] {
+        // 1. Neither timeouts nor unreadable successes can safely fail over.
+        for (case, want_status) in [("cf_524_html", 524), ("504_html", 504), ("invalid_json", 502), ("empty", 502)] {
             *mode.lock() = case;
             for kind in ["gen", "edit", "compact"] {
                 calls.lock().clear();
@@ -1433,7 +1459,15 @@ mod tests {
                 assert!(!msg.contains("<!DOCTYPE") && !msg.contains("<html"), "{case}/{kind} leaked HTML: {msg}");
                 let log = app.stats.recent.lock().back().cloned().unwrap();
                 assert_eq!(log.status, want_status);
-                assert_eq!(log.failure_kind, Some(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME));
+                assert_eq!(crate::diagnostics::request_outcome(&log), "unknown");
+                assert_eq!(
+                    log.failure_kind,
+                    Some(if want_status == 502 {
+                        crate::diagnostics::UPSTREAM_RESULT_UNKNOWN
+                    } else {
+                        crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME
+                    })
+                );
             }
         }
 
@@ -1473,6 +1507,15 @@ mod tests {
         assert_eq!(calls.lock().len(), 1, "codex image SSE 524 replayed");
         let msg = body["error"]["message"].as_str().unwrap_or_default();
         assert!(msg.contains("outcome unknown") && !msg.contains("<html"), "{msg}");
+
+        calls.lock().clear();
+        *mode.lock() = "empty";
+        let (status, body) =
+            images(app.clone(), HeaderMap::new(), json!({"model":"gpt-image-2","prompt":"synthetic"}), false)
+                .await
+                .unwrap_err();
+        assert_eq!(status, 502, "{body}");
+        assert_eq!(calls.lock().len(), 1, "empty image stream replayed");
 
         server.abort();
     }

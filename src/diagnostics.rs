@@ -124,6 +124,9 @@ pub fn cause_chain(error: &(dyn Error + 'static)) -> Vec<&'static str> {
 /// the request reached the upstream and may still be running, so the outcome is unknown.
 pub const UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME: &str = "upstream_timeout_unknown_outcome";
 
+/// The provider accepted the request, but we couldn't recover its result.
+pub const UPSTREAM_RESULT_UNKNOWN: &str = "upstream_result_unknown";
+
 pub fn failure_kind(status: u16, message: Option<&str>) -> Option<&'static str> {
     if status < 400 {
         return None;
@@ -173,7 +176,7 @@ pub(crate) fn request_outcome(log: &crate::state::RequestLog) -> &'static str {
         "cancelled"
     } else if log.status < 400 {
         "success"
-    } else if log.failure_kind == Some(UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME) {
+    } else if matches!(log.failure_kind, Some(UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME | UPSTREAM_RESULT_UNKNOWN)) {
         "unknown"
     } else {
         "failed"
