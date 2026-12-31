@@ -1,7 +1,8 @@
 name: Client compatibility
 
 # Daily reports; each Monday one quiet, consolidated compatibility review, and an issue when a
-# newer Rust is out.
+# newer Rust is out. Every run also puts the Claude Code and Codex releases under review through
+# Fusebox, against a synthetic provider (docs/client-compatibility.md, "Native runs").
 on:
   schedule:
     - cron: "17 6 * * 0,2-6"
@@ -15,7 +16,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: client-compatibility
@@ -26,20 +26,74 @@ concurrency:
 # Fork pull requests, and everything while the BEAST_RUNNERS variable is "off", use
 # GitHub-hosted runners. The Beast runners' job hook rejects any other event as well.
 jobs:
+  # Runs programs downloaded the same day, so it can write nothing, and no step after the
+  # first has a token. The run itself has no network.
+  native:
+    runs-on: ${{ vars.BEAST_RUNNERS != 'off' && (contains(fromJSON('["push","workflow_dispatch","schedule"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","beast-fusebox"]') || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Find the releases to review
+        id: releases
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          targets=$(python3 .github/scripts/client_versions.py --targets)
+          echo "targets=$targets" | tee -a "$GITHUB_OUTPUT"
+          echo "rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.releases.outputs.rust }}
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+      - name: Build Fusebox
+        run: cargo build --locked
+      - name: Run each release through Fusebox
+        env:
+          TARGETS: ${{ steps.releases.outputs.targets }}
+        run: |
+          # Self-hosted runners put Cargo's target directory outside the checkout.
+          target_dir=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+          python3 scripts/client-compat.py --targets "$TARGETS" --fusebox "$target_dir/debug/fusebox" --report native-results
+      - name: Keep the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-results
+          path: native-results/
+          if-no-files-found: ignore
+
   check:
+    needs: native
+    # A release that fails, or that could not be run, still belongs in the report.
+    if: ${{ !cancelled() }}
     runs-on: ${{ vars.BEAST_RUNNERS != 'off' && (contains(fromJSON('["push","workflow_dispatch","schedule"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","beast-fusebox"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       UPDATE_ISSUES: ${{ (github.event_name == 'workflow_dispatch' && inputs.update_issues) || github.event.schedule == '17 6 * * 1' }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        # Without results the report says that nothing was run.
+        continue-on-error: true
+        with:
+          name: native-results
+          path: native-results
       - name: Check upstream client compatibility reviews
         run: |
           if [ "$UPDATE_ISSUES" = "true" ]; then
-            python3 .github/scripts/client_versions.py --update-issues
+            python3 .github/scripts/client_versions.py --native-results native-results --update-issues
           else
-            python3 .github/scripts/client_versions.py
+            python3 .github/scripts/client_versions.py --native-results native-results
           fi
       # Fusebox stays on the Rust in rust-toolchain.toml; this says when a newer one is out.
       - name: Check for a newer Rust

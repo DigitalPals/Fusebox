@@ -87,6 +87,13 @@ Google embedding chunks run sequentially by default. `embeddings.concurrency` en
 
 JSON API requests and multipart image edits support `Content-Encoding: gzip` or `zstd`, as well as uncompressed bodies. Authentication runs before decompression; both compressed and decoded bodies are limited to 256 MiB. Unsupported or stacked encodings return 415, malformed compressed bodies return 400, and oversized bodies return 413. Encoding and JSON validation failures appear in request statistics and logs without a provider attempt.
 
+## Request history and session assignments
+
+These endpoints require management access.
+
+- `POST /api/usage/requests` accepts a JSON filter. For example, `{"q":"claude","outcome":"retried"}` finds retries. `GET` accepts the same query parameters. Optional fields are `q` (up to 128 bytes), `account` (account id), `since` (start time in Unix milliseconds), `before` (the previous page’s `next` cursor) and `outcome` (`success`, `failed`, `unknown`, `cancelled`, `shutdown` or `retried`). The latest 50 matching completions appear in `items`. Each includes a routing timeline with usage attempt IDs when available. `total`, `outcomes`, `accounts` and `failures` summarize matches across pages. `dropped` counts known history losses since startup. See [retention and coverage](dashboard.md#activity).
+- `GET /api/accounts/{id}/activity` returns the current sessions. Pass one or more of their opaque `assignment` values in `{"assignments":["…"]}` to `POST /api/accounts/{id}/sessions/release`. To release all, pass every assignment shown. The response counts `released`, `active` and `changed` sessions. Stale selections cannot release newer assignments. The endpoint returns 409 if none still match.
+
 ## Usage forecast
 
 `GET /api/usage/forecast?timezone=Europe/Amsterdam` says where usage is heading: today's cost by midnight, this month's cost, each named client's month and budget, and what every subscription limit likely has left when it resets. It takes the management key, like the other `/api/usage` reads; days and hours are those of `timezone` (UTC without one, 400 for an unknown one). Money is in nanodollars at API list prices, and `so_far` matches `/api/usage/dashboard` for the same day or month.

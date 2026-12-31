@@ -144,6 +144,7 @@ pub fn normalize(doc: &mut Yaml) -> Vec<String> {
     lift(doc, &["access", "api-keys"], "api-keys", true);
     lift(doc, &["server", "host"], "host", true);
     lift(doc, &["server", "port"], "port", true);
+    lift(doc, &["server", "shutdown-timeout"], "shutdown-timeout", true);
     lift(doc, &["server", "tls"], "tls", true);
     lift(doc, &["management", "secret-key"], "management-key", true);
     lift(doc, &["management", "allow-remote"], "management-allow-remote", true);

@@ -205,6 +205,7 @@ const SETTING_GROUPS = [
     return [
       text(['host'], 'Address Fusebox listens on', '127.0.0.1 is for this computer only; 0.0.0.0 also lets other computers in.', 'bind address host listen', { restart: true, private: true, placeholder: '127.0.0.1' }),
       number(['port'], 'Port', '', '', 'bind', { min: 1, max: 65535, restart: true }),
+      number(['shutdown-timeout'], 'Wait for requests at shutdown', 's', '0 ends requests immediately. The last second is for recording usage. Set your service stop timeout higher.', 'shutdown drain restart', { min: 0, max: 3600 }),
       onOff(['tls', 'enable'], 'HTTPS', 'For your tools and this dashboard. It needs a certificate.', 'tls ssl', { restart: true }),
       text(['tls', 'cert'], 'Certificate file', '', 'tls certificate path', { on: tls, wide: true, private: true, placeholder: '/etc/fusebox/cert.pem' }),
       text(['tls', 'key'], 'Private key file', '', 'tls private key path', { on: tls, wide: true, private: true, placeholder: '/etc/fusebox/key.pem' }),

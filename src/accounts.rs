@@ -488,13 +488,16 @@ struct AccountError {
     message: String,
     /// Temporary upstream failures and pauses stop being current at this deadline.
     until: Option<DateTime<Utc>>,
-    /// Set when the problem is only a pause (spent quota or a rate limit): it ends
-    /// with that pause instead of waiting for a request to succeed.
+    /// The pause this error describes. A stall may stay visible after its deadline.
     pause: Option<ErrorPause>,
+    /// Its place in the account's order (`AccountState::order`): that of the attempt that
+    /// failed, so an older attempt can neither clear nor replace it.
+    order: u64,
 }
 
 #[derive(Debug, Clone)]
 struct ErrorPause {
+    deadline: DateTime<Utc>,
     quota: bool,
     /// The paused model, as the cooldown is keyed ("*" = every model).
     model: String,
@@ -645,12 +648,35 @@ pub struct LimitClaim {
     resets: DateTime<Utc>,
 }
 
-/// Captured once per upstream attempt. Polls supersede readings, but only
-/// a reset or a different credential supersedes an explicit refusal.
+/// Captured once per upstream attempt. Polls supersede readings, but only a reset, a
+/// different credential or a recovery ([`PauseMark`]) supersedes an explicit refusal.
 #[derive(Clone, Copy, Default)]
 pub struct AttemptEpoch {
     pub quota: u64,
     reset: u64,
+    /// When it was sent, in the account's order (`AccountState::order`).
+    order: u64,
+}
+
+/// Which attempts a model's latest pause outdates. Answers to requests sent together
+/// arrive in any order, so one sent before a pause can bring its own refusal after the
+/// pause has ended and the model serves again.
+#[derive(Debug, Clone, Copy, Default)]
+struct PauseMark {
+    /// The last attempt sent before the pause ended.
+    sent: u64,
+    /// The same, once an attempt sent after the pause succeeded: refusals of attempts up
+    /// to this one are old news.
+    recovered: Option<u64>,
+}
+
+/// Puts a wait on `key`, unless a longer one already runs there: that one stays and is returned.
+fn keep_longest(pauses: &mut HashMap<String, DateTime<Utc>>, key: &str, until: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let running = pauses.get(key).copied().filter(|t| *t > until && *t > Utc::now());
+    if running.is_none() {
+        pauses.insert(key.to_string(), until);
+    }
+    running
 }
 
 #[derive(Debug, Default)]
@@ -680,6 +706,10 @@ pub struct AccountState {
     /// Confirmed subscription exhaustion, distinct from temporary rate limits. A
     /// banked reset or a fresh usage poll clears it; sessions move off it.
     pub quota_cooldowns: HashMap<String, DateTime<Utc>>,
+    /// Counts this account's attempts and errors, in the order they came. It never falls.
+    order: u64,
+    /// For each paused model ("*" = whole account), which attempts its pause outdates.
+    pause_marks: HashMap<String, PauseMark>,
     pub quota_epoch: u64,
     pub reset_epoch: u64,
     /// Fingerprint bound to the quota and attribution under this same lock.
@@ -696,6 +726,8 @@ pub struct AccountState {
     /// Foreground attempts cancel an idle-window preflight or pending send.
     pub window_starter_cancel: Option<Arc<tokio_util::sync::CancellationToken>>,
     pub strikes: u32,
+    /// `order` at the last strike: attempts sent before it neither add one nor clear it.
+    struck: u64,
     /// A refresh token the token endpoint refused for good.
     pub refresh_hold: Option<RefreshHold>,
     /// Sign in with ChatGPT's own renewal state, kept apart from `refresh_hold` so either
@@ -734,6 +766,7 @@ impl AccountState {
         self.reset_epoch += 1;
         self.cooldowns.clear();
         self.quota_cooldowns.clear();
+        self.pause_marks.clear();
         self.limit_pauses.clear();
         self.limit_claims.clear();
         self.stall_pauses.clear();
@@ -757,6 +790,7 @@ impl AccountState {
         self.latency.clear();
         self.cooldowns.clear();
         self.quota_cooldowns.clear();
+        self.pause_marks.clear();
         self.models_etag = None;
         self.banked_resets = None;
         self.reset_watch.clear();
@@ -814,28 +848,94 @@ impl AccountState {
     /// While Google or Anthropic (`account_on_hold`) holds the account out, that hold is
     /// the error shown: what to do matters more than a passing failure.
     pub fn set_error(&mut self, message: impl Into<String>) {
-        if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
-            return;
-        }
-        self.last_error = Some(AccountError {
-            id: uuid::Uuid::new_v4().to_string(),
-            message: message.into(),
-            until: None,
-            pause: None,
-        });
+        self.order += 1;
+        self.show_error(self.order, message.into(), None, None);
     }
 
     /// A recent upstream failure, without requiring another inference to clear it.
+    #[cfg(test)]
     pub fn set_temporary_error(&mut self, message: impl Into<String>, until: DateTime<Utc>) {
+        self.order += 1;
+        self.show_error(self.order, message.into(), Some(until), None);
+    }
+
+    fn show_error(&mut self, order: u64, message: String, until: Option<DateTime<Utc>>, pause: Option<ErrorPause>) {
         if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
             return;
         }
-        self.last_error = Some(AccountError {
-            id: uuid::Uuid::new_v4().to_string(),
-            message: message.into(),
-            until: Some(until),
-            pause: None,
-        });
+        self.last_error = Some(AccountError { id: uuid::Uuid::new_v4().to_string(), message, until, pause, order });
+    }
+
+    /// Shows a failed attempt's error, unless a newer attempt's error is current. That one
+    /// makes way only for a longer pause covering the same model, including an account-wide pause.
+    fn show_failure(
+        &mut self,
+        epoch: AttemptEpoch,
+        message: String,
+        until: Option<DateTime<Utc>>,
+        pause: Option<ErrorPause>,
+    ) {
+        let now = Utc::now();
+        let current = self.last_error.as_ref().filter(|e| e.until.is_none_or(|t| t > now));
+        if let Some(newer) = current.filter(|e| e.order > epoch.order) {
+            let prolonged = newer.pause.as_ref().zip(pause.as_ref()).is_some_and(|(previous, next)| {
+                next.deadline > previous.deadline
+                    && (previous.model == next.model || previous.model == "*" || next.model == "*")
+            });
+            if !prolonged {
+                return;
+            }
+        }
+        self.show_error(epoch.order, message, until, pause);
+    }
+
+    /// Quota readings can clear a quota pause early, so keep the two kinds
+    /// independently. Only the longest active wait supplies the displayed error.
+    fn show_pause(&mut self, epoch: AttemptEpoch, key: &str, until: DateTime<Utc>, message: &str, limit: Option<bool>) {
+        let now = Utc::now();
+        let longest = [key, "*"]
+            .into_iter()
+            .flat_map(|k| [self.cooldowns.get(k), self.quota_cooldowns.get(k)])
+            .flatten()
+            .copied()
+            .filter(|t| *t > now)
+            .max()
+            .unwrap_or(until);
+        if longest > until && self.last_error(now).is_some() {
+            return;
+        }
+        // If that error was dismissed, an unrelated new refusal can only
+        // explain its own pause. In particular a 15s burst limit cannot borrow
+        // a weekly quota deadline, which a later quota reading could clear.
+        let quota = limit == Some(true);
+        let matching = if quota { &self.quota_cooldowns } else { &self.cooldowns };
+        let deadline = matching.get(key).copied().unwrap_or(until);
+        let pause = ErrorPause { deadline, quota, model: key.to_string() };
+        self.show_failure(epoch, message.to_string(), limit.map(|_| deadline), Some(pause));
+    }
+
+    /// Notes that `key` is paused now: every attempt sent so far was sent before it ends.
+    fn mark_pause(&mut self, key: &str) {
+        let order = self.order;
+        self.pause_marks.entry(key.to_string()).or_default().sent = order;
+    }
+
+    /// Pauses `key`, for whatever is not spent quota. Returns the longer wait that already
+    /// ran there, which then stays in force with its kind.
+    fn pause(&mut self, key: &str, until: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.mark_pause(key);
+        let kept = keep_longest(&mut self.cooldowns, key, until);
+        if kept.is_none() {
+            self.limit_pauses.remove(key);
+            self.stall_pauses.remove(key);
+        }
+        kept
+    }
+
+    /// Pauses `key` for spent quota, as [`Self::pause`] does for the rest.
+    fn pause_quota(&mut self, key: &str, until: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.mark_pause(key);
+        keep_longest(&mut self.quota_cooldowns, key, until)
     }
 
     /// Clears the error shown. Google's hold, if any, shows again: only dismissing
@@ -849,7 +949,9 @@ impl AccountState {
     fn show_google_hold(&mut self) {
         let Some(text) = self.google_hold.as_ref().map(|h| h.error_text()) else { return };
         let id = uuid::Uuid::new_v4().to_string();
-        self.last_error = Some(AccountError { id: id.clone(), message: text, until: None, pause: None });
+        self.order += 1;
+        self.last_error =
+            Some(AccountError { id: id.clone(), message: text, until: None, pause: None, order: self.order });
         if let Some(hold) = self.google_hold.as_mut() {
             hold.error_id = Some(id);
         }
@@ -901,19 +1003,6 @@ impl AccountState {
     /// The refusal pausing the whole account now: still running, and still the account-wide pause.
     fn live_refusal(&self, now: DateTime<Utc>) -> Option<&Refusal> {
         self.refusal.as_ref().filter(|r| r.until > now && self.cooldowns.get("*") == Some(&r.until))
-    }
-
-    fn pause_error(&mut self, message: &str, quota: bool, model: &str, until: DateTime<Utc>) {
-        if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
-            return;
-        }
-        let pause = Some(ErrorPause { quota, model: model.to_string() });
-        self.last_error = Some(AccountError {
-            id: uuid::Uuid::new_v4().to_string(),
-            message: message.to_string(),
-            until: Some(until),
-            pause,
-        });
     }
 
     /// Ends a spent-quota error early once nothing keeps that model paused for quota,
@@ -1054,6 +1143,13 @@ pub(crate) enum Availability {
     Paused,
     NoModels,
     WatchOnly,
+}
+
+#[derive(PartialEq)]
+enum PauseKind {
+    Limit,
+    Stall,
+    Other,
 }
 
 pub struct Account {
@@ -1359,7 +1455,10 @@ impl Account {
         quota_model: &str,
     ) -> Option<DateTime<Utc>> {
         if st.quota_refreshing {
-            return Some(now + chrono::Duration::seconds(30));
+            // A quota reset cannot end a permission block or a stall. Keep
+            // longer independent waits when comparing accounts in the pool.
+            let check = now + chrono::Duration::seconds(30);
+            return Some(self.non_limit_pause(st, model, now).map_or(check, |(until, _)| until.max(check)));
         }
         // A used-up quota window counts as a cooldown, so we don't wait for the 429.
         let spent = st
@@ -1457,9 +1556,19 @@ impl Account {
         claim: &'static str,
         resets: DateTime<Utc>,
     ) {
-        let Some(mut st) = self.quota_attempt_state(epoch) else { return };
+        let Some(mut st) = self.quota_attempt_state(epoch, model) else { return };
         let now = Utc::now();
         st.limit_claims.retain(|_, named| named.until > now);
+        // The limit behind a longer pause still running is the one to tell of, and of two
+        // behind the same pause the one that resets last.
+        let running = |t: DateTime<Utc>| [&st.cooldowns, &st.quota_cooldowns].iter().any(|m| m.get(model) == Some(&t));
+        if st
+            .limit_claims
+            .get(model)
+            .is_some_and(|named| (named.until, named.resets) > (until, resets) && running(named.until))
+        {
+            return;
+        }
         st.limit_claims.insert(model.to_string(), LimitClaim { until, claim, resets });
     }
 
@@ -1489,7 +1598,7 @@ impl Account {
 
     #[cfg(test)]
     pub fn record_ok(&self) {
-        self.record_ok_for(self.attempt_epoch());
+        self.record_ok_for(self.attempt_epoch(), "*");
     }
 
     #[cfg(test)]
@@ -1513,13 +1622,22 @@ impl Account {
     }
 
     pub fn attempt_epoch(&self) -> AttemptEpoch {
-        let st = self.state.lock();
-        AttemptEpoch { quota: st.quota_epoch, reset: st.reset_epoch }
+        let now = Utc::now();
+        let mut st = self.state.lock();
+        let st = &mut *st;
+        st.order += 1;
+        // Sent into a running pause (after waiting for a slot, say): before it ended, too.
+        for (key, mark) in &mut st.pause_marks {
+            if [&st.cooldowns, &st.quota_cooldowns].iter().any(|m| m.get(key).is_some_and(|t| *t > now)) {
+                mark.sent = st.order;
+            }
+        }
+        AttemptEpoch { quota: st.quota_epoch, reset: st.reset_epoch, order: st.order }
     }
 
     /// Check and write under the same lock as the reset. This does not gate
     /// usage accounting or credential rejection, both of which must still run.
-    pub fn attempt_state(&self, epoch: AttemptEpoch) -> Option<parking_lot::MutexGuard<'_, AccountState>> {
+    fn attempt_state(&self, epoch: AttemptEpoch) -> Option<parking_lot::MutexGuard<'_, AccountState>> {
         let st = self.state.lock();
         (st.reset_epoch == epoch.reset).then_some(st)
     }
@@ -1528,24 +1646,55 @@ impl Account {
     /// replace the error of a newer attempt after a reset.
     pub fn attempt_error(&self, epoch: AttemptEpoch, message: impl Into<String>, until: Option<DateTime<Utc>>) {
         let Some(mut st) = self.attempt_state(epoch) else { return };
-        match until {
-            Some(until) => st.set_temporary_error(message, until),
-            None => st.set_error(message),
-        }
+        st.show_failure(epoch, message.into(), until, None);
+    }
+
+    /// Whether the attempt was sent before a pause on `key` that has ended, with an attempt
+    /// sent since then served: its own refusal says nothing about the account now. Without
+    /// that success nothing shows the account is back, and a refusal still counts.
+    fn outdated(&self, st: &AccountState, epoch: AttemptEpoch, key: &str) -> bool {
+        st.pause_marks.iter().any(|(paused, mark)| {
+            mark.recovered.is_some_and(|sent| epoch.order <= sent)
+                && (paused == key || (paused != "*" && self.matches_cooldown_key(paused, key)))
+        })
+    }
+
+    /// [`Self::attempt_state`] for an attempt that may still pause `key`.
+    fn pausing_attempt_state(
+        &self,
+        epoch: AttemptEpoch,
+        key: &str,
+    ) -> Option<parking_lot::MutexGuard<'_, AccountState>> {
+        self.attempt_state(epoch).filter(|st| !self.outdated(st, epoch, key) && !self.account_on_hold_locked(st))
     }
 
     /// During a banked claim, an attempt already waiting for a slot can
     /// start. Its quota is uncertain, but unrelated refusals still count.
-    fn quota_attempt_state(&self, epoch: AttemptEpoch) -> Option<parking_lot::MutexGuard<'_, AccountState>> {
-        self.attempt_state(epoch).filter(|st| !st.quota_refreshing)
+    fn quota_attempt_state(
+        &self,
+        epoch: AttemptEpoch,
+        model: &str,
+    ) -> Option<parking_lot::MutexGuard<'_, AccountState>> {
+        self.pausing_attempt_state(epoch, model).filter(|st| !st.quota_refreshing)
     }
 
-    pub fn exhaust_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
-        let Some(mut st) = self.quota_attempt_state(epoch) else { return };
-        if !self.account_on_hold_locked(&st) {
-            st.quota_cooldowns.insert(model.to_string(), until);
-            st.pause_error(reason, true, model, until);
+    /// Counts a refusal that named no wait, and returns how many came in a row. Requests
+    /// already under way at the last one failed along with it: a burst counts once.
+    pub fn strike(&self, epoch: AttemptEpoch, model: &str) -> Option<u32> {
+        let mut st = self.pausing_attempt_state(epoch, model)?;
+        if st.strikes == 0 || epoch.order > st.struck {
+            st.strikes = st.strikes.saturating_add(1);
+            st.struck = st.order;
         }
+        Some(st.strikes)
+    }
+
+    /// Pauses a model for spent quota. As with every pause here, a longer one already
+    /// running on it stays.
+    pub fn exhaust_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
+        let Some(mut st) = self.quota_attempt_state(epoch, model) else { return };
+        st.pause_quota(model, until);
+        st.show_pause(epoch, model, until, reason, Some(true));
     }
 
     /// Cools `model` and every sibling model sharing its Antigravity quota family on this
@@ -1577,34 +1726,29 @@ impl Account {
                 siblings.push(candidate);
             }
         }
-        let Some(mut st) = self.quota_attempt_state(epoch) else { return };
-        if !self.account_on_hold_locked(&st) {
-            for sibling in siblings {
-                let slot = st.quota_cooldowns.entry(sibling).or_insert(until);
-                *slot = (*slot).max(until);
-            }
-            st.pause_error(reason, true, model, until);
+        let Some(mut st) = self.quota_attempt_state(epoch, model) else { return };
+        st.pause_quota(model, until);
+        for sibling in &siblings[1..] {
+            st.pause_quota(sibling, until);
         }
+        st.show_pause(epoch, model, until, reason, Some(true));
     }
 
     /// Pauses the account (or one model) for a problem that stays shown until a
     /// request succeeds, such as a sign-in or permission problem (stalls use `stall`).
     pub fn cool(&self, model: Option<&str>, until: DateTime<Utc>, reason: &str) {
-        self.cool_locked(&mut self.state.lock(), model.unwrap_or("*"), until, reason);
+        let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
+        st.pause(model.unwrap_or("*"), until);
+        st.set_error(reason);
     }
 
     pub fn cool_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
-        let Some(mut st) = self.attempt_state(epoch) else { return };
-        self.cool_locked(&mut st, model, until, reason);
-    }
-
-    fn cool_locked(&self, st: &mut AccountState, key: &str, until: DateTime<Utc>, reason: &str) {
-        if self.account_on_hold_locked(st) {
-            return;
-        }
-        st.cooldowns.insert(key.to_string(), until);
-        st.limit_pauses.remove(key);
-        st.set_error(reason);
+        let Some(mut st) = self.pausing_attempt_state(epoch, model) else { return };
+        st.pause(model, until);
+        st.show_pause(epoch, model, until, reason, None);
     }
 
     /// Keeps `upstream` off an account its provider says doesn't offer it, until its
@@ -1628,44 +1772,43 @@ impl Account {
     /// Pauses a model whose upstream sent nothing before the first-token deadline, so its
     /// next requests go to another account. The error stays until a request succeeds.
     pub fn stall_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
-        let Some(mut st) = self.attempt_state(epoch) else { return };
-        if self.account_on_hold_locked(&st) {
-            return;
-        }
+        let Some(mut st) = self.pausing_attempt_state(epoch, model) else { return };
         let now = Utc::now();
         st.stall_pauses.retain(|_, t| *t > now);
-        st.cooldowns.insert(model.to_string(), until);
-        st.limit_pauses.remove(model);
-        st.stall_pauses.insert(model.to_string(), until);
-        st.set_error(reason);
+        let kept = st.pause(model, until);
+        if kept.is_none() {
+            st.stall_pauses.insert(model.to_string(), until);
+        }
+        st.show_pause(epoch, model, until, reason, None);
     }
 
     /// Pauses a model for a rate limit; the error ends with the pause.
     pub fn rate_limit_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
-        let Some(mut st) = self.attempt_state(epoch) else { return };
-        if self.account_on_hold_locked(&st) {
-            return;
-        }
+        let Some(mut st) = self.pausing_attempt_state(epoch, model) else { return };
         let now = Utc::now();
         st.limit_pauses.retain(|_, t| *t > now);
-        st.cooldowns.insert(model.to_string(), until);
-        st.limit_pauses.insert(model.to_string(), until);
-        st.limit_claims.remove(model);
-        st.pause_error(reason, false, model, until);
+        let kept = st.pause(model, until);
+        if kept.is_none() {
+            st.limit_pauses.insert(model.to_string(), until);
+            if !st.limit_claims.get(model).is_some_and(|claim| {
+                claim.until >= until && claim.until > now && st.quota_cooldowns.get(model) == Some(&claim.until)
+            }) {
+                st.limit_claims.remove(model);
+            }
+        }
+        st.show_pause(epoch, model, until, reason, Some(false));
     }
 
     /// Pauses the whole account for a refusal only its owner can fix, such as a used-up
     /// API credit balance. Requests meanwhile get the provider's answer (`refusal`); the
     /// error ends with the pause.
     pub fn refuse_for(&self, epoch: AttemptEpoch, until: DateTime<Utc>, reason: &str, status: u16, message: &str) {
-        let Some(mut st) = self.attempt_state(epoch) else { return };
-        if self.account_on_hold_locked(&st) {
-            return;
+        let Some(mut st) = self.pausing_attempt_state(epoch, "*") else { return };
+        let kept = st.pause("*", until);
+        if kept.is_none() {
+            st.refusal = Some(Refusal { until, status, message: message.to_string(), reason: reason.to_string() });
         }
-        st.cooldowns.insert("*".into(), until);
-        st.limit_pauses.remove("*");
-        st.refusal = Some(Refusal { until, status, message: message.to_string(), reason: reason.to_string() });
-        st.pause_error(reason, false, "*", until);
+        st.show_pause(epoch, "*", until, reason, Some(false));
     }
 
     /// The refusal pausing the whole account, while it does: status and message. It is kept
@@ -1675,42 +1818,81 @@ impl Account {
         st.live_refusal(Utc::now()).map(|r| (r.status, r.message.clone()))
     }
 
-    /// Whether only rate limits, spent quota or a quota check keep `model` off this account,
-    /// so its return is a wait a client may be told. A sign-in or permission pause (`cool`)
-    /// is not one, nor is a refusal or a stalled upstream (`stall`). All share `cooldowns` with rate limits:
-    /// a rate limit is the deadline `rate_limit` recorded in `limit_pauses`.
-    pub fn paused_by_limit(&self, model: &str) -> bool {
-        let st = self.state.lock();
-        let now = Utc::now();
+    fn non_limit_pause(
+        &self,
+        st: &AccountState,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> Option<(DateTime<Utc>, PauseKind)> {
         st.cooldowns
             .iter()
-            .filter(|(key, _)| self.matches_cooldown_key(key, model))
-            .all(|(key, t)| *t <= now || st.limit_pauses.get(key) == Some(t))
+            .filter_map(|(key, deadline)| {
+                if *deadline <= now
+                    || !self.matches_cooldown_key(key, model)
+                    || st.limit_pauses.get(key) == Some(deadline)
+                {
+                    return None;
+                }
+                let kind = if st.stall_pauses.get(key) == Some(deadline) { PauseKind::Stall } else { PauseKind::Other };
+                Some((*deadline, kind))
+            })
+            .max_by_key(|(until, kind)| (*until, *kind == PauseKind::Other))
     }
 
-    /// Whether a stalled upstream (`stall`) keeps `model` off this account, with nothing
-    /// but rate limits or spent quota besides: a short wait that is no rate limit.
-    pub fn paused_by_stall(&self, model: &str) -> bool {
+    /// The longest wait supplies the reason. A quota check uses a synthetic
+    /// wait, so it must not change an independent block into a rate limit.
+    fn governing_pause(&self, model: &str) -> PauseKind {
+        let quota_model = self.resolve(model).unwrap_or_else(|| model.to_owned());
         let st = self.state.lock();
         let now = Utc::now();
-        let live: Vec<(&str, DateTime<Utc>)> = st
-            .cooldowns
-            .iter()
-            .filter(|(key, t)| **t > now && self.matches_cooldown_key(key, model))
-            .map(|(k, t)| (k.as_str(), *t))
-            .collect();
-        let stalled = |key: &str, t: DateTime<Utc>| st.stall_pauses.get(key) == Some(&t);
-        let limited = |key: &str, t: DateTime<Utc>| st.limit_pauses.get(key) == Some(&t);
-        live.iter().any(|&(k, t)| stalled(k, t)) && live.iter().all(|&(k, t)| stalled(k, t) || limited(k, t))
+        if let Some((deadline, kind)) = self.non_limit_pause(&st, model, now)
+            && (st.quota_refreshing || self.cooling_until_locked(&st, now, model, &quota_model) == Some(deadline))
+        {
+            return kind;
+        }
+        PauseKind::Limit
+    }
+
+    pub fn paused_by_limit(&self, model: &str) -> bool {
+        self.governing_pause(model) == PauseKind::Limit
+    }
+
+    pub fn paused_by_stall(&self, model: &str) -> bool {
+        self.governing_pause(model) == PauseKind::Stall
     }
 
     pub fn quota_epoch(&self) -> u64 {
         self.state.lock().quota_epoch
     }
 
-    pub fn record_ok_for(&self, epoch: AttemptEpoch) {
+    /// An attempt on `model` succeeded. That ends the strikes and the error of the attempts
+    /// sent before it, never those of a newer one, and shows that a pause which ended
+    /// before it was sent is really over. It ends no pause itself.
+    pub fn record_ok_for(&self, epoch: AttemptEpoch, model: &str) {
+        // Antigravity's families share their quota, so one of a family speaks for all.
+        let family = (self.provider == Provider::Antigravity && self.watch.is_none())
+            .then(|| self.resolve(model).unwrap_or_else(|| model.to_string()));
         let Some(mut st) = self.attempt_state(epoch) else { return };
-        st.strikes = 0;
+        let mut recovered = None;
+        for (key, mark) in &mut st.pause_marks {
+            if mark.sent < epoch.order
+                && (self.matches_cooldown_key(key, model)
+                    || family.as_ref().is_some_and(|own| crate::antigravity::same_quota_family(own, key)))
+            {
+                mark.recovered = mark.recovered.max(Some(mark.sent));
+                recovered = recovered.max(Some(mark.sent));
+            }
+        }
+        // A pause of the whole account is over for this model, not yet for the others.
+        if recovered.is_some() && st.pause_marks.get(model).is_none_or(|mark| mark.recovered < recovered) {
+            st.pause_marks.entry(model.to_string()).or_default().recovered = recovered;
+        }
+        if epoch.order > st.struck {
+            st.strikes = 0;
+        }
+        if st.last_error.as_ref().is_some_and(|error| error.order > epoch.order) {
+            return;
+        }
         // Serving on until the access token expires doesn't end the need to sign in again.
         let holding = st.refresh_hold.as_ref().filter(|hold| match &*self.cred.read() {
             Credential::OAuth(o) => hold.applies(o),
@@ -1860,8 +2042,11 @@ impl Account {
             }
         }
         drop(cred);
-        st.cooldowns.insert("*".to_string(), cool_until);
+        // A longer pause stays, but it is the credential that is refused now: not a wait a
+        // client may be told, nor the provider's answer about credit.
+        st.pause("*", cool_until);
         st.limit_pauses.remove("*");
+        st.refusal = None;
         st.set_error(reason);
         true
     }
@@ -1872,16 +2057,23 @@ impl Account {
         let pauses = st.pauses(now);
         let cooldowns: BTreeMap<&str, String> = pauses.iter().map(|(k, (t, _))| (k.as_str(), t.to_rfc3339())).collect();
         let kinds: BTreeMap<&str, &str> = pauses.iter().map(|(k, (_, kind))| (k.as_str(), *kind)).collect();
+        let mut token_refresh = Value::Null;
         let (kind, expires, email, account_on_hold) = match &*self.cred.read() {
             Credential::OAuth(o) if o.raw.contains_key("service_account") => {
                 ("service-account", None, o.email.clone(), false)
             }
-            Credential::OAuth(o) => (
-                "oauth",
-                o.expires_at.map(|t| t.to_rfc3339()),
-                o.email.clone(),
-                st.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold && h.applies(o)),
-            ),
+            Credential::OAuth(o) => {
+                // A watch-only account has no sign-in here to renew.
+                if self.watch.is_none() {
+                    token_refresh = crate::oauth::renewal_view(self.provider, &st, o, now);
+                }
+                (
+                    "oauth",
+                    o.expires_at.map(|t| t.to_rfc3339()),
+                    o.email.clone(),
+                    st.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold && h.applies(o)),
+                )
+            }
             Credential::ApiKey { .. } => ("api-key", None, None, false),
         };
         let mut out = serde_json::json!({
@@ -1904,6 +2096,7 @@ impl Account {
             "last_error_until": st.last_error.as_ref().and_then(|e| e.until).filter(|t| *t > now),
             "last_used": st.last_used.map(|t| t.to_rfc3339()),
             "expires_at": expires,
+            "token_refresh": token_refresh,
             "counters": st.counters,
             "priority": self.priority,
             "quota": st.quota,
@@ -2790,6 +2983,7 @@ impl Pool {
                         concurrency: st.concurrency.clone(),
                         cooldowns: st.cooldowns.clone(),
                         quota_cooldowns: st.quota_cooldowns.clone(),
+                        order: st.order,
                         quota_epoch: st.quota_epoch,
                         reset_epoch: st.reset_epoch,
                         identity_epoch: st.identity_epoch,
@@ -3457,7 +3651,10 @@ impl Pool {
                 if let Some(r) = c.refusal.as_ref().filter(|r| r.until > now && st.cooldowns.get("*") == Some(&r.until))
                 {
                     if st.last_error.is_none() {
-                        st.pause_error(&r.reason, false, "*", r.until);
+                        st.order += 1;
+                        let (order, pause) =
+                            (st.order, ErrorPause { deadline: r.until, quota: false, model: "*".into() });
+                        st.show_error(order, r.reason.clone(), Some(r.until), Some(pause));
                     }
                     st.refusal = Some(r.clone());
                 }
@@ -3530,6 +3727,10 @@ fn smart_score(a: &Account, upstream: &str, cfg: &Config, session_load: &HashMap
 fn least_used_score(a: &Account, model: &str) -> f64 {
     a.state.lock().quota.pressure(model).unwrap_or(crate::quota::UNKNOWN)
 }
+
+#[cfg(test)]
+#[path = "pause_order_tests.rs"]
+mod pause_order_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3864,6 +4065,11 @@ mod tests {
         acct.exhaust(model, later, "subscription quota exhausted: try again later");
         assert_eq!(acct.snapshot()["last_error"], "subscription quota exhausted: try again later");
         assert_eq!(at(later), None, "the error ends when the limit renews");
+        // Reading the future error does not advance the account's clock. A
+        // shorter rate limit only takes over after the quota has really expired.
+        acct.rate_limit(model, now + chrono::Duration::seconds(15), "429: slow down");
+        assert_eq!(at(now).as_deref(), Some("subscription quota exhausted: try again later"));
+        acct.expire_pauses_for_test();
         acct.rate_limit(model, now + chrono::Duration::seconds(15), "429: slow down");
         assert_eq!(at(now).as_deref(), Some("429: slow down"));
         assert_eq!(at(now + chrono::Duration::seconds(15)), None);

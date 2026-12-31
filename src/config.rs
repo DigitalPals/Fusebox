@@ -11,6 +11,8 @@ pub struct Config {
     /// Interface to bind. Use 0.0.0.0 to expose on the network (set api-keys first).
     pub host: String,
     pub port: u16,
+    /// Seconds to drain in-flight requests on shutdown, including the final recording second.
+    pub shutdown_timeout: u64,
     /// Directory holding OAuth credential files. Compatible with CLIProxyAPI.
     pub auth_dir: String,
     /// Keys clients must send (Authorization: Bearer, x-api-key or x-goog-api-key).
@@ -528,6 +530,7 @@ impl Default for Config {
         Self {
             host: default_host(),
             port: 8317,
+            shutdown_timeout: 10,
             auth_dir: DEFAULT_AUTH_DIR.into(),
             api_keys: vec![],
             named_clients: vec![],
@@ -600,6 +603,7 @@ const TEMPLATE: &str = r#"# Fusebox configuration. Changes are picked up automat
 
 host: "127.0.0.1"          # use 0.0.0.0 to expose on your network (add named-clients first!)
 port: 8317
+shutdown-timeout: 10       # seconds to finish requests at shutdown, 0 to end them immediately
 auth-dir: "~/.fusebox"      # OAuth credentials (CLIProxyAPI's files work too)
 
 # Shared keys from before named clients: any tool may send them. With neither these nor
@@ -900,6 +904,7 @@ impl Config {
         let explicit = doc.get("auth-dir").is_some_and(|v| !v.is_null());
         let mut cfg: Config = serde_json::from_value(doc).context("invalid config")?;
         cfg.ignored = ignored;
+        anyhow::ensure!(cfg.shutdown_timeout <= 3600, "shutdown-timeout must be between 0 and 3600 seconds");
         cfg.prompt_cache.validate().map_err(anyhow::Error::msg)?;
         cfg.stream_limits.validate().map_err(anyhow::Error::msg)?;
         cfg.embeddings.validate().map_err(anyhow::Error::msg)?;
@@ -1257,6 +1262,16 @@ mod tests {
         ] {
             let err = parse(&clients).unwrap_err().to_string();
             assert!(err.contains(problem), "{err}");
+        }
+    }
+
+    #[test]
+    fn shutdown_wait_accepts_both_config_layouts_and_bounds() {
+        assert_eq!(Config::parse("port: 8317").unwrap().shutdown_timeout, 10);
+        assert_eq!(Config::parse("server: { shutdown-timeout: 60 }").unwrap().shutdown_timeout, 60);
+        assert_eq!(Config::parse("shutdown-timeout: 0").unwrap().shutdown_timeout, 0);
+        for bad in ["-1", "3601", "1.5"] {
+            assert!(Config::parse(&format!("shutdown-timeout: {bad}")).is_err());
         }
     }
 

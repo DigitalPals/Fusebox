@@ -121,9 +121,9 @@ function privateText(text) {
 // Why it failed or stopped, or that it moved: the line under a row that isn't plain.
 function errLineText(r) {
   if (r.status === 499) return cancellationText(r);
-  return r.error && r.status >= 400 ? privateText(r.error) : '';
+  return r.error && r.status >= 400 ? privateText(r.error) : failureText(r.failure_kind);
 }
-const statusText = (r) => (isErr(r) ? 'Failed' : r.status === 499 ? 'Cancelled' : 'Done');
+const statusText = (r) => (r.failure_kind === 'server_shutdown' ? 'Shutdown' : isErr(r) ? 'Failed' : r.status === 499 ? 'Cancelled' : 'Done');
 const statusCls = (r) => (isErr(r) ? 'err' : r.status === 499 ? 'dim' : '');
 const statusCell = (r) => `<span class="${statusCls(r)}"${r.status === 499 ? ` title="${esc(cancellationText(r))}"` : ''}><span>${statusText(r)}</span>${isErr(r) ? ` <span class="mono">${esc(r.status)}</span>` : ''}</span>`;
 
@@ -136,7 +136,13 @@ const goneAccount = (label) => (S.private && label && !/^\S*[@…]\S*$/.test(lab
 const reqAcctName = (r) => (accountOf(r) ? acctLabel(accountOf(r)) : goneAccount(r.account));
 const reqEndpoint = (r) => (r.transport === 'images' ? '/v1/images' : r.transport === 'video' ? '/v1/videos' : ENDPOINT[r.client] || '') + (r.transport === 'ws' ? ' (websocket)' : '');
 // The time today, with the day before it for any other day.
-const reqTime = (r) => (new Date(r.ts).toDateString() === new Date().toDateString() ? clock(r.ts) : `${weekday(r.ts)} ${hm(r.ts)}`);
+const reqTime = (r) => {
+  const when = new Date(r.ts), now = new Date();
+  if (when.toDateString() === now.toDateString()) return clock(r.ts);
+  if (r.id >= 0) return `${weekday(r.ts)} ${hm(r.ts)}`;
+  const year = when.getFullYear() === now.getFullYear() ? '' : ' ' + when.getFullYear();
+  return `${UsageTools.localTimeText(r.ts, 'monthDay')}${year} ${hm(r.ts)}`;
+};
 
 // ---------------------------------------------------------------- the list
 
@@ -145,7 +151,7 @@ function textMatches(r) {
   if (!q) return true;
   const acct = accountOf(r);
   const attempts = (r.routing_attempts || []).flatMap((a) => [a.account, a.previous_account, a.reason, routingReason(a.reason)]);
-  return [r.model, r.account, acct && acctLabel(acct), acct && provName(acct), r.provider, r.client, CLIENT[r.client], r.client_app, String(r.status), r.error,
+  return [r.model, r.account, acct && acctLabel(acct), acct && provName(acct), r.provider, r.client, CLIENT[r.client], r.client_app, r.client_version, r.failure_kind, String(r.status), r.error,
     r.source?.ip, r.source?.login, r.key_label,
     r.session_id, r.session_source, statusText(r), r.routing_strategy, r.routing_reason, routingReason(r.routing_reason),
     r.routing_warning, ...(ROUTING_WARNING[r.routing_warning] || []), ...attempts,
@@ -164,7 +170,7 @@ const requestFilter = (r) => (!S.reqAcc || (r.account_id || accountOf(r)?.id) ==
 let pausedRequests = null;
 const heldRequests = () => (S.paused && pausedRequests) || S.requests;
 const visibleRequests = () => (S.paused && !pausedRequests ? S.requests.slice(S.pending) : heldRequests()).filter(requestFilter);
-const CHIPS = { all: () => true, errors: isErr, cancelled: (r) => r.status === 499, rerouted: isRerouted };
+const CHIPS = { all: () => true, errors: isErr, cancelled: (r) => r.status === 499 && r.failure_kind !== 'server_shutdown', rerouted: isRerouted };
 const chipFilter = () => CHIPS[S.reqChip] || CHIPS.all;
 const shownRequests = (base = visibleRequests()) => base.filter(chipFilter());
 
@@ -174,7 +180,7 @@ function chipCounts(base) {
   for (const r of base) {
     n.all++;
     if (isErr(r)) n.errors++;
-    if (r.status === 499) n.cancelled++;
+    if (CHIPS.cancelled(r)) n.cancelled++;
     if (isRerouted(r)) n.rerouted++;
   }
   return n;
@@ -205,20 +211,142 @@ function reqToolsHTML(base = visibleRequests()) {
   return `${seg}${chips.length ? `<div class="only-chips">${chips.join('')}</div>` : ''}`;
 }
 
+// Saved results stay separate from the live feed. Negative ids remain stable
+// across restarts without colliding with an in-memory request.
+let savedRequests = null;
+const requestModes = () => `<div class="q-modes"><div class="seg" role="group" aria-label="Request list">
+  <button type="button" data-history="live" aria-pressed="${!savedRequests}">Live</button>
+  <button type="button" data-history="saved" aria-pressed="${!!savedRequests}">Saved history</button></div>
+  <span class="note">${savedRequests ? 'Proxy requests kept with usage history, up to 50,000.' : 'Fusebox remembers the last 300 requests since it started.'}</span></div>`;
+
+function leaveHistory() {
+  savedRequests?.controller?.abort();
+  savedRequests = null;
+}
+
+function showHistory(session = '') {
+  leaveHistory();
+  savedRequests = { q: session, account: '', outcome: '', hours: '', cursors: [null], page: null };
+  render();
+  return loadHistory();
+}
+
+async function loadHistory() {
+  const h = savedRequests;
+  h.controller?.abort();
+  const controller = h.controller = new AbortController();
+  h.error = '';
+  h.page = null;
+  patch('saved-list', historyResultsHTML);
+  try {
+    const body = JSON.stringify({ q: h.q, outcome: h.outcome, account: h.account || null, since: h.since || null, before: h.cursors.at(-1) });
+    const data = await api('/usage/requests', { method: 'POST', body, signal: controller.signal });
+    if (!controller.signal.aborted) h.page = data;
+  } catch (e) {
+    if (!controller.signal.aborted) h.error = e.status === 503 ? 'Usage history is disabled or unavailable.' : 'Could not load request history. Try again.';
+  }
+  if (savedRequests === h && !controller.signal.aborted) patch('saved-list', historyResultsHTML);
+}
+
+const historyProgram = (r) => [r.client_app, r.client_version].filter(Boolean).join(' ');
+const failureText = (code) => (code || '').replaceAll('_', ' ');
+function historyResultsHTML() {
+  const h = savedRequests;
+  if (!h) return '';
+  if (h.error) return `<p class="notice warn" role="alert">${esc(h.error)}</p>`;
+  if (!h.page) return skeletonHTML();
+  const { items, total, accounts, failures, next, dropped, outcomes = {} } = h.page;
+  const counts = Object.entries({ success: 'Done', failed: 'Failed', unknown: 'Unknown result', cancelled: 'Client cancellations', shutdown: 'Server shutdowns' })
+    .filter(([key]) => outcomes[key]).map(([key, label]) => `<span><span>${label}</span> <b>${fmt(outcomes[key])}</b></span>`).join('');
+  const stats = accounts.map((a) => [esc(reqAcctName(a)), fmt(a.requests), ms(a.latency_ms),
+    a.ttft_ms == null ? '—' : ms(a.ttft_ms), a.cache_percent == null ? '—' : esc(a.cache_percent) + '%', fmt(a.cache_samples)]);
+  const problems = failures.map((f) => [esc(f.program), esc(f.provider || '—'), esc(f.model),
+    `${esc(f.status)} · ${esc(failureText(f.failure))}`, fmt(f.count)]);
+  const table = (name, columns, rows, note) => {
+    if (!rows.length) return '';
+    const records = rows.map(([first, ...fields]) => `<tr><th scope="row" data-no-i18n>${first}</th>${fields.map((v, i) =>
+      `<td><span class="q-col" aria-hidden="true">${columns[i + 1]}</span>${v}</td>`).join('')}</tr>`).join('');
+    return `<div class="q-hour">${foldHTML('requests|' + name, name,
+      `<div class="q-summary"><table><thead><tr>${columns.map((c) => `<th scope="col">${c}</th>`).join('')}</tr></thead><tbody>${records}</tbody></table></div><p class="note">${note}</p>`)}</div>`;
+  };
+  return `${dropped ? `<p class="notice warn"><span>History records lost since startup</span> · ${fmt(dropped)}</p>` : ''}
+    ${counts ? `<div class="q-outcomes">${counts}</div>` : ''}
+    ${table('Account performance', ['Account', 'Done', 'Average time', 'First token', 'Cached input', 'Samples'], stats, 'Up to 50 accounts by successful requests. Cache share uses only complete reports with cache counts.')}
+    ${table('Common failures', ['Program', 'Provider', 'Model', 'Failure', 'Requests'], problems, 'Up to 20 groups across all matches. Cancellations and shutdowns are counted separately.')}
+    <div class="q-modes"><span class="note" role="status">${total ? `${(h.cursors.length - 1) * 50 + 1}–${(h.cursors.length - 1) * 50 + items.length} / ${total}` : 'No requests match.'}</span>
+      <div class="actions">${h.cursors.length > 1 ? '<button type="button" class="btn" data-history="newer">Newer</button>' : ''}${next ? '<button type="button" class="btn" data-history="older">Older</button>' : ''}</div></div>
+    ${items.length ? `<div class="card q-list">${items.map(reqRowHTML).join('')}</div>` : ''}`;
+}
+
+function historyHTML() {
+  const h = savedRequests;
+  const choices = (key, label, options) => `<select name="${key}" aria-label="${label}">${options.map(([id, name]) =>
+    `<option value="${esc(id)}"${id === h[key] ? ' selected' : ''}>${esc(name)}</option>`).join('')}</select>`;
+  return `<form class="q-history" id="saved-form">
+    <div class="searchbox">${ICON.search}<label class="sr-only" for="saved-query">Search history</label><input id="saved-query" name="q" type="search" maxlength="128" placeholder="Model, version, status or ID…" value="${esc(h.q)}" autocomplete="off" spellcheck="false"></div>
+    ${choices('outcome', 'Outcome', [['', 'All outcomes'], ['success', 'Done'], ['failed', 'Failed'], ['unknown', 'Unknown result'], ['retried', 'Retried'], ['cancelled', 'Client cancellations'], ['shutdown', 'Server shutdowns']])}
+    ${choices('account', 'Account', [['', 'All accounts'], ...S.accounts.map((a) => [a.id, acctLabel(a)])])}
+    ${choices('hours', 'Period', [['', 'All dates'], ['1', 'Last hour'], ['24', 'Last 24 hours'], ['168', 'Last 7 days']])}
+    <button class="btn" type="submit">Search</button></form>
+    <div class="sec" id="saved-list">${historyResultsHTML()}</div>`;
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('submit', (e) => {
+    if (e.target.id !== 'saved-form' || !savedRequests) return;
+    e.preventDefault();
+    const h = savedRequests;
+    Object.assign(h, Object.fromEntries(new FormData(e.target)), { cursors: [null] });
+    h.since = h.hours ? Date.now() - Number(h.hours) * 3600000 : null;
+    loadHistory();
+  });
+  document.addEventListener('click', (e) => {
+    const button = e.target.closest('[data-history]');
+    if (!button) return;
+    const action = button.dataset.history;
+    if (action === 'session') { closeSide({ route: true }); return showHistory(button.dataset.id); }
+    if (action === 'live') { leaveHistory(); return render(); }
+    if (action === 'saved') return showHistory();
+    const h = savedRequests;
+    if (!h?.page) return;
+    if (action === 'older' && h.page.next) h.cursors.push(h.page.next);
+    else if (action === 'newer' && h.cursors.length > 1) h.cursors.pop();
+    else return;
+    loadHistory();
+  });
+}
+
+function unavailableHTML(snapshot) {
+  if (!snapshot) return '';
+  const labels = { disabled: 'Switched off', sign_in: 'Needs sign-in', refused: 'Provider refusal', stalled: 'Upstream stalled', paused: 'Temporarily paused',
+    checking_quota: 'Checking quota', five_hour: '5-hour quota exhausted', seven_day: 'Weekly quota exhausted', quota: 'Quota exhausted', rate_limit: 'Rate limited', busy: 'At capacity', overloaded: 'Provider overloaded', available: 'Available' };
+  const rows = Object.entries(snapshot.counts).map(([k, count]) => [esc(labels[k] || k), esc(count)]);
+  if (snapshot.earliest_retry) rows.push(['Earliest timed retry', esc(fullResetTime(snapshot.earliest_retry))]);
+  return `<section class="block"><h3>Accounts at failure</h3>${pairsHTML(rows)}</section>`;
+}
+
 // What was searched for may be a name, so turning privacy on empties the field.
 let searchedInPrivate = false;
 function requestsHTML() {
-  if (S.private && !searchedInPrivate) S.filter = '';
+  if (S.private && !searchedInPrivate) {
+    S.filter = '';
+    if (savedRequests?.q) {
+      savedRequests.q = '';
+      savedRequests.cursors = [null];
+      loadHistory();
+    }
+  }
   searchedInPrivate = S.private;
   syncRequestsHash();
+  if (savedRequests) return `<div class="activity-page">${activityHeadHTML('requests')}<section class="sec">${requestModes()}${historyHTML()}</section></div>`;
   const base = visibleRequests();
   return `<div class="activity-page">${activityHeadHTML('requests')}
     <section class="sec">
+      ${requestModes()}
       <div class="q-tools"><div id="req-tools">${reqToolsHTML(base)}</div>
         <div class="q-find"><div class="searchbox">${ICON.search}<label class="sr-only" for="req-filter">Find a request</label><input id="req-filter" type="search" placeholder="Client, model or account…" value="${esc(S.filter)}" autocomplete="off" spellcheck="false"></div><span id="req-pause">${pauseHTML()}</span></div></div>
       <div class="q-hour">${foldHTML('requests|hour', 'Last hour', `<div id="req-hour">${lastOpen.has('requests|hour') ? hourHTML() : ''}</div>`)}</div>
       <div id="req-list">${reqListHTML(base)}</div>
-      <p class="note">Fusebox remembers the last 300 requests since it started.</p>
     </section></div>`;
 }
 
@@ -338,6 +466,7 @@ function requestsHash() {
 // The filter openRequests asked for, until the page it went to picks it up.
 let askedRequests = null;
 function readRequestsHash(query) {
+  leaveHistory();
   const asked = askedRequests;
   askedRequests = null;
   if (asked) { Object.assign(S, asked); return; }
@@ -358,6 +487,7 @@ function syncRequestsHash() {
 // REQ_SHOW, `acc`, `client` and `model` are exact ids (a client's id, or its key's when it
 // has no name), `sess` a conversation's, and `text` goes in the search field.
 function openRequests({ show = 'all', text = '', acc = null, sess = null, client = null, model = null } = {}) {
+  leaveHistory();
   const filter = { reqChip: show, filter: text, reqAcc: acc || null, reqSess: sess || null, reqClient: client || null, reqModel: model || null };
   Object.assign(S, filter);
   if (S.route === 'requests') { syncRequestsHash(); render(); window.scrollTo(0, 0); return; }
@@ -420,7 +550,7 @@ const droppedText = (r) => (r.control_downgrades || []).map((d) => DROPPED_CONTR
 // The requests a panel was opened for. The log keeps only the newest 300, and one that is
 // being read shouldn't close because others arrived.
 const openedRequests = new Map();
-const requestOf = (id) => openedRequests.get(Number(id)) || heldRequests().find((r) => r.id === Number(id)) || null;
+const requestOf = (id) => openedRequests.get(Number(id)) || savedRequests?.page?.items.find((r) => r.id === Number(id)) || heldRequests().find((r) => r.id === Number(id)) || null;
 
 SIDES.request = {
   gone: (id) => !requestOf(id),
@@ -428,7 +558,7 @@ SIDES.request = {
   sub: (id) => {
     const r = requestOf(id);
     const today = new Date(r.ts).toDateString() === new Date().toDateString();
-    return `<span>${today ? 'Today' : esc(dayDate(r.ts))}</span> <span>${esc(clock(r.ts))}</span>${r.client_app ? ` · <span>${esc(r.client_app)}</span>` : ''}`;
+    return `<span>${today ? 'Today' : esc(dayDate(r.ts))}</span> <span>${esc(clock(r.ts))}</span>${r.client_app ? ` · <span>${esc(historyProgram(r))}</span>` : ''}`;
   },
   open: (id) => {
     const r = requestOf(id);
@@ -450,7 +580,7 @@ function requestBodyHTML(id) {
   const client = reqClient(r);
   const err = isErr(r) && errLineText(r);
   const name = `<span data-no-i18n>${esc(reqAcctName(r))}</span>`;
-  const head = isErr(r) ? `<h3 class="err"><span>Failed</span> <span class="mono">${esc(r.status)}</span></h3>` : r.status === 499 ? '<h3>Cancelled</h3>'
+  const head = r.failure_kind === 'server_shutdown' ? '<h3>Shutdown</h3>' : isErr(r) ? `<h3 class="err"><span>Failed</span> <span class="mono">${esc(r.status)}</span></h3>` : r.status === 499 ? '<h3>Cancelled</h3>'
     : `<h3>${reqAcctName(r) ? `<span>Answered by</span> ${name}` : 'Answered'}</h3>`;
   const warning = ROUTING_WARNING[r.routing_warning];
   const refused = isErr(r) && client && /budget|limit/i.test(r.error || '') && !r.account;
@@ -466,10 +596,11 @@ function requestBodyHTML(id) {
   const acts = [
     a ? `<button class="btn" type="button" data-act="open-acc" data-id="${esc(a.id)}">Open the account</button>` : '',
     client ? `<button class="btn" type="button" data-act="open-client" data-id="${esc(client.id)}">${refused ? 'Change the budget' : 'Open the client'}</button>` : '',
-    r.session_id ? `<button class="btn" type="button" data-act="filter-session" data-id="${esc(r.session_id)}">Only this conversation</button>` : '',
+    r.session_id ? `<button class="btn" type="button" ${r.id < 0 ? 'data-history="session"' : 'data-act="filter-session"'} data-id="${esc(r.session_id)}">Only this conversation</button>` : '',
   ].join('');
   const cache = cachePolicyHTML(r);
   return `<div class="side-parts"><section class="block">${head}<p>${esc(whySentence(r))}</p>${err ? `<p class="errbox">${esc(err)}</p>` : ''}</section>
+    ${unavailableHTML(r.unavailable)}
     ${pairsHTML(main)}
     ${acts ? `<div class="actions">${acts}</div>` : ''}
     ${foldHTML('request|route', 'How it was sent', requestRouteHTML(r, warning))}
@@ -482,11 +613,14 @@ function requestAttemptHTML(t, showModel) {
   const transport = { http: 'HTTP', sse: 'HTTP stream', ws: 'WebSocket', connect_rpc: 'Connect RPC' }[t.transport];
   const target = S.private || !t.destination ? '' : t.destination === 'custom' ? 'Custom upstream' : t.destination;
   const failure = { upstream_connect: 'Connection failed', upstream_send: 'Send failed', upstream_stalled: 'Timed out',
-    upstream_empty_completion: 'Empty response', account_busy: 'Account busy', credential_refresh: 'Sign-in failed' }[t.failure];
-  const result = t.status === 499 ? 'Cancelled' : failure || (t.status >= 400 ? 'Failed' : t.status ? 'Done' : '');
-  const detail = [showModel && t.model, transport || (t.status ? 'Before sending' : ''), target, result, t.status]
+    upstream_empty_completion: 'Empty response', account_busy: 'Account busy', upstream_overloaded: 'Provider overloaded', credential_refresh: 'Sign-in failed' }[t.failure];
+  const result = t.failure === 'server_shutdown' ? 'Shutdown' : t.status === 499 ? 'Cancelled' : failure || (t.status >= 400 ? 'Failed' : t.status ? 'Done' : '');
+  const previous = t.previous_account && accountById(t.previous_account);
+  const previousLabel = previous ? acctLabel(previous) : goneAccount(t.previous_account_label);
+  const from = previousLabel && t.previous_account !== t.account_id ? `<span data-no-i18n>${esc(previousLabel)}</span> → ` : '';
+  const detail = [showModel && t.model, transport || (t.status ? 'Before sending' : ''), target, result, t.status, t.elapsed_ms == null ? '' : ms(t.elapsed_ms)]
     .filter(Boolean).map((part) => `<span>${esc(part)}</span>`).join(' · ');
-  return `<li><span data-no-i18n>${esc(label)}</span>${t.reason ? ` <span class="dim">${esc(routingReason(t.reason))}</span>` : ''}
+  return `<li>${from}<span data-no-i18n>${esc(label)}</span>${t.reason ? ` <span class="dim">${esc(routingReason(t.reason))}</span>` : ''}
     ${detail ? `<div class="meta">${detail}</div>` : ''}</li>`;
 }
 
@@ -498,7 +632,8 @@ function requestRouteHTML(r, warning) {
   const count = Math.max(r.attempts || 0, r.routing_attempts?.length || 0);
   const source = r.session_source ? SESSION_SOURCE[r.session_source] : '';
   return `${pairsHTML([
-    ['Program', esc(r.client_app || '')],
+    ['Program', esc(historyProgram(r))],
+    ['Request ID', esc(r.logical_request_id || '')],
     ['API format', esc(CLIENT[r.client] || r.client || '')],
     ['Endpoint', `<span class="mono">${esc(reqEndpoint(r))}</span>`],
     ['Kind', kind],

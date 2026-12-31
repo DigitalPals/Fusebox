@@ -710,7 +710,7 @@ async fn a_reset_invalidates_pending_stream_observers_but_a_poll_allows_new_refu
     account.cool_for(fresh, model, later, "503: embeddings");
     assert_eq!(account.cooling_until(model), Some(later));
     account.rate_limit_for(fresh, model, later, "new limit");
-    account.record_ok_for(stale);
+    account.record_ok_for(stale, model);
     account.attempt_error(stale, "upstream timeout", None);
     account.attempt_error(stale, "old capacity error", Some(later));
     account.rate_limit_for(stale, model, later + Duration::hours(1), "old limit");

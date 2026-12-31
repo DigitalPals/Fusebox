@@ -10,6 +10,8 @@ If a successful response to compaction, image generation or video creation is un
 
 Streams are held back until their first content, at most 5 seconds after they start. A rate limit or overload that arrives inside a successful response before then moves the request to the next account (an Anthropic overload is retried on the same account first, see below), and the client never sees it. A stream that sends nothing at all for `first-token-timeout-seconds` (120 by default) moves too, and that account sits out the model for two minutes. When no other account could take the request, the account gets twice as long and stays in, so the client's retry can reach it again.
 
+Overlapping refusals for one account and model keep the longer active wait. Once a later request confirms recovery, a late failure from before that recovery cannot put the model back on hold. Usage still counts. An explicit permission block (403) or rejection of the current credential (401) still applies even when it arrives late. A successful request cannot clear either restriction. Across accounts, the earliest eligible reset determines when to retry.
+
 Rate limits and used-up limits are kept in `.cooldowns.state` in the auth directory, so a restart doesn't send requests straight back to an account that is sitting out.
 
 A renewal can produce a token that already falls within the next renewal window. Fusebox then waits half its remaining lifetime before trying again, with a minimum of 30 seconds and a maximum of the time left until expiry. A rejected or expired token can renew immediately, subject to the provider's own restrictions.

@@ -253,7 +253,7 @@ fn compression_rejected(status: u16, body: &str) -> bool {
 const CLAUDE_GZIP_MIN_BYTES: usize = 4096;
 
 /// Anthropic's own Messages endpoint. Gateways and other base URLs may not take gzip.
-fn is_official_claude_messages_url(url: &str) -> bool {
+pub(crate) fn is_official_claude_messages_url(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| {
         u.scheme() == "https"
             && u.username().is_empty()
@@ -267,11 +267,7 @@ fn is_official_claude_messages_url(url: &str) -> bool {
 
 /// Whether `acct` targets Anthropic's official API (no custom gateway `base_url`).
 fn uses_official_claude_base(acct: &Account) -> bool {
-    let (_, base, _, _) = upstream::creds(acct);
-    match base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None => true,
-        Some(url) => is_official_claude_messages_url(&format!("{}/v1/messages", url.trim_end_matches('/'))),
-    }
+    upstream::is_anthropic_base(upstream::creds(acct).1.as_deref())
 }
 
 fn uses_official_codex_base(acct: &Account) -> bool {
@@ -661,6 +657,8 @@ impl Tracker {
                 ts: Utc::now(),
                 client: client.as_str(),
                 client_app: None,
+                client_version: None,
+                unavailable: None,
                 source: None,
                 key: None,
                 key_label: None,
@@ -790,6 +788,14 @@ impl Tracker {
     /// with, for the dashboard.
     pub fn client_app(&mut self, headers: &HeaderMap) {
         self.log.client_app = client_app(headers);
+        if let Some((client, version)) = crate::clients::version_of(headers) {
+            self.log.client_app.get_or_insert(if client == crate::clients::CLAUDE_CODE {
+                "Claude Code"
+            } else {
+                "Codex"
+            });
+            self.log.client_version = Some(version);
+        }
         self.log.source = crate::source::Source::from_headers(headers);
         self.log.key = crate::usage::capture::client_id(headers).filter(|k| !k.is_empty()).map(String::from);
         self.log.key_label = self.log.key.as_deref().map(|k| crate::mgmt::client_label(&self.app.cfg(), k));
@@ -851,11 +857,46 @@ impl Tracker {
             self.log.routing_reason = Some(selected.reason);
         }
         self.log.routing_strategy = selected.strategy;
+        Self::close_attempt(&mut self.log, self.attempt_started);
         self.log.routing_attempts.push(RoutingAttempt::selected(selected));
         self.attempt(&selected.account);
         if let Some(c) = self.usage_tap() {
             c.model(&selected.model);
+            if let Some(route) = self.log.routing_attempts.last_mut() {
+                route.attempt_id = c.attempt_id();
+            }
         }
+    }
+
+    fn close_attempt(log: &mut RequestLog, started: Instant) {
+        if log.attempts > 0
+            && let Some(route) = log.routing_attempts.last_mut()
+        {
+            route.elapsed_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+            if route.failure.is_none() {
+                route.failure = route.status.and_then(|s| crate::diagnostics::failure_kind(s, None));
+            }
+        }
+    }
+
+    /// HTTP selects an account before taking a slot. A successful wait is
+    /// part of client latency, not upstream performance. A timeout keeps the
+    /// original timer, so the timeline still shows how long it waited.
+    fn slot_ready(&mut self) {
+        self.attempt_started = Instant::now();
+        if let Some(attempt) = self.log.routing_attempts.last_mut() {
+            attempt.started_at = Utc::now();
+        }
+    }
+
+    /// Neither the slot nor the failed account's timer should span the retry delay.
+    fn before_retry_wait(&mut self) {
+        self.slot = None;
+        Self::close_attempt(&mut self.log, self.attempt_started);
+    }
+
+    pub(crate) fn unavailable(&mut self, scope: &LimitScope) {
+        self.log.unavailable = blocked_accounts(&self.app, &self.log.model, scope, &self.log.routing_attempts);
     }
 
     pub(crate) fn upstream(&mut self, destination: &'static str, transport: &'static str) {
@@ -884,6 +925,9 @@ impl Tracker {
     /// The fallback's request panel shows how the turn reached HTTP, without
     /// changing the per-transport counters or billing an extra attempt.
     pub(crate) fn save_routes(&mut self, recovery: &mut Recovery) {
+        if !self.done {
+            Self::close_attempt(&mut self.log, self.attempt_started);
+        }
         recovery.routes = std::mem::take(&mut self.log.routing_attempts);
     }
 
@@ -934,8 +978,14 @@ impl Tracker {
     }
 
     pub fn first_token(&mut self) {
+        let now = Instant::now();
         if self.log.ttft_ms.is_none() {
-            self.log.ttft_ms = Some(self.started.elapsed().as_millis() as u64);
+            self.log.ttft_ms = Some(now.duration_since(self.started).as_millis() as u64);
+        }
+        if let Some(attempt) = self.log.routing_attempts.last_mut()
+            && attempt.elapsed_ms.is_none()
+        {
+            attempt.ttft_ms.get_or_insert_with(|| now.duration_since(self.attempt_started).as_millis() as u64);
         }
         self.generation_started();
     }
@@ -1055,7 +1105,6 @@ impl Tracker {
         self.load = None;
         self.slot = None;
         self.connected = None;
-        self.app.stats.active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         let usage = if self.log.chunks > 0 { &self.stream_usage } else { usage };
         let (input, output, cache) = crate::state::usage_tokens(usage);
         // Keep a provider refusal even when the pool translated the final
@@ -1066,6 +1115,19 @@ impl Tracker {
         {
             attempt.status = Some(status);
             attempt.failure = self.log.failure_kind;
+        }
+        Self::close_attempt(&mut self.log, self.attempt_started);
+        if status >= 400
+            && status != 499
+            && self.log.unavailable.is_none()
+            && let Some(scope) = &self.limit_scope
+        {
+            self.log.unavailable = blocked_accounts(&self.app, &self.log.model, scope, &self.log.routing_attempts);
+        }
+        if self.log.provider.is_empty()
+            && let Some(provider) = self.log.unavailable.as_ref().and_then(|u| u.provider)
+        {
+            self.log.provider = provider.to_string();
         }
         if let Some(routes) = &self.group_routes {
             routes.lock().clone_from(&self.log.routing_attempts);
@@ -1082,6 +1144,7 @@ impl Tracker {
             && let Some(a) = &self.acct
         {
             if let Some(message) = &self.log.error
+                && names_a_limit(status)
                 && quota_exhausted(a, &self.log.model, status, message)
             {
                 mark_quota_exhausted(a, self.epoch, &self.log.model, &reqwest::header::HeaderMap::new(), message);
@@ -1110,8 +1173,14 @@ impl Tracker {
         }
         self.app.stats.record(&self.log);
         crate::diagnostics::record(&self.log, captured.as_deref(), failure.as_ref());
-        // Queue the observation before dashboards hear of the request, as it always was.
+        if self.logical_final
+            && let Some(store) = &self.app.usage
+        {
+            store.record_request(&self.log, captured.as_deref());
+        }
+        // Queue both records before shutdown can see zero outstanding requests.
         drop(captured);
+        self.app.stats.active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         self.app.broadcast("request", &self.log);
     }
 }
@@ -1577,10 +1646,11 @@ fn xai_free_usage_exhausted(provider: Provider, body: &str) -> bool {
 /// A 429 is also used for burst limits. Move a pinned task only when quota
 /// headers or an explicit provider error confirm subscription exhaustion.
 pub fn quota_exhausted(acct: &Account, model: &str, status: u16, body: &str) -> bool {
-    if acct.exhausted_until(model).is_some() {
+    // A refused token is a problem of its own, whatever the quota.
+    if status != 401 && acct.exhausted_until(model).is_some() {
         return true;
     }
-    if status != 429 && status != 402 {
+    if !names_a_limit(status) {
         return false;
     }
     if status == 429 && xai_free_usage_exhausted(acct.provider, body) {
@@ -1606,6 +1676,13 @@ pub fn quota_exhausted(acct: &Account, model: &str, status: u16, body: &str) -> 
     ]
     .iter()
     .any(|s| b.contains(s))
+}
+
+/// Whether an answer with this status can say how long a limit lasts. Any other failure of
+/// an account whose quota is spent is taken for that (`quota_exhausted`), but its
+/// Retry-After, say an overloaded server's, is no wait for the quota.
+pub fn names_a_limit(status: u16) -> bool {
+    matches!(status, 402 | 429)
 }
 
 /// Codex answers "Codex is at capacity, please try again later" with a 429 when OpenAI
@@ -1876,6 +1953,88 @@ impl LimitScope {
     }
 }
 
+/// Only accounts that could serve this route. Keep the distinction between an
+/// exhausted retry budget and every account being blocked. Sign-in holds and
+/// concurrency limits have no predictable recovery time.
+fn blocked_accounts(
+    app: &App,
+    model: &str,
+    scope: &LimitScope,
+    attempts: &[RoutingAttempt],
+) -> Option<crate::state::Unavailable> {
+    let cfg = app.cfg();
+    let only = scope.only.as_ref();
+    let pinned = scope
+        .pinned
+        .clone()
+        .or_else(|| app.sessions.kept_account(&app.pool, &cfg, model, scope.session.as_deref()?, only));
+    let mut snapshot = crate::state::Unavailable::default();
+    for a in app.pool.all() {
+        if a.watch.is_some()
+            || pinned.as_ref().is_some_and(|id| id != &a.id)
+            || scope.exclude.contains(&a.id)
+            || app.pool.resolve_account(&a, model, only).is_none()
+        {
+            continue;
+        }
+        let disabled = a.state.lock().disabled;
+        let reason = if disabled {
+            "disabled"
+        } else if a.held_out_for(scope.codex_client) {
+            "sign_in"
+        } else if let Some(until) = a.cooling_until(model) {
+            let resolved = a.resolve(model);
+            let quota_model = resolved.as_deref().unwrap_or(model);
+            let (checking, unknown) = {
+                let state = a.state.lock();
+                (state.quota_refreshing, state.quota.reset_unknown(quota_model))
+            };
+            let spent = a.spent_limit(model, until);
+            // The router rechecks these accounts after a short wait. That internal
+            // deadline is no evidence about when the provider will serve again.
+            if !checking && !unknown {
+                let back = spent.map_or(until, |(_, reset)| reset);
+                snapshot.earliest_retry = Some(snapshot.earliest_retry.map_or(back, |at| at.min(back)));
+            }
+            if a.refusal().is_some() {
+                "refused"
+            } else if a.paused_by_stall(model) {
+                "stalled"
+            } else if !a.paused_by_limit(model) {
+                "paused"
+            } else if checking {
+                "checking_quota"
+            } else if spent.is_some() || a.exhausted_until(model).is_some() {
+                let claim =
+                    spent.map(|(name, _)| name).or_else(|| a.state.lock().quota.blocking_window(quota_model, until));
+                match claim {
+                    Some("five_hour") => "five_hour",
+                    Some(name) if name.starts_with("seven_day") => "seven_day",
+                    _ => "quota",
+                }
+            } else {
+                "rate_limit"
+            }
+        } else if let Some("upstream_overloaded") =
+            attempts.iter().rev().find(|r| r.account_id == a.id).and_then(|r| r.failure)
+        {
+            // Capacity is request-specific. It must not put other sessions on hold.
+            "overloaded"
+        } else if a.at_capacity(&cfg) {
+            "busy"
+        } else {
+            "available"
+        };
+        if snapshot.counts.is_empty() {
+            snapshot.provider = Some(a.provider.as_str());
+        } else if snapshot.provider != Some(a.provider.as_str()) {
+            snapshot.provider = None;
+        }
+        *snapshot.counts.entry(reason).or_default() += 1;
+    }
+    snapshot.counts.keys().any(|k| *k != "available").then_some(snapshot)
+}
+
 /// None when an account for `model` is free: the request used up its own choices.
 fn dry_pool(app: &App, model: &str, scope: &LimitScope) -> Option<Dry> {
     let only = scope.only.as_ref();
@@ -1883,7 +2042,7 @@ fn dry_pool(app: &App, model: &str, scope: &LimitScope) -> Option<Dry> {
         .pinned
         .clone()
         .or_else(|| app.sessions.kept_account(&app.pool, &app.cfg(), model, scope.session.as_deref()?, only));
-    let mut paused: Vec<(chrono::DateTime<Utc>, Arc<Account>)> = Vec::new();
+    let mut first: Option<(chrono::DateTime<Utc>, Dry)> = None;
     for a in app.pool.all() {
         let disabled = a.state.lock().disabled;
         // As at selection: a held account is out until a sign-in, not back at some time.
@@ -1895,33 +2054,25 @@ fn dry_pool(app: &App, model: &str, scope: &LimitScope) -> Option<Dry> {
         {
             continue;
         }
-        paused.push((a.cooling_until(model)?, a));
-    }
-    let (until, a) = paused.iter().min_by_key(|(until, _)| *until).cloned()?;
-    Some(match a.refusal() {
-        Some((status, message)) => Dry::Refused(status, message),
-        None if a.paused_by_limit(model) => {
-            let (back, claim) = awaited_limit(model, &paused).unwrap_or((until, None));
-            Dry::Limit(back, claim)
+        let until = a.cooling_until(model)?;
+        // Compare by actual recovery, not by the internal cap on Retry-After.
+        // Keep the reason beside its own deadline so a stall never becomes a 429.
+        let (back, reason) = if let Some((status, message)) = a.refusal() {
+            (until, Dry::Refused(status, message))
+        } else if a.paused_by_limit(model) {
+            let spent = a.spent_limit(model, until);
+            let back = spent.map_or(until, |(_, reset)| reset);
+            (back, Dry::Limit(back, spent.map(|(claim, _)| claim)))
+        } else if a.paused_by_stall(model) {
+            (until, Dry::Stalled(until))
+        } else {
+            (until, Dry::Other)
+        };
+        if first.as_ref().is_none_or(|(earliest, _)| back < *earliest) {
+            first = Some((back, reason));
         }
-        None if a.paused_by_stall(model) => Dry::Stalled(until),
-        None => Dry::Other,
-    })
-}
-
-/// When the first of these accounts is really back for `model`, and the subscription
-/// limit that wait is for, if one is named. An account is back when its limit resets,
-/// which can be long after its pause ends, or at the end of its pause when no limit is
-/// named for it.
-fn awaited_limit(
-    model: &str,
-    paused: &[(chrono::DateTime<Utc>, Arc<Account>)],
-) -> Option<(chrono::DateTime<Utc>, Option<&'static str>)> {
-    let back = paused.iter().map(|(until, a)| match a.spent_limit(model, *until) {
-        Some((claim, resets)) => (resets, Some(claim)),
-        None => (*until, None),
-    });
-    back.min_by_key(|(at, _)| *at)
+    }
+    first.map(|(_, reason)| reason)
 }
 
 /// Whether an account outside `exclude` could take `model` right now.
@@ -2022,9 +2173,7 @@ fn bench_stalled(
         acct.stall_for(epoch, model, Utc::now() + Duration::minutes(STALL_PAUSE_MINUTES), message);
         true
     } else {
-        if let Some(mut st) = acct.attempt_state(epoch) {
-            st.set_error(message);
-        }
+        acct.attempt_error(epoch, message, None);
         false
     }
 }
@@ -2193,10 +2342,17 @@ pub fn mark_quota_exhausted(
 ) {
     let xai_free = xai_free_usage_exhausted(acct.provider, body);
     let default_wait = if xai_free { Duration::hours(24) } else { Duration::minutes(5) };
-    let until = acct
-        .exhausted_until(model)
-        .or_else(|| if xai_free { xai_free_usage_reset_after(headers, body) } else { reset_after(headers, body) })
-        .unwrap_or_else(|| Utc::now() + default_wait);
+    // The usage window and the refusals of overlapping requests can each name a wait: the
+    // longest holds. OpenAI being short of servers meanwhile is no wait for the quota.
+    let running = acct.exhausted_until(model);
+    let named = if xai_free {
+        xai_free_usage_reset_after(headers, body)
+    } else if running.is_some() && at_capacity(429, body) {
+        None
+    } else {
+        claude_per_minute_until(acct.provider, headers, body).or_else(|| reset_after(headers, body))
+    };
+    let until = running.max(named).unwrap_or_else(|| Utc::now() + default_wait);
     let reason = format!("subscription quota exhausted: {}", error_message(body));
     if acct.provider == Provider::Antigravity
         && acct.watch.is_none()
@@ -2221,7 +2377,7 @@ fn observe_quota_value(acct: &Account, epoch: AttemptEpoch, model: &str, v: &Val
     let error = if v["response"]["error"].is_object() { &v["response"]["error"] } else { &v["error"] };
     if error.is_object() {
         let status = v["status"].as_u64().unwrap_or(429) as u16;
-        if quota_exhausted(acct, model, status, &error.to_string()) {
+        if names_a_limit(status) && quota_exhausted(acct, model, status, &error.to_string()) {
             mark_quota_exhausted(acct, epoch, model, &reqwest::header::HeaderMap::new(), &error.to_string());
         }
     }
@@ -2413,10 +2569,9 @@ fn bearer(headers: &[(String, String)]) -> Option<&str> {
     value.strip_prefix("Bearer ")
 }
 
-fn backoff(acct: &Account, epoch: AttemptEpoch) -> chrono::DateTime<Utc> {
-    let Some(mut st) = acct.attempt_state(epoch) else { return Utc::now() };
-    st.strikes = st.strikes.saturating_add(1);
-    let secs = (30u64 << (st.strikes - 1).min(6)).min(30 * 60);
+fn backoff(acct: &Account, epoch: AttemptEpoch, model: &str) -> chrono::DateTime<Utc> {
+    let Some(strikes) = acct.strike(epoch, model) else { return Utc::now() };
+    let secs = (30u64 << (strikes - 1).min(6)).min(30 * 60);
     Utc::now() + Duration::seconds(secs as i64)
 }
 
@@ -3448,6 +3603,14 @@ pub(crate) fn plan_attempt(
     {
         deferred.retain(|field| *field != "messages");
     }
+    // So are empty text blocks, for Anthropic itself.
+    if deferred.contains(&"messages")
+        && provider == Provider::Claude
+        && raw_native.and_then(|raw| raw.raw("messages")).is_some_and(upstream::raw_may_have_empty_text)
+        && uses_official_claude_base(acct)
+    {
+        deferred.retain(|field| *field != "messages");
+    }
     // A request that isn't native Claude Code replaying signed thinking with its messages
     // left unparsed: whether it does is read from the raw text.
     let signed_raw_thinking = provider == Provider::Claude
@@ -3922,6 +4085,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 }
                 // Judged by the accounts this request could reach, including those it tried.
                 let scope = LimitScope::for_call(&call, only.as_ref(), &residency_excluded, budget, codex_client);
+                tracker.unavailable(&scope);
                 let left =
                     |status, body, refusals| no_account_left(&app, call.format, &model, &scope, status, body, refusals);
                 if let Some((s, b)) = last_error {
@@ -4026,10 +4190,12 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 last_error = Some((429, body));
                 continue;
             }
+            tracker.unavailable(&LimitScope::for_call(&call, only.as_ref(), &residency_excluded, budget, codex_client));
             tracker.finish(429, &Usage::default(), Some(msg));
             return Reply::Error(429, body);
         };
         tracker.slot = Some(slot);
+        tracker.slot_ready();
         // An inferred assignment is a best guess: it is written in the background, so
         // requests without a session id never wait for the disk. Other new assignments
         // are written while the provider is contacted, and are durable before the
@@ -4253,7 +4419,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     *n += 1;
                     last_error = Some((502, formats::error_body(call.format, 502, &msg)));
                     // No slot is held while the retry waits: other requests may use it.
-                    tracker.slot = None;
+                    tracker.before_retry_wait();
                     if !budget.wait(std::time::Duration::from_secs(1)).await {
                         break;
                     }
@@ -4451,7 +4617,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 return Reply::Error(status, body);
             }
             if quota_exhausted(&acct, &model, status, &text) {
-                mark_quota_exhausted(&acct, epoch, &model, &headers, &text);
+                if names_a_limit(status) {
+                    mark_quota_exhausted(&acct, epoch, &model, &headers, &text);
+                }
                 if let (Some((claim, resets)), Some(until)) =
                     (claimed_limit(&acct, &headers), acct.cooling_until(&model))
                 {
@@ -4469,6 +4637,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 tried.push(acct.id.clone());
                 last_error = Some((status, client_body));
                 continue;
+            }
+            if at_capacity(status, &text) || overloaded(status, &text) {
+                tracker.attempt_result(status, Some("upstream_overloaded"));
             }
             // A capacity shortage names the client's wait, should no other account answer.
             let client_wait = capacity_retry_after(status, &headers, &text);
@@ -4505,7 +4676,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         status, retry_delay_seconds = wait.as_secs(), upstream_retry_after_seconds = upstream_wait,
                         "upstream busy; retrying");
                     last_error = Some((status, client_body));
-                    tracker.slot = None;
+                    tracker.before_retry_wait();
                     if !budget.wait(wait).await {
                         break;
                     }
@@ -4532,8 +4703,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     // Quota exhaustion was handled above; this is a rate limit. A per-minute
                     // limit waits its own short Retry-After and names no subscription window.
                     let per_minute = claude_per_minute_until(provider, &headers, &text);
-                    let until =
-                        per_minute.or_else(|| reset_after(&headers, &text)).unwrap_or_else(|| backoff(&acct, epoch));
+                    let until = per_minute
+                        .or_else(|| reset_after(&headers, &text))
+                        .unwrap_or_else(|| backoff(&acct, epoch, &model));
                     acct.rate_limit_for(epoch, &model, until, &format!("429: {msg}"));
                     if per_minute.is_none()
                         && let Some((claim, resets)) = claimed_limit(&acct, &headers)
@@ -4845,7 +5017,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                             tracing::info!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                                 status, retry_delay_seconds = wait.as_secs(), "upstream busy before its first token; retrying");
                             last_error = Some((status, formats::error_body(call.format, status, &message)));
-                            tracker.slot = None;
+                            tracker.before_retry_wait();
                             if !budget.wait(wait).await {
                                 break;
                             }
@@ -4980,7 +5152,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             last_error = Some((504, formats::error_body(call.format, 504, &msg)));
             continue;
         }
-        acct.record_ok_for(epoch);
+        acct.record_ok_for(epoch, &model);
         let account = acct.label.clone();
         let req = Arc::new(memo.parsed.take().unwrap_or_default());
 
@@ -4991,7 +5163,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         if passthrough {
             if let Some(body) = body {
                 if call.stream {
-                    if native == Format::Responses {
+                    if matches!(native, Format::Responses | Format::Claude) {
                         tracker.limit_scope = Some(Box::new(LimitScope::for_call(
                             &call,
                             only.as_ref(),
@@ -5157,6 +5329,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         (404, formats::error_body(call.format, 404, &format!("no available account serves model `{model}`")))
     });
     let scope = LimitScope::for_call(&call, only.as_ref(), &residency_excluded, budget, codex_client);
+    tracker.unavailable(&scope);
     let (status, body) = no_account_left(&app, call.format, &model, &scope, status, body, false);
     tracker.finish(status, &Usage::default(), Some(error_message(&body.to_string())));
     Reply::Error(status, body)
@@ -5923,7 +6096,8 @@ fn passthrough_stream_with_restore(
                     let data = match parsed {
                         Some(mut v) => {
                             let mut modified = this.drop_private && this.sequence.adjust(sse.event.as_deref(), &mut v);
-                            if matches!(this.tracker.stream_error, Some((429, _)))
+                            if this.native == Format::Responses
+                                && matches!(this.tracker.stream_error, Some((429, _)))
                                 && let Some(scope) = &this.tracker.limit_scope
                             {
                                 modified |= update_limit_frame(
@@ -6676,6 +6850,30 @@ mod fast_relay_tests {
         let mut tracker = Tracker::new(&app, format, true, "http", "model-x");
         tracker.attempt(&app.pool.all()[0]);
         (app, tracker)
+    }
+
+    #[tokio::test]
+    async fn account_timing_excludes_retry_wait_and_previous_attempts() {
+        let (app, mut tracker) = tracker(Format::Responses);
+        let account = app.pool.all()[0].clone();
+        tracker.log.routing_attempts.push(RoutingAttempt::new(&account, "model-x"));
+        tracker.attempt_result(529, None);
+        tracker.before_retry_wait();
+        let elapsed = tracker.log.routing_attempts[0].elapsed_ms.unwrap();
+        // Simulate time passing while the tracker waits for the next selection.
+        tracker.started -= std::time::Duration::from_secs(30);
+        tracker.attempt_started -= std::time::Duration::from_secs(30);
+        Tracker::close_attempt(&mut tracker.log, tracker.attempt_started);
+        assert_eq!(tracker.log.routing_attempts[0].elapsed_ms, Some(elapsed));
+        tracker.log.routing_attempts.push(RoutingAttempt::new(&account, "model-x"));
+        tracker.attempt(&account);
+        tracker.attempt_started -= std::time::Duration::from_secs(10);
+        tracker.slot_ready();
+        tracker.first_token();
+        tracker.finish(200, &Usage::default(), None);
+        let served = &tracker.log.routing_attempts[1];
+        assert!(tracker.log.ttft_ms.unwrap() >= served.ttft_ms.unwrap() + 30_000);
+        assert!(tracker.log.latency_ms >= served.elapsed_ms.unwrap() + 30_000);
     }
 
     #[tokio::test]
@@ -7613,6 +7811,99 @@ mod fast_relay_tests {
     }
 
     #[tokio::test]
+    async fn unavailable_counts_follow_the_route_and_ignore_unrelated_accounts() {
+        let app = mock_claude_app("http://127.0.0.1:9", &["spent", "slow", "off", "limited", "excluded"], true, |_| {});
+        let model = "claude-sonnet-5-5";
+        let soon = Utc::now() + Duration::seconds(30);
+        let late = soon + Duration::minutes(10);
+        by_key(&app, "spent").exhaust(model, late, "quota");
+        by_key(&app, "slow").stall(model, soon, "stalled");
+        by_key(&app, "off").state.lock().disabled = true;
+        by_key(&app, "limited").rate_limit(model, late, "rate limit");
+        let mut scope = LimitScope { exclude: vec![by_key(&app, "excluded").id.clone()], ..Default::default() };
+        let report = blocked_accounts(&app, model, &scope, &[]).unwrap();
+        assert_eq!(report.provider, Some("claude"));
+        assert_eq!(json!(report.counts), json!({"quota":1, "stalled":1, "disabled":1, "rate_limit":1}));
+        assert_eq!(report.earliest_retry, Some(soon));
+        let other = by_key(&app, "excluded");
+        scope.exclude.clear();
+        let mut attempt = RoutingAttempt::new(&other, model);
+        attempt.failure = Some("upstream_overloaded");
+        let report = blocked_accounts(&app, model, &scope, &[attempt]).unwrap();
+        assert_eq!(report.counts.get("overloaded"), Some(&1));
+        assert!(other.cooling_until(model).is_none());
+        scope.pinned = Some(by_key(&app, "spent").id.clone());
+        let pinned = blocked_accounts(&app, model, &scope, &[]).unwrap();
+        assert_eq!(json!(pinned.counts), json!({"quota":1}));
+        assert_eq!(pinned.earliest_retry, Some(late));
+        assert!(blocked_accounts(&app, "gpt-6.1-sol", &scope, &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn dry_pool_keeps_a_stall_distinct_from_a_longer_named_subscription_reset() {
+        let app = mock_claude_app("http://127.0.0.1:9", &["spent", "slow"], true, |_| {});
+        let model = "claude-opus-5-5";
+        let capped = Utc::now() + Duration::minutes(5);
+        let soon = capped + Duration::minutes(5);
+        let reset = capped + Duration::days(2);
+        let spent = by_key(&app, "spent");
+        spent.exhaust(model, capped, "spent");
+        spent.name_limit(model, capped, "seven_day", reset);
+        let slow = by_key(&app, "slow");
+        slow.stall(model, soon, "stalled");
+        let reason = || dry_pool(&app, model, &LimitScope::default());
+        assert!(matches!(reason(), Some(Dry::Stalled(t)) if t == soon));
+        slow.cool(None, soon + Duration::minutes(10), "forbidden");
+        assert!(matches!(reason(), Some(Dry::Other)));
+        slow.state.lock().disabled = true;
+        assert!(matches!(reason(), Some(Dry::Limit(t, Some("seven_day"))) if t == reset));
+        // A banked reset probes for quota after 30s. It cannot end a 403.
+        slow.state.lock().disabled = false;
+        slow.state.lock().quota_refreshing = true;
+        spent.state.lock().end_pause();
+        spent.rate_limit(model, capped, "slow down");
+        assert!(matches!(reason(), Some(Dry::Limit(t, None)) if t == capped));
+    }
+
+    #[tokio::test]
+    async fn unavailable_counts_name_quota_windows_and_sign_in_holds_without_guessing_a_reset() {
+        let app = mock_claude_app("http://127.0.0.1:9", &["hour", "week", "restricted", "busy"], true, |cfg| {
+            cfg.max_concurrent_per_account = 1;
+        });
+        let model = "claude-opus-5-5";
+        let first = Utc::now() + Duration::hours(2);
+        for (key, name, until) in [("hour", "5h", first), ("week", "week", first + Duration::days(1))] {
+            by_key(&app, key).state.lock().set_quota(
+                vec![crate::quota::Window { name: name.into(), used: 100.0, resets_at: Some(until), model: None }],
+                None,
+            );
+        }
+        let restricted = by_key(&app, "restricted");
+        restricted.state.lock().refresh_hold =
+            Some(crate::accounts::RefreshHold::new_account_on_hold("", "restricted", "sign in".into()));
+        let _slot = by_key(&app, "busy").concurrency().try_acquire(1).unwrap();
+        let mut scope = LimitScope::default();
+        let report = blocked_accounts(&app, model, &scope, &[]).unwrap();
+        assert_eq!(json!(report.counts), json!({"five_hour":1, "seven_day":1, "sign_in":1, "busy":1}));
+        assert_eq!(report.earliest_retry, Some(first));
+        let hour = by_key(&app, "hour");
+        hour.state.lock().quota_refreshing = true;
+        let checking = blocked_accounts(&app, model, &scope, &[]).unwrap();
+        assert_eq!(checking.counts["checking_quota"], 1);
+        assert_eq!(checking.earliest_retry, Some(first + Duration::days(1)));
+        hour.state.lock().quota_refreshing = false;
+        hour.state.lock().set_quota(
+            vec![crate::quota::Window { name: "5h".into(), used: 100.0, resets_at: None, model: None }],
+            None,
+        );
+        assert_eq!(blocked_accounts(&app, model, &scope, &[]).unwrap().earliest_retry, Some(first + Duration::days(1)));
+        scope.pinned = Some(hour.id.clone());
+        assert_eq!(blocked_accounts(&app, model, &scope, &[]).unwrap().earliest_retry, None);
+        scope.pinned = Some(restricted.id.clone());
+        assert_eq!(blocked_accounts(&app, model, &scope, &[]).unwrap().earliest_retry, None);
+    }
+
+    #[tokio::test]
     async fn a_fast_mode_429_on_a_subscription_answers_without_pausing_or_moving_on() {
         let windows = Arc::new(parking_lot::Mutex::new("allowed"));
         let five_hour = windows.clone();
@@ -8013,6 +8304,87 @@ mod fast_relay_tests {
         assert_eq!(app.advisor_owners.lookup("srvtoolu_streamed").as_deref(), Some("account-c"));
         assert_eq!(app.advisor_owners.lookup("srvtoolu_other_tool"), None);
         server.abort();
+    }
+
+    #[test]
+    fn unparsed_claude_messages_lose_empty_text_blocks_only_for_anthropic() {
+        let key = |api_key: &str, base: Option<&str>| crate::config::KeyEntry {
+            api_key: api_key.into(),
+            base_url: base.map(String::from),
+            ..Default::default()
+        };
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            claude_api_key: vec![key("anthropic", None), key("gateway", Some("https://gateway.example"))],
+            ..Default::default()
+        };
+        let app = App::new(cfg.clone(), "/nonexistent/config.yaml".into());
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", "claude-cli/2.1.351 (external, cli)".parse().unwrap());
+        let tool = json!({"type":"tool_use","id":"call_1","name":"edit","input":{"text":""}});
+        let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]});
+        let whole = json!([
+            {"role":"user","content":"Say hello."},
+            {"role":"assistant","content":[{"type":"text","text":""}]},
+            {"role":"user","content":[{"type":"text","text":" "},{"type":"text","text":"Try again."}]},
+            {"role":"assistant","content":[{"type":"text","text":""}, tool.clone()]},
+            result.clone()
+        ]);
+        let cleaned = json!([
+            {"role":"user","content":"Say hello."},
+            {"role":"user","content":[{"type":"text","text":" "},{"type":"text","text":"Try again."}]},
+            {"role":"assistant","content":[tool]},
+            result
+        ]);
+        for stream in [false, true] {
+            let body = json!({"model":"claude-opus-5-5","max_tokens":16,"stream":stream,"messages":whole});
+            for (compact, encoded) in [
+                (true, body.to_string()),
+                (false, serde_json::to_string_pretty(&body).unwrap()),
+                (false, body.to_string().replace(r#""text":"""#, r#""text" : """#)),
+            ] {
+                let raw = LazyBody::parse(bytes::Bytes::from(encoded)).unwrap();
+                if compact {
+                    assert!(raw.raw("messages").is_some(), "the fast path leaves messages unparsed");
+                }
+                // The fast path only exposes compact fields. Other layouts are parsed.
+                if let Some(messages) = raw.raw("messages") {
+                    assert!(upstream::raw_may_have_empty_text(messages));
+                }
+                let requested = crate::cache::Requested::of(&body);
+                for (account, want) in [("anthropic", &cleaned), ("gateway", &whole)] {
+                    let input = PlanInput {
+                        format: Format::Claude,
+                        body: std::borrow::Cow::Borrowed(&body),
+                        raw_body: Some(&raw),
+                        headers: &headers,
+                        stream,
+                        model: "claude-opus-5-5",
+                        suffix: None,
+                        cfg: &cfg,
+                        requested_cache: &requested,
+                        cache_key: None,
+                        cache_scope: "none",
+                        residency: false,
+                        advisor_owners: Some(&app.advisor_owners),
+                        ag_signatures: None,
+                    };
+                    let plan = plan_attempt(
+                        input,
+                        &by_key(&app, account),
+                        "claude-opus-5-5",
+                        "sess-1",
+                        &mut PlanMemo::default(),
+                        &mut Default::default(),
+                    )
+                    .unwrap_or_else(|_| panic!("planned"));
+                    let mut expected = body.clone();
+                    expected["messages"] = want.clone();
+                    let sent: Value = serde_json::from_slice(&plan.wire.payload).unwrap();
+                    assert_eq!(sent, expected, "{account} stream={stream}");
+                }
+            }
+        }
     }
 
     #[test]

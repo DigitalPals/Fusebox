@@ -286,6 +286,8 @@ mod tests {
             ts: chrono::Utc::now(),
             client: "chat",
             client_app: None,
+            client_version: None,
+            unavailable: None,
             source: None,
             key: None,
             key_label: None,

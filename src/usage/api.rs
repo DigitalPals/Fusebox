@@ -25,6 +25,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/usage/speed", get(speed))
         .route("/usage/forecast", get(forecast))
         .route("/usage/observations", get(observations))
+        .route("/usage/requests", get(requests).post(search_requests))
         .route("/usage/status", get(status))
         .route("/usage/export", get(export))
         .route("/usage/imports", post(configure))
@@ -100,6 +101,50 @@ fn labels(app: &App, v: &mut Value) {
         }
     }
 }
+async fn requests(app: State<Arc<App>>, Query(query): Query<super::store::RequestQuery>) -> Response {
+    search_requests(app, Json(query)).await
+}
+
+async fn search_requests(State(app): State<Arc<App>>, Json(query): Json<super::store::RequestQuery>) -> Response {
+    let store = match store(&app) {
+        Ok(store) => store,
+        Err(r) => return *r,
+    };
+    let mut page = match store.requests(query).await {
+        Ok(page) => page,
+        Err(e) => return result(Err(e)),
+    };
+    // Only the management API can resolve stable fingerprints to current labels.
+    let accounts: std::collections::HashMap<_, _> =
+        app.pool.all().into_iter().filter_map(|a| Some((crate::diagnostics::fingerprint(Some(&a.id))?, a))).collect();
+    let label = |row: &mut Value| {
+        if let Some(id) = row["account_id"].as_str() {
+            if let Some(a) = accounts.get(id) {
+                row["account_id"] = json!(a.id);
+                row["account"] = json!(a.label);
+            } else {
+                row["account"] = json!(format!("Removed · {}", id.chars().take(8).collect::<String>()));
+            }
+        }
+        if let Some(id) = row["previous_account"].as_str() {
+            if let Some(a) = accounts.get(id) {
+                row["previous_account"] = json!(a.id);
+            } else {
+                row["previous_account_label"] = json!(format!("Removed · {}", id.chars().take(8).collect::<String>()));
+            }
+        }
+    };
+    for key in ["items", "accounts"] {
+        for row in page[key].as_array_mut().into_iter().flatten() {
+            label(row);
+            if let Some(attempts) = row.get_mut("routing_attempts").and_then(Value::as_array_mut) {
+                attempts.iter_mut().for_each(label);
+            }
+        }
+    }
+    Json(page).into_response()
+}
+
 async fn retired_summary() -> Response {
     // Preserve management authentication, but never open the ledger or reserve a
     // read slot for this retired endpoint. The replacement has a different shape.

@@ -631,6 +631,11 @@ html.ios-pull-refresh, .ios-pull-refresh body { overscroll-behavior-y: none; }
 .sess-top { display: flex; align-items: center; gap: 10px; font-size: 13px; min-width: 0; }
 .sess-top .sess-btn { font-size: 13px; color: var(--fg); }
 .sess-meta { display: flex; gap: 10px; font-size: 12px; color: var(--fg-3); min-width: 0; }
+.sess-top .linkbtn { flex: none; font-size: 12px; color: var(--fg-2); }
+.sess-all { padding-bottom: 2px; }
+.sess-confirm { margin-top: 8px; }
+.sess-confirm strong { font-weight: 500; color: var(--fg); }
+.sess-confirm .meta { text-wrap: pretty; }
 @media (max-width: 759px) { .card.pad { padding: 14px; } }
 
 .cfg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(max(240px, calc((100% - 20px) / 2)), 1fr)); gap: 18px 20px; }
@@ -1038,6 +1043,29 @@ button.u-sp-row:hover { background: var(--row-hover); }
 .only-chips .linkbtn { font-size: 13px; color: var(--fg-2); }
 
 /* requests: one line each, and a second one for what went wrong or moved */
+.q-modes, .q-history { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.q-modes { justify-content: space-between; }
+.q-history .searchbox { flex: 1 1 235px; min-width: 0; height: 34px; }
+.q-history select { min-width: 0; max-width: 210px; height: 34px; padding: 0 8px; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 7px; color: var(--fg); font-size: 13px; }
+.q-outcomes { display: flex; flex-wrap: wrap; column-gap: 20px; row-gap: 5px; font-size: 13px; color: var(--fg-2); }
+.q-outcomes b { font-weight: 600; color: var(--fg); }
+.q-summary { overflow-x: auto; }
+.q-col { display: none; }
+.q-summary table { width: 100%; text-align: left; font-size: 13px; border-collapse: collapse; }
+.q-summary th, .q-summary td { padding: 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.q-summary th { font-weight: 500; }
+.q-summary thead { color: var(--fg-3); }
+@media (max-width: 700px) {
+  .q-summary :is(table, tbody, tr, th, td) { display: block; }
+  .q-summary thead { position: absolute; clip-path: inset(50%); height: 1px; overflow: hidden; }
+  .q-summary tbody tr { padding: 8px 0; border-top: 1px solid var(--line); }
+  .q-summary :is(th, td) { white-space: normal; overflow-wrap: anywhere; border: 0; padding: 2px 0; }
+  .q-summary td { display: flex; justify-content: space-between; gap: 12px; text-align: right; }
+  .q-col { display: block; color: var(--fg-3); flex: none; }
+  .q-history .searchbox { flex-basis: 100%; }
+  .q-history select, .q-history .btn { flex: 1 1 40%; max-width: none; }
+  .q-history :is(.searchbox, select, .btn) { height: 44px; }
+}
 .q-tools { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 16px; }
 #req-tools { display: flex; flex: 1 1 auto; flex-direction: column; align-items: flex-start; gap: 10px; min-width: 0; }
 .q-show { flex-wrap: wrap; }

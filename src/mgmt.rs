@@ -588,6 +588,7 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/accounts/{id}/quota/refresh", post(refresh_quota))
         .route("/accounts/{id}/window-starter", post(start_window))
         .route("/accounts/{id}/activity", get(account_activity))
+        .route("/accounts/{id}/sessions/release", post(release_sessions))
         .route("/accounts/{id}/test", post(test_account))
         .route("/accounts/{id}/priority", post(set_priority))
         .route("/accounts/{id}/billing", post(set_billing))
@@ -1120,6 +1121,8 @@ async fn account_activity(State(app): State<Arc<App>>, Path(id): Path<String>) -
             let quota = account.state.lock().attribution.session(&s.session);
             json!({
                 "quota": quota,
+                // What a release names (`/sessions/release`); a watch-only account has none.
+                "assignment": account.watch.is_none().then_some(p.assignment),
                 "session": Some(s.session).filter(|s| !s.is_empty()),
                 "last_seen": chrono::DateTime::from_timestamp(p.last_seen, 0).map(|t| t.to_rfc3339()),
                 "active": p.active,
@@ -1197,6 +1200,35 @@ async fn account_activity(State(app): State<Arc<App>>, Path(id): Path<String>) -
         sessions.extend(watch_sessions.into_iter().map(|(_, v)| v));
     }
     Json(json!({ "series": app.stats.account_series(&id), "sessions": sessions })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseBody {
+    /// The `assignment` of each session to release, as the account's activity listed it.
+    assignments: std::collections::HashSet<String>,
+}
+
+/// Frees sessions from this account: each one's next request picks an account again, and may
+/// find the provider's cache cold there. Only assignments the caller has seen go, so a session
+/// that moved in the meantime stays where it is; requests in flight finish.
+async fn release_sessions(State(app): State<Arc<App>>, Path(id): Path<String>, Json(b): Json<ReleaseBody>) -> Response {
+    let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
+    if b.assignments.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "Name at least one assignment to release");
+    }
+    let done = app.sessions.release(&id, &b.assignments, app.cfg().session_affinity_idle_seconds);
+    if done.released == 0 {
+        return err(StatusCode::CONFLICT, "Nothing was released: these conversations already left this account.");
+    }
+    tracing::info!(account = %id, released = done.released, active = done.active, "session assignments released by the operator");
+    app.sessions.save_async().await;
+    app.broadcast("accounts", Value::Null);
+    broadcast_live_state(&app);
+    Json(done).into_response()
 }
 
 /// For every public model, the accounts new sessions would try, in order.
@@ -3303,6 +3335,103 @@ mod tests {
         let missing = sessions.iter().find(|s| s["session"] == "missing").unwrap();
         assert_eq!((missing["requests"].as_u64(), missing["cache_tokens"].as_u64()), (Some(1), Some(0)));
         assert_eq!((missing["usage_missing"].as_u64(), missing["usage_partial"].as_u64()), (Some(1), Some(0)));
+    }
+
+    #[tokio::test]
+    async fn releasing_sessions_is_authenticated_scoped_and_never_touches_a_watch_only_account() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("fusebox-release-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let watched =
+            json!({"type":"antigravity","email":"w@example.test","quota_collector":uuid::Uuid::new_v4().to_string()});
+        std::fs::write(dir.join("antigravity-w.json"), watched.to_string()).unwrap();
+        let key = |k: &str| crate::config::KeyEntry { api_key: k.into(), ..Default::default() };
+        let cfg = Config {
+            auth_dir: dir.display().to_string(),
+            management_key: "management-only".into(),
+            api_keys: vec!["inference-only".into()],
+            codex_api_key: vec![key("mock-a"), key("mock-b")],
+            routing: crate::config::Routing::RoundRobin,
+            ..Default::default()
+        };
+        let app = App::new(cfg.clone(), dir.join("config.yaml"));
+        let service = router(app.clone()).with_state(app.clone());
+        let call = |method: &str, key: &str, path: String, body: Value| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {key}"))
+                .body(if body.is_null() { Body::empty() } else { Body::from(body.to_string()) })
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo("192.0.2.1:1234".parse::<SocketAddr>().unwrap()));
+            let service = service.clone();
+            async move {
+                let response = service.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+        let release =
+            |key: &str, id: &str, body: Value| call("POST", key, format!("/accounts/{id}/sessions/release"), body);
+        let activity = |id: &str| call("GET", "management-only", format!("/accounts/{id}/activity"), Value::Null);
+
+        let pick = |session: &str| {
+            app.sessions.pick(&app.pool, &cfg, "gpt-6.1-sol", Some(session), &[], None).unwrap().0.id.clone()
+        };
+        // Round robin: two conversations on each account, one of them busy.
+        let account = pick("one");
+        let other = pick("two");
+        assert_ne!(account, other);
+        assert_eq!((pick("three"), pick("four")), (account.clone(), other.clone()));
+        let _lease = app.sessions.hold("one", 86_400);
+        let listed = activity(&account).await.1["sessions"].clone();
+        let names: Vec<Value> = listed.as_array().unwrap().iter().map(|s| s["assignment"].clone()).collect();
+        assert!(names.len() == 2 && names.iter().all(Value::is_string), "{names:?}");
+        let all = json!({ "assignments": names });
+
+        assert_eq!(release("inference-only", &account, all.clone()).await.0, StatusCode::UNAUTHORIZED);
+        for (id, body, status) in [
+            ("missing", all.clone(), StatusCode::NOT_FOUND),
+            (account.as_str(), json!({ "assignments": [] }), StatusCode::BAD_REQUEST),
+            (account.as_str(), json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+            (account.as_str(), json!({ "assignments": names, "all": true }), StatusCode::UNPROCESSABLE_ENTITY),
+            (account.as_str(), json!({ "assignments": ["one"] }), StatusCode::CONFLICT),
+            // Listed on another account: none of these are its sessions.
+            (other.as_str(), all.clone(), StatusCode::CONFLICT),
+        ] {
+            assert_eq!(release("management-only", id, body.clone()).await.0, status, "{id} {body}");
+        }
+        assert_eq!(activity(&account).await.1["sessions"].as_array().unwrap().len(), 2, "nothing went");
+
+        let watch = app.pool.all().into_iter().find(|a| a.watch.is_some()).unwrap();
+        assert_eq!(
+            release("management-only", &watch.id, all.clone()).await,
+            (StatusCode::CONFLICT, json!({ "error": crate::watch::NO_SIGN_IN }))
+        );
+
+        let mut events = app.live.subscribe();
+        let gone = json!("0000000000000000");
+        let body = json!({ "assignments": [names[0], names[1], gone] });
+        let done = release("management-only", &account, body).await;
+        assert_eq!(done, (StatusCode::OK, json!({ "released": 2, "active": 1, "changed": 1 })));
+        let event: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!(event["type"], "accounts");
+        assert_eq!(activity(&account).await.1["sessions"], json!([]));
+        assert_eq!(
+            activity(&other).await.1["sessions"].as_array().unwrap().len(),
+            2,
+            "the other account keeps its own"
+        );
+        let saved = std::fs::read_to_string(dir.join(".routing-sessions.state")).unwrap();
+        assert!(!saved.contains(&account) && saved.contains(&other), "saved before the answer");
+        let (status, body) = release("management-only", &account, all).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a second click finds nothing: {body}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

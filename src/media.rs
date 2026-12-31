@@ -345,6 +345,7 @@ async fn send_checked(
         let cf_1010 = crate::proxy::cloudflare_signature_block(status, &text);
         let request_fault = cf_1010 || crate::proxy::request_scoped_status(acct.provider, status);
         if !request_fault
+            && crate::proxy::names_a_limit(status)
             && crate::proxy::quota_exhausted(acct, body["model"].as_str().unwrap_or_default(), status, &text)
         {
             crate::proxy::mark_quota_exhausted(
@@ -786,7 +787,7 @@ where
         match result {
             Ok(v) => {
                 tracker.observe_wire(&v);
-                acct.record_ok_for(tracker.epoch);
+                acct.record_ok_for(tracker.epoch, &model);
                 let usage = Usage {
                     input: v["usage"]["input_tokens"].as_u64().unwrap_or(0),
                     output: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
@@ -828,13 +829,15 @@ where
                     return Err((status, body));
                 }
                 if crate::proxy::quota_exhausted(&acct, &model, status, &body.to_string()) {
-                    crate::proxy::mark_quota_exhausted(
-                        &acct,
-                        tracker.epoch,
-                        &model,
-                        &reqwest::header::HeaderMap::new(),
-                        &body.to_string(),
-                    );
+                    if crate::proxy::names_a_limit(status) {
+                        crate::proxy::mark_quota_exhausted(
+                            &acct,
+                            tracker.epoch,
+                            &model,
+                            &reqwest::header::HeaderMap::new(),
+                            &body.to_string(),
+                        );
+                    }
                     last = Some((status, body));
                     continue;
                 }

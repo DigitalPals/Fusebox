@@ -152,6 +152,7 @@ fn setting_path(doc: &Yaml, field: &str) -> (Vec<Value>, bool) {
     let nested: &[&str] = match field {
         "host" => &["server", "host"],
         "port" => &["server", "port"],
+        "shutdown-timeout" => &["server", "shutdown-timeout"],
         "tls" => &["server", "tls"],
         "api-keys" => &["access", "api-keys"],
         "auth-dir" => &["oauth", "auth-dir"],
@@ -461,6 +462,10 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
             "port" => {
                 ensure!(value.as_u64().is_some_and(|p| (1..=65535).contains(&p)), "Port must be between 1 and 65535")
             }
+            "shutdown-timeout" => ensure!(
+                value.as_u64().is_some_and(|n| n <= 3600),
+                "Shutdown timeout must be a whole number between 0 and 3600"
+            ),
             "request-retry" => ensure!(
                 value.as_u64().is_some_and(|n| n <= u32::MAX as u64),
                 "Account attempts must be a nonnegative whole number"

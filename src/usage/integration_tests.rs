@@ -467,3 +467,198 @@ async fn analytics_authentication_and_collector_scope() {
     let r = client.get(format!("{}/v1/models", proxy.url)).bearer_auth(credential).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn request_history_keeps_only_safe_attempts_across_restarts() {
+    let dir = Directory::new();
+    let upstream =
+        serve(Router::new().route("/v1/responses", post(mock)).with_state(Arc::new(AtomicUsize::new(0)))).await;
+    let cfg = config(&dir, &upstream.url, false);
+    let app = App::new(cfg.clone(), dir.0.join("config.yaml"));
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let http = reqwest::Client::new();
+    let response = http
+        .post(format!("{}/v1/responses", proxy.url))
+        .bearer_auth("synthetic-inference")
+        .header("user-agent", "codex_cli_rs/0.145.0 (private-host)")
+        .header("originator", "codex_cli_rs")
+        .header("x-fusebox-session-id", "raw-conversation")
+        .json(&json!({"model":"gpt-6.1-sol","input":"secret-prompt","metadata":{"retry":true}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.bytes().await.unwrap();
+    app.usage.as_ref().unwrap().shutdown().await.unwrap();
+    drop(proxy);
+    drop(app);
+    let app = App::new(cfg, dir.0.join("config.yaml"));
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let path = format!("{}/api/usage/requests?outcome=retried&q=0.145.0", proxy.url);
+    assert!(!http.get(&path).bearer_auth("synthetic-inference").send().await.unwrap().status().is_success());
+    let page: Value = http.get(&path).bearer_auth("synthetic-management").send().await.unwrap().json().await.unwrap();
+    assert_eq!(page["total"], 1, "{page}");
+    assert_eq!(page["dropped"], 0);
+    let item = &page["items"][0];
+    assert_eq!(item["account_id"], app.pool.all()[0].id);
+    assert_eq!(item["client_version"], "0.145.0");
+    assert_eq!(item["routing_attempts"][0]["status"], 503);
+    assert_eq!(item["routing_attempts"][1]["status"], 200);
+    assert!(item["routing_attempts"][0]["elapsed_ms"].is_number());
+    let last = &item["routing_attempts"][1];
+    assert_eq!(page["accounts"][0]["latency_ms"].as_f64(), last["elapsed_ms"].as_f64());
+    assert_eq!(page["accounts"][0]["ttft_ms"].as_f64(), last["ttft_ms"].as_f64());
+    assert_eq!(page["accounts"][0]["cache_samples"], 1);
+    assert_eq!(page["accounts"][0]["cache_percent"].as_f64(), Some(20.0));
+    let store = app.usage.as_ref().unwrap();
+    for (q, expected) in [
+        ("503", 1),
+        ("200", 1),
+        ("429", 0),
+        ("cache", 0),
+        ("failure", 0),
+        ("unavailable", 0),
+        (item["session_id"].as_str().unwrap(), 1),
+        (item["logical_request_id"].as_str().unwrap(), 1),
+        (last["attempt_id"].as_str().unwrap(), 1),
+    ] {
+        let found = store.requests(store::RequestQuery { q: q.to_owned(), ..Default::default() }).await.unwrap();
+        assert_eq!(found["total"], expected, "search for {q}");
+    }
+    let records = store.details(store::Query::default()).await.unwrap();
+    for route in item["routing_attempts"].as_array().unwrap() {
+        assert!(route["attempt_id"].is_string());
+        assert!(
+            records["items"].as_array().unwrap().iter().any(
+                |o| o["logical_request_id"] == item["logical_request_id"] && o["attempt_id"] == route["attempt_id"]
+            )
+        );
+    }
+    let raw = store.requests(Default::default()).await.unwrap().to_string();
+    for private in [
+        "secret-prompt",
+        "safe answer",
+        "raw-conversation",
+        "private-host",
+        "synthetic-unavailable",
+        "synthetic unavailable",
+        "synthetic-upstream",
+        "synthetic-inference",
+        "Desktop <safe>",
+        "127.0.0.1",
+    ] {
+        assert!(!raw.contains(private), "{private}");
+    }
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn request_history_status_search_ignores_token_counts_and_times() {
+    use crate::{
+        ir::{Format, Usage},
+        proxy::Tracker,
+    };
+    let dir = Directory::new();
+    let app = App::new(config(&dir, "http://127.0.0.1:9", false), dir.0.join("config.yaml"));
+    let store = app.usage.as_ref().unwrap();
+    for (status, input) in [(200, 14290), (429, 1)] {
+        let mut tracker = Tracker::new(&app, Format::Claude, false, "http", "claude-sonnet-5-5");
+        tracker.finish(status, &Usage { input, ..Default::default() }, None);
+    }
+    store.flush().await.unwrap();
+    let found = store.requests(store::RequestQuery { q: "429".into(), ..Default::default() }).await.unwrap();
+    assert_eq!(found["total"], 1);
+    assert_eq!(found["outcomes"], json!({"failed":1}));
+    assert_eq!(found["items"][0]["status"], 429);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn request_history_pages_cancellations_and_purge_without_observations() {
+    use crate::{
+        diagnostics,
+        ir::{Format, Usage},
+        proxy::Tracker,
+    };
+    let dir = Directory::new();
+    let app = App::new(config(&dir, "http://127.0.0.1:9", false), dir.0.join("config.yaml"));
+    let store = app.usage.as_ref().unwrap();
+    for i in 0..53 {
+        let downstream = diagnostics::Downstream::default();
+        if i == 0 {
+            downstream.set("server_shutdown");
+        }
+        diagnostics::downstream_scope(downstream, async {
+            let mut tracker = Tracker::new(&app, Format::Claude, true, "http", "sk-private-model");
+            tracker.finish(if i < 2 { 499 } else { 503 }, &Usage::default(), Some("raw private failure".into()));
+        })
+        .await;
+    }
+    store.flush().await.unwrap();
+    let page = store.requests(Default::default()).await.unwrap();
+    assert_eq!(page["total"], 53);
+    assert_eq!(page["outcomes"], json!({"cancelled":1, "failed":51, "shutdown":1}));
+    assert_eq!(page["items"].as_array().unwrap().len(), 50);
+    assert_eq!(page["failures"][0]["count"], 51);
+    assert!(!page.to_string().contains("private"));
+    let next =
+        store.requests(store::RequestQuery { before: page["next"].as_i64(), ..Default::default() }).await.unwrap();
+    assert_eq!(next["items"].as_array().unwrap().len(), 3);
+    assert_eq!(next["items"][1]["outcome"], "cancelled");
+    assert_eq!(next["items"][2]["outcome"], "shutdown");
+    store.purge(chrono::Utc::now().timestamp_millis() + 1).await.unwrap();
+    assert_eq!(store.requests(Default::default()).await.unwrap()["total"], 0);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn request_history_respects_a_shorter_retention_even_without_billable_usage() {
+    use crate::{
+        ir::{Format, Usage},
+        proxy::Tracker,
+    };
+    let dir = Directory::new();
+    let mut cfg = config(&dir, "http://127.0.0.1:9", false);
+    let app = App::new(cfg.clone(), dir.0.join("config.yaml"));
+    let store = app.usage.as_ref().unwrap();
+    let mut tracker = Tracker::new(&app, Format::Claude, false, "http", "claude-opus-5-5");
+    tracker.finish(503, &Usage::default(), None);
+    let updated =
+        store.call(|conn| Ok(conn.execute("UPDATE usage_requests SET started=started-172800000", [])?)).await.unwrap();
+    assert_eq!(updated, 1);
+    store.shutdown().await.unwrap();
+    cfg.usage.retention_days = 1;
+    let reopened = App::new(cfg, dir.0.join("config.yaml"));
+    let store = reopened.usage.as_ref().unwrap();
+    assert_eq!(store.requests(Default::default()).await.unwrap()["total"], 0);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn request_history_survives_downgrade_and_honors_deletions_by_an_older_release() {
+    use crate::{
+        ir::{Format, Usage},
+        proxy::Tracker,
+    };
+    let dir = Directory::new();
+    let cfg = config(&dir, "http://127.0.0.1:9", false);
+    let path = dir.0.join("usage.sqlite3");
+    let app = App::new(cfg, dir.0.join("config.yaml"));
+    let mut tracker = Tracker::new(&app, Format::Claude, false, "http", "claude-opus-5-5");
+    tracker.finish(503, &Usage::default(), None);
+    app.usage.as_ref().unwrap().shutdown().await.unwrap();
+    store::downgrade(&path).unwrap();
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        let count: u64 = c.query_row("SELECT count(*) FROM usage_requests", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        c.execute(
+            "UPDATE usage_meta SET value=?1 WHERE key='purge_before_ms'",
+            [(chrono::Utc::now().timestamp_millis() + 1).to_string()],
+        )
+        .unwrap();
+    }
+    let store = store::Store::open(&path, 8, 90, None).unwrap();
+    assert_eq!(store.requests(Default::default()).await.unwrap()["total"], 0);
+    store.shutdown().await.unwrap();
+}

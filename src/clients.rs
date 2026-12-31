@@ -256,7 +256,7 @@ fn valid_tail(tail: &str) -> bool {
 }
 
 /// The version of a request's client, when it is Claude Code or Codex.
-fn version_of(headers: &HeaderMap) -> Option<(&'static str, String)> {
+pub(crate) fn version_of(headers: &HeaderMap) -> Option<(&'static str, String)> {
     let agent = header(headers, "user-agent")?;
     if agent.len() > 1024 || agent.trim() != agent || !agent.bytes().all(|b| (b' '..=b'~').contains(&b)) {
         return None;

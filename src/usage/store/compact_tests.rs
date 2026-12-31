@@ -411,7 +411,7 @@ async fn compression_is_invisible_to_readers_and_downgrade_restores_the_original
         c.query_row("SELECT value FROM usage_meta WHERE key='catalogue_before_downgrade'", [], |r| r.get(0)).unwrap();
     assert!(original.contains("above_threshold_write_5m_nanos_per_token"));
     // Schema-3 objects plus additive tables older releases ignore: the price audit
-    // and the totals kept after records are deleted.
+    // and saved request diagnostics, plus the totals kept after records are deleted.
     let names: BTreeSet<String> = c
         .prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
         .unwrap()
@@ -423,6 +423,8 @@ async fn compression_is_invisible_to_readers_and_downgrade_restores_the_original
         "usage_meta",
         "usage_price_revisions",
         "usage_price_revisions_observation",
+        "usage_requests",
+        "usage_requests_started",
         "usage_history",
         "usage_history_dims",
         "usage_history_entrypoints",

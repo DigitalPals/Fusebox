@@ -228,6 +228,8 @@ pub fn apply_live(app: &App, ingested: IngestedLive) {
             ts,
             client: "t3_code",
             client_app: Some("T3 Code"),
+            client_version: None,
+            unavailable: None,
             source: None,
             key: Some(format!("collector:{}", ingested.collector_id)),
             key_label: Some(ingested.collector_label.clone()),

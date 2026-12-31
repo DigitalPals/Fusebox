@@ -28,6 +28,81 @@ Forwarding one is a deliberate change (one header per commit), usually through
 the `upstream-header-allowlist` config escape hatch for operators who need it
 before a release allows it by default.
 
+## Native runs
+
+Every day the **Client compatibility** workflow also runs the releases under
+review: it downloads the Claude Code and Codex releases the review queue goes
+through (`max(latest, version)`), and puts those programs themselves through a
+Fusebox built from `main` ([`scripts/client-compat.py`](../scripts/client-compat.py)).
+The provider behind it is [synthetic](../scripts/client_compat_provider.py), and so
+are the accounts, keys, conversations and answers.
+
+| Scenario | What has to hold |
+|---|---|
+| streaming | The answer arrives whole; Claude Code shows its first piece while the rest is still held back |
+| tool-calls | The client runs two tools and their results go back with the calls they answer, also after a resume |
+| interruption | A stopped turn lets go of the provider, and the session goes on |
+| resumption | A session whose client died mid-answer goes on in a new process and through a restarted Fusebox, on the same account |
+| account-switch | An account runs out during a session: the turn moves to the other account, with the conversation, and the session stays there |
+| quota-exhausted | With no account left each is asked once, the client names the limit, and the session goes on when there is quota |
+| empty-text | Claude Code only: empty text blocks never reach Anthropic, streamed, whole or when counting tokens |
+
+Codex runs them twice, over HTTP and over a WebSocket. The provider refuses what
+the real ones refuse: a tool call without its result, an empty text block, a changed
+thinking signature, a continuation it doesn't know, another account's identity. It
+also refuses a request that carries the client's own Fusebox key.
+
+- **It is the release under review that runs.** The download has to match npm's
+  SHA-512, the program has to say it is that version, and so does the `User-Agent` of
+  every request the provider gets. Otherwise the run counts as not made. The monitor
+  counts a report only for the version it is asked about, and never a partial one.
+- **Nothing real is involved.** The run is in a network namespace without a way out,
+  where `api.anthropic.com` and `chatgpt.com` are the synthetic provider, and with none
+  of the caller's environment or settings. Without a namespace it doesn't run. The job
+  that runs the downloads can't write to the repository.
+- **A pass is not a review.** Results appear in the Actions summary and the weekly
+  issue, with the names of the headers Fusebox dropped. Nothing advances `reviewed`:
+  the release stays in the queue until someone has inspected it.
+- **A failure makes the workflow fail**, daily, until it is fixed. The report and the
+  weekly issue are still written.
+
+To run one by hand (Linux x64, with `openssl`; about 10 seconds after the download):
+
+```sh
+cargo build && python3 scripts/client-compat.py --client claude-code --version 2.1.358
+```
+
+`--only tool-calls` runs one scenario and `--keep <new folder>` keeps the logs, the
+sessions and every request the provider got, which is also a way to compare two
+releases. In a checkout with `fast-test`, build and run it on The Beast:
+`fast-test run -- 'cargo build --locked && python3 scripts/client-compat.py --client codex --fusebox $CARGO_TARGET_DIR/debug/fusebox'`.
+
+Not covered: the interactive terminal screens, Codex's app server, `codex exec`
+showing an answer piece by piece (it prints whole messages), compressed request bodies
+(Rust tests cover those), macOS and Windows builds, and anything a real provider does
+that the synthetic one doesn't know about. The other clients in the queue have no
+native run.
+
+## 2026-12-31
+
+### Empty text blocks
+
+Anthropic refuses a whole request over one zero-length text block, and an
+interrupted or wordless answer can leave one in a client's history
+([CLIProxyAPI #9172](https://github.com/router-for-me/CLIProxyAPI/issues/9172)).
+Requests to Anthropic itself, streamed or not and `count_tokens` too, now go without
+those blocks, and without an assistant turn that held nothing else. Whitespace, tool
+input, tool results and everything sent to a custom `base-url` stay as they came. A
+conversation with no empty `text` in it is still forwarded unparsed.
+
+### First native runs
+
+Claude Code 2.1.318, 2.1.351 and 2.1.358 passed all 7 scenarios and Codex CLI 0.177.1
+and 0.180.0 all 12. On Fusebox 0.22.1 the same Claude Code run fails `empty-text`.
+Both Codex releases send `x-codex-exclude` and `x-codex-exclude-stream-fields`, which stay out on
+purpose (see 2026-12-18), and `openai-beta` on the WebSocket, where Fusebox sends its own.
+The changes between these releases were not inspected, so `reviewed` did not move.
+
 ## 2026-12-18
 
 ### Claude Code 2.1.351 identity
@@ -462,7 +537,9 @@ successful version fetch does not certify a future protocol change.
 Inspect the entire range since `reviewed`, including applicable request-building,
 authentication and streaming code or published executable artifacts. Keep stable
 protocol fixtures for actual wire changes. Record the evidence and any limits of
-the review here, then advance `reviewed`. If a bundled identity changes, update
+the review here, then advance `reviewed`. For Claude Code and Codex start from the
+[native run](#native-runs) of that release; it doesn't replace the inspection, and a new
+kind of request or answer needs a scenario there. If a bundled identity changes, update
 `version` and the corresponding Rust constants together, and use the actual build
 hash where required. Run Rust and Python checks before publishing the changes.
 

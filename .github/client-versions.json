@@ -7,6 +7,7 @@
       "version": "2.1.351",
       "reviewed": "2.1.318",
       "source": { "kind": "npm", "package": "@anthropic-ai/claude-code" },
+      "artifact": { "package": "@anthropic-ai/claude-code-linux-x64", "version": "{version}", "files": ["package/claude"], "binary": "package/claude" },
       "where": "src/upstream.rs: CC_VERSION, CC_USER_AGENT; check the anthropic-beta list, x-stainless-* headers, cloak_body and the billing header",
       "notes": "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md"
     },
@@ -16,6 +17,7 @@
       "version": "0.177.1",
       "reviewed": "0.177.1",
       "source": { "kind": "github-release", "repo": "openai/codex", "strip": "rust-v" },
+      "artifact": { "package": "@openai/codex", "version": "{version}-linux-x64", "files": ["package/vendor/x86_64-unknown-linux-musl/bin", "package/vendor/x86_64-unknown-linux-musl/codex-path"], "binary": "package/vendor/x86_64-unknown-linux-musl/bin/codex" },
       "where": "src/upstream.rs: CODEX_VERSION, CODEX_USER_AGENT, CODEX_WS_BETA, CODEX_FIELD_ORDER, codex_headers; src/ws.rs for websocket messages",
       "notes": "https://github.com/openai/codex/releases",
       "compare": "https://github.com/openai/codex/compare/rust-v{from}...rust-v{to}"

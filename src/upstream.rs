@@ -547,6 +547,7 @@ pub(crate) fn prepare_with_credentials(
 // ---------------------------------------------------------------------- claude
 
 fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Credentials) -> Prepared {
+    let anthropic = is_anthropic_base(base.as_deref());
     let base = base.unwrap_or_else(|| CLAUDE_API.into());
     let path = if t.count_tokens { "/v1/messages/count_tokens" } else { "/v1/messages" };
     let url = if oauth { format!("{base}{path}?beta=true") } else { format!("{base}{path}") };
@@ -557,6 +558,9 @@ fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Crede
         object.remove("speed");
     }
     strip_foreign_thinking(&mut body);
+    if anthropic {
+        strip_empty_text(&mut body);
+    }
     crate::formats::claude::normalize_disabled_thinking(&mut body, t.model);
 
     let uncloaked = !oauth || !t.cfg.claude_cloak;
@@ -900,6 +904,37 @@ fn strip_foreign_thinking(body: &mut Value) {
             });
         }
     }
+}
+
+/// Whether a Claude account's base URL (`None`: the default) is Anthropic's own API, not a gateway.
+pub(crate) fn is_anthropic_base(base: Option<&str>) -> bool {
+    match base.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(url) => {
+            crate::proxy::is_official_claude_messages_url(&format!("{}/v1/messages", url.trim_end_matches('/')))
+        }
+    }
+}
+
+/// Anthropic refuses a whole request over one zero-length text block, which an interrupted
+/// answer can leave in a client's history. Those blocks go, and so does an assistant turn
+/// that held nothing else. Whitespace is text, and what other blocks hold (tool input,
+/// tool results) is the client's own.
+fn strip_empty_text(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else { return };
+    messages.retain_mut(|message| {
+        let assistant = message["role"] == "assistant";
+        let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else { return true };
+        let before = blocks.len();
+        blocks.retain(|block| !(block["type"] == "text" && block["text"] == ""));
+        !(assistant && blocks.is_empty() && before > 0)
+    });
+}
+
+/// The raw-JSON test for an empty text block in an unparsed `messages` field. An empty
+/// `text` inside a tool's input matches too; that only costs the parse.
+pub(crate) fn raw_may_have_empty_text(raw: &str) -> bool {
+    raw.contains(r#""text":"""#)
 }
 
 /// The advisor `tool_use_id` a Claude content block carries, if it is advisor state:
@@ -4575,6 +4610,72 @@ mod tests {
         )));
         assert!(raw_has_long_cache_ttl(r#"[{"cache_control":{"type":"ephemeral","ttl":"1h"}}]"#));
         assert!(!raw_has_long_cache_ttl(r#"[{"text":"\"ttl\":\"1h\""}]"#));
+    }
+
+    #[test]
+    fn empty_text_blocks_leave_requests_to_anthropic_only() {
+        let cfg = Config::default();
+        let kept = json!([
+            {"type":"thinking","thinking":"plan","signature":"sig"},
+            {"type":"text","text":"  "},
+            {"type":"tool_use","id":"call_1","name":"lookup","input":{"type":"text","text":"","items":[{"type":"text","text":""}]}}
+        ]);
+        let mut mixed = kept.clone();
+        mixed.as_array_mut().unwrap().insert(0, json!({"type":"text","text":""}));
+        mixed.as_array_mut().unwrap().push(json!({"type":"text","text":""}));
+        let result = json!({"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":""}]});
+        let history = json!([
+            {"role":"user","content":"Say hello."},
+            {"role":"assistant","content":[{"type":"text","text":""}]},
+            {"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"Try again.","cache_control":{"type":"ephemeral"}}]},
+            {"role":"assistant","content":mixed},
+            {"role":"user","content":[result.clone()]}
+        ]);
+        let cleaned = json!([
+            {"role":"user","content":"Say hello."},
+            {"role":"user","content":[{"type":"text","text":"Try again.","cache_control":{"type":"ephemeral"}}]},
+            {"role":"assistant","content":kept},
+            {"role":"user","content":[result]}
+        ]);
+        let native = request_headers(&[("user-agent", CC_USER_AGENT)]);
+        let other = request_headers(&[("user-agent", "third-party/1.0")]);
+        let account = |oauth: bool, base: Option<&str>| {
+            let acct = if oauth { claude_subscription() } else { claude_account() };
+            let base = base.map(String::from);
+            match &mut *acct.cred.write() {
+                Credential::OAuth(oauth) => oauth.base_url = base,
+                Credential::ApiKey { base_url, .. } => *base_url = base,
+            }
+            acct
+        };
+        for oauth in [false, true] {
+            for (base, anthropic) in [
+                (None, true),
+                (Some("https://api.anthropic.com"), true),
+                (Some("https://gateway.example.com"), false),
+                (Some("https://api.anthropic.com.example.com"), false),
+            ] {
+                let acct = account(oauth, base);
+                for (headers, client) in [(&native, "native"), (&other, "other")] {
+                    for (stream, count_tokens) in [(true, false), (false, false), (false, true)] {
+                        let mut target = test_target(&acct, &cfg, headers);
+                        (target.stream, target.count_tokens) = (stream, count_tokens);
+                        let prepared = prepare(&target, json!({"messages":history}));
+                        let case = format!("{client} oauth={oauth} base={base:?} stream={stream} count={count_tokens}");
+                        assert_eq!(
+                            prepared.body["messages"],
+                            if anthropic { &cleaned } else { &history }.clone(),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+        // Nothing to take out: the conversation is sent as it came.
+        let plain = json!([{"role":"user","content":""},{"role":"assistant","content":[]},{"role":"user","content":[{"type":"text","text":"\n"}]}]);
+        let acct = claude_subscription();
+        let prepared = prepare(&test_target(&acct, &cfg, &native), json!({"messages":plain}));
+        assert_eq!(prepared.body["messages"], plain);
     }
 
     fn advisor_history() -> Value {
