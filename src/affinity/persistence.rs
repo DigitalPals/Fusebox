@@ -151,7 +151,7 @@ mod tests {
             let mut state = registry.lock();
             state.bindings.insert(
                 "task".into(),
-                Binding { session: "owner".into(), account: "first".into(), last_seen: 0, inferred: false },
+                Binding { session: "owner".into(), account: "first".into(), last_seen: 0, inferred: false, id: 0 },
             );
             state.dirty = true;
         }

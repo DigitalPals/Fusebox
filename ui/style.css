@@ -631,6 +631,11 @@ html.ios-pull-refresh, .ios-pull-refresh body { overscroll-behavior-y: none; }
 .sess-top { display: flex; align-items: center; gap: 10px; font-size: 13px; min-width: 0; }
 .sess-top .sess-btn { font-size: 13px; color: var(--fg); }
 .sess-meta { display: flex; gap: 10px; font-size: 12px; color: var(--fg-3); min-width: 0; }
+.sess-top .linkbtn { flex: none; font-size: 12px; color: var(--fg-2); }
+.sess-all { padding-bottom: 2px; }
+.sess-confirm { margin-top: 8px; }
+.sess-confirm strong { font-weight: 500; color: var(--fg); }
+.sess-confirm .meta { text-wrap: pretty; }
 @media (max-width: 759px) { .card.pad { padding: 14px; } }
 
 .cfg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(max(240px, calc((100% - 20px) / 2)), 1fr)); gap: 18px 20px; }

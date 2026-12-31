@@ -4462,3 +4462,123 @@ async fn http_524_and_504_never_replay_across_accounts_groups_or_precontent_sse(
     assert_eq!(status, 200, "group control 522: {body}");
     assert_eq!(*calls.lock(), [("primary".into(), "demo-primary".into()), ("backup".into(), "demo-fallback".into())]);
 }
+
+/// The sessions an account's panel lists, and a release of all of them, over the management API.
+async fn listed_sessions(fixture: &Fixture, id: &str) -> Vec<Value> {
+    let url = format!("{}/api/accounts/{id}/activity", fixture.proxy.url);
+    let activity: Value = reqwest::Client::new().get(url).send().await.unwrap().json().await.unwrap();
+    activity["sessions"].as_array().unwrap().clone()
+}
+
+async fn release_listed(fixture: &Fixture, id: &str) -> Value {
+    let names: Vec<Value> = listed_sessions(fixture, id).await.iter().map(|s| s["assignment"].clone()).collect();
+    let url = format!("{}/api/accounts/{id}/sessions/release", fixture.proxy.url);
+    let body = json!({ "assignments": names });
+    reqwest::Client::new().post(url).json(&body).send().await.unwrap().json().await.unwrap()
+}
+
+#[tokio::test]
+async fn a_released_session_finishes_its_turn_and_goes_on_elsewhere_with_its_history() {
+    use axum::body::{Body, Bytes};
+    let fixture = Fixture::new(Routing::RoundRobin, false).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    // The first answer stops halfway until the gate opens.
+    let provider = serve(axum::Router::new().route(
+        "/v1/responses",
+        post({
+            let (gate, seen, mock) = (gate.clone(), seen.clone(), fixture.mock.clone());
+            move |headers: HeaderMap, Json(body): Json<Value>| {
+                let (gate, account) = (gate.clone(), account(&headers));
+                let response = completed(&mock, &account, &body);
+                let first = {
+                    let mut seen = seen.lock();
+                    seen.push((account, body.clone()));
+                    seen.len() == 1
+                };
+                async move {
+                    if body["stream"] != true {
+                        return Json(response).into_response();
+                    }
+                    let events = Body::from_stream(async_stream::stream! {
+                        for event in events(&response, true) {
+                            if first && event["type"] == "response.completed" {
+                                gate.notified().await;
+                            }
+                            yield Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {event}\n\n")));
+                        }
+                    });
+                    ([("content-type", "text/event-stream")], events).into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+    let mut cfg = fixture.cfg.clone();
+    for key in &mut cfg.codex_api_key {
+        key.base_url = Some(format!("{}/v1", provider.url));
+    }
+    fixture.app.set_config(cfg);
+
+    let mut body = prompt();
+    body["stream"] = true.into();
+    let request = reqwest::Client::new()
+        .post(format!("{}/v1/responses", fixture.proxy.url))
+        .bearer_auth("client-one")
+        .header("thread-id", "chat-42")
+        .json(&body);
+    let mut answer_stream = request.send().await.unwrap().bytes_stream();
+    let mut received = String::new();
+    while !received.contains("output_text.delta") {
+        received.push_str(&String::from_utf8_lossy(&answer_stream.next().await.unwrap().unwrap()));
+    }
+    let running = seen.lock()[0].0.clone();
+    let id = |label: &str| fixture.app.pool.all().iter().find(|a| a.label == label).unwrap().id.clone();
+    assert_eq!(listed_sessions(&fixture, &id(&running)).await[0]["active"], true);
+    let done = release_listed(&fixture, &id(&running)).await;
+    assert_eq!(done, json!({"released":1, "active":1, "changed":0}));
+    assert!(listed_sessions(&fixture, &id(&running)).await.is_empty());
+
+    gate.notify_one();
+    while let Some(chunk) = answer_stream.next().await {
+        received.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+    }
+    assert!(received.contains("response.completed") && !received.contains("error"), "{received}");
+    assert_eq!(seen.lock().len(), 1, "the running turn was neither moved nor sent again");
+    assert!(listed_sessions(&fixture, &id(&running)).await.is_empty(), "its end doesn't put the session back");
+
+    // The conversation's next turn picks an account and brings its whole history.
+    let next = json!({"model":"gpt-6.1-sol", "previous_response_id":"resp_0", "input":"next"});
+    let (status, response) = fixture.request(Some("chat-42"), next).await;
+    assert_eq!(status, 200, "{response}");
+    assert_ne!(answer(&response), running);
+    let sent = seen.lock().last().unwrap().1.clone();
+    let texts: Vec<_> = sent["input"].as_array().unwrap().iter().map(|i| i["content"][0]["text"].clone()).collect();
+    assert_eq!(texts, ["question", running.as_str(), "next"]);
+    assert_eq!(listed_sessions(&fixture, &id(answer(&response))).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_open_websocket_moves_on_the_turn_after_its_session_is_released() {
+    let fixture = Fixture::new(Routing::RoundRobin, true).await;
+    let mut socket = fixture.socket("chat-42").await;
+    let first = turn(&mut socket, prompt()).await;
+    let again = json!({"model":"gpt-6.1-sol", "previous_response_id":first["id"], "input":"stays"});
+    let second = turn(&mut socket, again).await;
+    let used = || fixture.mock.calls.lock().iter().map(|(account, ..)| account.clone()).collect::<Vec<_>>();
+    let home = used()[0].clone();
+    assert_eq!(used(), [home.clone(), home.clone()]);
+
+    let account = fixture.app.pool.all().into_iter().find(|a| a.label == home).unwrap();
+    assert_eq!(release_listed(&fixture, &account.id).await["released"], 1);
+    let after = json!({"model":"gpt-6.1-sol", "previous_response_id":second["id"], "input":"moves"});
+    turn(&mut socket, after).await;
+    let calls = fixture.mock.calls.lock();
+    let (moved, sent, transport) = calls.last().unwrap();
+    assert_ne!(*moved, home);
+    assert_eq!(*transport, "ws", "the client's socket stayed open; only the provider's was replaced");
+    assert!(sent["previous_response_id"].is_null(), "the new account never made that response");
+    for said in ["question", "stays", "moves"] {
+        assert!(sent["input"].to_string().contains(said), "{said} is missing: {sent}");
+    }
+}

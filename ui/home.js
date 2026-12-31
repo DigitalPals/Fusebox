@@ -693,7 +693,7 @@ SIDES.account = {
   title: (id) => esc(acctLabel(accountById(id))),
   sub: (id) => { const a = accountById(id); return `${esc(serviceName(a))} · ${esc(authName(a))} · ${a.last_used ? `used ${liveAgo(a.last_used)}` : 'not used yet'}`; },
   open: (id) => { loadActivity(id, true); loadRequests(); loadForecast(); },
-  close: () => { S.billing = null; S.watchConfirm = null; },
+  close: () => { S.billing = null; S.watchConfirm = null; S.release = null; },
   // An open billing form keeps its date picker: it repaints itself.
   keep: (id) => S.billing?.id === id,
   body: accountBodyHTML,

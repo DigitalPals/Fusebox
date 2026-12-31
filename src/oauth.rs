@@ -1058,6 +1058,65 @@ impl RefreshDelay {
     }
 }
 
+/// The credential-file field saying when the token was last renewed (or signed in).
+const LAST_REFRESH: &str = "last_refresh";
+
+/// When a sign-in's token was last renewed and when [`refresher`] is due to renew it next,
+/// as [`ensure_fresh`] and [`refresh_gate`] would decide it now. For display: times and
+/// states, never a token or a provider's answer. `state` is one of
+///
+/// - `scheduled`: at `next`, give or take the refresher's minute; `reason` is `backoff` when
+///   a refused try, not the token's end, sets that time
+/// - `due`: at the refresher's next round
+/// - `on_hold`: not before the owner acts; `reason` is `signin`, `account_on_hold` or `suspended`
+/// - `off`: the account is switched off, which stops renewals too
+/// - `no_refresh_token`: the token has an end but nothing to renew it with
+/// - `unknown`: the token names no end, so only a refusal gets it renewed
+pub(crate) fn renewal_view(
+    provider: Provider,
+    st: &crate::accounts::AccountState,
+    o: &OAuth,
+    now: chrono::DateTime<Utc>,
+) -> Value {
+    let last = o.raw.get(LAST_REFRESH).and_then(crate::accounts::parse_time).filter(|t| t.timestamp() > 0);
+    let answer = |state: &str, next: Option<chrono::DateTime<Utc>>, reason: Option<&str>| {
+        json!({
+            "state": state,
+            "last": last.map(|t| t.to_rfc3339()),
+            "next": next.map(|t| t.to_rfc3339()),
+            "reason": reason,
+        })
+    };
+    if let Some(hold) = st.refresh_hold.as_ref().filter(|hold| hold.applies(o)) {
+        return answer("on_hold", None, Some(if hold.account_on_hold { "account_on_hold" } else { "signin" }));
+    }
+    if st.google_hold.as_ref().is_some_and(|h| h.kind == crate::antigravity::HoldKind::Suspended) {
+        return answer("on_hold", None, Some("suspended"));
+    }
+    if st.disabled {
+        return answer("off", None, None);
+    }
+    let due = match o.expires_at {
+        _ if o.access_token.is_empty() => now,
+        Some(end) => end.checked_sub_signed(REFRESH_LEAD).unwrap_or(end),
+        None => return answer("unknown", None, None),
+    };
+    if o.refresh_token.is_empty() && !matches!(provider, Provider::Vertex | Provider::Meta) {
+        return answer("no_refresh_token", None, None);
+    }
+    let rested = st
+        .refresh_delay
+        .as_ref()
+        .filter(|delay| delay.active(&o.access_token, &o.refresh_token, o.expires_at, now))
+        .map_or(due, |delay| due.max(delay.until));
+    let backoff = st.refresh_backoff.map(|(until, _)| until).filter(|until| *until > now.max(rested));
+    match backoff {
+        Some(until) => answer("scheduled", Some(until), Some("backoff")),
+        None if rested > now => answer("scheduled", Some(rested), None),
+        None => answer("due", None, None),
+    }
+}
+
 /// Check provider holds, recent renewals and failure backoff before and after
 /// acquiring the refresh lock. A refused token bypasses the proactive delay.
 fn refresh_gate(acct: &Account, force: bool) -> Option<Result<()>> {
@@ -1304,7 +1363,9 @@ pub(crate) async fn meta_mint_refresh(app: &App, acct: &Arc<Account>) -> Result<
     let new = meta_oauth(&old, &minted);
     let tier = meta_tier_fields(&old, &minted);
     let same = new.access_token == old.access_token && new.base_url == old.base_url && tier.is_empty();
-    if !(if same { current() } else { publish_refreshed(acct, new, tier) }) {
+    let mut fields = tier;
+    fields.push((LAST_REFRESH, Utc::now().to_rfc3339().into()));
+    if !(if same { current() } else { publish_refreshed(acct, new, fields) }) {
         bail!("account identity changed; refresh result discarded");
     }
     Ok(minted)
@@ -1437,6 +1498,7 @@ async fn refresh_locked(acct: &Arc<Account>, http: reqwest::Client, old: OAuth) 
         }
         _ => return Ok(()),
     };
+    extra.push((LAST_REFRESH, Utc::now().to_rfc3339().into()));
     if !publish_refreshed(acct, new, extra) {
         bail!("account identity changed; refresh result discarded");
     }
@@ -1457,7 +1519,14 @@ fn codex_refresh_account_id(old: &OAuth, claims: &Value) -> Option<String> {
 
 /// Token rotation is already committed by the provider. Keep its result usable
 /// even if the local filesystem is temporarily unable to save it.
-pub(crate) fn publish_refreshed(acct: &Account, mut credential: OAuth, extra: Vec<(&str, Value)>) -> bool {
+pub(crate) fn publish_refreshed(acct: &Account, mut credential: OAuth, mut extra: Vec<(&str, Value)>) -> bool {
+    // Saving something else (Antigravity's project) or saving late is not a renewal: the
+    // file keeps the time of the last one rather than the time it is written.
+    if !extra.iter().any(|(key, _)| *key == LAST_REFRESH)
+        && let Some(last) = credential.raw.get(LAST_REFRESH)
+    {
+        extra.push((LAST_REFRESH, last.clone()));
+    }
     for (key, value) in &extra {
         credential.raw.insert((*key).into(), value.clone());
     }
@@ -2203,6 +2272,126 @@ mod tests {
         }
         ensure_ready(&app, &account).await.unwrap();
         assert_eq!(endpoint.calls(), 3);
+    }
+
+    /// What the accounts page says of the next renewal is what the refresher would do.
+    #[test]
+    fn the_shown_renewal_follows_the_refresh_policy() {
+        use crate::accounts::{AccountState, RefreshHold};
+        let now = Utc::now();
+        let minutes = chrono::Duration::minutes;
+        let last = now - minutes(50);
+        let token = |left: Option<i64>| OAuth {
+            access_token: "FAKE_ACCESS".into(),
+            refresh_token: "FAKE_REFRESH".into(),
+            expires_at: left.map(|left| now + minutes(left)),
+            raw: json!({"last_refresh": last.to_rfc3339()}).as_object().unwrap().clone(),
+            ..Default::default()
+        };
+        let view = |st: &AccountState, o: &OAuth| renewal_view(Provider::Claude, st, o, now);
+        let shown = |state: &str, next: Option<chrono::DateTime<Utc>>, reason: Option<&str>| {
+            let next = next.map(|t| t.to_rfc3339());
+            json!({"state": state, "last": last.to_rfc3339(), "next": next, "reason": reason})
+        };
+        let with = |set: &dyn Fn(&mut AccountState)| {
+            let mut st = AccountState::default();
+            set(&mut st);
+            st
+        };
+        let idle = AccountState::default();
+        // Ten minutes before the token ends, and at once inside those ten minutes.
+        assert_eq!(view(&idle, &token(Some(60))), shown("scheduled", Some(now + minutes(50)), None));
+        for left in [10, 3, -5] {
+            assert_eq!(view(&idle, &token(Some(left))), shown("due", None, None), "{left} minutes left");
+        }
+        assert_eq!(view(&idle, &OAuth { access_token: String::new(), ..token(None) }), shown("due", None, None));
+        // Without an end there is no schedule, and without a refresh token no renewal.
+        assert_eq!(view(&idle, &token(None)), shown("unknown", None, None));
+        let bare = OAuth { refresh_token: String::new(), ..token(Some(60)) };
+        assert_eq!(view(&idle, &bare), shown("no_refresh_token", None, None));
+        assert_eq!(renewal_view(Provider::Vertex, &idle, &bare, now)["state"], "scheduled", "it mints its own");
+
+        // A short-lived token rests for half its life, though it is inside the lead.
+        let short = token(Some(8));
+        let delay =
+            RefreshDelay::new(&short.access_token, &short.refresh_token, short.expires_at, REFRESH_LEAD).unwrap();
+        let until = delay.until;
+        let rested = with(&|st| st.refresh_delay = Some(delay.clone()));
+        assert_eq!(view(&rested, &short), shown("scheduled", Some(until), None));
+        assert_eq!(view(&rested, &token(Some(3))), shown("due", None, None), "the rest is for that token alone");
+
+        // After `invalid_client`, not before the pause ends; a pause that ends earlier changes nothing.
+        let backoff = |until| with(&|st| st.refresh_backoff = Some((until, 1)));
+        let later = now + minutes(20);
+        assert_eq!(view(&backoff(later), &token(Some(3))), shown("scheduled", Some(later), Some("backoff")));
+        assert_eq!(view(&backoff(later), &token(Some(60))), shown("scheduled", Some(now + minutes(50)), None));
+        assert_eq!(view(&backoff(now - minutes(1)), &token(Some(3))), shown("due", None, None));
+
+        // A hold waits for its owner, whatever the clock says; another refresh token isn't held.
+        let held = |hold: RefreshHold| {
+            with(&|st| {
+                st.refresh_hold = Some(hold.clone());
+                st.disabled = true;
+            })
+        };
+        let refused = held(RefreshHold::new("FAKE_REFRESH", "invalid_grant FAKE_ANSWER".into()));
+        assert_eq!(view(&refused, &token(Some(60))), shown("on_hold", None, Some("signin")));
+        let restricted = held(RefreshHold::new_account_on_hold("FAKE_REFRESH", "FAKE_ACCESS", "x".into()));
+        assert_eq!(view(&restricted, &token(Some(60))), shown("on_hold", None, Some("account_on_hold")));
+        let old = held(RefreshHold::new("FAKE_OLDER", "invalid_grant".into()));
+        assert_eq!(view(&old, &token(Some(60))), shown("off", None, None), "switched off, so not renewed");
+        let google = |kind: crate::antigravity::HoldKind| {
+            let hold = json!({"kind": kind, "message": "FAKE_ANSWER", "since": now.to_rfc3339()});
+            with(&|st| st.google_hold = serde_json::from_value(hold.clone()).unwrap())
+        };
+        let suspended = view(&google(crate::antigravity::HoldKind::Suspended), &token(Some(60)));
+        assert_eq!(suspended, shown("on_hold", None, Some("suspended")));
+        assert_eq!(view(&google(crate::antigravity::HoldKind::Verify), &token(Some(60)))["state"], "scheduled");
+
+        // A missing or empty time (CLIProxyAPI's zero one) is no time.
+        for none in [Value::Null, "".into(), "0001-01-01T00:00:00Z".into(), 0.into()] {
+            let mut never = token(Some(60));
+            never.raw.insert("last_refresh".into(), none.clone());
+            assert_eq!(view(&idle, &never)["last"], Value::Null, "{none}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_renewal_is_the_refresh_itself_and_never_shows_a_token() {
+        let directory = Directory::new();
+        let answer = json!({"access_token":"FAKE_NEW", "refresh_token":"FAKE_NEXT", "expires_in":3600});
+        let endpoint = TokenEndpoint::new(vec![("FAKE_OK", 200, answer)]).await;
+        let app = signed_in(&directory, &endpoint, "FAKE_OK", chrono::Duration::minutes(3));
+        let account = app.pool.all().pop().unwrap();
+        let view = |account: &Account| account.snapshot()["token_refresh"].clone();
+        assert_eq!(view(&account), json!({"state":"due", "last":null, "next":null, "reason":null}));
+
+        let before = Utc::now();
+        ensure_fresh(&app, &account, REFRESH_LEAD, false).await.unwrap();
+        let shown = view(&account);
+        let last = crate::accounts::parse_time(&shown["last"]).unwrap();
+        assert!(last >= before && last <= Utc::now(), "{shown}");
+        let next = crate::accounts::parse_time(&shown["next"]).unwrap() - last;
+        assert!(shown["state"] == "scheduled" && (next.num_minutes() - 50).abs() <= 1, "{shown}");
+        for secret in ["FAKE_NEW", "FAKE_NEXT", "FAKE_OK"] {
+            assert!(!account.snapshot().to_string().contains(secret));
+        }
+        // The file has that same time, so a restart shows it too.
+        let file = directory.0.join("account.json");
+        let saved = |file: &std::path::Path| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+        };
+        assert_eq!(saved(&file)["last_refresh"], shown["last"]);
+        app.reload_accounts();
+        assert_eq!(view(&app.pool.all().pop().unwrap()), shown);
+
+        // Saving something else about the sign-in, as Antigravity's project, isn't a renewal.
+        let account = app.pool.all().pop().unwrap();
+        let Credential::OAuth(mut same) = account.cred.read().clone() else { unreachable!() };
+        same.project_id = Some("project".into());
+        assert!(publish_refreshed(&account, same, vec![]));
+        assert_eq!(view(&account)["last"], shown["last"]);
+        assert_eq!((&saved(&file)["project_id"], &saved(&file)["last_refresh"]), (&json!("project"), &shown["last"]));
     }
 
     #[tokio::test]

@@ -433,6 +433,14 @@ struct Binding {
     /// Made for a client without a session id; expires sooner and is evicted first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     inferred: bool,
+    /// Names this one assignment while the process runs: a session that moves, even back to
+    /// the same account, gets another. Never saved, so a restart renames them all.
+    #[serde(skip, default = "assignment_id")]
+    id: u64,
+}
+
+fn assignment_id() -> u64 {
+    rand::random()
 }
 
 /// Immutable shared history segments. Incremental native WebSocket turns append
@@ -673,6 +681,19 @@ impl Registry {
         removed
     }
 
+    /// The sessions assigned to `account`, by owner digest.
+    fn assigned(&self, account: &str) -> HashMap<String, Assigned> {
+        let mut out: HashMap<String, Assigned> = HashMap::new();
+        for (key, b) in self.bindings.iter().filter(|(_, b)| b.account == account) {
+            let owner = if b.session.is_empty() { key } else { &b.session };
+            let entry = out.entry(owner.clone()).or_default();
+            entry.keys.push(key.clone());
+            entry.ids.push(b.id);
+            entry.last_seen = entry.last_seen.max(b.last_seen);
+        }
+        out
+    }
+
     fn account_load(&self, cfg: &Config) -> HashMap<String, usize> {
         if !weighs_session_load(cfg) {
             return HashMap::new();
@@ -766,6 +787,34 @@ pub struct Pinned {
     pub owner: String,
     pub last_seen: i64,
     pub active: bool,
+    /// Names exactly the assignments listed here, for [`Sessions::release`].
+    pub assignment: String,
+}
+
+/// What [`Sessions::release`] did with the assignments it was given.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Released {
+    /// Sessions that left the account.
+    pub released: usize,
+    /// How many of those have a call in flight, which finishes where it is.
+    pub active: usize,
+    /// Sessions left alone: moved, reassigned, ended or expired since they were listed.
+    pub changed: usize,
+}
+
+/// One session's assignments on an account (one per provider or prefix it uses there).
+#[derive(Default)]
+struct Assigned {
+    keys: Vec<String>,
+    ids: Vec<u64>,
+    last_seen: i64,
+}
+
+impl Assigned {
+    fn name(&mut self) -> String {
+        self.ids.sort_unstable();
+        self.ids.iter().map(|id| format!("{id:016x}")).collect::<Vec<_>>().join("-")
+    }
 }
 
 /// How an assignment names its session: request logs carry the session key, assignments this.
@@ -1137,6 +1186,7 @@ impl Sessions {
                 account: acct.id.clone(),
                 last_seen: Utc::now().timestamp(),
                 inferred,
+                id: assignment_id(),
             },
         );
         if let Some(old) = &previous {
@@ -1236,18 +1286,44 @@ impl Sessions {
     pub fn pinned(&self, account: &str, idle: u64) -> Vec<Pinned> {
         let mut registry = self.registry.lock();
         Self::prune_locked(&mut registry, idle);
-        let mut out: HashMap<&str, Pinned> = HashMap::new();
-        for (key, b) in registry.bindings.iter().filter(|(_, b)| b.account == account) {
-            let owner = if b.session.is_empty() { key.as_str() } else { b.session.as_str() };
-            let entry = out.entry(owner).or_insert_with(|| Pinned {
-                owner: owner.to_string(),
-                last_seen: b.last_seen,
-                active: registry.active.contains_key(owner),
-            });
-            entry.last_seen = entry.last_seen.max(b.last_seen);
-        }
-        let mut out: Vec<Pinned> = out.into_values().collect();
+        let mut out: Vec<Pinned> = registry
+            .assigned(account)
+            .into_iter()
+            .map(|(owner, mut assigned)| Pinned {
+                last_seen: assigned.last_seen,
+                active: registry.active.contains_key(&owner),
+                assignment: assigned.name(),
+                owner,
+            })
+            .collect();
         out.sort_by_key(|p| std::cmp::Reverse(p.last_seen));
+        out
+    }
+
+    /// Frees sessions from `account`, so each one's next request picks an account again.
+    /// `assignments` are the [`Pinned::assignment`]s the caller saw: a session that moved or
+    /// was assigned again since then is left alone. Unlike [`Self::end`] the session goes on:
+    /// calls in flight finish on this account, and its stored responses, provider session and
+    /// assignments on other accounts stay.
+    pub fn release(&self, account: &str, assignments: &HashSet<String>, idle: u64) -> Released {
+        let mut registry = self.registry.lock();
+        Self::prune_locked(&mut registry, idle);
+        let mut out = Released::default();
+        for (owner, mut assigned) in registry.assigned(account) {
+            if !assignments.contains(&assigned.name()) {
+                continue;
+            }
+            for key in &assigned.keys {
+                registry.remove_binding(key);
+            }
+            out.released += 1;
+            out.active += usize::from(registry.active.contains_key(&owner));
+        }
+        out.changed = assignments.len() - out.released;
+        if out.released > 0 {
+            registry.dirty = true;
+            self.schedule_save();
+        }
         out
     }
 
@@ -2127,6 +2203,7 @@ mod tests {
                         account: "gone".into(),
                         last_seen: now - 600 + i as i64,
                         inferred: i == MAX_SESSIONS - 1,
+                        id: assignment_id(),
                     },
                 );
             }
@@ -2159,6 +2236,7 @@ mod tests {
                         account: "gone".into(),
                         last_seen: now - 20_000 + i as i64,
                         inferred: false,
+                        id: assignment_id(),
                     },
                 );
             }
@@ -2393,6 +2471,147 @@ mod tests {
         sessions.end("task");
         assert!(sessions.registry.lock().bindings.is_empty());
         assert_ne!(sessions.pick(&pool, &cfg, "gpt-6.1-sol", Some("task"), &[], None).unwrap().0.id, first.id);
+    }
+
+    fn listed(sessions: &Sessions, account: &str) -> HashSet<String> {
+        sessions.pinned(account, 86_400).into_iter().map(|p| p.assignment).collect()
+    }
+
+    #[test]
+    fn releasing_a_session_frees_only_its_assignment_on_that_account() {
+        let cfg = config(Routing::RoundRobin);
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let sessions = Arc::new(Sessions::memory());
+        let model = "gpt-6.1-sol";
+        let pick = |session: &str| sessions.pick_with_reason(&pool, &cfg, model, Some(session), &[], None).unwrap();
+        let account = pick("task").account.id.clone();
+        let others: Vec<_> = (0..4).map(|i| format!("other-{i}")).collect();
+        for other in &others {
+            pick(other);
+        }
+        // The same session under another route, wherever it landed.
+        let route = Only::Prefix("team".into());
+        {
+            let mut registry = sessions.registry.lock();
+            registry.ensure_index();
+            let other_account = pool.all().iter().find(|a| a.id != account).unwrap().id.clone();
+            registry.insert_binding(
+                digest(&["task", &route_scope(&pool, model, Some(&route))]),
+                Binding {
+                    session: owner_of("task"),
+                    account: other_account,
+                    last_seen: Utc::now().timestamp(),
+                    inferred: false,
+                    id: assignment_id(),
+                },
+            );
+        }
+        let headers = HeaderMap::new();
+        let response = serde_json::json!({"id":"resp_1","output":[{"type":"message","role":"assistant"}]});
+        sessions.remember(&headers, "task", &response, input_items(&serde_json::json!({"input":"hello"})));
+        let conversation = sessions.provider_session(Some("task"), &pool.get(&account).unwrap(), 1800);
+
+        let task = sessions.pinned(&account, 86_400).into_iter().find(|p| p.owner == owner_of("task")).unwrap();
+        let before = sessions.registry.lock().bindings.len();
+        let done = sessions.release(&account, &HashSet::from([task.assignment.clone()]), 86_400);
+        assert_eq!(done, Released { released: 1, active: 0, changed: 0 });
+        {
+            let mut registry = sessions.registry.lock();
+            assert_eq!(registry.bindings.len(), before - 1);
+            assert_eq!(registry.indexed, Some(before - 1), "the owner index is kept current");
+            assert_eq!(registry.session_keys(&owner_of("task")).len(), 1, "its other account keeps it");
+        }
+        // The conversation itself goes on: its stored turns and provider session stay.
+        assert_eq!(sessions.previous(&headers, "resp_1", Some("task")).unwrap().1.len(), 2);
+        assert_eq!(sessions.provider_session(Some("task"), &pool.get(&account).unwrap(), 1800), conversation);
+        for other in &others {
+            assert_eq!(pick(other).reason, "session_reused");
+        }
+        let next = pick("task");
+        assert_eq!((next.reason, next.previous_account), ("new_session", None));
+        // A second try finds nothing: the first one's assignment is gone.
+        let again = sessions.release(&account, &HashSet::from([task.assignment]), 86_400);
+        assert_eq!(again, Released { released: 0, active: 0, changed: 1 });
+    }
+
+    #[test]
+    fn a_release_leaves_sessions_alone_that_moved_or_came_back_since_they_were_listed() {
+        let cfg = config(Routing::RoundRobin);
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let sessions = Arc::new(Sessions::memory());
+        let model = "gpt-6.1-sol";
+        let pick = |session: &str| sessions.pick(&pool, &cfg, model, Some(session), &[], None).unwrap().0;
+        let account = pick("moves").id.clone();
+        let seen = listed(&sessions, &account);
+        assert_eq!(seen.len(), 1);
+        // A further turn on the same assignment doesn't change what was listed.
+        pick("moves");
+        assert_eq!(listed(&sessions, &account), seen);
+        // The account's quota runs out: the session moves away and keeps its new home.
+        let spend = |id: &str| {
+            let until = Utc::now() + chrono::Duration::hours(1);
+            pool.get(id).unwrap().state.lock().quota_cooldowns.insert("*".into(), until);
+        };
+        spend(&account);
+        let moved = pick("moves").id.clone();
+        assert_ne!(moved, account);
+        let nothing = Released { released: 0, active: 0, changed: 1 };
+        assert_eq!(sessions.release(&account, &seen, 86_400), nothing);
+        assert_eq!(sessions.release(&moved, &seen, 86_400), nothing);
+        assert_eq!(pick("moves").id, moved);
+        // It comes back: another assignment than the one listed at first.
+        pool.get(&account).unwrap().state.lock().quota_cooldowns.clear();
+        spend(&moved);
+        assert_eq!(pick("moves").id, account);
+        assert_eq!(sessions.release(&account, &seen, 86_400), nothing);
+        assert_eq!(pick("moves").id, account);
+        // As listed now, it goes.
+        assert_eq!(sessions.release(&account, &listed(&sessions, &account), 86_400).released, 1);
+        assert!(listed(&sessions, &account).is_empty());
+    }
+
+    #[test]
+    fn a_call_in_flight_outlives_the_release_of_its_session() {
+        let cfg = config(Routing::RoundRobin);
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let sessions = Arc::new(Sessions::memory());
+        let pick = || sessions.pick(&pool, &cfg, "gpt-6.1-sol", Some("task"), &[], None).unwrap().0;
+        let lease = sessions.hold("task", 86_400);
+        let account = pick().id.clone();
+        let done = sessions.release(&account, &listed(&sessions, &account), 86_400);
+        assert_eq!(done, Released { released: 1, active: 1, changed: 0 });
+        assert!(sessions.registry.lock().active.contains_key(&owner_of("task")), "the call still counts as running");
+        // Its end puts nothing back.
+        drop(lease);
+        let registry = sessions.registry.lock();
+        assert!(registry.bindings.is_empty() && registry.active.is_empty());
+    }
+
+    #[test]
+    fn a_release_survives_a_restart_and_a_restart_outdates_an_older_list() {
+        let dir = std::env::temp_dir().join(format!("fusebox-affinity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = config(Routing::RoundRobin);
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let sessions = Sessions::load(&dir, 86_400);
+        let a = sessions.pick(&pool, &cfg, "gpt-6.1-sol", Some("a"), &[], None).unwrap().0.id.clone();
+        let seen = listed(&sessions, &a);
+        sessions.save();
+        let saved = std::fs::read_to_string(dir.join(".routing-sessions.state")).unwrap();
+        let fields: Value = serde_json::from_str(&saved).unwrap();
+        let binding = fields.as_object().unwrap().values().next().unwrap().as_object().unwrap();
+        assert_eq!(binding.keys().collect::<Vec<_>>(), ["session", "account", "last_seen"], "the file is as it was");
+
+        let loaded = Sessions::load(&dir, 86_400);
+        assert_eq!(loaded.release(&a, &seen, 86_400), Released { released: 0, active: 0, changed: 1 });
+        assert_eq!(loaded.release(&a, &listed(&loaded, &a), 86_400).released, 1);
+        loaded.save();
+        assert!(Sessions::load(&dir, 86_400).registry.lock().bindings.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

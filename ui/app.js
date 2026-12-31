@@ -59,6 +59,7 @@ const S = {
   dismissedFaults: 0, // how many of the menu's faults are dismissed (live "faults")
   activity: {}, // account id -> { series, sessions, at, fetched }
   billing: null, // the billing form being edited: { id, date, period, ends, busy, error }
+  release: null, // conversations being released: { id, list (their assignments), one, busy, error }
   load: null, // account id -> { in_flight, sessions } for busy accounts; null while disconnected
   live: 'connecting',
   paused: false,
@@ -462,6 +463,7 @@ function loadActivity(id, force = false) {
   if (activityLoads[id]) return;
   activityLoads[id] = api(`/accounts/${encodeURIComponent(id)}/activity`).then((r) => {
     S.activity[id] = { ...r, at: Date.now(), fetched: Date.now() };
+    keepRelease(id);
     if (S.drawer === id) { patch('det-load', detLoadHTML); patch('det-sess', detSessionsHTML); }
   }).catch(() => {}).finally(() => { delete activityLoads[id]; });
 }
@@ -1935,14 +1937,35 @@ async function watchLink(id, picked) {
   } catch (e) { toast(e.message); }
 }
 
+// The sign-in's token: how long it lasts, when it was last renewed and when Fusebox renews
+// it next (`token_refresh`, src/oauth.rs renewal_view).
+function tokenRows(a) {
+  const rows = [];
+  const t = a.token_refresh;
+  if (a.expires_at) {
+    const secs = (Date.parse(a.expires_at) - Date.now()) / 1000;
+    rows.push(['Token', secs > 0 ? `valid ${span(secs)}` : 'expired']);
+  }
+  if (!t) return rows;
+  rows.push(['Token last renewed', t.last ? `${pastTime(t.last)} · ${ago(t.last)}` : 'Not known']);
+  const next = {
+    scheduled: () => `about ${dayTime(t.next)} · ${t.reason === 'backoff' ? 'waiting after a refused try' : `in ${left(t.next)}`}`,
+    due: () => 'within a minute',
+    on_hold: () => ({ account_on_hold: 'On hold · Claude restricted this account', suspended: 'On hold · Google suspended this account' }[t.reason] || 'On hold · sign in again'),
+    off: () => 'Not while the account is switched off',
+    no_refresh_token: () => 'Not possible · sign in again when it expires',
+    unknown: () => 'Not known · the provider gave no end time',
+  }[t.state];
+  if (next) rows.push(['Token renews next', next()]);
+  return rows;
+}
+// "14:02" today, else with its day: "Tue 30 Dec 14:02".
+const pastTime = (iso) => (new Date(iso).toDateString() === new Date().toDateString() ? hm(iso) : `${dayDate(iso)} ${hm(iso)}`);
+
 function detSigninHTML(a) {
   const rows = [['Method', a.watch ? 'Watch only (agy)' : authName(a)]];
   if (planName(a)) rows.push(['Plan', `${provName(a)} ${planName(a)}`]);
-  const after = [];
-  if (a.kind === 'oauth' && a.expires_at) {
-    const secs = (Date.parse(a.expires_at) - Date.now()) / 1000;
-    after.push(['Token', secs > 0 ? `valid ${span(secs)} · refreshes on its own` : 'expired · refreshes on its own']);
-  }
+  const after = a.watch || a.kind !== 'oauth' ? [] : tokenRows(a);
   const models = (a.models || []).slice(0, 24);
   const more = (a.models || []).length - models.length;
   const kv = (list) => list.map(([k, v]) => `<div class="kv"><span>${k}</span><span>${esc(v)}</span></div>`).join('');
@@ -1964,7 +1987,7 @@ function detSessionsHTML() {
       : a.disabled ? 'None. A switched-off account gets no new conversations.' : 'No conversations on this account right now.';
     return `${head}<div class="sess"><span class="fg2" style="font-size:13px;text-wrap:pretty">${note}</span></div>`;
   }
-  return head + list.map((s) => {
+  return head + releaseAllHTML(a, list) + list.map((s) => {
     const fp = s.session ? `<button class="sess-btn" type="button" data-act="filter-session" data-id="${esc(s.session)}" title="Show this session’s requests">${esc(s.session.slice(0, 8))}</button>` : '<span class="dim mono">unknown</span>';
     const client = s.client_app || (s.client ? `${CLIENT[s.client] || s.client} client` : '');
     const since = s.since ? `since ${hm(s.since)}` : `seen ${ago(s.last_seen)}`;
@@ -1972,8 +1995,97 @@ function detSessionsHTML() {
     const meta = s.requests ? `<span class="mono">${esc(s.model || '')}</span><span>· ${plural(s.requests, 'recent req', 'recent req')} · ${aggregateTokensHTML(s, 'cache_tokens')} cached${coverage ? ` · usage: ${coverage}` : ''}</span>` : '<span>No requests in the last 300</span>';
     const quota = sessionQuotaText(a, s);
     const from = s.source ? `<div class="sess-meta"><span>from <span class="mono">${esc(sourceText(s.source))}</span>${s.key_label ? ` · key ${esc(keyText(s.key_label))}` : ''}</span></div>` : '';
-    return `<div class="sess"><div class="sess-top">${fp}<span class="fg2">${esc(client)}</span>${s.active ? '<span class="dot s6 ok" title="A request is in flight"></span>' : ''}<span class="grow"></span><span class="dim" style="font-size:12px">${since}</span></div><div class="sess-meta">${meta}</div>${from}${quota ? `<div class="sess-quota" title="Estimated from quota readings">${esc(quota)}</div>` : ''}</div>`;
+    return `<div class="sess"><div class="sess-top">${fp}<span class="fg2">${esc(client)}</span>${s.active ? '<span class="dot s6 ok" title="A request is in flight"></span>' : ''}<span class="grow"></span><span class="dim" style="font-size:12px">${since}</span>${releaseButtonHTML(a, s)}</div><div class="sess-meta">${meta}</div>${from}${quota ? `<div class="sess-quota" title="Estimated from quota readings">${esc(quota)}</div>` : ''}${releaseConfirmHTML(a, s.assignment)}</div>`;
   }).join('');
+}
+
+// Releasing conversations: each one's next request picks an account again. What is confirmed
+// is what was listed when asked, by `assignment`: the server leaves a conversation alone that
+// moved or came back since. A watch-only account has none to release.
+const countOf = (n) => `${n.toLocaleString('en-US')} ${n === 1 ? 'conversation' : 'conversations'}`; // never "1.2k" here
+const releasable = (a, list) => (a.watch ? [] : list.filter((s) => s.assignment));
+
+function releaseButtonHTML(a, s) {
+  if (!releasable(a, [s]).length || S.release?.one === s.assignment) return '';
+  const name = s.session ? `conversation ${s.session.slice(0, 8)}` : 'this conversation';
+  return `<button class="linkbtn" type="button" data-act="release-ask" data-id="${esc(a.id)}" data-value="${esc(s.assignment)}" aria-label="Release ${esc(name)}" ${S.release?.busy ? 'disabled' : ''}>Release</button>`;
+}
+
+function releaseAllHTML(a, list) {
+  const n = releasable(a, list).length;
+  if (S.release?.id === a.id && !S.release.one) return releaseConfirmHTML(a, null);
+  return n > 1 ? `<div class="line sess-all"><span class="note">${countOf(n)}</span><span class="grow"></span><button class="btn sm" type="button" data-act="release-ask" data-id="${esc(a.id)}" data-value="" ${S.release?.busy ? 'disabled' : ''}>Release all ${n.toLocaleString('en-US')}</button></div>` : '';
+}
+
+function releaseConfirmHTML(a, one) {
+  const r = S.release;
+  if (!r || r.id !== a.id || r.one !== one) return '';
+  const n = r.list.length;
+  const asked = new Set(r.list);
+  const busy = (S.activity[a.id]?.sessions || []).filter((s) => s.active && asked.has(s.assignment)).length;
+  const what = n === 1
+    ? [one ? 'Release this conversation?' : 'Release 1 conversation?', 'Its next request picks an account again, which can be this one.', 'If it moves, the provider’s cache for it is lost: that request reads the whole conversation again and uses more of your limits.', busy ? 'It has a request running, which finishes on this account first.' : '']
+    : [`Release ${countOf(n)}?`, 'The next request of each picks an account again, which can be this one.', 'Each one that moves loses the provider’s cache: that request reads the whole conversation again and uses more of your limits.', busy ? `Of these, ${busy === 1 ? '1 has a request' : `${busy.toLocaleString('en-US')} have a request`} running, which finishes on this account first.` : ''];
+  return `<div class="u-confirm sess-confirm" role="alert" aria-busy="${!!r.busy}"><strong>${what[0]}</strong><span class="meta">${what.slice(1).filter(Boolean).join(' ')}</span>
+    ${r.error ? `<small class="err">${esc(privateText(r.error))}</small>` : ''}
+    <div class="actions"><button class="btn ghost" type="button" data-act="release-cancel" data-id="${esc(a.id)}" ${r.busy ? 'disabled' : ''}>Keep</button><button class="btn danger" type="button" data-act="release" data-id="${esc(a.id)}" ${r.busy ? 'disabled' : ''}>${r.busy ? 'Releasing…' : n === 1 ? 'Release' : `Release ${n.toLocaleString('en-US')}`}</button></div></div>`;
+}
+
+function askRelease(id, one) {
+  const a = accountById(id);
+  if (!a || S.release?.busy) return;
+  const list = releasable(a, S.activity[id]?.sessions || []).map((s) => s.assignment).filter((x) => !one || x === one);
+  if (!list.length) return;
+  S.release = { id, one: one || null, list, busy: false, error: '' };
+  patch('det-sess', detSessionsHTML);
+  $('[data-act="release-cancel"]')?.focus();
+}
+
+function cancelRelease() {
+  const r = S.release;
+  if (!r || r.busy) return;
+  S.release = null;
+  patch('det-sess', detSessionsHTML);
+  $(`[data-act="release-ask"][data-value="${CSS.escape(r.one || '')}"]`)?.focus();
+}
+
+// A newer list came while a release is being confirmed: conversations that left are no
+// longer part of it, and new ones never join it.
+function keepRelease(id) {
+  const r = S.release;
+  if (!r || r.id !== id || r.busy) return;
+  const now = new Set((S.activity[id]?.sessions || []).map((s) => s.assignment));
+  r.list = r.list.filter((x) => now.has(x));
+  if (!r.list.length) S.release = null;
+}
+
+async function releaseSessions() {
+  const r = S.release;
+  if (!r || r.busy) return;
+  Object.assign(r, { busy: true, error: '' });
+  patch('det-sess', detSessionsHTML);
+  let said;
+  try {
+    const done = await api(`/accounts/${encodeURIComponent(r.id)}/sessions/release`, { method: 'POST', body: JSON.stringify({ assignments: r.list }) });
+    said = `${countOf(done.released)} released${done.changed ? ` · ${done.changed.toLocaleString('en-US')} had already left` : ''}`;
+  } catch (e) {
+    // A conflict means they all left already: the list below is read again.
+    if (e.status !== 409) {
+      if (S.release !== r) return toast(e.message);
+      Object.assign(r, { busy: false, error: e.message });
+      return patch('det-sess', detSessionsHTML);
+    }
+    said = e.message;
+  }
+  if (S.release === r) S.release = null;
+  const act = S.activity[r.id];
+  const gone = new Set(r.list);
+  if (act?.sessions) act.sessions = act.sessions.filter((s) => !gone.has(s.assignment));
+  if (S.drawer === r.id) patch('det-sess', detSessionsHTML);
+  toast(said);
+  // A list asked for before the release still has them: read it once more after that one.
+  await activityLoads[r.id];
+  loadActivity(r.id, true);
 }
 
 // What a session used of the account's current windows: "4% of week · 11% of 5h".
@@ -2748,6 +2860,9 @@ document.addEventListener('click', (e) => {
     case 'watch-unlink-ask': S.watchConfirm = id; return patch('det-root', detailBodyHTML);
     case 'watch-cancel': S.watchConfirm = null; return patch('det-root', detailBodyHTML);
     case 'watch-unlink': return watchLink(id, null);
+    case 'release-ask': return askRelease(id, el.dataset.value);
+    case 'release-cancel': return cancelRelease();
+    case 'release': return releaseSessions();
     case 'billing-edit': return editBilling(id);
     case 'billing-cancel': return closeBilling();
     case 'billing-clear': return saveBilling(id, null);

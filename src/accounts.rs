@@ -1872,16 +1872,23 @@ impl Account {
         let pauses = st.pauses(now);
         let cooldowns: BTreeMap<&str, String> = pauses.iter().map(|(k, (t, _))| (k.as_str(), t.to_rfc3339())).collect();
         let kinds: BTreeMap<&str, &str> = pauses.iter().map(|(k, (_, kind))| (k.as_str(), *kind)).collect();
+        let mut token_refresh = Value::Null;
         let (kind, expires, email, account_on_hold) = match &*self.cred.read() {
             Credential::OAuth(o) if o.raw.contains_key("service_account") => {
                 ("service-account", None, o.email.clone(), false)
             }
-            Credential::OAuth(o) => (
-                "oauth",
-                o.expires_at.map(|t| t.to_rfc3339()),
-                o.email.clone(),
-                st.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold && h.applies(o)),
-            ),
+            Credential::OAuth(o) => {
+                // A watch-only account has no sign-in here to renew.
+                if self.watch.is_none() {
+                    token_refresh = crate::oauth::renewal_view(self.provider, &st, o, now);
+                }
+                (
+                    "oauth",
+                    o.expires_at.map(|t| t.to_rfc3339()),
+                    o.email.clone(),
+                    st.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold && h.applies(o)),
+                )
+            }
             Credential::ApiKey { .. } => ("api-key", None, None, false),
         };
         let mut out = serde_json::json!({
@@ -1904,6 +1911,7 @@ impl Account {
             "last_error_until": st.last_error.as_ref().and_then(|e| e.until).filter(|t| *t > now),
             "last_used": st.last_used.map(|t| t.to_rfc3339()),
             "expires_at": expires,
+            "token_refresh": token_refresh,
             "counters": st.counters,
             "priority": self.priority,
             "quota": st.quota,
