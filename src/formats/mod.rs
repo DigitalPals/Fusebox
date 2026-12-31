@@ -755,12 +755,107 @@ fn code_unit(s: &str) -> Option<u16> {
     u16::from_str_radix(s.get(..4)?, 16).ok()
 }
 
-pub fn renderer(format: Format, model: &str, req: &Request) -> Box<dyn StreamRenderer> {
-    match format {
+/// Chat has an index on every delta. The other formats close a tool when
+/// the next item starts, while Chat and Devin can still send its arguments.
+/// Stream the first call immediately and keep later items in start order
+/// until EOF. Even a finish reason can precede the last arguments and usage.
+pub struct Renderer {
+    inner: Box<dyn StreamRenderer>,
+    indexed: bool,
+    first: Option<usize>,
+    pending: Vec<Event>,
+    tools: std::collections::HashMap<usize, (String, Option<crate::ir::Sig>)>,
+    pub(crate) buffered_bytes: usize,
+}
+
+impl Renderer {
+    pub fn push(&mut self, ev: &Event, out: &mut Vec<Frame>) {
+        use crate::ir::Sig;
+        if self.indexed {
+            return self.inner.push(ev, out);
+        }
+        let Some(first) = self.first else {
+            if let Event::ToolStart { key, .. } = ev {
+                self.first = Some(*key);
+            }
+            return self.inner.push(ev, out);
+        };
+        let sig_size = |sig: &Sig| match sig {
+            Sig::Gemini(s) | Sig::Claude(s) | Sig::Devin(s) => s.len(),
+            Sig::Codex { id, encrypted } => id.as_ref().map_or(0, String::len) + encrypted.len(),
+        };
+        let bytes = match ev {
+            Event::Error { .. } => {
+                self.pending.clear();
+                self.tools.clear();
+                self.buffered_bytes = 0;
+                return self.inner.push(ev, out);
+            }
+            Event::Usage(_) | Event::Finish(_) | Event::Start { .. } | Event::ReasoningStart => {
+                return self.inner.push(ev, out);
+            }
+            Event::ToolArgs { key, .. } | Event::ToolSig { key, .. } if *key == first => {
+                return self.inner.push(ev, out);
+            }
+            Event::ToolStart { key, id, name } => {
+                self.tools.entry(*key).or_default();
+                id.len() + name.len()
+            }
+            Event::ToolArgs { key, delta } => {
+                if let Some((args, _)) = self.tools.get_mut(key) {
+                    args.push_str(delta);
+                    self.buffered_bytes += delta.len();
+                }
+                return;
+            }
+            Event::ToolSig { key, sig } => {
+                if let Some((_, saved)) = self.tools.get_mut(key) {
+                    self.buffered_bytes += sig_size(sig);
+                    *saved = Some(sig.clone());
+                }
+                return;
+            }
+            Event::Image { mime, data } => mime.len() + data.len(),
+            Event::ReasoningSig(sig) => sig_size(sig),
+            Event::Text(s) | Event::Reasoning(s) | Event::Commentary(s) | Event::RedactedReasoning(s) => s.len(),
+            Event::MessageBreak => 0,
+        };
+        self.buffered_bytes += bytes + std::mem::size_of::<Event>();
+        self.pending.push(ev.clone());
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<Frame>) {
+        for ev in self.pending.drain(..) {
+            self.inner.push(&ev, out);
+            if let Event::ToolStart { key, .. } = ev
+                && let Some((delta, sig)) = self.tools.remove(&key)
+            {
+                if !delta.is_empty() {
+                    self.inner.push(&Event::ToolArgs { key, delta }, out);
+                }
+                if let Some(sig) = sig {
+                    self.inner.push(&Event::ToolSig { key, sig }, out);
+                }
+            }
+        }
+        self.inner.finish(out);
+    }
+}
+
+pub fn renderer(format: Format, model: &str, req: &Request) -> Renderer {
+    let inner: Box<dyn StreamRenderer> = match format {
         Format::Chat => Box::new(chat::Renderer::new(model, req.include_usage)),
         Format::Claude => Box::new(claude::Renderer::new(model)),
         Format::Responses => Box::new(responses::Renderer::new(model, req)),
         Format::Gemini => Box::new(gemini::Renderer::new(model)),
+    };
+    Renderer {
+        inner,
+        indexed: format == Format::Chat,
+        first: None,
+        pending: vec![],
+        tools: Default::default(),
+        buffered_bytes: 0,
     }
 }
 
@@ -1423,6 +1518,64 @@ mod tests {
         );
         let reasoning = out["input"].as_array().unwrap().iter().find(|i| i["type"] == "reasoning").unwrap();
         assert_eq!(reasoning["encrypted_content"], "ENC");
+    }
+
+    #[test]
+    fn interleaved_calls_stream_like_the_full_response_even_after_an_early_finish() {
+        let mut source = parser(Format::Chat);
+        let mut events = Vec::new();
+        for (index, args) in [(0, "{\"x\":"), (1, "{\"y\":"), (0, "1}"), (1, "2}")] {
+            let call = json!({"index":index, "id":format!("c{index}"), "function":{"name":"read","arguments":args}});
+            source.feed(&sse(json!({"choices":[{"delta":{"tool_calls":[call]}}]})), &mut events);
+            if index == 1 && args.starts_with('{') {
+                source.feed(&sse(json!({"choices":[{"finish_reason":"tool_calls"}]})), &mut events);
+            }
+        }
+        events.push(Event::ToolSig { key: 1, sig: Sig::Gemini("signature".into()) });
+        events.push(Event::Usage(Usage { output: 9, ..Default::default() }));
+        let req = Request::default();
+        let mut full = Aggregate::default();
+        events.iter().for_each(|ev| full.push(ev));
+        for format in [Format::Responses, Format::Claude, Format::Gemini] {
+            let mut r = renderer(format, "m", &req);
+            let mut frames = Vec::new();
+            for ev in &events {
+                r.push(ev, &mut frames);
+            }
+            assert!(frames.iter().all(|f| !matches!(
+                f.event.as_deref(),
+                Some("response.function_call_arguments.done" | "content_block_stop")
+            )));
+            if format != Format::Gemini {
+                assert!(frames.iter().any(|f| f.data.contains(r#"{\"x\":"#)), "first call streams immediately");
+            }
+            r.finish(&mut frames);
+            let mut decoded = parser(format);
+            let mut streamed = Vec::new();
+            for frame in frames {
+                decoded.feed(&SseEvent { event: frame.event.map(Cow::into_owned), data: frame.data }, &mut streamed);
+            }
+            let calls = |events: Vec<Event>| {
+                let mut agg = Aggregate::default();
+                events.iter().for_each(|ev| agg.push(ev));
+                assert_eq!(agg.usage.output, 9);
+                agg.parts
+                    .into_iter()
+                    .filter_map(|p| match p {
+                        Part::ToolCall { id, name, args, sig, .. } => Some((id, name, args, sig)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let actual = calls(streamed);
+            assert_eq!(actual, calls(full_to_events(format, &render_full(format, &full, "m", &req))), "{format:?}");
+            assert_eq!(actual.len(), 2);
+            assert_eq!(actual[0].2, r#"{"x":1}"#);
+            assert_eq!(actual[1].2, r#"{"y":2}"#);
+            if format == Format::Gemini {
+                assert_eq!(actual[1].3, Some(Sig::Gemini("signature".into())));
+            }
+        }
     }
 
     #[test]

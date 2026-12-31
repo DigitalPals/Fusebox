@@ -5533,6 +5533,7 @@ fn render_stream(
     req: Arc<Request>,
     mut tracker: Tracker,
 ) -> FrameStream {
+    let buffer_limit = tracker.app.cfg().stream_limits.for_model(tracker.latency_model.as_deref().unwrap_or(&model));
     let mut renderer = formats::renderer(format, &model, &req);
     Box::pin(async_stream::stream! {
         let mut events = require_completion(events);
@@ -5540,6 +5541,12 @@ fn render_stream(
         while let Some(ev) = events.next().await {
             tracker.observe_stream_event(&ev);
             renderer.push(&ev, &mut frames);
+            if renderer.buffered_bytes > buffer_limit {
+                let error = Event::Error { status: 502, message: "pending tool calls exceed configured stream limit".into() };
+                tracker.observe_stream_event(&error);
+                renderer.push(&error, &mut frames);
+                break;
+            }
             for f in frames.drain(..) { yield f.into_bytes(); }
         }
         // Commit before yielding final frames: the client need not poll for EOF.
@@ -6546,6 +6553,35 @@ mod fast_relay_tests {
         let mut tracker = Tracker::new(&app, format, true, "http", "model-x");
         tracker.attempt(&app.pool.all()[0]);
         (app, tracker)
+    }
+
+    #[tokio::test]
+    async fn unfinished_parallel_tools_never_emit_done_on_cancel_or_overflow() {
+        for limit in [1024, 4096] {
+            let (app, tracker) = tracker(Format::Responses);
+            let mut cfg = (*app.cfg()).clone();
+            cfg.stream_limits.event_bytes = limit;
+            app.set_config(cfg);
+            let events = vec![
+                Event::ToolStart { key: 0, id: "a".into(), name: "read".into() },
+                Event::ToolArgs { key: 0, delta: "{".into() },
+                Event::ToolStart { key: 1, id: "b".into(), name: "read".into() },
+                Event::ToolArgs { key: 1, delta: " ".repeat(1024) },
+                Event::Error { status: 499, message: "cancelled".into() },
+            ];
+            let frames: Vec<_> = render_stream(
+                Box::pin(futures::stream::iter(events)),
+                Format::Responses,
+                "m".into(),
+                Arc::new(Request::default()),
+                tracker,
+            )
+            .collect()
+            .await;
+            assert!(frames.iter().all(|f| !f.event.as_deref().is_some_and(|name| name.ends_with(".done"))));
+            assert_eq!(frames.last().unwrap().event.as_deref(), Some("response.failed"));
+            assert_eq!(app.stats.recent.lock().back().unwrap().status, if limit == 1024 { 502 } else { 499 });
+        }
     }
 
     fn body(chunks: &[Events], named: bool) -> ByteStream {

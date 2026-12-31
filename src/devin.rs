@@ -1642,6 +1642,15 @@ mod tests {
         for (part, expected) in agg.parts.iter().zip([a, b, "�"]) {
             assert!(matches!(part,Part::ToolCall{args,..} if args == expected));
         }
+        let mut renderer = crate::formats::renderer(crate::ir::Format::Responses, "m", &Request::default());
+        let mut frames = Vec::new();
+        for ev in events {
+            renderer.push(&ev, &mut frames);
+        }
+        renderer.finish(&mut frames);
+        let done: Value = serde_json::from_str(&frames.last().unwrap().data).unwrap();
+        assert_eq!(done["response"]["output"][0]["arguments"], a);
+        assert_eq!(done["response"]["output"][1]["arguments"], b);
         assert_eq!(agg.parts.len(), 3);
     }
 
