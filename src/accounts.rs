@@ -867,11 +867,10 @@ impl AccountState {
     }
 
     /// Shows a failed attempt's error, unless a newer attempt's error is current. That one
-    /// makes way only when it tells of a pause on `paused` that the older attempt prolonged.
+    /// makes way only for a longer pause covering the same model, including an account-wide pause.
     fn show_failure(
         &mut self,
         epoch: AttemptEpoch,
-        paused: Option<&str>,
         message: String,
         until: Option<DateTime<Utc>>,
         pause: Option<ErrorPause>,
@@ -879,8 +878,9 @@ impl AccountState {
         let now = Utc::now();
         let current = self.last_error.as_ref().filter(|e| e.until.is_none_or(|t| t > now));
         if let Some(newer) = current.filter(|e| e.order > epoch.order) {
-            let prolonged = newer.pause.as_ref().is_some_and(|p| {
-                Some(p.model.as_str()) == paused && pause.as_ref().is_some_and(|next| next.deadline > p.deadline)
+            let prolonged = newer.pause.as_ref().zip(pause.as_ref()).is_some_and(|(previous, next)| {
+                next.deadline > previous.deadline
+                    && (previous.model == next.model || previous.model == "*" || next.model == "*")
             });
             if !prolonged {
                 return;
@@ -911,7 +911,7 @@ impl AccountState {
         let matching = if quota { &self.quota_cooldowns } else { &self.cooldowns };
         let deadline = matching.get(key).copied().unwrap_or(until);
         let pause = ErrorPause { deadline, quota, model: key.to_string() };
-        self.show_failure(epoch, Some(key), message.to_string(), limit.map(|_| deadline), Some(pause));
+        self.show_failure(epoch, message.to_string(), limit.map(|_| deadline), Some(pause));
     }
 
     /// Notes that `key` is paused now: every attempt sent so far was sent before it ends.
@@ -1643,7 +1643,7 @@ impl Account {
     /// replace the error of a newer attempt after a reset.
     pub fn attempt_error(&self, epoch: AttemptEpoch, message: impl Into<String>, until: Option<DateTime<Utc>>) {
         let Some(mut st) = self.attempt_state(epoch) else { return };
-        st.show_failure(epoch, None, message.into(), until, None);
+        st.show_failure(epoch, message.into(), until, None);
     }
 
     /// Whether the attempt was sent before a pause on `key` that has ended, with an attempt

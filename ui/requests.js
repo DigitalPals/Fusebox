@@ -170,7 +170,7 @@ const requestFilter = (r) => (!S.reqAcc || (r.account_id || accountOf(r)?.id) ==
 let pausedRequests = null;
 const heldRequests = () => (S.paused && pausedRequests) || S.requests;
 const visibleRequests = () => (S.paused && !pausedRequests ? S.requests.slice(S.pending) : heldRequests()).filter(requestFilter);
-const CHIPS = { all: () => true, errors: isErr, cancelled: (r) => r.status === 499, rerouted: isRerouted };
+const CHIPS = { all: () => true, errors: isErr, cancelled: (r) => r.status === 499 && r.failure_kind !== 'server_shutdown', rerouted: isRerouted };
 const chipFilter = () => CHIPS[S.reqChip] || CHIPS.all;
 const shownRequests = (base = visibleRequests()) => base.filter(chipFilter());
 
@@ -180,7 +180,7 @@ function chipCounts(base) {
   for (const r of base) {
     n.all++;
     if (isErr(r)) n.errors++;
-    if (r.status === 499) n.cancelled++;
+    if (CHIPS.cancelled(r)) n.cancelled++;
     if (isRerouted(r)) n.rerouted++;
   }
   return n;

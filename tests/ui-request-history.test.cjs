@@ -64,3 +64,10 @@ test('older saved requests show the date and keep shutdowns and removed accounts
   assert.match(rendered, /Shutdown/);
   assert.doesNotMatch(rendered, /Cancelled/);
 });
+
+test('the live cancellation filter and count exclude server shutdowns', () => {
+  const d = prepare();
+  d.set({ requests: [{ id: 1, status: 499, failure_kind: 'server_shutdown' }, { id: 2, status: 499 }], reqChip: 'cancelled' });
+  assert.equal(d.run('chipCounts(S.requests).cancelled'), 1);
+  assert.deepEqual(d.run('shownRequests(S.requests).map(r => r.id)'), [2]);
+});

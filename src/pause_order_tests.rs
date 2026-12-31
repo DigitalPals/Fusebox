@@ -127,12 +127,22 @@ fn the_longer_pause_across_quota_and_other_failures_supplies_the_error_and_kind(
             }
         }
     }
-    let account = account();
-    let (older, newer) = (account.attempt_epoch(), account.attempt_epoch());
-    account.refuse_for(older, in_seconds(1800), "out of credit", 400, "top up");
-    account.exhaust_for(newer, MODEL, in_seconds(30), "spent");
-    assert_eq!(error(&account).as_deref(), Some("out of credit"));
-    assert!(!account.paused_by_limit(MODEL));
+    for refused_first in [false, true] {
+        let account = account();
+        let (older, newer) = (account.attempt_epoch(), account.attempt_epoch());
+        let credit = in_seconds(1800);
+        let refuse = || account.refuse_for(older, credit, "out of credit", 400, "top up");
+        if refused_first {
+            refuse();
+        }
+        account.exhaust_for(newer, MODEL, in_seconds(30), "spent");
+        if !refused_first {
+            refuse();
+        }
+        assert_eq!(error(&account).as_deref(), Some("out of credit"));
+        assert_eq!(account.snapshot()["last_error_until"], json!(credit));
+        assert!(!account.paused_by_limit(MODEL));
+    }
 }
 
 #[test]
