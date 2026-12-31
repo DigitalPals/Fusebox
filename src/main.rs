@@ -419,19 +419,24 @@ async fn serve(app: Arc<App>) -> Result<()> {
     // holds each one back until the client acknowledges the previous one.
     // On Ctrl-C or SIGTERM, stop taking connections, tell open sockets (the dashboard,
     // Codex) to close, and give requests in flight time to finish. Those still open a
-    // second before DRAIN is up are ended, so that what they used is recorded. Then the
-    // sessions and the usage database are saved, well inside systemd's or Docker's
-    // stop timeout.
-    let stopping = app.shutdown.clone();
+    // second before the deadline are ended so their usage can be recorded. Saving
+    // sessions and flushing the usage database take additional time.
+    let stopping = app.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
-        tracing::info!("shutting down; finishing requests in flight");
-        stopping.cancel();
+        let seconds = stopping.cfg().shutdown_timeout;
+        tracing::info!(seconds, "shutting down; finishing requests in flight");
+        // Mark immediate cutoffs before listeners can drop a connection. Otherwise
+        // a zero-length drain can appear to be a client disconnect.
+        if Duration::from_secs(seconds) <= CUTOFF {
+            stopping.cutoff.cancel();
+        }
+        stopping.shutdown.cancel();
     });
     let ending = app.clone();
     tokio::spawn(async move {
-        ending.shutdown.cancelled().await;
-        tokio::time::sleep(DRAIN - CUTOFF).await;
+        let wait = shutdown_budget(&ending).await;
+        tokio::time::sleep(wait.saturating_sub(CUTOFF)).await;
         end_open_requests(&ending).await;
     });
     let forwarded =
@@ -439,10 +444,9 @@ async fn serve(app: Arc<App>) -> Result<()> {
     let result = if let Some(tls) = tls {
         let handle = axum_server::Handle::new();
         let stop = handle.clone();
-        let stopping = app.shutdown.clone();
+        let stopping = app.clone();
         tokio::spawn(async move {
-            stopping.cancelled().await;
-            stop.graceful_shutdown(Some(DRAIN));
+            stop.graceful_shutdown(Some(shutdown_budget(&stopping).await));
         });
         axum_server::from_tcp_rustls(listener.into_std()?, tls)?
             .map(|acceptor| acceptor.acceptor(axum_server::accept::NoDelayAcceptor::new()))
@@ -458,11 +462,14 @@ async fn serve(app: Arc<App>) -> Result<()> {
         });
         let stopping = app.shutdown.clone();
         let server = axum::serve(listener, service).with_graceful_shutdown(async move { stopping.cancelled().await });
-        let stopping = app.shutdown.clone();
         tokio::select! {
             result = server => result,
-            _ = async move { stopping.cancelled().await; tokio::time::sleep(DRAIN).await } => {
-                tracing::warn!("stopping with requests still open after {}s", DRAIN.as_secs());
+            wait = async {
+                let wait = shutdown_budget(&app).await;
+                tokio::time::sleep(wait).await;
+                wait
+            } => {
+                tracing::warn!("stopping with requests still open after {}s", wait.as_secs());
                 Ok(())
             }
         }
@@ -500,8 +507,12 @@ async fn serve(app: Arc<App>) -> Result<()> {
     result.context("serving requests")
 }
 
-/// How long Fusebox takes at most to stop serving once it is asked to stop.
-const DRAIN: Duration = Duration::from_secs(10);
+/// Read the live setting when shutdown begins, including changes made since startup.
+async fn shutdown_budget(app: &App) -> Duration {
+    app.shutdown.cancelled().await;
+    Duration::from_secs(app.cfg().shutdown_timeout)
+}
+
 /// The end of it: requests still open are ended, and get this long to be recorded.
 const CUTOFF: Duration = Duration::from_secs(1);
 
@@ -544,10 +555,9 @@ async fn serve_forwarded(
 ) -> Result<()> {
     let handle = axum_server::Handle::new();
     let stop = handle.clone();
-    let stopping = app.shutdown.clone();
+    let stopping = app.clone();
     tokio::spawn(async move {
-        stopping.cancelled().await;
-        stop.graceful_shutdown(Some(DRAIN));
+        stop.graceful_shutdown(Some(shutdown_budget(&stopping).await));
     });
     let accept = source::ProxyProtocol::new(app);
     let server = axum_server::from_tcp(listener.into_std()?)?.handle(handle);

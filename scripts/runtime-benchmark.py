@@ -75,12 +75,13 @@ class ProviderServer(http.server.ThreadingHTTPServer):
 
 
 @contextlib.contextmanager
-def service(binary, directory, upstream_port, workers):
+def service(binary, directory, upstream_port, workers, *, settings=None):
     with socket.socket() as port_socket:
         port_socket.bind(("127.0.0.1",0)); port=port_socket.getsockname()[1]
     config=Path(directory)/"config.json"
     config.write_text(json.dumps({"host":"127.0.0.1","port":port,"auth-dir":str(Path(directory)/"auth"),
-        "usage":{"enabled":False},"codex-api-key":[{"api-key":"mock-only","base-url":f"http://127.0.0.1:{upstream_port}/v1"}]}))
+        "usage":{"enabled":False},"codex-api-key":[{"api-key":"mock-only","base-url":f"http://127.0.0.1:{upstream_port}/v1"}],
+        **(settings or {})}))
     env=os.environ.copy();env.pop("TOKIO_WORKER_THREADS",None)
     if workers!="default":env["TOKIO_WORKER_THREADS"]=str(workers)
     with (Path(directory)/"service.log").open("w") as log:
