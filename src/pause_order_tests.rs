@@ -159,12 +159,23 @@ fn a_new_rate_error_cannot_inherit_a_dismissed_quota_deadline() {
 }
 
 #[test]
-fn a_quota_check_never_makes_a_permission_block_a_rate_limit() {
+fn a_quota_check_never_makes_a_permission_block_or_stall_a_rate_limit() {
     let account = account();
     account.handle_auth_failure(403, None, in_seconds(600), "forbidden", false);
     account.state.lock().quota_refreshing = true;
     assert!(!account.paused_by_limit(MODEL));
     assert!(!account.paused_by_stall(MODEL));
+    {
+        let mut st = account.state.lock();
+        st.quota_refreshing = false;
+        st.end_pause();
+    }
+    let until = in_seconds(90);
+    account.stall(MODEL, until, "stalled");
+    account.state.lock().quota_refreshing = true;
+    assert_eq!(account.cooling_until(MODEL), Some(until));
+    assert!(!account.paused_by_limit(MODEL));
+    assert!(account.paused_by_stall(MODEL));
 }
 
 #[test]

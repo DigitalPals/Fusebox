@@ -7857,6 +7857,12 @@ mod fast_relay_tests {
         assert!(matches!(reason(), Some(Dry::Other)));
         slow.state.lock().disabled = true;
         assert!(matches!(reason(), Some(Dry::Limit(t, Some("seven_day"))) if t == reset));
+        // A banked reset probes for quota after 30s. It cannot end a 403.
+        slow.state.lock().disabled = false;
+        slow.state.lock().quota_refreshing = true;
+        spent.state.lock().end_pause();
+        spent.rate_limit(model, capped, "slow down");
+        assert!(matches!(reason(), Some(Dry::Limit(t, None)) if t == capped));
     }
 
     #[tokio::test]

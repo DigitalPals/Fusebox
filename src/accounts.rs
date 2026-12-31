@@ -1455,7 +1455,10 @@ impl Account {
         quota_model: &str,
     ) -> Option<DateTime<Utc>> {
         if st.quota_refreshing {
-            return Some(now + chrono::Duration::seconds(30));
+            // A quota reset cannot end a permission block or a stall. Keep
+            // longer independent waits when comparing accounts in the pool.
+            let check = now + chrono::Duration::seconds(30);
+            return Some(self.non_limit_pause(st, model, now).map_or(check, |(until, _)| until.max(check)));
         }
         // A used-up quota window counts as a cooldown, so we don't wait for the 429.
         let spent = st
@@ -1815,39 +1818,39 @@ impl Account {
         st.live_refusal(Utc::now()).map(|r| (r.status, r.message.clone()))
     }
 
-    /// Only a pause that lasts until the account can serve again determines
-    /// the advertised reason. A shorter stall can coexist with a quota hold.
+    fn non_limit_pause(
+        &self,
+        st: &AccountState,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> Option<(DateTime<Utc>, PauseKind)> {
+        st.cooldowns
+            .iter()
+            .filter_map(|(key, deadline)| {
+                if *deadline <= now
+                    || !self.matches_cooldown_key(key, model)
+                    || st.limit_pauses.get(key) == Some(deadline)
+                {
+                    return None;
+                }
+                let kind = if st.stall_pauses.get(key) == Some(deadline) { PauseKind::Stall } else { PauseKind::Other };
+                Some((*deadline, kind))
+            })
+            .max_by_key(|(until, kind)| (*until, *kind == PauseKind::Other))
+    }
+
+    /// The longest wait supplies the reason. A quota check uses a synthetic
+    /// wait, so it must not change an independent block into a rate limit.
     fn governing_pause(&self, model: &str) -> PauseKind {
         let quota_model = self.resolve(model).unwrap_or_else(|| model.to_owned());
         let st = self.state.lock();
         let now = Utc::now();
-        let Some(until) = self.cooling_until_locked(&st, now, model, &quota_model) else { return PauseKind::Limit };
-        // A banked quota check returns a synthetic wait. It cannot turn an
-        // existing credential or permission block into an advertised retry.
-        if st.quota_refreshing
-            && st.cooldowns.iter().any(|(key, deadline)| {
-                *deadline > now
-                    && self.matches_cooldown_key(key, model)
-                    && st.limit_pauses.get(key) != Some(deadline)
-                    && st.stall_pauses.get(key) != Some(deadline)
-            })
+        if let Some((deadline, kind)) = self.non_limit_pause(&st, model, now)
+            && (st.quota_refreshing || self.cooling_until_locked(&st, now, model, &quota_model) == Some(deadline))
         {
-            return PauseKind::Other;
+            return kind;
         }
-        let mut kind = PauseKind::Limit;
-        for (key, deadline) in &st.cooldowns {
-            if *deadline != until
-                || !self.matches_cooldown_key(key, model)
-                || st.limit_pauses.get(key) == Some(deadline)
-            {
-                continue;
-            }
-            if st.stall_pauses.get(key) != Some(deadline) {
-                return PauseKind::Other;
-            }
-            kind = PauseKind::Stall;
-        }
-        kind
+        PauseKind::Limit
     }
 
     pub fn paused_by_limit(&self, model: &str) -> bool {
