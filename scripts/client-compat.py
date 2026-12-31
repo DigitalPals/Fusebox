@@ -771,7 +771,8 @@ def review(client, version, args):
             report.update(json.loads((work / "results.json").read_text()))
             if not report["scenarios"]:
                 raise CannotRun(report.get("error", "no scenario ran"))
-            report["status"] = "passed" if all(s["passed"] for s in report["scenarios"]) else "failed"
+        # A cleanup failure also makes the run incomplete.
+        report["status"] = "passed" if all(s["passed"] for s in report["scenarios"]) else "failed"
     except (CannotRun, OSError, subprocess.SubprocessError) as error:
         report["error"] = str(error)
         print(f"{client['name']} {version} could not be run: {error}", flush=True)

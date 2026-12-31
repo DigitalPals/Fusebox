@@ -110,6 +110,19 @@ class ReleaseUnderReview(unittest.TestCase):
         # And a partial one says that it was.
         self.assertEqual(self.run_main("--only", "a", results={"scenarios": [good]})[1]["only"], "a")
 
+    def test_cleanup_failure_does_not_count_as_a_pass(self):
+        cleanup = tempfile.TemporaryDirectory.__exit__
+
+        def fail(directory, *args):
+            cleanup(directory, *args)
+            if Path(directory.name).name.startswith("client-compat-"):
+                raise PermissionError("could not clean up")
+
+        with mock.patch.object(tempfile.TemporaryDirectory, "__exit__", fail):
+            status, report = self.run_main(results={"scenarios": [{"name": "a", "passed": True}]})
+        self.assertEqual((status, report["status"]), (2, "not_run"))
+        self.assertIn("clean up", report["error"])
+
     def test_only_releases_of_known_clients_are_run(self):
         for targets in ('[{"client":"codex","version":"1.0.0-alpha.1"}]', '[{"client":"grok-build","version":"1.0.0"}]', "{", '[{"client":"codex"}]'):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
