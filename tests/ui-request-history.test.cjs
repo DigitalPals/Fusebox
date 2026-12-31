@@ -54,3 +54,13 @@ test('search filters stay out of URLs and an older reply cannot overwrite the la
   assert.equal(JSON.parse(body).before, 60);
   assert.equal(JSON.parse(body).q, 'new');
 });
+
+test('older saved requests show the date and keep shutdowns and removed accounts distinct', () => {
+  const d = prepare();
+  assert.match(d.run('reqTime({ id: -1, ts: "2020-06-15T12:00:00Z" })'), /Jun 1[56] 2020/);
+  const attempt = { account_id: 'ops', status: 499, failure: 'server_shutdown', previous_account: 'gone', previous_account_label: 'Removed · 1a2b3c4d' };
+  const rendered = text(d.run(`requestAttemptHTML(${JSON.stringify(attempt)}, false)`));
+  assert.match(rendered, /Removed · 1a2b3c4d →/);
+  assert.match(rendered, /Shutdown/);
+  assert.doesNotMatch(rendered, /Cancelled/);
+});

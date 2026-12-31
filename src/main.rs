@@ -469,7 +469,9 @@ async fn serve(app: Arc<App>) -> Result<()> {
                 tokio::time::sleep(wait).await;
                 wait
             } => {
-                tracing::warn!("stopping with requests still open after {}s", wait.as_secs());
+                if app.stats.active.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                    tracing::warn!("stopping with requests still open after {}s", wait.as_secs());
+                }
                 Ok(())
             }
         }

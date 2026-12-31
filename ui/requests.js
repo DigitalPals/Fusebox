@@ -136,7 +136,13 @@ const goneAccount = (label) => (S.private && label && !/^\S*[@…]\S*$/.test(lab
 const reqAcctName = (r) => (accountOf(r) ? acctLabel(accountOf(r)) : goneAccount(r.account));
 const reqEndpoint = (r) => (r.transport === 'images' ? '/v1/images' : r.transport === 'video' ? '/v1/videos' : ENDPOINT[r.client] || '') + (r.transport === 'ws' ? ' (websocket)' : '');
 // The time today, with the day before it for any other day.
-const reqTime = (r) => (new Date(r.ts).toDateString() === new Date().toDateString() ? clock(r.ts) : `${weekday(r.ts)} ${hm(r.ts)}`);
+const reqTime = (r) => {
+  const when = new Date(r.ts), now = new Date();
+  if (when.toDateString() === now.toDateString()) return clock(r.ts);
+  if (r.id >= 0) return `${weekday(r.ts)} ${hm(r.ts)}`;
+  const year = when.getFullYear() === now.getFullYear() ? '' : ' ' + when.getFullYear();
+  return `${UsageTools.localTimeText(r.ts, 'monthDay')}${year} ${hm(r.ts)}`;
+};
 
 // ---------------------------------------------------------------- the list
 
@@ -608,9 +614,10 @@ function requestAttemptHTML(t, showModel) {
   const target = S.private || !t.destination ? '' : t.destination === 'custom' ? 'Custom upstream' : t.destination;
   const failure = { upstream_connect: 'Connection failed', upstream_send: 'Send failed', upstream_stalled: 'Timed out',
     upstream_empty_completion: 'Empty response', account_busy: 'Account busy', upstream_overloaded: 'Provider overloaded', credential_refresh: 'Sign-in failed' }[t.failure];
-  const result = t.status === 499 ? 'Cancelled' : failure || (t.status >= 400 ? 'Failed' : t.status ? 'Done' : '');
+  const result = t.failure === 'server_shutdown' ? 'Shutdown' : t.status === 499 ? 'Cancelled' : failure || (t.status >= 400 ? 'Failed' : t.status ? 'Done' : '');
   const previous = t.previous_account && accountById(t.previous_account);
-  const from = previous && t.previous_account !== t.account_id ? `<span data-no-i18n>${esc(acctLabel(previous))}</span> → ` : '';
+  const previousLabel = previous ? acctLabel(previous) : goneAccount(t.previous_account_label);
+  const from = previousLabel && t.previous_account !== t.account_id ? `<span data-no-i18n>${esc(previousLabel)}</span> → ` : '';
   const detail = [showModel && t.model, transport || (t.status ? 'Before sending' : ''), target, result, t.status, t.elapsed_ms == null ? '' : ms(t.elapsed_ms)]
     .filter(Boolean).map((part) => `<span>${esc(part)}</span>`).join(' · ');
   return `<li>${from}<span data-no-i18n>${esc(label)}</span>${t.reason ? ` <span class="dim">${esc(routingReason(t.reason))}</span>` : ''}

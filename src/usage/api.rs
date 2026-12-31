@@ -126,8 +126,12 @@ async fn search_requests(State(app): State<Arc<App>>, Json(query): Json<super::s
                 row["account"] = json!(format!("Removed · {}", id.chars().take(8).collect::<String>()));
             }
         }
-        if let Some(a) = row["previous_account"].as_str().and_then(|id| accounts.get(id)) {
-            row["previous_account"] = json!(a.id);
+        if let Some(id) = row["previous_account"].as_str() {
+            if let Some(a) = accounts.get(id) {
+                row["previous_account"] = json!(a.id);
+            } else {
+                row["previous_account_label"] = json!(format!("Removed · {}", id.chars().take(8).collect::<String>()));
+            }
         }
     };
     for key in ["items", "accounts"] {
