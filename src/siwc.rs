@@ -167,6 +167,7 @@ impl PendingSave {
 /// SIWC's own renewal state, apart from the outer sign-in's `refresh_hold`.
 #[derive(Debug, Clone, Default)]
 pub struct State {
+    pub(crate) refresh_delay: Option<crate::oauth::RefreshDelay>,
     /// Its refresh token was refused for good (`siwc_refresh_hold`).
     pub hold: Option<Hold>,
     /// The access token OpenAI refused (SHA-256).
@@ -679,11 +680,15 @@ fn publish(acct: &Account, grant: Map<String, Value>, origin: &Origin) -> bool {
         return false;
     }
     set_memory_token(acct, &grant);
+    let delay = current(acct).and_then(|token| {
+        crate::oauth::RefreshDelay::new(&token.access_token, &token.refresh_token, token.expires_at, refresh_lead())
+    });
     let saved = match &acct.path {
         Some(path) => save_token_locked(acct, path, &grant, origin),
         None => Ok(()),
     };
     let mut st = acct.state.lock();
+    st.siwc.refresh_delay = delay;
     match saved {
         Ok(()) => st.siwc.pending_save = None,
         Err(e) => {
@@ -886,6 +891,16 @@ fn gate(acct: &Account, token: &Token, margin: chrono::Duration, force: bool) ->
             "Sign in with ChatGPT is not ready for this account: it can't be renewed ({}); bind it again",
             hold.reason
         )));
+    }
+    if serving
+        && !force
+        && st
+            .siwc
+            .refresh_delay
+            .as_ref()
+            .is_some_and(|delay| delay.active(&token.access_token, &token.refresh_token, token.expires_at, now))
+    {
+        return Some(Ok(()));
     }
     let due = force || !serving || token.expires_at.is_some_and(|t| t - now < margin);
     if !due {

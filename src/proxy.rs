@@ -99,9 +99,10 @@ impl Call {
                         | "tools"
                 ) || (self.format == Format::Responses
                     && key == "input"
-                    && raw
-                        .raw(key)
-                        .is_some_and(|input| input.starts_with('[') && input.contains("\"compaction_trigger\"")))
+                    && raw.raw(key).is_some_and(|input| {
+                        input.starts_with('[')
+                            && (input.contains("\"compaction_trigger\"") || input.contains("\"compaction\""))
+                    }))
             })),
             None => Cow::Borrowed(&self.body),
         }
@@ -313,7 +314,7 @@ fn responses_tools_array_flags(tools: &[Value]) -> (bool, bool) {
     (has_custom, has_namespace)
 }
 
-fn responses_input_tool_flags(input: &PlanInput) -> (bool, bool, bool) {
+fn responses_input_tool_flags(body: &Value, raw_body: Option<&LazyBody>) -> (bool, bool, bool) {
     let inspect_items = |items: &[Value]| -> (bool, bool, bool) {
         let mut has_additional = false;
         let mut has_custom = false;
@@ -330,13 +331,13 @@ fn responses_input_tool_flags(input: &PlanInput) -> (bool, bool, bool) {
         }
         (has_additional, has_custom, has_namespace)
     };
-    if let Some(raw) = input.raw_body {
+    if let Some(raw) = raw_body {
         if raw.raw("input").is_some_and(|s| !s.contains("additional_tools")) {
             return (false, false, false);
         }
         return raw.get("input").as_ref().and_then(Value::as_array).map(|a| inspect_items(a)).unwrap_or_default();
     }
-    input.body["input"].as_array().map(|a| inspect_items(a)).unwrap_or_default()
+    body["input"].as_array().map(|a| inspect_items(a)).unwrap_or_default()
 }
 
 fn responses_parts_have_audio(v: &Value) -> bool {
@@ -575,6 +576,7 @@ pub struct Tracker {
     stream_usage: Usage,
     cache_diagnostics: crate::cache::DiagnosticObserver,
     stream_error: Option<(u16, String)>,
+    limit_scope: Option<Box<LimitScope>>,
     stream_finished: bool,
     /// When generation started, for output speed: the first content or the start of
     /// reasoning, whichever came first. Reasoning may stream nothing a client sees.
@@ -644,6 +646,7 @@ impl Tracker {
             stream_usage: Usage::default(),
             cache_diagnostics: crate::cache::DiagnosticObserver::default(),
             stream_error: None,
+            limit_scope: None,
             stream_finished: false,
             generation_ms: None,
             reasoning_start_seen: false,
@@ -1222,7 +1225,13 @@ pub(crate) fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> O
         Some(first) => first,
         None => &parsed,
     };
-    let e = if v["error"].is_object() { &v["error"] } else { v };
+    let e = if v["response"]["error"].is_object() {
+        &v["response"]["error"]
+    } else if v["error"].is_object() {
+        &v["error"]
+    } else {
+        v
+    };
     if let Some(s) = e["resets_in_seconds"].as_i64().or_else(|| v["resets_in_seconds"].as_i64()) {
         return Some(Utc::now() + Duration::seconds(s.max(1)));
     }
@@ -1838,21 +1847,50 @@ enum Dry {
     Other,
 }
 
+/// Which accounts could answer a retry, including those just tried. A
+/// pinned probe or a session that may never move can only wait for its own.
+#[derive(Default)]
+pub(crate) struct LimitScope {
+    pub(crate) only: Option<crate::accounts::Only>,
+    pub(crate) exclude: Vec<String>,
+    pub(crate) codex_client: bool,
+    pub(crate) session: Option<String>,
+    pub(crate) pinned: Option<String>,
+}
+
+impl LimitScope {
+    fn for_call(
+        call: &Call,
+        only: Option<&crate::accounts::Only>,
+        excluded: &[String],
+        budget: &RetryBudget,
+        codex_client: bool,
+    ) -> Self {
+        Self {
+            only: only.cloned(),
+            exclude: excluded.iter().chain(&budget.skipped).cloned().collect(),
+            codex_client,
+            session: call.session.as_ref().filter(|_| call.session_source != Some("generated_response")).cloned(),
+            pinned: call.pinned_account.as_ref().map(|a| a.id.clone()),
+        }
+    }
+}
+
 /// None when an account for `model` is free: the request used up its own choices.
-fn dry_pool(
-    app: &App,
-    model: &str,
-    only: Option<&crate::accounts::Only>,
-    exclude: &[String],
-    codex_client: bool,
-) -> Option<Dry> {
+fn dry_pool(app: &App, model: &str, scope: &LimitScope) -> Option<Dry> {
+    let only = scope.only.as_ref();
+    let pinned = scope
+        .pinned
+        .clone()
+        .or_else(|| app.sessions.kept_account(&app.pool, &app.cfg(), model, scope.session.as_deref()?, only));
     let mut paused: Vec<(chrono::DateTime<Utc>, Arc<Account>)> = Vec::new();
     for a in app.pool.all() {
         let disabled = a.state.lock().disabled;
         // As at selection: a held account is out until a sign-in, not back at some time.
-        if exclude.contains(&a.id)
+        if pinned.as_ref().is_some_and(|id| id != &a.id)
+            || scope.exclude.contains(&a.id)
             || disabled
-            || a.held_out_for(codex_client)
+            || a.held_out_for(scope.codex_client)
             || app.pool.resolve_account(&a, model, only).is_none()
         {
             continue;
@@ -1999,22 +2037,19 @@ fn bench_stalled(
 /// permission pause is no wait. A stalled upstream is no rate limit either: a 503 says so,
 /// with Retry-After for the wait (at most a minute, told again on the next try). With `refusals`, a refusal only the owner can fix (a
 /// used-up API credit balance) is given instead while it keeps the next account away.
-#[allow(clippy::too_many_arguments)]
-fn no_account_left(
+pub(crate) fn no_account_left(
     app: &App,
     format: Format,
     model: &str,
-    only: Option<&crate::accounts::Only>,
-    exclude: &[String],
+    scope: &LimitScope,
     status: u16,
-    body: Value,
+    mut body: Value,
     refusals: bool,
-    codex_client: bool,
 ) -> (u16, Value) {
     if status != 429 || body.get(RETRY_AFTER_KEY).is_some() {
         return (status, body);
     }
-    match dry_pool(app, model, only, exclude, codex_client) {
+    match dry_pool(app, model, scope) {
         Some(Dry::Refused(status, message)) if refusals => (status, formats::error_body(format, status, &message)),
         Some(Dry::Stalled(until)) => {
             let wait = seconds_until(until);
@@ -2025,23 +2060,69 @@ fn no_account_left(
         }
         Some(Dry::Limit(back, claim)) => {
             let wait = seconds_until(back);
+            if matches!(format, Format::Chat | Format::Responses) {
+                if is_usage_limit(&body["error"]) {
+                    body["error"]["type"] = "usage_limit_reached".into();
+                    set_reset(&mut body["error"], back, wait);
+                } else if wait > ADVERTISED_WAIT_LIMIT {
+                    let message = error_message(&body.to_string());
+                    body =
+                        json!({"error":{"type":"usage_limit_reached","code":"usage_limit_reached","message":message}});
+                    set_reset(&mut body["error"], back, wait);
+                }
+            }
             if wait <= ADVERTISED_WAIT_LIMIT {
                 (status, with_retry_after(body, wait))
             } else if let (Format::Claude, Some(claim)) = (format, claim) {
                 (status, with_limit_headers(body, claim, back))
-            } else if matches!(format, Format::Chat | Format::Responses)
-                && body["error"]["type"] != "usage_limit_reached"
-            {
-                let message = error_message(&body.to_string());
-                let error = json!({"type": "usage_limit_reached", "code": "usage_limit_reached", "message": message,
-                    "resets_at": back.timestamp(), "resets_in_seconds": wait});
-                (status, json!({ "error": error }))
             } else {
                 (status, body)
             }
         }
         _ => (status, body),
     }
+}
+
+fn is_usage_limit(error: &Value) -> bool {
+    error["type"] == "usage_limit_reached" || error["code"] == "usage_limit_reached"
+}
+
+fn set_reset(error: &mut Value, back: chrono::DateTime<Utc>, wait: u64) {
+    error["resets_at"] = back.timestamp().into();
+    error["resets_in_seconds"] = wait.into();
+}
+
+/// A native stream that already sent content cannot switch accounts. Keep
+/// its event shape but give the next turn the same deadline as an HTTP 429.
+pub(crate) fn update_limit_frame(
+    app: &App,
+    model: &str,
+    scope: &LimitScope,
+    frame: &mut Value,
+    websocket: bool,
+) -> bool {
+    let path = if frame["response"]["error"].is_object() {
+        "/response/error"
+    } else if frame["error"].is_object() {
+        "/error"
+    } else {
+        ""
+    };
+    let Some(error) = frame.pointer_mut(path).filter(|e| is_usage_limit(e)) else { return false };
+    let Some(Dry::Limit(back, _)) = dry_pool(app, model, scope) else { return false };
+    let wait = seconds_until(back);
+    set_reset(error, back, wait);
+    if websocket {
+        for path in ["/headers", "/response/error/headers", "/error/headers", "/body/headers"] {
+            if let Some(headers) = frame.pointer_mut(path).and_then(Value::as_object_mut) {
+                headers.retain(|key, _| !key.eq_ignore_ascii_case("retry-after"));
+            }
+        }
+        if wait <= ADVERTISED_WAIT_LIMIT && (frame["headers"].is_null() || frame["headers"].is_object()) {
+            frame["headers"]["retry-after"] = wait.to_string().into();
+        }
+    }
+    true
 }
 
 /// The failure a stream opened with, before any content: its error object, to match
@@ -2491,11 +2572,12 @@ fn quota_question(app: &App, call: &Call) -> Option<Reply> {
             return Some(Reply::Json(answer));
         }
         if refused.is_none() {
-            refused = Some(match dry_pool(app, &model, only.as_ref(), &[], codex_client) {
+            let scope = LimitScope { only, codex_client, ..Default::default() };
+            refused = Some(match dry_pool(app, &model, &scope) {
                 Some(_) => {
                     let message = format!("all accounts for {model} are rate limited");
                     let body = formats::error_body(Format::Claude, 429, &message);
-                    no_account_left(app, Format::Claude, &model, only.as_ref(), &[], 429, body, true, codex_client)
+                    no_account_left(app, Format::Claude, &model, &scope, 429, body, true)
                 }
                 None => {
                     let message = format!("no available account serves model `{model}`");
@@ -2958,6 +3040,8 @@ struct RetryBudget {
     skipped: Vec<String>,
     /// The answer refuses the request itself, so a model group stops there too.
     terminal: bool,
+    /// This model couldn't carry a compaction. A group can still try another model.
+    unsupported_compaction: bool,
 }
 
 impl RetryBudget {
@@ -2971,11 +3055,20 @@ impl RetryBudget {
             selected: Default::default(),
             skipped: Vec::new(),
             terminal: false,
+            unsupported_compaction: false,
         }
     }
 
     fn available(&self) -> bool {
         self.remaining_attempts > 0 && self.started.elapsed() < RETRY_BUDGET
+    }
+
+    /// Once the upstream accepted a generation and we are collecting its
+    /// output, a local 502 must not send it again through another model.
+    /// HTTP errors and pre-content refusals are handled before collection.
+    fn collected(&mut self, reply: Reply) -> Reply {
+        self.terminal |= matches!(reply, Reply::Error(502, _));
+        reply
     }
 
     fn next_model(&self) -> bool {
@@ -3079,7 +3172,8 @@ async fn execute_models(app: Arc<App>, mut call: Call, mut recovery: Recovery) -
         {
             reply = earlier;
         }
-        if i + 1 < order.len() && !budget.terminal && group_moves_on(&reply) && budget.next_model() {
+        let unsupported = std::mem::take(&mut budget.unsupported_compaction);
+        if i + 1 < order.len() && !budget.terminal && (unsupported || group_moves_on(&reply)) && budget.next_model() {
             tracing::info!(group = %base, model = %model, "model group: trying the next model");
             last = Some(reply);
             continue;
@@ -3089,9 +3183,46 @@ async fn execute_models(app: Arc<App>, mut call: Call, mut recovery: Recovery) -
     last.unwrap_or_else(|| error_reply(call.format, 404, &format!("model group {base} lists no models")))
 }
 
-/// Accounts that sit a request out before routing: all but Codex subscriptions
-/// when the client asked for a Codex residency, and Kimi and Meta for a remote
-/// compaction (Codex asks for it by provider, not model, and they can't compact).
+fn needs_tool_translation(provider: Provider, format: Format, body: &Value, raw_body: Option<&LazyBody>) -> bool {
+    // Freeform (custom) tools only exist on OpenAI's own Responses backends; Meta lacks
+    // `additional_tools`, and Kimi's Responses endpoint lacks `namespace` / `additional_tools`.
+    if format == Format::Responses
+        && provider.wires().contains(&Format::Responses)
+        && (!native_custom_tools(provider) || matches!(provider, Provider::Meta | Provider::Kimi))
+    {
+        let (mut custom_tools, mut has_namespace) =
+            body["tools"].as_array().map(|t| responses_tools_array_flags(t)).unwrap_or_default();
+        let (has_additional, add_custom, add_ns) = responses_input_tool_flags(body, raw_body);
+        custom_tools |= add_custom;
+        has_namespace |= add_ns;
+        (custom_tools && !native_custom_tools(provider))
+            || (provider == Provider::Meta && has_additional)
+            || (provider == Provider::Kimi && (has_namespace || has_additional))
+    } else {
+        false
+    }
+}
+
+// Both the trigger and the opaque item replayed on later turns would be
+// discarded by translation. Only a native Responses request can carry them.
+fn requires_compaction(format: Format, body: &Value) -> bool {
+    format == Format::Responses
+        && body["input"].as_array().is_some_and(|items| {
+            items.iter().any(|i| matches!(i["type"].as_str(), Some("compaction_trigger" | "compaction")))
+        })
+}
+
+fn can_compact(provider: Provider, passthrough: bool) -> bool {
+    passthrough && matches!(provider, Provider::Codex | Provider::Xai)
+}
+
+fn compaction_refusal(model: &str) -> String {
+    format!(
+        "{model} has no route that supports remote Codex compaction. Set `capabilities.remote_compaction = \"unsupported\"` in this model's provider entry so Codex compacts locally"
+    )
+}
+
+/// Exclude accounts that cannot honor a requested residency or carry a compaction.
 /// A non-Codex caller (`codex_client` false) on a Codex subscription with Sign in with
 /// ChatGPT on goes to the public API on the grant, which can't carry a residency: with
 /// one asked for, those accounts sit out too, rather than drop it or fall back to the
@@ -3116,9 +3247,7 @@ pub(crate) fn ineligible_accounts(
     } else {
         Vec::new()
     };
-    if format == Format::Responses
-        && body["input"].as_array().is_some_and(|items| items.iter().any(|i| i["type"] == "compaction_trigger"))
-    {
+    if requires_compaction(format, body) {
         let serving: Vec<_> = app
             .pool
             .all()
@@ -3131,11 +3260,13 @@ pub(crate) fn ineligible_accounts(
                     && app.pool.resolve_account(a, model, only).is_some()
             })
             .collect();
-        let cannot = |a: &Account| matches!(a.provider, Provider::Kimi | Provider::Meta);
+        let cannot = |a: &Account| {
+            let passthrough =
+                a.provider.wires().contains(&format) && !needs_tool_translation(a.provider, format, body, None);
+            !can_compact(a.provider, passthrough)
+        };
         if !serving.is_empty() && serving.iter().all(|a| cannot(a)) {
-            return Err(format!(
-                "{model} can't compact a Codex conversation remotely: Kimi and Meta don't support it. Point Codex at this model through a model provider entry of its own with `capabilities.remote_compaction = \"unsupported\"`, so Codex compacts locally"
-            ));
+            return Err(compaction_refusal(model));
         }
         excluded.extend(serving.iter().filter(|a| cannot(a)).map(|a| a.id.clone()));
     }
@@ -3261,24 +3392,11 @@ pub(crate) fn attempt_shape(input: &PlanInput, acct: &Account) -> Result<Attempt
         }));
     }
     let devin = provider == Provider::Devin;
-    // Freeform (custom) tools only exist on OpenAI's own Responses backends; Meta lacks
-    // `additional_tools`, and Kimi's Responses endpoint lacks `namespace` / `additional_tools`.
-    let needs_tool_translation = if input.format == Format::Responses
-        && provider.wires().contains(&Format::Responses)
-        && (!native_custom_tools(provider) || matches!(provider, Provider::Meta | Provider::Kimi))
-    {
-        let (mut custom_tools, mut has_namespace) =
-            input.body["tools"].as_array().map(|t| responses_tools_array_flags(t)).unwrap_or_default();
-        let (has_additional, add_custom, add_ns) = responses_input_tool_flags(input);
-        custom_tools |= add_custom;
-        has_namespace |= add_ns;
-        (custom_tools && !native_custom_tools(provider))
-            || (provider == Provider::Meta && has_additional)
-            || (provider == Provider::Kimi && (has_namespace || has_additional))
-    } else {
-        false
-    };
-    let passthrough = provider.wires().contains(&input.format) && !needs_tool_translation;
+    let passthrough = provider.wires().contains(&input.format)
+        && !needs_tool_translation(provider, input.format, &input.body, input.raw_body);
+    if requires_compaction(input.format, &input.body) && !can_compact(provider, passthrough) {
+        return Err(Refusal::new(input.format, 400, compaction_refusal(input.model)));
+    }
     let native = if passthrough { input.format } else { provider.wires().first().copied().unwrap_or(Format::Chat) };
     let upstream_stream = !passthrough || input.stream || (provider == Provider::Codex && acct.is_oauth());
     Ok(AttemptShape { passthrough, native, upstream_stream, devin })
@@ -3631,6 +3749,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     ) {
         Ok(ids) => ids,
         Err(message) => {
+            budget.unsupported_compaction = true;
             tracker.finish(400, &Usage::default(), Some(message.clone()));
             return error_reply(call.format, 400, &message);
         }
@@ -3802,20 +3921,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     return Reply::Error(503, with_retry_after(formats::error_body(call.format, 503, &msg), wait));
                 }
                 // Judged by the accounts this request could reach, including those it tried.
-                let unreachable: Vec<_> = residency_excluded.iter().chain(&budget.skipped).cloned().collect();
-                let left = |status, body, refusals| {
-                    no_account_left(
-                        &app,
-                        call.format,
-                        &model,
-                        only.as_ref(),
-                        &unreachable,
-                        status,
-                        body,
-                        refusals,
-                        codex_client,
-                    )
-                };
+                let scope = LimitScope::for_call(&call, only.as_ref(), &residency_excluded, budget, codex_client);
+                let left =
+                    |status, body, refusals| no_account_left(&app, call.format, &model, &scope, status, body, refusals);
                 if let Some((s, b)) = last_error {
                     let (s, b) = left(s, b, false);
                     tracker.finish(s, &Usage::default(), Some(error_message(&b.to_string())));
@@ -4774,7 +4882,16 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     }
                     app.broadcast("accounts", Value::Null);
                     tried.push(acct.id.clone());
-                    let body = formats::translated_error_body(call.format, native, status, &message);
+                    let mut body = formats::translated_error_body(call.format, native, status, &message);
+                    if status == 429
+                        && passthrough
+                        && call.format == Format::Responses
+                        && let Some(error) = first_error.as_ref()
+                        && let Ok(detail) = serde_json::from_str::<Value>(&error.raw)
+                        && is_usage_limit(&detail)
+                    {
+                        body["error"] = detail;
+                    }
                     // A capacity shortage passes its wait on, as over plain HTTP, should no
                     // other account answer.
                     let error =
@@ -4874,6 +4991,15 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         if passthrough {
             if let Some(body) = body {
                 if call.stream {
+                    if native == Format::Responses {
+                        tracker.limit_scope = Some(Box::new(LimitScope::for_call(
+                            &call,
+                            only.as_ref(),
+                            &residency_excluded,
+                            budget,
+                            codex_client,
+                        )));
+                    }
                     return Reply::Stream {
                         frames: passthrough_stream_with_restore(
                             body,
@@ -4888,15 +5014,21 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     };
                 }
                 // Codex only streams: rebuild the final response object.
-                return collect_passthrough_with_restore(body, native, tracker, call.format, event_limit, tool_restore)
-                    .await;
+                let reply =
+                    collect_passthrough_with_restore(body, native, tracker, call.format, event_limit, tool_restore)
+                        .await;
+                return budget.collected(reply);
             }
             let resp = resp.take().expect("response");
             let body = match resp.bytes().await {
                 Ok(body) => body,
                 Err(e) => {
-                    tracker.diagnostic_failure(crate::diagnostics::Failure::http("upstream_body_read", &e));
-                    let message = format!("upstream response read failed: {e}");
+                    budget.terminal = true;
+                    tracker.diagnostic_failure(crate::diagnostics::Failure {
+                        kind: crate::diagnostics::UPSTREAM_RESULT_UNKNOWN,
+                        causes: crate::diagnostics::cause_chain(&e),
+                    });
+                    let message = "upstream response read failed (outcome unknown)".to_string();
                     tracker.finish(502, &Usage::default(), Some(message.clone()));
                     return error_reply(call.format, 502, &message);
                 }
@@ -4922,7 +5054,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 // An unlabelled stream after all: rebuild the final object from it.
                 Err(text) if text.contains("data:") => {
                     let body = futures::stream::once(async move { Ok(bytes::Bytes::from(text)) });
-                    return collect_passthrough_with_restore(
+                    let reply = collect_passthrough_with_restore(
                         Box::pin(body),
                         native,
                         tracker,
@@ -4931,9 +5063,14 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         tool_restore,
                     )
                     .await;
+                    return budget.collected(reply);
                 }
                 Err(_) => {
-                    let message = "upstream returned an invalid JSON response";
+                    budget.terminal = true;
+                    tracker.diagnostic_failure(crate::diagnostics::Failure::classified(
+                        crate::diagnostics::UPSTREAM_RESULT_UNKNOWN,
+                    ));
+                    let message = "upstream returned an invalid JSON response (outcome unknown)";
                     tracker.finish(502, &Usage::default(), Some(message.into()));
                     return error_reply(call.format, 502, message);
                 }
@@ -4956,6 +5093,12 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 }
             }
             if let Some((status, message)) = &error {
+                if message == PREMATURE_END {
+                    budget.terminal = true;
+                    tracker.diagnostic_failure(crate::diagnostics::Failure::classified(
+                        crate::diagnostics::UPSTREAM_RESULT_UNKNOWN,
+                    ));
+                }
                 let message = if ambiguous_upstream_status(*status) {
                     tracker.diagnostic_failure(crate::diagnostics::Failure::classified(
                         crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME,
@@ -5007,15 +5150,14 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         ) {
             budget.terminal = true;
         }
-        return reply;
+        return budget.collected(reply);
     }
 
     let (status, body) = last_error.unwrap_or_else(|| {
         (404, formats::error_body(call.format, 404, &format!("no available account serves model `{model}`")))
     });
-    let unreachable: Vec<_> = residency_excluded.iter().chain(&budget.skipped).cloned().collect();
-    let (status, body) =
-        no_account_left(&app, call.format, &model, only.as_ref(), &unreachable, status, body, false, codex_client);
+    let scope = LimitScope::for_call(&call, only.as_ref(), &residency_excluded, budget, codex_client);
+    let (status, body) = no_account_left(&app, call.format, &model, &scope, status, body, false);
     tracker.finish(status, &Usage::default(), Some(error_message(&body.to_string())));
     Reply::Error(status, body)
 }
@@ -5503,6 +5645,7 @@ fn render_stream(
     req: Arc<Request>,
     mut tracker: Tracker,
 ) -> FrameStream {
+    let buffer_limit = tracker.app.cfg().stream_limits.for_model(tracker.latency_model.as_deref().unwrap_or(&model));
     let mut renderer = formats::renderer(format, &model, &req);
     Box::pin(async_stream::stream! {
         let mut events = require_completion(events);
@@ -5510,6 +5653,12 @@ fn render_stream(
         while let Some(ev) = events.next().await {
             tracker.observe_stream_event(&ev);
             renderer.push(&ev, &mut frames);
+            if renderer.buffered_bytes > buffer_limit {
+                let error = Event::Error { status: 502, message: "pending tool calls exceed configured stream limit".into() };
+                tracker.observe_stream_event(&error);
+                renderer.push(&error, &mut frames);
+                break;
+            }
             for f in frames.drain(..) { yield f.into_bytes(); }
         }
         // Commit before yielding final frames: the client need not poll for EOF.
@@ -5774,6 +5923,17 @@ fn passthrough_stream_with_restore(
                     let data = match parsed {
                         Some(mut v) => {
                             let mut modified = this.drop_private && this.sequence.adjust(sse.event.as_deref(), &mut v);
+                            if matches!(this.tracker.stream_error, Some((429, _)))
+                                && let Some(scope) = &this.tracker.limit_scope
+                            {
+                                modified |= update_limit_frame(
+                                    &this.tracker.app,
+                                    &this.tracker.log.model,
+                                    scope,
+                                    &mut v,
+                                    false,
+                                );
+                            }
                             if this.unwrap {
                                 v = crate::antigravity::unwrap(v);
                                 modified = true;
@@ -6516,6 +6676,35 @@ mod fast_relay_tests {
         let mut tracker = Tracker::new(&app, format, true, "http", "model-x");
         tracker.attempt(&app.pool.all()[0]);
         (app, tracker)
+    }
+
+    #[tokio::test]
+    async fn unfinished_parallel_tools_never_emit_done_on_cancel_or_overflow() {
+        for limit in [1024, 4096] {
+            let (app, tracker) = tracker(Format::Responses);
+            let mut cfg = (*app.cfg()).clone();
+            cfg.stream_limits.event_bytes = limit;
+            app.set_config(cfg);
+            let events = vec![
+                Event::ToolStart { key: 0, id: "a".into(), name: "read".into() },
+                Event::ToolArgs { key: 0, delta: "{".into() },
+                Event::ToolStart { key: 1, id: "b".into(), name: "read".into() },
+                Event::ToolArgs { key: 1, delta: " ".repeat(1024) },
+                Event::Error { status: 499, message: "cancelled".into() },
+            ];
+            let frames: Vec<_> = render_stream(
+                Box::pin(futures::stream::iter(events)),
+                Format::Responses,
+                "m".into(),
+                Arc::new(Request::default()),
+                tracker,
+            )
+            .collect()
+            .await;
+            assert!(frames.iter().all(|f| !f.event.as_deref().is_some_and(|name| name.ends_with(".done"))));
+            assert_eq!(frames.last().unwrap().event.as_deref(), Some("response.failed"));
+            assert_eq!(app.stats.recent.lock().back().unwrap().status, if limit == 1024 { 502 } else { 499 });
+        }
     }
 
     fn body(chunks: &[Events], named: bool) -> ByteStream {

@@ -131,7 +131,8 @@ async fn token(State(mock): State<Arc<Mock>>, body: Bytes) -> Response {
         Some("authorization_code") => ("siwc-bound", "siwc-bound-refresh"),
         _ => ("siwc-renewed", "siwc-refresh-2"),
     };
-    Json(json!({"access_token":access,"refresh_token":refresh,"expires_in":3600,"scope":SCOPE,"token_type":"Bearer"}))
+    let life = if mock.token_mode.load(Ordering::Relaxed) == 2 { 120 } else { 3600 };
+    Json(json!({"access_token":access,"refresh_token":refresh,"expires_in":life,"scope":SCOPE,"token_type":"Bearer"}))
         .into_response()
 }
 
@@ -536,6 +537,19 @@ async fn a_refused_grant_token_renews_the_grant_not_the_outer_sign_in() {
     let a = f.a();
     assert!(a.cooling_until(MODEL).is_none());
     assert!(a.state.lock().refresh_hold.is_none());
+}
+
+#[tokio::test]
+async fn short_lived_grant_renews_once_but_a_refusal_can_force_it() {
+    let f = Fixture::new(true, Some(grant("old", chrono::Utc::now())), false).await;
+    f.mock.token_mode.store(2, Ordering::Relaxed);
+    let account = f.a();
+    for _ in 0..3 {
+        crate::siwc::ready(&f.app, &account).await.unwrap();
+    }
+    assert_eq!(f.mock.forms.lock().len(), 1);
+    crate::siwc::ensure_fresh(&f.app, &account, crate::siwc::refresh_lead(), true).await.unwrap();
+    assert_eq!(f.mock.forms.lock().len(), 2);
 }
 
 #[tokio::test]

@@ -893,6 +893,30 @@ impl Sessions {
         }
     }
 
+    /// The only account this session can return to under its rebind policy.
+    /// Read the binding without assigning or extending it on an error path.
+    pub(crate) fn kept_account(
+        &self,
+        pool: &Pool,
+        cfg: &Config,
+        model: &str,
+        session: &str,
+        only: Option<&Only>,
+    ) -> Option<String> {
+        if !cfg.session_affinity {
+            return None;
+        }
+        let key = digest(&[session, &route_scope(pool, model, only)]);
+        let registry = self.registry.lock();
+        let binding = registry.bindings.get(&key)?;
+        if Self::expired(&registry, binding, cfg.session_affinity_idle_seconds) {
+            return None;
+        }
+        let account = pool.get(&binding.account)?;
+        let upstream = pool.resolve_account(&account, model, only);
+        (cfg.rebind_on(model, upstream.as_deref()) == RebindOn::Never).then(|| binding.account.clone())
+    }
+
     /// Provider-visible identity follows only the current account stint. It is
     /// never restored from a previous process or conflated with cache routing.
     pub fn provider_session(&self, conversation: Option<&str>, account: &Account, idle: u64) -> String {

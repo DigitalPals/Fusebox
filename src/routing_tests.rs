@@ -103,6 +103,15 @@ fn events(response: &Value, omit_output: bool) -> Vec<Value> {
     ]
 }
 
+fn late_quota_events() -> [Value; 2] {
+    [
+        json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"partial"}),
+        json!({"type":"response.failed","response":{"status":"failed","error":{
+            "type":"usage_limit_reached","message":"quota exceeded","resets_in_seconds":3600
+        }}}),
+    ]
+}
+
 fn rich_events(response: &mut Value) -> Vec<Value> {
     let message = response["output"][0].clone();
     response["output"] = json!([
@@ -287,6 +296,15 @@ async fn mock_ws(State(mock): State<Arc<Mock>>, headers: HeaderMap, upgrade: Web
             };
             let body: Value = serde_json::from_str(&text).unwrap();
             mock.calls.lock().push((account.clone(), body.clone(), "ws"));
+            if mock.mode.load(Ordering::Relaxed) == 10 {
+                for mut event in late_quota_events() {
+                    if event["type"] == "response.failed" {
+                        event["headers"] = json!({"Retry-After":"3600","x-other":"keep"});
+                    }
+                    if tx.send(Message::Text(event.to_string().into())).await.is_err() { return; }
+                }
+                continue;
+            }
             if account == "a" && mock.mode.load(Ordering::Relaxed) == 6 {
                 for event in [
                     json!({"type":"response.created","response":{"id":"stale"}}),
@@ -1076,6 +1094,132 @@ async fn a_turn_limit_inside_a_stream_is_a_429_that_pauses_nothing() {
 }
 
 #[tokio::test]
+async fn first_and_cached_quota_errors_agree_on_the_earliest_eligible_reset() {
+    for (soon, stream) in [(3600, false), (30, false), (3600, true), (30, true)] {
+        let f = Fixture::new(Routing::FillFirst, false).await;
+        let (provider, calls) = scripted(move |account| {
+            let seconds = if account == "a" { soon } else { 86400 };
+            let error = json!({"code":"usage_limit_reached","type":"usage_limit_reached",
+                "message":"quota exceeded","plan_type":"test","resets_in_seconds":seconds,
+                "resets_at":chrono::Utc::now().timestamp()+seconds});
+            if stream {
+                let frame = json!({"type":"response.failed","response":{"status":"failed","error":error}});
+                ([("content-type", "text/event-stream")], format!("data: {frame}\n\n")).into_response()
+            } else {
+                (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":error}))).into_response()
+            }
+        })
+        .await;
+        codex_keys_at(&f, &provider, 2);
+        let mut request = prompt();
+        request["stream"] = stream.into();
+        let (status, body, retry) = ask(&f, None, request.clone()).await;
+        assert_eq!(status, 429, "{body}");
+        let error = &body["error"];
+        assert_eq!(error["plan_type"], "test", "{body}");
+        assert_eq!(error["type"], "usage_limit_reached");
+        let wait = error["resets_in_seconds"].as_i64().unwrap();
+        assert!((soon - 2..=soon).contains(&wait), "{body}");
+        assert_eq!(retry, (soon <= 60).then_some(wait as u64));
+        let accounts = f.app.pool.all();
+        let reset = |label: &str| {
+            accounts.iter().find(|a| a.label == label).unwrap().cooling_until("gpt-6.1-sol").unwrap().timestamp()
+        };
+        assert_eq!(error["resets_at"], reset("a"));
+        assert!(reset("b") - reset("a") > 80000);
+        let (next_status, cached, next_retry) = ask(&f, None, request).await;
+        assert_eq!(next_status, 429);
+        if soon <= 60 {
+            assert!(next_retry.is_some_and(|s| (28..=30).contains(&s)));
+        } else {
+            assert_eq!(cached["error"]["resets_at"], error["resets_at"]);
+            assert_eq!(next_retry, None);
+        }
+        assert_eq!(calls.lock().as_slice(), ["a", "b"]);
+    }
+}
+
+#[tokio::test]
+async fn late_quota_errors_preserve_the_stream_and_correct_its_reset() {
+    for native in [true, false] {
+        let f = Fixture::new(Routing::FillFirst, native).await;
+        let (provider, calls) = scripted(|_| {
+            let sse: String = late_quota_events().iter().map(|event| format!("data: {event}\n\n")).collect();
+            ([("content-type", "text/event-stream")], sse).into_response()
+        })
+        .await;
+        if native {
+            f.mock.mode.store(10, Ordering::Relaxed);
+        } else {
+            codex_keys_at(&f, &provider, 2);
+        }
+        let soon = chrono::Utc::now() + chrono::Duration::seconds(30);
+        let b = f.app.pool.all().into_iter().find(|a| a.label == "b").unwrap();
+        b.exhaust("gpt-6.1-sol", soon, "quota exhausted");
+        let (first, last) = if native {
+            let mut socket = f.socket("late").await;
+            let mut request = prompt();
+            request["type"] = "response.create".into();
+            socket.send(tungstenite::Message::Text(request.to_string().into())).await.unwrap();
+            (ws_event(&mut socket).await, ws_event(&mut socket).await)
+        } else {
+            let mut request = prompt();
+            request["stream"] = true.into();
+            let response = reqwest::Client::new()
+                .post(format!("{}/v1/responses", f.proxy.url))
+                .bearer_auth("client-one")
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let frames = crate::sse::SseDecoder::default().push(&response.bytes().await.unwrap());
+            assert_eq!(frames.len(), 2);
+            (serde_json::from_str(&frames[0].data).unwrap(), serde_json::from_str(&frames[1].data).unwrap())
+        };
+        assert_eq!(first["delta"], "partial");
+        assert_eq!(last["type"], "response.failed");
+        let error = &last["response"]["error"];
+        assert_eq!(error["resets_at"], soon.timestamp(), "{last}");
+        let wait = error["resets_in_seconds"].as_u64().unwrap();
+        assert!((28..=30).contains(&wait));
+        if native {
+            assert_eq!(last["headers"], json!({"retry-after":wait.to_string(),"x-other":"keep"}));
+        }
+        assert_eq!(f.mock.calls.lock().len() + calls.lock().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_kept_session_waits_for_its_account_over_http_and_websocket() {
+    for native in [false, true] {
+        let f = Fixture::new(Routing::FillFirst, native).await;
+        let mut cfg = f.cfg.clone();
+        cfg.session_affinity_rebind_on_models = vec!["gpt-6.1-*".into()];
+        f.app.set_config(cfg);
+        assert_eq!(answer(&f.request(Some("kept"), prompt()).await.1), "a");
+        let now = chrono::Utc::now();
+        for a in f.app.pool.all() {
+            let seconds = if a.label == "a" { 3600 } else { 30 };
+            a.exhaust("gpt-6.1-sol", now + chrono::Duration::seconds(seconds), "quota exhausted");
+        }
+        let (status, body, retry) = ask(&f, Some("kept"), prompt()).await;
+        assert_eq!((status, retry), (429, None), "{body}");
+        assert_eq!(body["error"]["resets_at"], now.timestamp() + 3600, "{body}");
+        let mut socket = f.socket("kept").await;
+        let mut request = prompt();
+        request["type"] = "response.create".into();
+        socket.send(tungstenite::Message::Text(request.to_string().into())).await.unwrap();
+        let frame = ws_event(&mut socket).await;
+        assert_eq!(frame["error"]["resets_at"], now.timestamp() + 3600, "{frame}");
+        assert!(frame["headers"]["retry-after"].is_null());
+        let (_, _, retry) = ask(&f, None, prompt()).await;
+        assert!(retry.is_some_and(|s| (28..=30).contains(&s)), "{retry:?}");
+        assert_eq!(f.mock.calls.lock().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_dry_pool_advertises_only_short_waits_that_limits_impose() {
     let fixture = Fixture::new(Routing::RoundRobin, false).await;
     let mut cfg = fixture.cfg.clone();
@@ -1670,6 +1814,59 @@ async fn a_claude_key_out_of_credit_sits_out_and_its_refusal_is_repeated() {
     let (status, body) = ask("/v1/messages").await;
     assert_eq!((status, &body["content"][0]["text"]), (200, &json!("b")));
     assert_eq!(calls.lock()[3..], ["b"], "the empty key sits out");
+}
+
+#[tokio::test]
+async fn gemini_compaction_uses_a_native_route_or_refuses_before_sending() {
+    let fixture = Fixture::new(Routing::FillFirst, false).await;
+    let sent = Arc::new(AtomicU64::new(0));
+    let calls = sent.clone();
+    let gemini = serve(axum::Router::new().fallback(move || {
+        calls.fetch_add(1, Ordering::Relaxed);
+        async { StatusCode::BAD_REQUEST }
+    }))
+    .await;
+    let mut cfg = fixture.cfg.clone();
+    cfg.codex_websockets = true;
+    cfg.gemini_api_key = vec![KeyEntry {
+        api_key: "gemini".into(),
+        base_url: Some(gemini.url.clone()),
+        priority: 10,
+        ..Default::default()
+    }];
+    cfg.model_groups.insert(
+        "mixed".into(),
+        crate::config::ModelGroup { models: vec!["gemini-4-neon".into(), "gpt-6.1-sol".into()], balance: false },
+    );
+    fixture.app.set_config(cfg.clone());
+    let mut body = json!({"model":"gemini-4-neon", "input":[{"type":"message","role":"user","content":"question"},{"type":"compaction_trigger"}]});
+    for stream in [false, true] {
+        body["stream"] = stream.into();
+        let (status, error) = fixture.request(None, body.clone()).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(error["error"]["message"].as_str().unwrap().contains("remote_compaction"));
+    }
+    let mut socket = fixture.socket("compaction").await;
+    let mut ws = body.clone();
+    ws["type"] = "response.create".into();
+    socket.send(tungstenite::Message::Text(ws.to_string().into())).await.unwrap();
+    assert_eq!(ws_event(&mut socket).await["status"], 400);
+    let replay = json!({"model":"gemini-4-neon","input":[{"type":"compaction","encrypted_content":"opaque"}]});
+    assert_eq!(fixture.request(None, replay).await.0, 400);
+    assert!(fixture.mock.calls.lock().is_empty());
+
+    body["stream"] = false.into();
+    body["model"] = "mixed".into();
+    assert_eq!(fixture.request(None, body.clone()).await.0, 200);
+    cfg.codex_api_key[0].models =
+        vec![crate::config::ModelAlias { name: "gpt-6.1-sol".into(), alias: Some("gemini-4-neon".into()) }];
+    fixture.app.set_config(cfg);
+    body["model"] = "gemini-4-neon".into();
+    assert_eq!(fixture.request(None, body).await.0, 200);
+    assert_eq!(sent.load(Ordering::Relaxed), 0);
+    let requests = fixture.mock.calls.lock();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|(_, b, _)| b["input"][1]["type"] == "compaction_trigger"));
 }
 
 #[tokio::test]
@@ -3823,6 +4020,36 @@ async fn a_turn_limit_inside_a_stream_passes_its_wait_on() {
     assert_eq!(calls.lock().len(), 1);
     let account = fixture.app.pool.all().into_iter().next().unwrap();
     assert_eq!(account.snapshot()["cooldowns"], json!({}), "a capacity shortage pauses no model");
+}
+
+#[tokio::test]
+async fn model_groups_never_replay_unreadable_successes() {
+    for translated in [false, true] {
+        let f = Fixture::new(Routing::FillFirst, false).await;
+        let (provider, calls) = scripted(|_| ([("content-type", "application/json")], "{").into_response()).await;
+        let mut cfg = f.cfg.clone();
+        cfg.codex_api_key[0].base_url = Some(format!("{}/v1", provider.url));
+        cfg.model_groups.insert(
+            "paired".into(),
+            crate::config::ModelGroup { models: vec!["gpt-6.1-sol".into(), "gpt-6-astra".into()], balance: false },
+        );
+        f.app.set_config(cfg);
+        let (path, body) = if translated {
+            ("chat/completions", json!({"model":"paired","messages":[{"role":"user","content":"hi"}]}))
+        } else {
+            ("responses", json!({"model":"paired","input":"hi"}))
+        };
+        let response = reqwest::Client::new()
+            .post(format!("{}/v1/{path}", f.proxy.url))
+            .bearer_auth("client-one")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(calls.lock().as_slice(), ["a"]);
+        assert!(f.mock.calls.lock().is_empty());
+    }
 }
 
 /// A model group shares one request: Meta's refusal of the client's tools keeps every

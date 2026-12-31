@@ -856,12 +856,18 @@ async fn native_turn(
     // A native Codex client keeps the outer ChatGPT sign-in; anyone else goes on a grant
     // where Sign in with ChatGPT is on.
     let codex_client = crate::clients::is_codex(headers);
-    // The public API a grant goes to takes no Codex residency: a non-Codex caller that asks
-    // for one doesn't get those accounts at all, rather than lose it or the outer token.
-    let residency_excluded: Vec<String> = if residency.is_some() {
-        app.pool.all().into_iter().filter(|a| crate::siwc::route(a, codex_client)).map(|a| a.id.clone()).collect()
-    } else {
-        Vec::new()
+    // Apply the HTTP eligibility rules before creating a session assignment.
+    let residency_excluded = match proxy::ineligible_accounts(
+        app,
+        Format::Responses,
+        body,
+        &model,
+        only.as_ref(),
+        residency.is_some(),
+        codex_client,
+    ) {
+        Ok(ids) => ids,
+        Err(_) => return Native::Fallback("unsupported_compaction"),
     };
 
     // Refresh the shared assignment every turn, including on an existing socket.
@@ -893,7 +899,23 @@ async fn native_turn(
                 } else {
                     (status, message)
                 };
-                let result = send(tx, error_event(status, &json!({"error":{"message":message}}))).await;
+                let scope = proxy::LimitScope {
+                    only,
+                    exclude: residency_excluded,
+                    codex_client,
+                    session: sess.key.clone(),
+                    pinned: None,
+                };
+                let (status, error) = proxy::no_account_left(
+                    app,
+                    Format::Responses,
+                    &model,
+                    &scope,
+                    status,
+                    json!({"error":{"message":message}}),
+                    true,
+                );
+                let result = send(tx, error_event(status, &error)).await;
                 return if result.is_ok() { Native::Done } else { Native::Gone };
             }
         };
@@ -1509,7 +1531,18 @@ async fn native_turn(
             }
         }
         let completed = matches!(kind, "response.completed" | "response.incomplete");
-        let text = if drop_private && sequence.adjust(None, &mut v) { v.to_string().into() } else { text };
+        let mut modified = drop_private && sequence.adjust(None, &mut v);
+        if matches!(error, Some((429, _))) {
+            let scope = proxy::LimitScope {
+                only: only.clone(),
+                exclude: residency_excluded.clone(),
+                codex_client,
+                session: None,
+                pinned: kept.then(|| acct.id.clone()),
+            };
+            modified |= proxy::update_limit_frame(app, &model, &scope, &mut v, true);
+        }
+        let text = if modified { v.to_string().into() } else { text };
         let cf_1010 = error.as_ref().is_some_and(|(s, m)| proxy::cloudflare_signature_block(*s, m));
         if error.is_none()
             && completed
