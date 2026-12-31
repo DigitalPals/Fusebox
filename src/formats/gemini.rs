@@ -1,6 +1,6 @@
 //! Google Gemini generateContent / streamGenerateContent.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Map, Value, json};
 
@@ -60,8 +60,6 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         });
     }
 
-    let mut pending: HashMap<String, VecDeque<String>> = HashMap::new();
-    let mut counter = 0usize;
     for c in v["contents"].as_array().into_iter().flatten() {
         // Gemini lets a turn omit its role; one that calls a function is the model's.
         let calls =
@@ -136,11 +134,7 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
             let fc = g(p, "functionCall", "function_call");
             if fc.is_object() {
                 let name = fc["name"].as_str().unwrap_or_default().to_string();
-                let id = fc["id"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| {
-                    counter += 1;
-                    format!("call_{name}_{counter}")
-                });
-                pending.entry(name.clone()).or_default().push_back(id.clone());
+                let id = fc["id"].as_str().unwrap_or_default().to_string();
                 let args = if fc["args"].is_object() { fc["args"].to_string() } else { "{}".into() };
                 parts.push(Part::ToolCall { id, name, args, sig });
                 continue;
@@ -148,16 +142,7 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
             let fr = g(p, "functionResponse", "function_response");
             if fr.is_object() {
                 let name = fr["name"].as_str().unwrap_or_default().to_string();
-                let id = if let Some(explicit) = fr["id"].as_str().filter(|s| !s.is_empty()) {
-                    if let Some(q) = pending.get_mut(&name)
-                        && let Some(pos) = q.iter().position(|x| x == explicit)
-                    {
-                        q.remove(pos);
-                    }
-                    explicit.to_string()
-                } else {
-                    pending.get_mut(&name).and_then(|q| q.pop_front()).unwrap_or_else(|| format!("call_{name}"))
-                };
+                let id = fr["id"].as_str().unwrap_or_default().to_string();
                 let resp = &fr["response"];
                 let text = match resp.get("result").or_else(|| resp.get("output")).or_else(|| resp.get("content")) {
                     Some(Value::String(s)) => s.clone(),
@@ -214,6 +199,7 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         }
         req.messages.push(Message { role, parts });
     }
+    pair_tool_ids(&mut req.messages);
     for t in v["tools"].as_array().into_iter().flatten() {
         for f in g(t, "functionDeclarations", "function_declarations").as_array().into_iter().flatten() {
             let params = g(f, "parametersJsonSchema", "parameters_json_schema");
@@ -249,6 +235,77 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         _ => ToolChoice::Auto,
     };
     Ok(req)
+}
+
+/// A model turn and its following results form one batch. Reserve all
+/// explicit pairs before assigning unlabelled results in call order.
+fn pair_tool_ids(messages: &mut [Message]) {
+    let used: HashSet<_> = messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match p {
+            Part::ToolCall { id, .. } | Part::ToolResult { id, .. } if !id.is_empty() => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut counter = 0;
+    let mut generate = |name: &str| loop {
+        counter += 1;
+        let id = format!("call_{name}_{counter}");
+        if !used.contains(&id) {
+            break id;
+        }
+    };
+    let mut remaining = messages;
+    while !remaining.is_empty() {
+        let end = remaining
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, m)| m.role == Role::Assistant)
+            .map_or(remaining.len(), |(i, _)| i);
+        let batch;
+        (batch, remaining) = remaining.split_at_mut(end);
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        for part in batch.iter_mut().flat_map(|m| &mut m.parts) {
+            match part {
+                Part::ToolCall { name, id, .. } => calls.push((name.as_str(), id)),
+                Part::ToolResult { name: Some(name), id, .. } => results.push((name.as_str(), id)),
+                _ => {}
+            }
+        }
+        let call_ids: HashSet<_> = calls.iter().map(|(_, id)| id.as_str()).collect();
+        let mut reserved = HashSet::new();
+        let mut unmatched: HashMap<_, VecDeque<_>> = HashMap::new();
+        for (name, id) in &results {
+            if !id.is_empty() && reserved.insert(id.as_str()) && !call_ids.contains(id.as_str()) {
+                unmatched.entry(*name).or_default().push_back(id.as_str());
+            }
+        }
+        let mut pending: HashMap<_, VecDeque<_>> = HashMap::new();
+        for (name, id) in calls {
+            if id.is_empty() {
+                *id = unmatched
+                    .get_mut(name)
+                    .and_then(VecDeque::pop_front)
+                    .map(String::from)
+                    .unwrap_or_else(|| generate(name));
+            }
+            if !reserved.contains(id.as_str()) {
+                pending.entry(name).or_default().push_back(id.as_str());
+            }
+        }
+        for (name, id) in results {
+            if id.is_empty() {
+                *id = pending
+                    .get_mut(name)
+                    .and_then(VecDeque::pop_front)
+                    .map(String::from)
+                    .unwrap_or_else(|| generate(name));
+            }
+        }
+    }
 }
 
 /// Schema limits that Gemini types as int64, which its JSON sends as strings, and
@@ -1083,6 +1140,39 @@ mod tests {
         let before = unchanged.clone();
         drop_empty_system_parts(&mut unchanged);
         assert_eq!(unchanged, before);
+    }
+
+    #[test]
+    fn explicit_ids_win_over_earlier_unnamed_results_in_the_same_batch() {
+        let req = parse_request(&json!({"contents":[
+            {"role":"model","parts":[{"functionCall":{"id":"stale","name":"read"}}]},
+            {"role":"model","parts":[
+                {"functionCall":{"id":"a","name":"read"}},
+                {"functionCall":{"id":"b","name":"read"}},
+                {"function_call":{"name":"read"}}
+            ]},
+            {"parts":[{"functionResponse":{"name":"read","response":{"result":"B"}}}]},
+            {"parts":[
+                {"function_response":{"id":"a","name":"read","response":{"result":"A"}}},
+                {"functionResponse":{"id":"c","name":"read","response":{"result":"C"}}}
+            ]},
+            {"parts":[{"functionCall":{"name":"read"}},{"functionCall":{"id":"call_read_1","name":"read"}}]},
+            {"parts":[{"functionResponse":{"name":"read"}},{"functionResponse":{"id":"call_read_1","name":"read"}}]}
+        ]}))
+        .unwrap();
+        let ids: Vec<_> = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|p| match p {
+                Part::ToolCall { id, .. } | Part::ToolResult { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            ["stale", "a", "b", "c", "b", "a", "c", "call_read_2", "call_read_1", "call_read_2", "call_read_1"]
+        );
     }
 
     #[test]
