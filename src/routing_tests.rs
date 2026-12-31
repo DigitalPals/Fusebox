@@ -1673,6 +1673,59 @@ async fn a_claude_key_out_of_credit_sits_out_and_its_refusal_is_repeated() {
 }
 
 #[tokio::test]
+async fn gemini_compaction_uses_a_native_route_or_refuses_before_sending() {
+    let fixture = Fixture::new(Routing::FillFirst, false).await;
+    let sent = Arc::new(AtomicU64::new(0));
+    let calls = sent.clone();
+    let gemini = serve(axum::Router::new().fallback(move || {
+        calls.fetch_add(1, Ordering::Relaxed);
+        async { StatusCode::BAD_REQUEST }
+    }))
+    .await;
+    let mut cfg = fixture.cfg.clone();
+    cfg.codex_websockets = true;
+    cfg.gemini_api_key = vec![KeyEntry {
+        api_key: "gemini".into(),
+        base_url: Some(gemini.url.clone()),
+        priority: 10,
+        ..Default::default()
+    }];
+    cfg.model_groups.insert(
+        "mixed".into(),
+        crate::config::ModelGroup { models: vec!["gemini-4-neon".into(), "gpt-6.1-sol".into()], balance: false },
+    );
+    fixture.app.set_config(cfg.clone());
+    let mut body = json!({"model":"gemini-4-neon", "input":[{"type":"message","role":"user","content":"question"},{"type":"compaction_trigger"}]});
+    for stream in [false, true] {
+        body["stream"] = stream.into();
+        let (status, error) = fixture.request(None, body.clone()).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(error["error"]["message"].as_str().unwrap().contains("remote_compaction"));
+    }
+    let mut socket = fixture.socket("compaction").await;
+    let mut ws = body.clone();
+    ws["type"] = "response.create".into();
+    socket.send(tungstenite::Message::Text(ws.to_string().into())).await.unwrap();
+    assert_eq!(ws_event(&mut socket).await["status"], 400);
+    let replay = json!({"model":"gemini-4-neon","input":[{"type":"compaction","encrypted_content":"opaque"}]});
+    assert_eq!(fixture.request(None, replay).await.0, 400);
+    assert!(fixture.mock.calls.lock().is_empty());
+
+    body["stream"] = false.into();
+    body["model"] = "mixed".into();
+    assert_eq!(fixture.request(None, body.clone()).await.0, 200);
+    cfg.codex_api_key[0].models =
+        vec![crate::config::ModelAlias { name: "gpt-6.1-sol".into(), alias: Some("gemini-4-neon".into()) }];
+    fixture.app.set_config(cfg);
+    body["model"] = "gemini-4-neon".into();
+    assert_eq!(fixture.request(None, body).await.0, 200);
+    assert_eq!(sent.load(Ordering::Relaxed), 0);
+    let requests = fixture.mock.calls.lock();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|(_, b, _)| b["input"][1]["type"] == "compaction_trigger"));
+}
+
+#[tokio::test]
 async fn kimi_and_meta_sit_out_codex_compaction() {
     let fixture = Fixture::new(Routing::FillFirst, false).await;
     let mut cfg = fixture.cfg.clone();

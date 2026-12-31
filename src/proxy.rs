@@ -99,9 +99,10 @@ impl Call {
                         | "tools"
                 ) || (self.format == Format::Responses
                     && key == "input"
-                    && raw
-                        .raw(key)
-                        .is_some_and(|input| input.starts_with('[') && input.contains("\"compaction_trigger\"")))
+                    && raw.raw(key).is_some_and(|input| {
+                        input.starts_with('[')
+                            && (input.contains("\"compaction_trigger\"") || input.contains("\"compaction\""))
+                    }))
             })),
             None => Cow::Borrowed(&self.body),
         }
@@ -313,7 +314,7 @@ fn responses_tools_array_flags(tools: &[Value]) -> (bool, bool) {
     (has_custom, has_namespace)
 }
 
-fn responses_input_tool_flags(input: &PlanInput) -> (bool, bool, bool) {
+fn responses_input_tool_flags(body: &Value, raw_body: Option<&LazyBody>) -> (bool, bool, bool) {
     let inspect_items = |items: &[Value]| -> (bool, bool, bool) {
         let mut has_additional = false;
         let mut has_custom = false;
@@ -330,13 +331,13 @@ fn responses_input_tool_flags(input: &PlanInput) -> (bool, bool, bool) {
         }
         (has_additional, has_custom, has_namespace)
     };
-    if let Some(raw) = input.raw_body {
+    if let Some(raw) = raw_body {
         if raw.raw("input").is_some_and(|s| !s.contains("additional_tools")) {
             return (false, false, false);
         }
         return raw.get("input").as_ref().and_then(Value::as_array).map(|a| inspect_items(a)).unwrap_or_default();
     }
-    input.body["input"].as_array().map(|a| inspect_items(a)).unwrap_or_default()
+    body["input"].as_array().map(|a| inspect_items(a)).unwrap_or_default()
 }
 
 fn responses_parts_have_audio(v: &Value) -> bool {
@@ -2958,6 +2959,8 @@ struct RetryBudget {
     skipped: Vec<String>,
     /// The answer refuses the request itself, so a model group stops there too.
     terminal: bool,
+    /// This model couldn't carry a compaction. A group can still try another model.
+    unsupported_compaction: bool,
 }
 
 impl RetryBudget {
@@ -2971,6 +2974,7 @@ impl RetryBudget {
             selected: Default::default(),
             skipped: Vec::new(),
             terminal: false,
+            unsupported_compaction: false,
         }
     }
 
@@ -3079,7 +3083,8 @@ async fn execute_models(app: Arc<App>, mut call: Call, mut recovery: Recovery) -
         {
             reply = earlier;
         }
-        if i + 1 < order.len() && !budget.terminal && group_moves_on(&reply) && budget.next_model() {
+        let unsupported = std::mem::take(&mut budget.unsupported_compaction);
+        if i + 1 < order.len() && !budget.terminal && (unsupported || group_moves_on(&reply)) && budget.next_model() {
             tracing::info!(group = %base, model = %model, "model group: trying the next model");
             last = Some(reply);
             continue;
@@ -3089,9 +3094,46 @@ async fn execute_models(app: Arc<App>, mut call: Call, mut recovery: Recovery) -
     last.unwrap_or_else(|| error_reply(call.format, 404, &format!("model group {base} lists no models")))
 }
 
-/// Accounts that sit a request out before routing: all but Codex subscriptions
-/// when the client asked for a Codex residency, and Kimi and Meta for a remote
-/// compaction (Codex asks for it by provider, not model, and they can't compact).
+fn needs_tool_translation(provider: Provider, format: Format, body: &Value, raw_body: Option<&LazyBody>) -> bool {
+    // Freeform (custom) tools only exist on OpenAI's own Responses backends; Meta lacks
+    // `additional_tools`, and Kimi's Responses endpoint lacks `namespace` / `additional_tools`.
+    if format == Format::Responses
+        && provider.wires().contains(&Format::Responses)
+        && (!native_custom_tools(provider) || matches!(provider, Provider::Meta | Provider::Kimi))
+    {
+        let (mut custom_tools, mut has_namespace) =
+            body["tools"].as_array().map(|t| responses_tools_array_flags(t)).unwrap_or_default();
+        let (has_additional, add_custom, add_ns) = responses_input_tool_flags(body, raw_body);
+        custom_tools |= add_custom;
+        has_namespace |= add_ns;
+        (custom_tools && !native_custom_tools(provider))
+            || (provider == Provider::Meta && has_additional)
+            || (provider == Provider::Kimi && (has_namespace || has_additional))
+    } else {
+        false
+    }
+}
+
+// Both the trigger and the opaque item replayed on later turns would be
+// discarded by translation. Only a native Responses request can carry them.
+fn requires_compaction(format: Format, body: &Value) -> bool {
+    format == Format::Responses
+        && body["input"].as_array().is_some_and(|items| {
+            items.iter().any(|i| matches!(i["type"].as_str(), Some("compaction_trigger" | "compaction")))
+        })
+}
+
+fn can_compact(provider: Provider, passthrough: bool) -> bool {
+    passthrough && matches!(provider, Provider::Codex | Provider::Xai)
+}
+
+fn compaction_refusal(model: &str) -> String {
+    format!(
+        "{model} has no route that supports remote Codex compaction. Set `capabilities.remote_compaction = \"unsupported\"` in this model's provider entry so Codex compacts locally"
+    )
+}
+
+/// Exclude accounts that cannot honor a requested residency or carry a compaction.
 /// A non-Codex caller (`codex_client` false) on a Codex subscription with Sign in with
 /// ChatGPT on goes to the public API on the grant, which can't carry a residency: with
 /// one asked for, those accounts sit out too, rather than drop it or fall back to the
@@ -3116,9 +3158,7 @@ pub(crate) fn ineligible_accounts(
     } else {
         Vec::new()
     };
-    if format == Format::Responses
-        && body["input"].as_array().is_some_and(|items| items.iter().any(|i| i["type"] == "compaction_trigger"))
-    {
+    if requires_compaction(format, body) {
         let serving: Vec<_> = app
             .pool
             .all()
@@ -3131,11 +3171,13 @@ pub(crate) fn ineligible_accounts(
                     && app.pool.resolve_account(a, model, only).is_some()
             })
             .collect();
-        let cannot = |a: &Account| matches!(a.provider, Provider::Kimi | Provider::Meta);
+        let cannot = |a: &Account| {
+            let passthrough =
+                a.provider.wires().contains(&format) && !needs_tool_translation(a.provider, format, body, None);
+            !can_compact(a.provider, passthrough)
+        };
         if !serving.is_empty() && serving.iter().all(|a| cannot(a)) {
-            return Err(format!(
-                "{model} can't compact a Codex conversation remotely: Kimi and Meta don't support it. Point Codex at this model through a model provider entry of its own with `capabilities.remote_compaction = \"unsupported\"`, so Codex compacts locally"
-            ));
+            return Err(compaction_refusal(model));
         }
         excluded.extend(serving.iter().filter(|a| cannot(a)).map(|a| a.id.clone()));
     }
@@ -3261,24 +3303,11 @@ pub(crate) fn attempt_shape(input: &PlanInput, acct: &Account) -> Result<Attempt
         }));
     }
     let devin = provider == Provider::Devin;
-    // Freeform (custom) tools only exist on OpenAI's own Responses backends; Meta lacks
-    // `additional_tools`, and Kimi's Responses endpoint lacks `namespace` / `additional_tools`.
-    let needs_tool_translation = if input.format == Format::Responses
-        && provider.wires().contains(&Format::Responses)
-        && (!native_custom_tools(provider) || matches!(provider, Provider::Meta | Provider::Kimi))
-    {
-        let (mut custom_tools, mut has_namespace) =
-            input.body["tools"].as_array().map(|t| responses_tools_array_flags(t)).unwrap_or_default();
-        let (has_additional, add_custom, add_ns) = responses_input_tool_flags(input);
-        custom_tools |= add_custom;
-        has_namespace |= add_ns;
-        (custom_tools && !native_custom_tools(provider))
-            || (provider == Provider::Meta && has_additional)
-            || (provider == Provider::Kimi && (has_namespace || has_additional))
-    } else {
-        false
-    };
-    let passthrough = provider.wires().contains(&input.format) && !needs_tool_translation;
+    let passthrough = provider.wires().contains(&input.format)
+        && !needs_tool_translation(provider, input.format, &input.body, input.raw_body);
+    if requires_compaction(input.format, &input.body) && !can_compact(provider, passthrough) {
+        return Err(Refusal::new(input.format, 400, compaction_refusal(input.model)));
+    }
     let native = if passthrough { input.format } else { provider.wires().first().copied().unwrap_or(Format::Chat) };
     let upstream_stream = !passthrough || input.stream || (provider == Provider::Codex && acct.is_oauth());
     Ok(AttemptShape { passthrough, native, upstream_stream, devin })
@@ -3631,6 +3660,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     ) {
         Ok(ids) => ids,
         Err(message) => {
+            budget.unsupported_compaction = true;
             tracker.finish(400, &Usage::default(), Some(message.clone()));
             return error_reply(call.format, 400, &message);
         }

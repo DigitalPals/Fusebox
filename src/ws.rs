@@ -856,12 +856,18 @@ async fn native_turn(
     // A native Codex client keeps the outer ChatGPT sign-in; anyone else goes on a grant
     // where Sign in with ChatGPT is on.
     let codex_client = crate::clients::is_codex(headers);
-    // The public API a grant goes to takes no Codex residency: a non-Codex caller that asks
-    // for one doesn't get those accounts at all, rather than lose it or the outer token.
-    let residency_excluded: Vec<String> = if residency.is_some() {
-        app.pool.all().into_iter().filter(|a| crate::siwc::route(a, codex_client)).map(|a| a.id.clone()).collect()
-    } else {
-        Vec::new()
+    // Apply the HTTP eligibility rules before creating a session assignment.
+    let residency_excluded = match proxy::ineligible_accounts(
+        app,
+        Format::Responses,
+        body,
+        &model,
+        only.as_ref(),
+        residency.is_some(),
+        codex_client,
+    ) {
+        Ok(ids) => ids,
+        Err(_) => return Native::Fallback("unsupported_compaction"),
     };
 
     // Refresh the shared assignment every turn, including on an existing socket.

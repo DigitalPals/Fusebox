@@ -32,7 +32,7 @@ ChatGPT's 502 "response protection is unavailable" refuses the request as sent, 
 
 A Devin answer that ends before any content with no output at all (an empty completion, 0 output tokens) goes to another account before the client sees anything. It isn't the account's fault, so the account isn't paused or marked; the request log counts it as `upstream_empty_completion`. Devin's text is passed on as it arrives.
 
-Codex asks for remote compaction (a `compaction_trigger` input item) by provider, not by model, and Kimi and Meta can't do it, so such a request leaves their accounts out. If only they serve the model, it gets a 400 without calling them: point Codex at those models through a model provider entry of their own with `capabilities.remote_compaction = "unsupported"`, and Codex compacts locally.
+Codex remote compaction needs a native Responses route on Codex or xAI. Fusebox skips routes that would lose a `compaction_trigger` or a previously compacted item, including Gemini. If none of the available routes can carry it, Fusebox returns 400 before sending the request. Set `capabilities.remote_compaction = "unsupported"` in the Codex provider entry for those models to compact locally.
 
 Temporary upstream failures (connection failures, capacity 429s and HTTP 500, 502, 503 and 529, including errors before a stream's first content) appear as a recent account error for 30 seconds. The error then clears automatically, even if the account is idle; the original failure remains in the request log. Ready means the account is eligible to serve requests, without sending an inference to probe it.
 
