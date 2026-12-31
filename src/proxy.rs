@@ -879,6 +879,16 @@ impl Tracker {
         }
     }
 
+    /// HTTP selects an account before taking a slot. A successful wait is
+    /// part of client latency, not upstream performance. A timeout keeps the
+    /// original timer, so the timeline still shows how long it waited.
+    fn slot_ready(&mut self) {
+        self.attempt_started = Instant::now();
+        if let Some(attempt) = self.log.routing_attempts.last_mut() {
+            attempt.started_at = Utc::now();
+        }
+    }
+
     /// Neither the slot nor the failed account's timer should span the retry delay.
     fn before_retry_wait(&mut self) {
         self.slot = None;
@@ -4185,6 +4195,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             return Reply::Error(429, body);
         };
         tracker.slot = Some(slot);
+        tracker.slot_ready();
         // An inferred assignment is a best guess: it is written in the background, so
         // requests without a session id never wait for the disk. Other new assignments
         // are written while the provider is contacted, and are durable before the
@@ -6856,6 +6867,8 @@ mod fast_relay_tests {
         assert_eq!(tracker.log.routing_attempts[0].elapsed_ms, Some(elapsed));
         tracker.log.routing_attempts.push(RoutingAttempt::new(&account, "model-x"));
         tracker.attempt(&account);
+        tracker.attempt_started -= std::time::Duration::from_secs(10);
+        tracker.slot_ready();
         tracker.first_token();
         tracker.finish(200, &Usage::default(), None);
         let served = &tracker.log.routing_attempts[1];

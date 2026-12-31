@@ -904,8 +904,14 @@ impl AccountState {
         if longest > until && self.last_error(now).is_some() {
             return;
         }
-        let pause = ErrorPause { deadline: longest, quota: limit == Some(true), model: key.to_string() };
-        self.show_failure(epoch, Some(key), message.to_string(), limit.map(|_| longest), Some(pause));
+        // If that error was dismissed, an unrelated new refusal can only
+        // explain its own pause. In particular a 15s burst limit cannot borrow
+        // a weekly quota deadline, which a later quota reading could clear.
+        let quota = limit == Some(true);
+        let matching = if quota { &self.quota_cooldowns } else { &self.cooldowns };
+        let deadline = matching.get(key).copied().unwrap_or(until);
+        let pause = ErrorPause { deadline, quota, model: key.to_string() };
+        self.show_failure(epoch, Some(key), message.to_string(), limit.map(|_| deadline), Some(pause));
     }
 
     /// Notes that `key` is paused now: every attempt sent so far was sent before it ends.
@@ -1816,6 +1822,18 @@ impl Account {
         let st = self.state.lock();
         let now = Utc::now();
         let Some(until) = self.cooling_until_locked(&st, now, model, &quota_model) else { return PauseKind::Limit };
+        // A banked quota check returns a synthetic wait. It cannot turn an
+        // existing credential or permission block into an advertised retry.
+        if st.quota_refreshing
+            && st.cooldowns.iter().any(|(key, deadline)| {
+                *deadline > now
+                    && self.matches_cooldown_key(key, model)
+                    && st.limit_pauses.get(key) != Some(deadline)
+                    && st.stall_pauses.get(key) != Some(deadline)
+            })
+        {
+            return PauseKind::Other;
+        }
         let mut kind = PauseKind::Limit;
         for (key, deadline) in &st.cooldowns {
             if *deadline != until

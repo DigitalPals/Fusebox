@@ -136,6 +136,28 @@ fn the_longer_pause_across_quota_and_other_failures_supplies_the_error_and_kind(
 }
 
 #[test]
+fn a_new_rate_error_cannot_inherit_a_dismissed_quota_deadline() {
+    let account = account();
+    let (burst, weekly) = (in_seconds(15), in_seconds(6000));
+    let [first, second] = [(); 2].map(|()| account.attempt_epoch());
+    account.exhaust_for(first, MODEL, weekly, "spent");
+    account.state.lock().clear_error();
+    account.rate_limit_for(second, MODEL, burst, "429: slow down");
+    assert_eq!(account.snapshot()["last_error_until"], json!(burst));
+    assert_eq!(account.cooling_until(MODEL), Some(weekly));
+    assert_eq!(account.state.lock().last_error(burst), None);
+}
+
+#[test]
+fn a_quota_check_never_makes_a_permission_block_a_rate_limit() {
+    let account = account();
+    account.handle_auth_failure(403, None, in_seconds(600), "forbidden", false);
+    account.state.lock().quota_refreshing = true;
+    assert!(!account.paused_by_limit(MODEL));
+    assert!(!account.paused_by_stall(MODEL));
+}
+
+#[test]
 fn a_dismissed_pause_error_shows_again_for_as_long_as_the_pause() {
     let account = account();
     let [first, second] = [(); 2].map(|()| account.attempt_epoch());
