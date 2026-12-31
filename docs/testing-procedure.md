@@ -11,6 +11,7 @@ Decided on 2026-11-13 from the measurements below. The rules agents follow are i
 | Before a release | GitHub's CI for the tag, beside the release builds | GitHub | Nobody; nothing is published unless it passes |
 | A change about Windows or macOS | GitHub's CI for the branch, started by hand | GitHub | The agent: about 5 minutes |
 | A pull request | GitHub's CI | GitHub | Nobody here |
+| Every day, for new Claude Code and Codex releases | Those releases through Fusebox, against a synthetic provider ([Native runs](client-compatibility.md#native-runs)) | GitHub's Client compatibility workflow | Nobody; a failure shows there and in the weekly review issue |
 
 One Rust version is used everywhere (`rust-toolchain.toml`), so a check that passes on The Dragon doesn't fail
 elsewhere because a newer Clippy runs there.

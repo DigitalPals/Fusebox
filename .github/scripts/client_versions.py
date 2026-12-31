@@ -8,6 +8,11 @@ max(latest, version). A version difference alone does not mean Fusebox needs a
 release. The default and --dry-run never write to GitHub. --update-issues
 requires GITHUB_TOKEN and GITHUB_REPOSITORY, and updates the issue without comments
 or repeated release notifications. Any failed release check prevents issue changes.
+
+--targets prints, as JSON, the release each client with an `artifact` has to be reviewed
+through; the workflow runs exactly those with scripts/client-compat.py and hands the
+reports back with --native-results. A report counts only for the release it names, and a
+pass is evidence for the review: nothing here ever advances `reviewed`.
 """
 
 import argparse
@@ -118,6 +123,44 @@ def needs_review(client, newest):
     return parse(review_target(client, newest)) > parse(client["reviewed"])
 
 
+def load_native_results(folder):
+    """The reports scripts/client-compat.py wrote, by client. One that can't be read counts as none."""
+    results = {}
+    for root, _, files in os.walk(folder):
+        for name in files:
+            if not name.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(root, name)) as f:
+                    report = json.load(f)
+                # These end up in an issue: names only, whatever wrote the report.
+                named = [s["name"] for s in report["scenarios"]] + report.get("dropped_headers", [])
+                if not all(re.fullmatch(r"[\w ().-]{1,80}", n) for n in named):
+                    raise ValueError("unexpected name")
+                results[report["client"]] = {
+                    "version": report["version"], "status": report["status"], "only": report.get("only"),
+                    "scenarios": [(s["name"], s["passed"] is True) for s in report["scenarios"]],
+                    "dropped_headers": report.get("dropped_headers", [])}
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                print(f"::warning::{name} is not a client-compat report: {error!r}")
+    return results
+
+
+def native_run(client, newest, results):
+    """(short status, sentence for the review issue) of the native run of the release under
+    review, or None for a client that has none. Only that release's own complete run counts."""
+    if not client.get("artifact"):
+        return None
+    target, result = review_target(client, newest), results.get(client["id"])
+    if not result or result["version"] != target or result["only"] or result["status"] not in ("passed", "failed") or not result["scenarios"]:
+        return "not run", f"**{target}** has not been run through Fusebox; nothing is known about how it behaves."
+    failed = [name for name, passed in result["scenarios"] if not passed]
+    if failed or result["status"] != "passed":
+        return "failed", f"**{target}** ran through Fusebox and **failed**: {', '.join(failed) or 'see the workflow run'}."
+    return "passed", (f"**{target}** itself ran through Fusebox and passed all {len(result['scenarios'])} scenarios. "
+                      "That covers these scenarios only; the review is still to be done.")
+
+
 def review_summary_line(client, newest):
     reviewed, bundled = client["reviewed"], client["version"]
     target = review_target(client, newest)
@@ -149,7 +192,7 @@ def review_status(client, newest):
     return "review pending"
 
 
-def issue_body(pending):
+def issue_body(pending, results=None):
     lines = [
         MARKER,
         "Upstream or bundled client releases need a compatibility review. A newer release does not by itself mean Fusebox is incompatible or needs an update.",
@@ -168,6 +211,11 @@ def issue_body(pending):
             "",
             f"- Where to check: {client['where']}",
         ]
+        if native := native_run(client, newest, results or {}):
+            lines.append(f"- Native run: {native[1]}")
+            dropped = (results or {}).get(client["id"], {}).get("dropped_headers")
+            if dropped and native[0] != "not run":
+                lines.append(f"- Headers it sends that Fusebox does not pass on: {', '.join(f'`{h}`' for h in dropped)}")
         if client.get("notes"):
             lines.append(f"- Release notes: {client['notes']}")
         if client.get("compare"):
@@ -234,11 +282,11 @@ class Issues:
             body["body"] = (issue.get("body") or "") + "\n\n" + note
         self.call(f"/repos/{self.repo}/issues/{issue['number']}", "PATCH", body)
 
-    def sync(self, pending):
+    def sync(self, pending, results=None):
         reviews = sorted(self.reviews, key=lambda issue: issue["number"])
         review = reviews[0] if reviews else None
         if pending:
-            body = issue_body(pending)
+            body = issue_body(pending, results)
             if review:
                 if review["title"] != TITLE or review.get("body") != body:
                     self.call(f"/repos/{self.repo}/issues/{review['number']}", "PATCH", {"title": TITLE, "body": body})
@@ -265,10 +313,31 @@ class Issues:
         return action + (f"; retired {len(self.legacy)} legacy version alerts" if self.legacy else "")
 
 
+def print_targets(clients, token):
+    """The release of each native client to run. One channel's failure leaves out that client
+    only: the report, which checks the channels again, is what fails over it."""
+    targets = []
+    for client in clients:
+        if not client.get("artifact"):
+            continue
+        try:
+            newest = latest(client["source"], token)
+            if parse(newest) is None:
+                raise ValueError(f"unexpected version {newest!r}")
+        except Exception as e:  # noqa: BLE001 - the other clients still have a release to run
+            print(f"::warning::{client['name']}: no release to run, its channel could not be checked: {e}", file=sys.stderr)
+            continue
+        targets.append({"client": client["id"], "version": review_target(client, newest)})
+    print(json.dumps(targets))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--update-issues", action="store_true", help="Reconcile the weekly compatibility review and retire legacy alerts")
     parser.add_argument("--dry-run", action="store_true", help="Report only, even with --update-issues and GitHub credentials")
+    parser.add_argument("--targets", action="store_true", help="Print the releases to run through Fusebox as JSON, and nothing else")
+    parser.add_argument("--native-results", metavar="FOLDER", help="Reports of scripts/client-compat.py to include")
     args = parser.parse_args(argv)
     token, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
     update = args.update_issues and not args.dry_run
@@ -280,7 +349,10 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"::error::Invalid client manifest: {error}")
         return 1
-    rows, pending, failed = [], [], False
+    if args.targets:
+        return print_targets(clients, token)
+    results = load_native_results(args.native_results) if args.native_results else {}
+    rows, pending, notes, failed = [], [], [], False
     for client in clients:
         try:
             newest = latest(client["source"], token)
@@ -288,19 +360,24 @@ def main(argv=None):
                 raise ValueError(f"unexpected version {newest!r}")
         except Exception as e:  # noqa: BLE001 - report every broken channel, then fail
             failed = True
-            rows.append((client["name"], client["version"], client["reviewed"], "?", f"could not check: {e}"))
+            rows.append((client["name"], client["version"], client["reviewed"], "?", f"could not check: {e}", "–"))
             print(f"::error::{client['name']}: release channel could not be checked: {e}")
             continue
         if needs_review(client, newest):
             pending.append((client, newest))
-        rows.append((client["name"], client["version"], client["reviewed"], newest, review_status(client, newest)))
-    table = ["| Client | Bundled identity | Reviewed | Latest | Status |", "|---|---|---|---|---|"]
-    table += [f"| {a} | {b} | {c} | {d} | {e} |" for a, b, c, d, e in rows]
+        native = native_run(client, newest, results)
+        rows.append((client["name"], client["version"], client["reviewed"], newest, review_status(client, newest),
+                     f"{native[0]} ({review_target(client, newest)})" if native else "–"))
+        if native:
+            notes += ["", f"{client['name']}: {native[1]}"]
+    table = ["| Client | Bundled identity | Reviewed | Latest | Status | Native run |", "|---|---|---|---|---|---|"]
+    table += [f"| {' | '.join(row)} |" for row in rows]
+    table += notes
     table += ["", "Version drift is informational; runtime identities may already be newer. "
               "Compatibility reviews are tracked separately from bundled versions."]
     if update and not failed:
         try:
-            action = Issues(repo, token).sync(pending)
+            action = Issues(repo, token).sync(pending, results)
             table += ["", action]
         except IssuesOff:
             failed = True

@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest import mock
 from urllib.error import HTTPError
@@ -288,6 +289,61 @@ class ClientVersionsTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(open_issue["state"], "closed")
         self.assertEqual(open_issue["state_reason"], "completed")
+
+    def native_folder(self, **changes):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        report = {"client": "codex", "version": "0.200.0", "status": "passed", "dropped_headers": ["x-codex-new"],
+                  "scenarios": [{"name": "streaming (http)", "passed": True}, {"name": "tool-calls (http)", "passed": True}], **changes}
+        Path(folder.name, "codex.json").write_text(json.dumps(report))
+        return folder.name
+
+    def test_a_passing_native_run_is_reported_but_reviews_nothing(self):
+        manifest = Path(versions.ROOT, ".github/client-versions.json")
+        before = manifest.read_bytes()
+        newest = [c["reviewed"] for c in self.clients]
+        newest[1] = "0.200.0"
+        status, output = self.run_main(("--update-issues", "--native-results", self.native_folder()), newest)
+        self.assertEqual(status, 0)
+        self.assertIn("| 0.200.0 | review pending | passed (0.200.0) |", output)
+        body = self.github.issues[0]["body"]
+        self.assertIn("### Codex CLI", body)
+        self.assertIn("**0.200.0** itself ran through Fusebox and passed all 2 scenarios", body)
+        self.assertIn("the review is still to be done", body)
+        self.assertIn("does not pass on: `x-codex-new`", body)
+        self.assertEqual(self.github.issues[0]["state"], "open")
+        self.assertEqual(manifest.read_bytes(), before)
+
+    def test_only_a_whole_run_of_the_release_under_review_counts(self):
+        newest = [c["reviewed"] for c in self.clients]
+        newest[1] = "0.200.0"
+        failed = [{"name": "streaming (http)", "passed": True}, {"name": "tool-calls (http)", "passed": False}]
+        for changes, wanted in [
+                ({"version": "0.199.0"}, "not run"), ({"only": "streaming"}, "not run"), ({"status": "not_run"}, "not run"),
+                ({"scenarios": []}, "not run"), ({"client": "claude-code"}, "not run"), ({"version": None}, "not run"),
+                ({"scenarios": [{"name": "@everyone <b>", "passed": True}]}, "not run"), ({"dropped_headers": ["x\ny"]}, "not run"),
+                ({"scenarios": failed}, "failed"), ({"scenarios": failed, "status": "failed"}, "failed")]:
+            status, output = self.run_main(("--native-results", self.native_folder(**changes)), newest)
+            self.assertEqual(status, 0, changes)
+            self.assertIn(f"| 0.200.0 | review pending | {wanted} (0.200.0) |", output, changes)
+            self.assertEqual("**failed**: tool-calls (http)." in output, wanted == "failed")
+        # Without any results, too: discovering a release says nothing about it.
+        status, output = self.run_main(("--native-results", "/nonexistent"), newest)
+        self.assertIn("**0.200.0** has not been run through Fusebox", output)
+
+    def test_targets_are_the_releases_under_review_of_clients_that_can_run(self):
+        self.clients[1].update(version="0.177.1", reviewed="0.170.0")
+        native = [c for c in self.clients if c.get("artifact")]
+        self.assertEqual([c["id"] for c in native], ["claude-code", "codex"])
+        # A rolled back channel leaves the bundled release to review, so that is what runs.
+        status, output = self.run_main(("--targets",), ["2.1.999", "0.175.0"])
+        self.assertEqual((status, json.loads(output)), (0, [
+            {"client": "claude-code", "version": "2.1.999"}, {"client": "codex", "version": "0.177.1"}]))
+        with contextlib.redirect_stderr(io.StringIO()) as warned:
+            status, output = self.run_main(("--targets",), [OSError("down"), "0.200.0"])
+        self.assertEqual((status, json.loads(output)), (0, [{"client": "codex", "version": "0.200.0"}]))
+        self.assertIn("Claude Code", warned.getvalue())
+        self.assertEqual(self.github.calls, [])
 
     def test_manifest_requires_complete_unique_clients_and_valid_versions(self):
         for mutate in [
