@@ -201,8 +201,9 @@ function limitState(a, w) {
 }
 
 // One limit: "45% left · resets Wed 00:50", a bar whose faded blocks are likely used before
-// the reset, and in words what that comes to. In the list (`row`) those words are only when it
-// resets, or runs out before that, by the day alone; its panel has the rest.
+// the reset, and in words what that comes to. In the list (`row`) the bar is only what is left
+// now, and the words only when it resets, or runs out before that, by the day alone; its panel
+// has the rest of the forecast.
 function limitHTML(a, w, name = '', row = false) {
   const s = limitState(a, w);
   const label = name || windowTitle(w || { name: 'week' });
@@ -212,10 +213,10 @@ function limitHTML(a, w, name = '', row = false) {
   const then = row ? '' : s.spent ? (w.resets_at ? 'Full again then' : '')
     : s.out ? `<span class="warn">Runs out about ${esc(dayTime(s.out))}</span>`
       : s.f ? `Likely ${quotaPercent(s.likely)} left by then` : '';
-  const range = s.f && !s.out && s.f.low != null ? ` Between ${quotaPercent(s.f.low)} and ${quotaPercent(s.f.high)} left is possible.` : s.out ? ` It likely runs out about ${dayTime(s.out)}.` : '';
+  const range = !row && s.f && !s.out && s.f.low != null ? ` Between ${quotaPercent(s.f.low)} and ${quotaPercent(s.f.high)} left is possible.` : s.out ? ` It likely runs out about ${dayTime(s.out)}.` : '';
   const tip = w.resets_at ? ` title="${esc(`${label} resets ${fullResetTime(w.resets_at)}.${range}`)}"` : '';
   return `<div class="lim${w.group ? ' grp' : ''}"${tip}><span class="lim-top"><span class="nm">${esc(label)}</span>${s.spent ? '<b class="err">Used up</b>' : `<b>${quotaPercent(s.left)} left</b>`}${reset}</span>
-    ${limitBarHTML(s, label, w.resets_at)}${then ? `<span class="then">${then}</span>` : ''}</div>`;
+    ${limitBarHTML(row ? { ...s, f: null, likely: null } : s, label, w.resets_at)}${then ? `<span class="then">${then}</span>` : ''}</div>`;
 }
 
 // Twenty blocks of 5%: `lit` percent of them, of which the last `fading` percent are faded.
@@ -465,10 +466,9 @@ function homeSubsHTML() {
   if (!list.length) return '';
   const anyModel = list.some((a) => !a.disabled && modelLimits(a).length);
   const seg = `<div class="seg" role="group" aria-label="Order">${HOME_SORTS.map(([id, label]) => `<button type="button" data-act="home-sort" data-id="${id}" aria-pressed="${S.homeSort === id}">${label}</button>`).join('')}</div>`;
-  const forecast = list.some((a) => (a.quota?.windows || []).some((w) => forecastOf(a, w)));
   return `<div class="sec-head"><h2 class="h-sec">Subscriptions</h2><span class="grow"></span>${list.length > 1 && !PHONE.matches ? seg : ''}</div>
     <div class="card acc-list" role="list" aria-label="Subscriptions"><div class="acc-row acc-th" aria-hidden="true"><span></span><span>5 hours</span><span>This week</span></div>${sortedSubs(list).map(subRowHTML).join('')}</div>
-    <div class="under">${forecast ? '<span class="lg"><i class="k1"></i>likely left at the reset<i class="k2 blocks"></i>likely used before then</span>' : ''}${list.length > 1 && PHONE.matches ? seg : ''}<span class="grow"></span>
+    <div class="under">${list.length > 1 && PHONE.matches ? seg : ''}<span class="grow"></span>
       ${anyModel ? `<button class="linkbtn" type="button" data-act="home-models" aria-pressed="${!!S.homeModels}">${S.homeModels ? 'Hide limits for one model' : 'Show limits for one model'}</button>` : ''}
       <button class="linkbtn" type="button" data-act="open-panel" data-panel="connect">Connect an account</button></div>`;
 }
@@ -713,8 +713,10 @@ function detailBodyHTML() {
   const long = windowOf(a, false);
   const onOff = a.watch ? '' : `<div class="line"><div class="cell2"><span>${a.disabled ? 'Switched off' : 'In use'}</span><span class="note">${a.disabled ? 'It gets no work until you switch it on.' : 'Switch off to send it no more work.'}</span></div>
       <button class="switch" type="button" role="switch" aria-checked="${!a.disabled}" data-act="toggle" data-id="${esc(a.id)}" aria-label="Use ${esc(acctLabel(a))}"></button></div>`;
+  // What the faded blocks mean, while a bar can have them.
+  const fades = windows.some((w) => { const s = limitState(a, w); return s?.f && !s.out; });
   const limits = metered(a) ? `<section class="block" aria-label="What’s left"><h3>What’s left</h3>
-      ${windows.length ? `<div class="lims named">${windows.map((w) => limitHTML(a, w, w.group && !w.model ? windowTitle(w) : limitName(w))).join('')}</div>` : a.quota?.limits?.length ? '' : '<p class="note">The provider hasn’t reported any limits yet.</p>'}
+      ${windows.length ? `<div class="lims named">${windows.map((w) => limitHTML(a, w, w.group && !w.model ? windowTitle(w) : limitName(w))).join('')}</div>${fades ? '<div class="lg"><i class="k1"></i>likely left at the reset<i class="k2 blocks"></i>likely used before then</div>' : ''}` : a.quota?.limits?.length ? '' : '<p class="note">The provider hasn’t reported any limits yet.</p>'}
       ${noShortLimit(a) ? '<p class="note">This plan has no 5-hour limit.</p>' : ''}
       ${a.quota?.limits?.length ? `<div class="quota-limits">${quotaLimitsHTML(a)}</div>` : ''}
       ${detBankedHTML(a)}${windowStarterHTML(a)}</section>` : '';

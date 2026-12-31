@@ -48,9 +48,15 @@ test('a forecast says what is likely left, or when a limit runs out', () => {
   assert.match(row, /title="Weekly resets Friday[^"]*It likely runs out about Mon 14:00\."/);
   const panel = d.call('limitHTML', d.run('S.accounts[0]'), week(82, FRI));
   assert.match(text(panel), /18% left resets Fri 02:40 Runs out about Mon 14:00/, 'its panel says it in full');
-  assert.match(row, /<span class="lbar "[^>]*aria-valuetext="56% left, likely 31% when it resets"[^>]*>(<i class="on"><\/i>){6}(<i class="go"><\/i>){5}(<i><\/i>){9}<\/span>/, 'twenty blocks: 31% stays, up to 56% likely goes');
+  assert.match(row, /<span class="lbar "[^>]*aria-valuetext="56% left"[^>]*>(<i class="on"><\/i>){11}(<i><\/i>){9}<\/span>/, 'twenty blocks: in the list all that is left is bright');
+  const short = d.call('limitHTML', d.run('S.accounts[0]'), five(44));
+  assert.match(short, /<span class="lbar "[^>]*aria-valuetext="56% left, likely 31% when it resets"[^>]*>(<i class="on"><\/i>){6}(<i class="go"><\/i>){5}(<i><\/i>){9}<\/span>/, 'in its panel 31% stays, up to 56% likely goes');
   assert.match(row, /<span class="lbar "[^>]*>(<i class="on"><\/i>){4}(<i><\/i>){16}<\/span>/, 'one that runs out stays solid and neutral at 15% or more');
-  assert.match(row, /Between 23% and 39% left is possible/);
+  assert.match(short, /Between 23% and 39% left is possible/);
+  assert.doesNotMatch(row, /class="go"|likely 31%|is possible/, 'the list leaves that to the panel');
+  assert.doesNotMatch(d.run('homeSubsHTML()'), /likely left at the reset/);
+  d.set({ drawer: 'ops' });
+  assert.match(text(d.run('detailBodyHTML()')), /likely left at the reset ?likely used before then/, 'which says what faded means');
 });
 
 test('a limit bar turns orange only when under 15% is left', () => {
