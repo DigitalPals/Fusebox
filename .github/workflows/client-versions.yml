@@ -56,7 +56,10 @@ jobs:
       - name: Run each release through Fusebox
         env:
           TARGETS: ${{ steps.releases.outputs.targets }}
-        run: python3 scripts/client-compat.py --targets "$TARGETS" --report native-results
+        run: |
+          # Self-hosted runners put Cargo's target directory outside the checkout.
+          target_dir=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+          python3 scripts/client-compat.py --targets "$TARGETS" --fusebox "$target_dir/debug/fusebox" --report native-results
       - name: Keep the results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
