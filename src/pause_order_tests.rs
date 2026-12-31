@@ -99,6 +99,43 @@ fn a_shorter_pause_of_another_kind_leaves_the_longer_ones_kind_alone() {
 }
 
 #[test]
+fn the_longer_pause_across_quota_and_other_failures_supplies_the_error_and_kind() {
+    for quota_first in [true, false] {
+        for quota_longer in [true, false] {
+            for (name, other) in REFUSALS.into_iter().filter(|(name, _)| *name != "quota") {
+                let account = account();
+                let (early, late) = (in_seconds(30), in_seconds(600));
+                let (quota, rest) = if quota_longer { (late, early) } else { (early, late) };
+                let (older, newer) = (account.attempt_epoch(), account.attempt_epoch());
+                if quota_first {
+                    account.exhaust_for(older, MODEL, quota, "spent");
+                    account.name_limit_for(older, MODEL, quota, "seven_day", quota);
+                    other(&account, newer, MODEL, rest);
+                } else {
+                    other(&account, newer, MODEL, rest);
+                    account.exhaust_for(older, MODEL, quota, "spent");
+                    account.name_limit_for(older, MODEL, quota, "seven_day", quota);
+                }
+                assert_eq!(account.cooling_until(MODEL), Some(late), "{name}");
+                assert_eq!(account.paused_by_limit(MODEL), quota_longer || name == "rate limit");
+                assert_eq!(account.paused_by_stall(MODEL), !quota_longer && name == "stall");
+                assert_eq!(error(&account).as_deref() == Some("spent"), quota_longer, "{name}");
+                if quota_longer {
+                    assert_eq!(account.snapshot()["last_error_until"], json!(quota));
+                    assert_eq!(account.state.lock().limit_claims[MODEL].claim, "seven_day");
+                }
+            }
+        }
+    }
+    let account = account();
+    let (older, newer) = (account.attempt_epoch(), account.attempt_epoch());
+    account.refuse_for(older, in_seconds(1800), "out of credit", 400, "top up");
+    account.exhaust_for(newer, MODEL, in_seconds(30), "spent");
+    assert_eq!(error(&account).as_deref(), Some("out of credit"));
+    assert!(!account.paused_by_limit(MODEL));
+}
+
+#[test]
 fn a_dismissed_pause_error_shows_again_for_as_long_as_the_pause() {
     let account = account();
     let [first, second] = [(); 2].map(|()| account.attempt_epoch());

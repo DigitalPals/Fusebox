@@ -488,8 +488,7 @@ struct AccountError {
     message: String,
     /// Temporary upstream failures and pauses stop being current at this deadline.
     until: Option<DateTime<Utc>>,
-    /// Set when the problem is only a pause (spent quota or a rate limit): it ends
-    /// with that pause instead of waiting for a request to succeed.
+    /// The pause this error describes. A stall may stay visible after its deadline.
     pause: Option<ErrorPause>,
     /// Its place in the account's order (`AccountState::order`): that of the attempt that
     /// failed, so an older attempt can neither clear nor replace it.
@@ -498,6 +497,7 @@ struct AccountError {
 
 #[derive(Debug, Clone)]
 struct ErrorPause {
+    deadline: DateTime<Utc>,
     quota: bool,
     /// The paused model, as the cooldown is keyed ("*" = every model).
     model: String,
@@ -879,8 +879,9 @@ impl AccountState {
         let now = Utc::now();
         let current = self.last_error.as_ref().filter(|e| e.until.is_none_or(|t| t > now));
         if let Some(newer) = current.filter(|e| e.order > epoch.order) {
-            let prolonged = newer.pause.as_ref().is_some_and(|p| Some(p.model.as_str()) == paused)
-                && until.is_none_or(|until| newer.until.is_some_and(|t| until > t));
+            let prolonged = newer.pause.as_ref().is_some_and(|p| {
+                Some(p.model.as_str()) == paused && pause.as_ref().is_some_and(|next| next.deadline > p.deadline)
+            });
             if !prolonged {
                 return;
             }
@@ -888,23 +889,23 @@ impl AccountState {
         self.show_error(epoch.order, message, until, pause);
     }
 
-    /// Shows why `key` is paused. When a longer wait stayed in force (`kept`), its own error
-    /// stays too; if that was dismissed, this failure shows for as long as the pause lasts.
-    /// With `limit` (its end, and whether it is spent quota) the error ends with the pause.
-    fn show_pause(
-        &mut self,
-        epoch: AttemptEpoch,
-        key: &str,
-        kept: Option<DateTime<Utc>>,
-        message: &str,
-        limit: Option<(DateTime<Utc>, bool)>,
-    ) {
-        if kept.is_some() && self.last_error(Utc::now()).is_some() {
+    /// Quota readings can clear a quota pause early, so keep the two kinds
+    /// independently. Only the longest active wait supplies the displayed error.
+    fn show_pause(&mut self, epoch: AttemptEpoch, key: &str, until: DateTime<Utc>, message: &str, limit: Option<bool>) {
+        let now = Utc::now();
+        let longest = [key, "*"]
+            .into_iter()
+            .flat_map(|k| [self.cooldowns.get(k), self.quota_cooldowns.get(k)])
+            .flatten()
+            .copied()
+            .filter(|t| *t > now)
+            .max()
+            .unwrap_or(until);
+        if longest > until && self.last_error(now).is_some() {
             return;
         }
-        let until = limit.map(|(until, _)| kept.unwrap_or(until));
-        let pause = limit.map(|(_, quota)| ErrorPause { quota, model: key.to_string() });
-        self.show_failure(epoch, Some(key), message.to_string(), until, pause);
+        let pause = ErrorPause { deadline: longest, quota: limit == Some(true), model: key.to_string() };
+        self.show_failure(epoch, Some(key), message.to_string(), limit.map(|_| longest), Some(pause));
     }
 
     /// Notes that `key` is paused now: every attempt sent so far was sent before it ends.
@@ -1136,6 +1137,13 @@ pub(crate) enum Availability {
     Paused,
     NoModels,
     WatchOnly,
+}
+
+#[derive(PartialEq)]
+enum PauseKind {
+    Limit,
+    Stall,
+    Other,
 }
 
 pub struct Account {
@@ -1676,8 +1684,8 @@ impl Account {
     /// running on it stays.
     pub fn exhaust_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
         let Some(mut st) = self.quota_attempt_state(epoch, model) else { return };
-        let kept = st.pause_quota(model, until);
-        st.show_pause(epoch, model, kept, reason, Some((until, true)));
+        st.pause_quota(model, until);
+        st.show_pause(epoch, model, until, reason, Some(true));
     }
 
     /// Cools `model` and every sibling model sharing its Antigravity quota family on this
@@ -1710,11 +1718,11 @@ impl Account {
             }
         }
         let Some(mut st) = self.quota_attempt_state(epoch, model) else { return };
-        let kept = st.pause_quota(model, until);
+        st.pause_quota(model, until);
         for sibling in &siblings[1..] {
             st.pause_quota(sibling, until);
         }
-        st.show_pause(epoch, model, kept, reason, Some((until, true)));
+        st.show_pause(epoch, model, until, reason, Some(true));
     }
 
     /// Pauses the account (or one model) for a problem that stays shown until a
@@ -1730,8 +1738,8 @@ impl Account {
 
     pub fn cool_for(&self, epoch: AttemptEpoch, model: &str, until: DateTime<Utc>, reason: &str) {
         let Some(mut st) = self.pausing_attempt_state(epoch, model) else { return };
-        let kept = st.pause(model, until);
-        st.show_pause(epoch, model, kept, reason, None);
+        st.pause(model, until);
+        st.show_pause(epoch, model, until, reason, None);
     }
 
     /// Keeps `upstream` off an account its provider says doesn't offer it, until its
@@ -1762,7 +1770,7 @@ impl Account {
         if kept.is_none() {
             st.stall_pauses.insert(model.to_string(), until);
         }
-        st.show_pause(epoch, model, kept, reason, None);
+        st.show_pause(epoch, model, until, reason, None);
     }
 
     /// Pauses a model for a rate limit; the error ends with the pause.
@@ -1773,9 +1781,13 @@ impl Account {
         let kept = st.pause(model, until);
         if kept.is_none() {
             st.limit_pauses.insert(model.to_string(), until);
-            st.limit_claims.remove(model);
+            if !st.limit_claims.get(model).is_some_and(|claim| {
+                claim.until >= until && claim.until > now && st.quota_cooldowns.get(model) == Some(&claim.until)
+            }) {
+                st.limit_claims.remove(model);
+            }
         }
-        st.show_pause(epoch, model, kept, reason, Some((until, false)));
+        st.show_pause(epoch, model, until, reason, Some(false));
     }
 
     /// Pauses the whole account for a refusal only its owner can fix, such as a used-up
@@ -1787,7 +1799,7 @@ impl Account {
         if kept.is_none() {
             st.refusal = Some(Refusal { until, status, message: message.to_string(), reason: reason.to_string() });
         }
-        st.show_pause(epoch, "*", kept, reason, Some((until, false)));
+        st.show_pause(epoch, "*", until, reason, Some(false));
     }
 
     /// The refusal pausing the whole account, while it does: status and message. It is kept
@@ -1797,33 +1809,35 @@ impl Account {
         st.live_refusal(Utc::now()).map(|r| (r.status, r.message.clone()))
     }
 
-    /// Whether only rate limits, spent quota or a quota check keep `model` off this account,
-    /// so its return is a wait a client may be told. A sign-in or permission pause (`cool`)
-    /// is not one, nor is a refusal or a stalled upstream (`stall`). All share `cooldowns` with rate limits:
-    /// a rate limit is the deadline `rate_limit` recorded in `limit_pauses`.
-    pub fn paused_by_limit(&self, model: &str) -> bool {
+    /// Only a pause that lasts until the account can serve again determines
+    /// the advertised reason. A shorter stall can coexist with a quota hold.
+    fn governing_pause(&self, model: &str) -> PauseKind {
+        let quota_model = self.resolve(model).unwrap_or_else(|| model.to_owned());
         let st = self.state.lock();
         let now = Utc::now();
-        st.cooldowns
-            .iter()
-            .filter(|(key, _)| self.matches_cooldown_key(key, model))
-            .all(|(key, t)| *t <= now || st.limit_pauses.get(key) == Some(t))
+        let Some(until) = self.cooling_until_locked(&st, now, model, &quota_model) else { return PauseKind::Limit };
+        let mut kind = PauseKind::Limit;
+        for (key, deadline) in &st.cooldowns {
+            if *deadline != until
+                || !self.matches_cooldown_key(key, model)
+                || st.limit_pauses.get(key) == Some(deadline)
+            {
+                continue;
+            }
+            if st.stall_pauses.get(key) != Some(deadline) {
+                return PauseKind::Other;
+            }
+            kind = PauseKind::Stall;
+        }
+        kind
     }
 
-    /// Whether a stalled upstream (`stall`) keeps `model` off this account, with nothing
-    /// but rate limits or spent quota besides: a short wait that is no rate limit.
+    pub fn paused_by_limit(&self, model: &str) -> bool {
+        self.governing_pause(model) == PauseKind::Limit
+    }
+
     pub fn paused_by_stall(&self, model: &str) -> bool {
-        let st = self.state.lock();
-        let now = Utc::now();
-        let live: Vec<(&str, DateTime<Utc>)> = st
-            .cooldowns
-            .iter()
-            .filter(|(key, t)| **t > now && self.matches_cooldown_key(key, model))
-            .map(|(k, t)| (k.as_str(), *t))
-            .collect();
-        let stalled = |key: &str, t: DateTime<Utc>| st.stall_pauses.get(key) == Some(&t);
-        let limited = |key: &str, t: DateTime<Utc>| st.limit_pauses.get(key) == Some(&t);
-        live.iter().any(|&(k, t)| stalled(k, t)) && live.iter().all(|&(k, t)| stalled(k, t) || limited(k, t))
+        self.governing_pause(model) == PauseKind::Stall
     }
 
     pub fn quota_epoch(&self) -> u64 {
@@ -3617,7 +3631,8 @@ impl Pool {
                 {
                     if st.last_error.is_none() {
                         st.order += 1;
-                        let (order, pause) = (st.order, ErrorPause { quota: false, model: "*".into() });
+                        let (order, pause) =
+                            (st.order, ErrorPause { deadline: r.until, quota: false, model: "*".into() });
                         st.show_error(order, r.reason.clone(), Some(r.until), Some(pause));
                     }
                     st.refusal = Some(r.clone());

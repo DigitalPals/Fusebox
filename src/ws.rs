@@ -1500,7 +1500,13 @@ async fn native_turn(
             } else if status == 403 {
                 // A region, plan or terms block that no new token fixes: the account sits
                 // out, and HTTP moves the turn while nothing reached the client.
-                acct.cool(None, chrono::Utc::now() + chrono::Duration::minutes(10), &format!("{status}: {msg}"));
+                acct.handle_auth_failure(
+                    status,
+                    sess.upstream_token.as_deref(),
+                    chrono::Utc::now() + chrono::Duration::minutes(10),
+                    &format!("{status}: {msg}"),
+                    false,
+                );
                 app.broadcast("accounts", Value::Null);
                 if uncommitted && elsewhere() {
                     recovery.skip = Some(acct.id.clone());

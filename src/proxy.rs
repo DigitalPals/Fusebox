@@ -2032,7 +2032,7 @@ fn dry_pool(app: &App, model: &str, scope: &LimitScope) -> Option<Dry> {
         .pinned
         .clone()
         .or_else(|| app.sessions.kept_account(&app.pool, &app.cfg(), model, scope.session.as_deref()?, only));
-    let mut paused: Vec<(chrono::DateTime<Utc>, Arc<Account>)> = Vec::new();
+    let mut first: Option<(chrono::DateTime<Utc>, Dry)> = None;
     for a in app.pool.all() {
         let disabled = a.state.lock().disabled;
         // As at selection: a held account is out until a sign-in, not back at some time.
@@ -2044,33 +2044,25 @@ fn dry_pool(app: &App, model: &str, scope: &LimitScope) -> Option<Dry> {
         {
             continue;
         }
-        paused.push((a.cooling_until(model)?, a));
-    }
-    let (until, a) = paused.iter().min_by_key(|(until, _)| *until).cloned()?;
-    Some(match a.refusal() {
-        Some((status, message)) => Dry::Refused(status, message),
-        None if a.paused_by_limit(model) => {
-            let (back, claim) = awaited_limit(model, &paused).unwrap_or((until, None));
-            Dry::Limit(back, claim)
+        let until = a.cooling_until(model)?;
+        // Compare by actual recovery, not by the internal cap on Retry-After.
+        // Keep the reason beside its own deadline so a stall never becomes a 429.
+        let (back, reason) = if let Some((status, message)) = a.refusal() {
+            (until, Dry::Refused(status, message))
+        } else if a.paused_by_limit(model) {
+            let spent = a.spent_limit(model, until);
+            let back = spent.map_or(until, |(_, reset)| reset);
+            (back, Dry::Limit(back, spent.map(|(claim, _)| claim)))
+        } else if a.paused_by_stall(model) {
+            (until, Dry::Stalled(until))
+        } else {
+            (until, Dry::Other)
+        };
+        if first.as_ref().is_none_or(|(earliest, _)| back < *earliest) {
+            first = Some((back, reason));
         }
-        None if a.paused_by_stall(model) => Dry::Stalled(until),
-        None => Dry::Other,
-    })
-}
-
-/// When the first of these accounts is really back for `model`, and the subscription
-/// limit that wait is for, if one is named. An account is back when its limit resets,
-/// which can be long after its pause ends, or at the end of its pause when no limit is
-/// named for it.
-fn awaited_limit(
-    model: &str,
-    paused: &[(chrono::DateTime<Utc>, Arc<Account>)],
-) -> Option<(chrono::DateTime<Utc>, Option<&'static str>)> {
-    let back = paused.iter().map(|(until, a)| match a.spent_limit(model, *until) {
-        Some((claim, resets)) => (resets, Some(claim)),
-        None => (*until, None),
-    });
-    back.min_by_key(|(at, _)| *at)
+    }
+    first.map(|(_, reason)| reason)
 }
 
 /// Whether an account outside `exclude` could take `model` right now.
@@ -5160,7 +5152,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         if passthrough {
             if let Some(body) = body {
                 if call.stream {
-                    if native == Format::Responses {
+                    if matches!(native, Format::Responses | Format::Claude) {
                         tracker.limit_scope = Some(Box::new(LimitScope::for_call(
                             &call,
                             only.as_ref(),
@@ -6093,7 +6085,8 @@ fn passthrough_stream_with_restore(
                     let data = match parsed {
                         Some(mut v) => {
                             let mut modified = this.drop_private && this.sequence.adjust(sse.event.as_deref(), &mut v);
-                            if matches!(this.tracker.stream_error, Some((429, _)))
+                            if this.native == Format::Responses
+                                && matches!(this.tracker.stream_error, Some((429, _)))
                                 && let Some(scope) = &this.tracker.limit_scope
                             {
                                 modified |= update_limit_frame(
@@ -7834,6 +7827,26 @@ mod fast_relay_tests {
     }
 
     #[tokio::test]
+    async fn dry_pool_keeps_a_stall_distinct_from_a_longer_named_subscription_reset() {
+        let app = mock_claude_app("http://127.0.0.1:9", &["spent", "slow"], true, |_| {});
+        let model = "claude-opus-5-5";
+        let capped = Utc::now() + Duration::minutes(5);
+        let soon = capped + Duration::minutes(5);
+        let reset = capped + Duration::days(2);
+        let spent = by_key(&app, "spent");
+        spent.exhaust(model, capped, "spent");
+        spent.name_limit(model, capped, "seven_day", reset);
+        let slow = by_key(&app, "slow");
+        slow.stall(model, soon, "stalled");
+        let reason = || dry_pool(&app, model, &LimitScope::default());
+        assert!(matches!(reason(), Some(Dry::Stalled(t)) if t == soon));
+        slow.cool(None, soon + Duration::minutes(10), "forbidden");
+        assert!(matches!(reason(), Some(Dry::Other)));
+        slow.state.lock().disabled = true;
+        assert!(matches!(reason(), Some(Dry::Limit(t, Some("seven_day"))) if t == reset));
+    }
+
+    #[tokio::test]
     async fn unavailable_counts_name_quota_windows_and_sign_in_holds_without_guessing_a_reset() {
         let app = mock_claude_app("http://127.0.0.1:9", &["hour", "week", "restricted", "busy"], true, |cfg| {
             cfg.max_concurrent_per_account = 1;
@@ -8306,12 +8319,11 @@ mod fast_relay_tests {
         ]);
         for stream in [false, true] {
             let body = json!({"model":"claude-opus-5-5","max_tokens":16,"stream":stream,"messages":whole});
-            for encoded in [
-                body.to_string(),
-                serde_json::to_string_pretty(&body).unwrap(),
-                body.to_string().replace(r#""text":"""#, r#""text" : """#),
+            for (compact, encoded) in [
+                (true, body.to_string()),
+                (false, serde_json::to_string_pretty(&body).unwrap()),
+                (false, body.to_string().replace(r#""text":"""#, r#""text" : """#)),
             ] {
-                let compact = encoded == body.to_string();
                 let raw = LazyBody::parse(bytes::Bytes::from(encoded)).unwrap();
                 if compact {
                     assert!(raw.raw("messages").is_some(), "the fast path leaves messages unparsed");
