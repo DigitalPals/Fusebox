@@ -657,6 +657,8 @@ impl Tracker {
                 ts: Utc::now(),
                 client: client.as_str(),
                 client_app: None,
+                client_version: None,
+                unavailable: None,
                 source: None,
                 key: None,
                 key_label: None,
@@ -786,6 +788,14 @@ impl Tracker {
     /// with, for the dashboard.
     pub fn client_app(&mut self, headers: &HeaderMap) {
         self.log.client_app = client_app(headers);
+        if let Some((client, version)) = crate::clients::version_of(headers) {
+            self.log.client_app.get_or_insert(if client == crate::clients::CLAUDE_CODE {
+                "Claude Code"
+            } else {
+                "Codex"
+            });
+            self.log.client_version = Some(version);
+        }
         self.log.source = crate::source::Source::from_headers(headers);
         self.log.key = crate::usage::capture::client_id(headers).filter(|k| !k.is_empty()).map(String::from);
         self.log.key_label = self.log.key.as_deref().map(|k| crate::mgmt::client_label(&self.app.cfg(), k));
@@ -847,11 +857,30 @@ impl Tracker {
             self.log.routing_reason = Some(selected.reason);
         }
         self.log.routing_strategy = selected.strategy;
+        Self::close_attempt(&mut self.log, self.attempt_started);
         self.log.routing_attempts.push(RoutingAttempt::selected(selected));
         self.attempt(&selected.account);
         if let Some(c) = self.usage_tap() {
             c.model(&selected.model);
+            if let Some(route) = self.log.routing_attempts.last_mut() {
+                route.attempt_id = c.attempt_id();
+            }
         }
+    }
+
+    fn close_attempt(log: &mut RequestLog, started: Instant) {
+        if log.attempts > 0
+            && let Some(route) = log.routing_attempts.last_mut()
+        {
+            route.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            if route.failure.is_none() {
+                route.failure = route.status.and_then(|s| crate::diagnostics::failure_kind(s, None));
+            }
+        }
+    }
+
+    pub(crate) fn unavailable(&mut self, scope: &LimitScope) {
+        self.log.unavailable = blocked_accounts(&self.app, &self.log.model, scope, &self.log.routing_attempts);
     }
 
     pub(crate) fn upstream(&mut self, destination: &'static str, transport: &'static str) {
@@ -880,6 +909,9 @@ impl Tracker {
     /// The fallback's request panel shows how the turn reached HTTP, without
     /// changing the per-transport counters or billing an extra attempt.
     pub(crate) fn save_routes(&mut self, recovery: &mut Recovery) {
+        if !self.done {
+            Self::close_attempt(&mut self.log, self.attempt_started);
+        }
         recovery.routes = std::mem::take(&mut self.log.routing_attempts);
     }
 
@@ -1051,7 +1083,6 @@ impl Tracker {
         self.load = None;
         self.slot = None;
         self.connected = None;
-        self.app.stats.active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         let usage = if self.log.chunks > 0 { &self.stream_usage } else { usage };
         let (input, output, cache) = crate::state::usage_tokens(usage);
         // Keep a provider refusal even when the pool translated the final
@@ -1062,6 +1093,19 @@ impl Tracker {
         {
             attempt.status = Some(status);
             attempt.failure = self.log.failure_kind;
+        }
+        Self::close_attempt(&mut self.log, self.attempt_started);
+        if status >= 400
+            && status != 499
+            && self.log.unavailable.is_none()
+            && let Some(scope) = &self.limit_scope
+        {
+            self.log.unavailable = blocked_accounts(&self.app, &self.log.model, scope, &self.log.routing_attempts);
+        }
+        if self.log.provider.is_empty()
+            && let Some(provider) = self.log.unavailable.as_ref().and_then(|u| u.provider)
+        {
+            self.log.provider = provider.to_string();
         }
         if let Some(routes) = &self.group_routes {
             routes.lock().clone_from(&self.log.routing_attempts);
@@ -1107,8 +1151,14 @@ impl Tracker {
         }
         self.app.stats.record(&self.log);
         crate::diagnostics::record(&self.log, captured.as_deref(), failure.as_ref());
-        // Queue the observation before dashboards hear of the request, as it always was.
+        if self.logical_final
+            && let Some(store) = &self.app.usage
+        {
+            store.record_request(&self.log, captured.as_deref());
+        }
+        // Queue both records before shutdown can see zero outstanding requests.
         drop(captured);
+        self.app.stats.active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         self.app.broadcast("request", &self.log);
     }
 }
@@ -1879,6 +1929,80 @@ impl LimitScope {
             pinned: call.pinned_account.as_ref().map(|a| a.id.clone()),
         }
     }
+}
+
+/// Only accounts that could serve this route. Keep the distinction between an
+/// exhausted retry budget and every account being blocked. Sign-in holds and
+/// concurrency limits have no predictable recovery time.
+fn blocked_accounts(
+    app: &App,
+    model: &str,
+    scope: &LimitScope,
+    attempts: &[RoutingAttempt],
+) -> Option<crate::state::Unavailable> {
+    let cfg = app.cfg();
+    let only = scope.only.as_ref();
+    let pinned = scope
+        .pinned
+        .clone()
+        .or_else(|| app.sessions.kept_account(&app.pool, &cfg, model, scope.session.as_deref()?, only));
+    let mut snapshot = crate::state::Unavailable::default();
+    for a in app.pool.all() {
+        if a.watch.is_some()
+            || pinned.as_ref().is_some_and(|id| id != &a.id)
+            || scope.exclude.contains(&a.id)
+            || app.pool.resolve_account(&a, model, only).is_none()
+        {
+            continue;
+        }
+        let disabled = a.state.lock().disabled;
+        let reason = if disabled {
+            "disabled"
+        } else if a.held_out_for(scope.codex_client) {
+            "sign_in"
+        } else if let Some(until) = a.cooling_until(model) {
+            let spent = a.spent_limit(model, until);
+            let back = spent.map_or(until, |(_, reset)| reset);
+            snapshot.earliest_retry = Some(snapshot.earliest_retry.map_or(back, |at| at.min(back)));
+            if a.refusal().is_some() {
+                "refused"
+            } else if a.paused_by_stall(model) {
+                "stalled"
+            } else if !a.paused_by_limit(model) {
+                "paused"
+            } else if a.state.lock().quota_refreshing {
+                "checking_quota"
+            } else if spent.is_some() || a.exhausted_until(model).is_some() {
+                let resolved = a.resolve(model);
+                let claim = spent
+                    .map(|(name, _)| name)
+                    .or_else(|| a.state.lock().quota.blocking_window(resolved.as_deref().unwrap_or(model), until));
+                match claim {
+                    Some("five_hour") => "five_hour",
+                    Some(name) if name.starts_with("seven_day") => "seven_day",
+                    _ => "quota",
+                }
+            } else {
+                "rate_limit"
+            }
+        } else if let Some("upstream_overloaded") =
+            attempts.iter().rev().find(|r| r.account_id == a.id).and_then(|r| r.failure)
+        {
+            // Capacity is request-specific. It must not put other sessions on hold.
+            "overloaded"
+        } else if a.at_capacity(&cfg) {
+            "busy"
+        } else {
+            "available"
+        };
+        if snapshot.counts.is_empty() {
+            snapshot.provider = Some(a.provider.as_str());
+        } else if snapshot.provider != Some(a.provider.as_str()) {
+            snapshot.provider = None;
+        }
+        *snapshot.counts.entry(reason).or_default() += 1;
+    }
+    snapshot.counts.keys().any(|k| *k != "available").then_some(snapshot)
 }
 
 /// None when an account for `model` is free: the request used up its own choices.
@@ -3939,6 +4063,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 }
                 // Judged by the accounts this request could reach, including those it tried.
                 let scope = LimitScope::for_call(&call, only.as_ref(), &residency_excluded, budget, codex_client);
+                tracker.unavailable(&scope);
                 let left =
                     |status, body, refusals| no_account_left(&app, call.format, &model, &scope, status, body, refusals);
                 if let Some((s, b)) = last_error {
@@ -4043,6 +4168,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 last_error = Some((429, body));
                 continue;
             }
+            tracker.unavailable(&LimitScope::for_call(&call, only.as_ref(), &residency_excluded, budget, codex_client));
             tracker.finish(429, &Usage::default(), Some(msg));
             return Reply::Error(429, body);
         };
@@ -4488,6 +4614,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 tried.push(acct.id.clone());
                 last_error = Some((status, client_body));
                 continue;
+            }
+            if at_capacity(status, &text) || overloaded(status, &text) {
+                tracker.attempt_result(status, Some("upstream_overloaded"));
             }
             // A capacity shortage names the client's wait, should no other account answer.
             let client_wait = capacity_retry_after(status, &headers, &text);
@@ -5177,6 +5306,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         (404, formats::error_body(call.format, 404, &format!("no available account serves model `{model}`")))
     });
     let scope = LimitScope::for_call(&call, only.as_ref(), &residency_excluded, budget, codex_client);
+    tracker.unavailable(&scope);
     let (status, body) = no_account_left(&app, call.format, &model, &scope, status, body, false);
     tracker.finish(status, &Usage::default(), Some(error_message(&body.to_string())));
     Reply::Error(status, body)
@@ -7630,6 +7760,60 @@ mod fast_relay_tests {
             Reply::Error(status, _) => *status,
             _ => 200,
         }
+    }
+
+    #[tokio::test]
+    async fn unavailable_counts_follow_the_route_and_ignore_unrelated_accounts() {
+        let app = mock_claude_app("http://127.0.0.1:9", &["spent", "slow", "off", "limited", "excluded"], true, |_| {});
+        let model = "claude-sonnet-5-5";
+        let soon = Utc::now() + Duration::seconds(30);
+        let late = soon + Duration::minutes(10);
+        by_key(&app, "spent").exhaust(model, late, "quota");
+        by_key(&app, "slow").stall(model, soon, "stalled");
+        by_key(&app, "off").state.lock().disabled = true;
+        by_key(&app, "limited").rate_limit(model, late, "rate limit");
+        let mut scope = LimitScope { exclude: vec![by_key(&app, "excluded").id.clone()], ..Default::default() };
+        let report = blocked_accounts(&app, model, &scope, &[]).unwrap();
+        assert_eq!(report.provider, Some("claude"));
+        assert_eq!(json!(report.counts), json!({"quota":1, "stalled":1, "disabled":1, "rate_limit":1}));
+        assert_eq!(report.earliest_retry, Some(soon));
+        let other = by_key(&app, "excluded");
+        scope.exclude.clear();
+        let mut attempt = RoutingAttempt::new(&other, model);
+        attempt.failure = Some("upstream_overloaded");
+        let report = blocked_accounts(&app, model, &scope, &[attempt]).unwrap();
+        assert_eq!(report.counts.get("overloaded"), Some(&1));
+        assert!(other.cooling_until(model).is_none());
+        scope.pinned = Some(by_key(&app, "spent").id.clone());
+        let pinned = blocked_accounts(&app, model, &scope, &[]).unwrap();
+        assert_eq!(json!(pinned.counts), json!({"quota":1}));
+        assert_eq!(pinned.earliest_retry, Some(late));
+        assert!(blocked_accounts(&app, "gpt-6.1-sol", &scope, &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn unavailable_counts_name_quota_windows_and_sign_in_holds_without_guessing_a_reset() {
+        let app = mock_claude_app("http://127.0.0.1:9", &["hour", "week", "restricted", "busy"], true, |cfg| {
+            cfg.max_concurrent_per_account = 1;
+        });
+        let model = "claude-opus-5-5";
+        let first = Utc::now() + Duration::hours(2);
+        for (key, name, until) in [("hour", "5h", first), ("week", "week", first + Duration::days(1))] {
+            by_key(&app, key).state.lock().set_quota(
+                vec![crate::quota::Window { name: name.into(), used: 100.0, resets_at: Some(until), model: None }],
+                None,
+            );
+        }
+        let restricted = by_key(&app, "restricted");
+        restricted.state.lock().refresh_hold =
+            Some(crate::accounts::RefreshHold::new_account_on_hold("", "restricted", "sign in".into()));
+        let _slot = by_key(&app, "busy").concurrency().try_acquire(1).unwrap();
+        let mut scope = LimitScope::default();
+        let report = blocked_accounts(&app, model, &scope, &[]).unwrap();
+        assert_eq!(json!(report.counts), json!({"five_hour":1, "seven_day":1, "sign_in":1, "busy":1}));
+        assert_eq!(report.earliest_retry, Some(first));
+        scope.pinned = Some(restricted.id.clone());
+        assert_eq!(blocked_accounts(&app, model, &scope, &[]).unwrap().earliest_retry, None);
     }
 
     #[tokio::test]

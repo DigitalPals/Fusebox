@@ -734,6 +734,10 @@ impl<'a> Sharing<'a> {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RoutingAttempt {
+    pub provider: &'static str,
+    pub started_at: DateTime<Utc>,
+    pub elapsed_ms: Option<u64>,
+    pub attempt_id: Option<String>,
     pub account_id: String,
     pub model: Option<String>,
     pub account: String,
@@ -753,6 +757,10 @@ impl RoutingAttempt {
         let plain = (1..=128).contains(&model.len())
             && model.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b':'));
         Self {
+            provider: account.provider.as_str(),
+            started_at: Utc::now(),
+            elapsed_ms: None,
+            attempt_id: None,
             account_id: account.id.clone(),
             model: plain.then(|| model.to_owned()),
             account: account.label.clone(),
@@ -801,8 +809,21 @@ impl RoutingAttempt {
     }
 }
 
+/// A snapshot of this request's eligible pool, never sent to callers.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Unavailable {
+    /// A pool can be blocked before any attempt identifies the provider.
+    pub provider: Option<&'static str>,
+    pub counts: std::collections::BTreeMap<&'static str, usize>,
+    pub earliest_retry: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RequestLog {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<Unavailable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
     pub id: u64,
     pub ts: DateTime<Utc>,
     pub client: &'static str,
@@ -1265,6 +1286,8 @@ mod tests {
             ts: DateTime::from_timestamp(minute * 60, 0).unwrap(),
             client: "responses",
             client_app: None,
+            client_version: None,
+            unavailable: None,
             source: None,
             key: None,
             key_label: None,

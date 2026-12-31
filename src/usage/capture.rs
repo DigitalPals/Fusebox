@@ -36,6 +36,10 @@ struct Captured {
 #[derive(Clone)]
 pub struct Capture(Arc<Mutex<Captured>>);
 impl Capture {
+    pub fn attempt_id(&self) -> Option<String> {
+        self.0.lock().observation.attempt_id.clone()
+    }
+
     pub fn logical_result(&self, success: bool) {
         self.0.lock().observation.logical_success = Some(success);
     }

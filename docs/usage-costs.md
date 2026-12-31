@@ -246,6 +246,8 @@ Schema 4 stores each record's payload and price snapshot compressed, with a zstd
 
 `GET /api/usage/status` reports the database size, live and free bytes, bytes per record, an estimate of daily growth, the free disk space and whether compaction is still running.
 
+Saved request diagnostics live in two additional database objects, `usage_requests` and its time index. Backups and downgrades preserve them. Older releases ignore them. Their retention and deletion resume when a current version opens the database, including any earlier purge cutoff recorded by an older release.
+
 Releases before 0.6 read only schema 3. Before going back to one, stop Fusebox and run `fusebox usage downgrade` (with `--config` or `--database`): it decompresses every record, removes the rollups and recreates the schema-3 tables and indexes. Kept totals stay: older releases ignore their tables, and a later upgrade reads them again, though records an older release deletes meanwhile are deleted without their totals. `fusebox usage compact` compresses and vacuums a stopped database in one go. Downgrade refuses before changing the database if any observation contains the new OpenAI lifetime fields, including explicit zeroes, because older readers cannot preserve them. A database containing only legacy fields can still be downgraded; unsupported lifetime-priced models are omitted from its active legacy catalogue, with the original catalogue retained for audit. Both refuse to run while a Fusebox process has the database open (a `usage.sqlite3.lock` file next to it records that).
 
 ```sh

@@ -915,6 +915,12 @@ async fn native_turn(
                     json!({"error":{"message":message}}),
                     true,
                 );
+                let mut tracker = Tracker::new(app, Format::Responses, true, "ws", &model);
+                tracker.client_app(headers);
+                tracker.session(sess.key.as_deref(), sess.source, &cfg);
+                tracker.resume_routes(recovery);
+                tracker.unavailable(&scope);
+                tracker.finish(status, &Usage::default(), None);
                 let result = send(tx, error_event(status, &error)).await;
                 return if result.is_ok() { Native::Done } else { Native::Gone };
             }
@@ -937,8 +943,16 @@ async fn native_turn(
     }
     // A selected account can fail before opening a socket. Keep the reason
     // with the HTTP fallback, without counting an upstream send.
-    let mut before_send = |status, failure| {
+    let selected_at = chrono::Utc::now();
+    let waiting = std::time::Instant::now();
+    let preflight = || {
         let mut attempt = crate::state::RoutingAttempt::selected(&selected);
+        attempt.started_at = selected_at;
+        attempt.elapsed_ms = Some(waiting.elapsed().as_millis() as u64);
+        attempt
+    };
+    let mut before_send = |status, failure| {
+        let mut attempt = preflight();
         attempt.status = Some(status);
         attempt.failure = Some(failure);
         recovery.routes.push(attempt);
@@ -978,9 +992,9 @@ async fn native_turn(
         // Another account with a free slot may take the turn, unless `never` keeps the
         // session here. Clients read the message: it never names the account.
         let others = [acct.id.clone()];
+        before_send(429, "account_busy");
         if !kept && proxy::another_slot_free(app, &cfg, &model, only.as_ref(), &others, codex_client) {
             recovery.skip = Some(acct.id.clone());
-            before_send(429, "account_busy");
             return Native::Fallback("account_busy");
         }
         let message = format!(
@@ -990,6 +1004,18 @@ async fn native_turn(
             json!({"error":{"message":message,"type":"rate_limit_error","code":"rate_limit_exceeded"}}),
             5,
         );
+        let mut tracker = Tracker::new(app, Format::Responses, true, "ws", &model);
+        tracker.client_app(headers);
+        tracker.session(sess.key.as_deref(), sess.source, &cfg);
+        tracker.resume_routes(recovery);
+        tracker.unavailable(&proxy::LimitScope {
+            only,
+            exclude: residency_excluded,
+            codex_client,
+            session: sess.key.clone(),
+            pinned: kept.then(|| acct.id.clone()),
+        });
+        tracker.finish(429, &Usage::default(), None);
         let result = send(tx, error_event(429, &body)).await;
         return if result.is_ok() { Native::Done } else { Native::Gone };
     };
@@ -1045,7 +1071,7 @@ async fn native_turn(
             }
             Err(e) => {
                 e.log(&sess.connection_id, "handshake_fallback");
-                let mut attempt = crate::state::RoutingAttempt::selected(&selected);
+                let mut attempt = preflight();
                 attempt.destination = Some(sess.upstream_destination);
                 attempt.transport = Some("ws");
                 attempt.status = Some(e.status);
@@ -1499,6 +1525,7 @@ async fn native_turn(
             {
                 // A bare 5xx is ambiguous. A specific overload rejection before any output,
                 // even as the very first frame, ran no work and can safely move to HTTP.
+                tracker.attempt_result(status, Some("upstream_overloaded"));
                 acct.attempt_error(
                     tracker.epoch,
                     format!("{status}: {msg}"),
@@ -1532,7 +1559,7 @@ async fn native_turn(
         }
         let completed = matches!(kind, "response.completed" | "response.incomplete");
         let mut modified = drop_private && sequence.adjust(None, &mut v);
-        if matches!(error, Some((429, _))) {
+        if let Some((status, _)) = &error {
             let scope = proxy::LimitScope {
                 only: only.clone(),
                 exclude: residency_excluded.clone(),
@@ -1540,7 +1567,10 @@ async fn native_turn(
                 session: None,
                 pinned: kept.then(|| acct.id.clone()),
             };
-            modified |= proxy::update_limit_frame(app, &model, &scope, &mut v, true);
+            tracker.unavailable(&scope);
+            if *status == 429 {
+                modified |= proxy::update_limit_frame(app, &model, &scope, &mut v, true);
+            }
         }
         let text = if modified { v.to_string().into() } else { text };
         let cf_1010 = error.as_ref().is_some_and(|(s, m)| proxy::cloudflare_signature_block(*s, m));

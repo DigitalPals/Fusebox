@@ -234,7 +234,7 @@ const usageDayCost = (day) => day.priced ? UsageTools.dollars(day.cost) : day.ca
 
 // What both halves of Activity open with, and the way from one to the other.
 const activityHeadHTML = (page) => `<div class="page-head activity-head"><div><h1 class="h-page">Activity</h1><p class="lead">${page === 'usage'
-  ? 'What your use would have cost at API prices. This is an estimate, not a bill.' : 'The latest requests. Open one to see which account answered, and why.'}</p></div>
+  ? 'What your use would have cost at API prices. This is an estimate, not a bill.' : 'Open a request to see which account answered and why.'}</p></div>
   <nav class="seg" aria-label="View">${[['usage', '#/activity', 'Cost and speed'], ['requests', '#/requests', 'Requests']].map(([id, href, label]) => `<a href="${href}"${id === page ? ' aria-current="page"' : ''}>${label}</a>`).join('')}</nav></div>`;
 // Something the page is narrowed down to; pressing it takes that away again.
 const onlyChipHTML = (attrs, what) => `<button class="only-chip" type="button" ${attrs} title="Show everything again"><span>Only</span> ${what} <span aria-hidden="true">×</span></button>`;

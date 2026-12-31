@@ -581,6 +581,7 @@ async fn rejected_socket_upgrade_keeps_its_status_beside_the_http_result() {
     );
     assert_eq!((attempts[1].transport, attempts[1].status), (Some("sse"), Some(200)));
     assert!(attempts.iter().all(|a| a.destination == Some("custom")));
+    assert!(attempts.iter().all(|a| a.elapsed_ms.is_some()));
     assert_eq!(app.stats.recent.lock().back().unwrap().attempts, 1);
 }
 
@@ -642,6 +643,10 @@ async fn a_busy_first_frame_falls_back_to_http_but_never_after_output_or_on_a_ba
             assert_eq!(attempts.len(), 2, "{name}");
             assert_eq!(attempts[0].transport, Some("ws"));
             assert!(attempts[0].status.is_some_and(|s| s >= 400));
+            assert!(attempts.iter().all(|a| a.elapsed_ms.is_some()));
+            if name.starts_with("capacity") || name.starts_with("overloaded") {
+                assert_eq!(attempts[0].failure, Some("upstream_overloaded"), "{name}");
+            }
             assert_eq!(attempts[1].transport, Some("sse"));
             assert_eq!(attempts[1].status, Some(200));
             assert!(attempts.iter().all(|a| a.destination == Some("custom")));
@@ -1132,6 +1137,13 @@ async fn a_full_account_moves_a_socket_turn_or_answers_429_by_the_deadline() {
                 "{name}"
             );
             assert!(http.is_empty(), "{name}");
+            let recent = app.stats.recent.lock();
+            let log = recent.back().unwrap();
+            assert_eq!(log.status, 429);
+            assert_eq!(log.provider, Provider::Codex.as_str());
+            assert_eq!(log.unavailable.as_ref().unwrap().counts["busy"], 1);
+            assert_eq!(log.routing_attempts[0].failure, Some("account_busy"));
+            assert!(log.routing_attempts[0].elapsed_ms.is_some());
         }
         assert_eq!(turns.websocket.lock().len(), 1, "{name}: the full account took no second turn");
         drop(held);

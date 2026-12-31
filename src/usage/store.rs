@@ -38,6 +38,8 @@ mod compact;
 mod dashboard;
 mod history;
 mod read;
+mod requests;
+pub(crate) use requests::RequestQuery;
 mod rollback;
 mod rollup;
 mod snapshot;
@@ -94,6 +96,7 @@ struct Health {
 #[derive(Clone)]
 pub struct Store {
     tx: mpsc::Sender<Command>,
+    requests: Arc<requests::Pending>,
     health: Arc<Health>,
     path: Arc<PathBuf>,
     read_slots: Arc<Semaphore>,
@@ -499,6 +502,7 @@ impl Store {
             )?;
             // Outboxes forward records and keep no totals of their own.
             history::ensure(&conn)?;
+            requests::ensure(&conn)?;
         }
         {
             // One durable commit for the persisted settings.
@@ -522,6 +526,11 @@ impl Store {
         // `retention-days` never blocks server startup; the background trimmer finishes any rest.
         let pending_age = trim::startup_age_step(&mut conn, cutoff)?;
         history::trim(&mut conn, totals_days)?;
+        // Older binaries retain these additive tables but may advance the
+        // purge watermark without knowing that requests need deleting too.
+        if byte_limit.is_none() {
+            requests::expire(&conn, retention_days)?;
+        }
         let session_id = hex::encode(Sha256::digest(
             format!(
                 "{}:{}:{}",
@@ -580,6 +589,13 @@ impl Store {
             .build()
             .context("initialize usage worker timer")?;
         let worker_session = session_id.clone();
+        let requests = Arc::new(requests::Pending::default());
+        let mut diagnostics = requests::Writer {
+            pending: requests.clone(),
+            retention_days,
+            last_write: std::time::Instant::now(),
+            last_trim: std::time::Instant::now(),
+        };
         std::thread::Builder::new()
             .name("fusebox-usage-db".into())
             .spawn(move || {
@@ -612,6 +628,7 @@ impl Store {
                     let command = match received {
                         Ok(Some(command)) => Some(command),
                         Ok(None) => {
+                            diagnostics.tick(&mut conn, state, true);
                             let _ = health_checkpoint.persist(&conn, &worker_session, &worker_health);
                             break None;
                         }
@@ -666,6 +683,7 @@ impl Store {
                     {
                         state.explain(&conn, (past_changes > 0).then_some(i64::MIN));
                     }
+                    diagnostics.tick(&mut conn, state, !matches!(command, Some(Command::Observe(_))));
                     let Some(command) = command else {
                         continue;
                     };
@@ -692,6 +710,9 @@ impl Store {
                                     worker_health.fail(&e);
                                 }
                             });
+                            if pending.is_some() {
+                                diagnostics.tick(&mut conn, state, true);
+                            }
                             match pending {
                                 Some(Command::Call(f)) => f(&mut conn),
                                 Some(Command::Stop(reply)) => break Some(reply),
@@ -715,6 +736,7 @@ impl Store {
             .context("start usage database worker")?;
         Ok(Self {
             tx,
+            requests,
             health,
             path: Arc::new(path.to_path_buf()),
             read_slots: Arc::new(Semaphore::new(read::Pool::SIZE)),
@@ -1636,6 +1658,7 @@ pub(super) fn purge_tx(tx: &Connection, before_ms: i64, keep_totals: bool) -> Re
     if before_ms < 0 || before_ms > Utc::now().timestamp_millis() + 86_400_000 {
         bail!("purge timestamp out of bounds");
     }
+    requests::purge(tx, before_ms)?;
     let keeping = if keep_totals { history::stage(tx, before_ms)? } else { history::forget(tx, before_ms)? };
     let mut affected = Vec::new();
     {

@@ -830,6 +830,7 @@ function viewClass() {
 }
 
 function render() {
+  if ((S.locked || S.route !== 'requests') && typeof leaveHistory === 'function') leaveHistory();
   syncLocalTime();
   renderChrome();
   view.className = viewClass();

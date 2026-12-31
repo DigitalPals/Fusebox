@@ -15,6 +15,8 @@ import runpy
 import socket
 import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -28,7 +30,19 @@ def main():
     if socket.gethostname() == 'thebeast' and not workspace:
         parser.error('run inside agent-resource on thebeast (see docs/optimization-report.md)')
     helpers = runpy.run_path(str(root / 'scripts/runtime-benchmark.py'))
-    upstream = helpers['ProviderServer'](('127.0.0.1', 0), helpers['Provider'])
+    entered, release = threading.Event(), threading.Event()
+
+    class SyntheticProvider(helpers['Provider']):
+        def do_POST(self):
+            if self.server.hold:
+                entered.set()
+                release.wait(timeout=15)
+                self.close_connection = True
+                return
+            super().do_POST()
+
+    upstream = helpers['ProviderServer'](('127.0.0.1', 0), SyntheticProvider)
+    upstream.hold = False
     thread = threading.Thread(target=upstream.serve_forever, daemon=True)
     thread.start()
     checks = []
@@ -75,7 +89,7 @@ def main():
                 assert status == 200
                 page = page.decode()
                 urls = {}
-                for file in ['usage.js', 'playground.js', 'app.js']:
+                for file in ['usage.js', 'playground.js', 'app.js', 'requests.js', 'config.js']:
                     match = re.search(r'/ui/' + re.escape(file) + r'\?v=[a-f0-9]+', page)
                     assert match, file
                     urls[file] = match.group()
@@ -89,19 +103,48 @@ def main():
                 assert page.index(urls['usage.js']) < page.index(urls['playground.js']) < page.index(urls['app.js'])
                 checks.append('current app/usage/playground source is embedded, versioned, gzip-negotiated and conditionally cached')
                 checks.append('shared UsageTools and the playground load before app consumers')
-                helpers['Provider'].last_request = None
+                SyntheticProvider.last_request = None
                 inspected = {'body': {'model': 'gpt-6.1-sol', 'messages': [{'role': 'user', 'content': 'synthetic check'}]}}
                 status, _, body = request(port, '/api/inspect', json.dumps(inspected).encode())
                 shown = json.loads(body)
                 assert status == 200 and shown['sent'] is False and shown['format'] == 'chat', shown
                 assert shown['shape']['path'] == 'translated' and shown['request']['url'].endswith('/v1/responses'), shown
-                assert helpers['Provider'].last_request is None, 'inspection reached the provider'
+                assert SyntheticProvider.last_request is None, 'inspection reached the provider'
                 checks.append('inspection shows the translated upstream request and sends nothing')
                 status, _, body = request(port, '/metrics')
                 assert status == 200 and b'fusebox_build_info' in body
                 checks.append('rebuilt service exposes management metrics')
             assert process.poll() == 0, process.returncode
             checks.append('mock-backed service exits gracefully')
+            # Exercise the actual SIGTERM path and its final usage flush. The
+            # benchmark itself keeps its accounting-free configuration.
+            if os.name == 'posix':
+                settings = {'usage': {'enabled': True}, 'shutdown-timeout': 2, 'request-retry': 1}
+                upstream.hold = True
+                with helpers['service'](binary, directory, upstream.server_port, '4', settings=settings) as (process, port):
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        payload = json.dumps({'model': 'gpt-6.1-sol', 'input': 'private smoke input'}).encode()
+                        pending = pool.submit(request, port, '/v1/responses', payload)
+                        try:
+                            assert entered.wait(5), 'provider did not receive the request'
+                            started = time.monotonic()
+                            process.terminate()
+                            status, headers, _ = pending.result(timeout=6)
+                            elapsed = time.monotonic() - started
+                            assert status == 503 and headers.get('retry-after') == '1', (status, headers)
+                            assert 0.8 <= elapsed < 5, elapsed
+                        finally:
+                            release.set()
+                assert process.returncode == 0
+                checks.append('two-second stop budget reserves the last second to record an interrupted request')
+                upstream.hold = False
+                with helpers['service'](binary, directory, upstream.server_port, '4', settings=settings) as (_, port):
+                    status, _, body = request(port, '/api/usage/requests', b'{"outcome":"shutdown"}')
+                    history = json.loads(body)
+                    assert status == 200 and history['total'] == 1, (status, history)
+                    assert history['items'][0]['failure_kind'] == 'server_shutdown'
+                    assert b'private smoke input' not in body and b'mock-only' not in body
+                    checks.append('after restart history identifies the shutdown and leaves out the input and secret')
     finally:
         upstream.shutdown()
         upstream.server_close()

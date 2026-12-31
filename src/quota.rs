@@ -640,6 +640,15 @@ impl Quota {
             .max()
     }
 
+    /// Name only the exhausted window that actually determines this wait.
+    pub(crate) fn blocking_window(&self, model: &str, until: DateTime<Utc>) -> Option<&'static str> {
+        self.live(model).filter(|w| w.used >= 100.0 && w.resets_at == Some(until)).find_map(|w| match w.name.as_str() {
+            "5h" => Some("five_hour"),
+            "week" | "week overage" => Some("seven_day"),
+            _ => None,
+        })
+    }
+
     /// The used-up window that renews last, the one keeping `model` away: Anthropic's name
     /// for it, as its `anthropic-ratelimit-unified-representative-claim` header gives it,
     /// and when it resets. None when that window's reset is unknown.
