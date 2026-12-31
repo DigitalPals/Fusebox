@@ -3953,6 +3953,36 @@ async fn a_turn_limit_inside_a_stream_passes_its_wait_on() {
     assert_eq!(account.snapshot()["cooldowns"], json!({}), "a capacity shortage pauses no model");
 }
 
+#[tokio::test]
+async fn model_groups_never_replay_unreadable_successes() {
+    for translated in [false, true] {
+        let f = Fixture::new(Routing::FillFirst, false).await;
+        let (provider, calls) = scripted(|_| ([("content-type", "application/json")], "{").into_response()).await;
+        let mut cfg = f.cfg.clone();
+        cfg.codex_api_key[0].base_url = Some(format!("{}/v1", provider.url));
+        cfg.model_groups.insert(
+            "paired".into(),
+            crate::config::ModelGroup { models: vec!["gpt-6.1-sol".into(), "gpt-6-astra".into()], balance: false },
+        );
+        f.app.set_config(cfg);
+        let (path, body) = if translated {
+            ("chat/completions", json!({"model":"paired","messages":[{"role":"user","content":"hi"}]}))
+        } else {
+            ("responses", json!({"model":"paired","input":"hi"}))
+        };
+        let response = reqwest::Client::new()
+            .post(format!("{}/v1/{path}", f.proxy.url))
+            .bearer_auth("client-one")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(calls.lock().as_slice(), ["a"]);
+        assert!(f.mock.calls.lock().is_empty());
+    }
+}
+
 /// A model group shares one request: Meta's refusal of the client's tools keeps every
 /// Meta account away from the group's other models too, and stays the answer when they
 /// have no other account; ChatGPT's refusal of the request as sent ends the group.

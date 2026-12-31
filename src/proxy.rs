@@ -3063,6 +3063,14 @@ impl RetryBudget {
         self.remaining_attempts > 0 && self.started.elapsed() < RETRY_BUDGET
     }
 
+    /// Once the upstream accepted a generation and we are collecting its
+    /// output, a local 502 must not send it again through another model.
+    /// HTTP errors and pre-content refusals are handled before collection.
+    fn collected(&mut self, reply: Reply) -> Reply {
+        self.terminal |= matches!(reply, Reply::Error(502, _));
+        reply
+    }
+
     fn next_model(&self) -> bool {
         self.available() && self.remaining_accounts > 0
     }
@@ -5006,15 +5014,21 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     };
                 }
                 // Codex only streams: rebuild the final response object.
-                return collect_passthrough_with_restore(body, native, tracker, call.format, event_limit, tool_restore)
-                    .await;
+                let reply =
+                    collect_passthrough_with_restore(body, native, tracker, call.format, event_limit, tool_restore)
+                        .await;
+                return budget.collected(reply);
             }
             let resp = resp.take().expect("response");
             let body = match resp.bytes().await {
                 Ok(body) => body,
                 Err(e) => {
-                    tracker.diagnostic_failure(crate::diagnostics::Failure::http("upstream_body_read", &e));
-                    let message = format!("upstream response read failed: {e}");
+                    budget.terminal = true;
+                    tracker.diagnostic_failure(crate::diagnostics::Failure {
+                        kind: crate::diagnostics::UPSTREAM_RESULT_UNKNOWN,
+                        causes: crate::diagnostics::cause_chain(&e),
+                    });
+                    let message = "upstream response read failed (outcome unknown)".to_string();
                     tracker.finish(502, &Usage::default(), Some(message.clone()));
                     return error_reply(call.format, 502, &message);
                 }
@@ -5040,7 +5054,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 // An unlabelled stream after all: rebuild the final object from it.
                 Err(text) if text.contains("data:") => {
                     let body = futures::stream::once(async move { Ok(bytes::Bytes::from(text)) });
-                    return collect_passthrough_with_restore(
+                    let reply = collect_passthrough_with_restore(
                         Box::pin(body),
                         native,
                         tracker,
@@ -5049,9 +5063,14 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                         tool_restore,
                     )
                     .await;
+                    return budget.collected(reply);
                 }
                 Err(_) => {
-                    let message = "upstream returned an invalid JSON response";
+                    budget.terminal = true;
+                    tracker.diagnostic_failure(crate::diagnostics::Failure::classified(
+                        crate::diagnostics::UPSTREAM_RESULT_UNKNOWN,
+                    ));
+                    let message = "upstream returned an invalid JSON response (outcome unknown)";
                     tracker.finish(502, &Usage::default(), Some(message.into()));
                     return error_reply(call.format, 502, message);
                 }
@@ -5074,6 +5093,12 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 }
             }
             if let Some((status, message)) = &error {
+                if message == PREMATURE_END {
+                    budget.terminal = true;
+                    tracker.diagnostic_failure(crate::diagnostics::Failure::classified(
+                        crate::diagnostics::UPSTREAM_RESULT_UNKNOWN,
+                    ));
+                }
                 let message = if ambiguous_upstream_status(*status) {
                     tracker.diagnostic_failure(crate::diagnostics::Failure::classified(
                         crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME,
@@ -5125,7 +5150,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         ) {
             budget.terminal = true;
         }
-        return reply;
+        return budget.collected(reply);
     }
 
     let (status, body) = last_error.unwrap_or_else(|| {
