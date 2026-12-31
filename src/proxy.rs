@@ -576,6 +576,7 @@ pub struct Tracker {
     stream_usage: Usage,
     cache_diagnostics: crate::cache::DiagnosticObserver,
     stream_error: Option<(u16, String)>,
+    limit_scope: Option<Box<LimitScope>>,
     stream_finished: bool,
     /// When generation started, for output speed: the first content or the start of
     /// reasoning, whichever came first. Reasoning may stream nothing a client sees.
@@ -645,6 +646,7 @@ impl Tracker {
             stream_usage: Usage::default(),
             cache_diagnostics: crate::cache::DiagnosticObserver::default(),
             stream_error: None,
+            limit_scope: None,
             stream_finished: false,
             generation_ms: None,
             reasoning_start_seen: false,
@@ -1223,7 +1225,13 @@ pub(crate) fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> O
         Some(first) => first,
         None => &parsed,
     };
-    let e = if v["error"].is_object() { &v["error"] } else { v };
+    let e = if v["response"]["error"].is_object() {
+        &v["response"]["error"]
+    } else if v["error"].is_object() {
+        &v["error"]
+    } else {
+        v
+    };
     if let Some(s) = e["resets_in_seconds"].as_i64().or_else(|| v["resets_in_seconds"].as_i64()) {
         return Some(Utc::now() + Duration::seconds(s.max(1)));
     }
@@ -1839,21 +1847,50 @@ enum Dry {
     Other,
 }
 
+/// Which accounts could answer a retry, including those just tried. A
+/// pinned probe or a session that may never move can only wait for its own.
+#[derive(Default)]
+pub(crate) struct LimitScope {
+    pub(crate) only: Option<crate::accounts::Only>,
+    pub(crate) exclude: Vec<String>,
+    pub(crate) codex_client: bool,
+    pub(crate) session: Option<String>,
+    pub(crate) pinned: Option<String>,
+}
+
+impl LimitScope {
+    fn for_call(
+        call: &Call,
+        only: Option<&crate::accounts::Only>,
+        excluded: &[String],
+        budget: &RetryBudget,
+        codex_client: bool,
+    ) -> Self {
+        Self {
+            only: only.cloned(),
+            exclude: excluded.iter().chain(&budget.skipped).cloned().collect(),
+            codex_client,
+            session: call.session.as_ref().filter(|_| call.session_source != Some("generated_response")).cloned(),
+            pinned: call.pinned_account.as_ref().map(|a| a.id.clone()),
+        }
+    }
+}
+
 /// None when an account for `model` is free: the request used up its own choices.
-fn dry_pool(
-    app: &App,
-    model: &str,
-    only: Option<&crate::accounts::Only>,
-    exclude: &[String],
-    codex_client: bool,
-) -> Option<Dry> {
+fn dry_pool(app: &App, model: &str, scope: &LimitScope) -> Option<Dry> {
+    let only = scope.only.as_ref();
+    let pinned = scope
+        .pinned
+        .clone()
+        .or_else(|| app.sessions.kept_account(&app.pool, &app.cfg(), model, scope.session.as_deref()?, only));
     let mut paused: Vec<(chrono::DateTime<Utc>, Arc<Account>)> = Vec::new();
     for a in app.pool.all() {
         let disabled = a.state.lock().disabled;
         // As at selection: a held account is out until a sign-in, not back at some time.
-        if exclude.contains(&a.id)
+        if pinned.as_ref().is_some_and(|id| id != &a.id)
+            || scope.exclude.contains(&a.id)
             || disabled
-            || a.held_out_for(codex_client)
+            || a.held_out_for(scope.codex_client)
             || app.pool.resolve_account(&a, model, only).is_none()
         {
             continue;
@@ -2000,22 +2037,19 @@ fn bench_stalled(
 /// permission pause is no wait. A stalled upstream is no rate limit either: a 503 says so,
 /// with Retry-After for the wait (at most a minute, told again on the next try). With `refusals`, a refusal only the owner can fix (a
 /// used-up API credit balance) is given instead while it keeps the next account away.
-#[allow(clippy::too_many_arguments)]
-fn no_account_left(
+pub(crate) fn no_account_left(
     app: &App,
     format: Format,
     model: &str,
-    only: Option<&crate::accounts::Only>,
-    exclude: &[String],
+    scope: &LimitScope,
     status: u16,
-    body: Value,
+    mut body: Value,
     refusals: bool,
-    codex_client: bool,
 ) -> (u16, Value) {
     if status != 429 || body.get(RETRY_AFTER_KEY).is_some() {
         return (status, body);
     }
-    match dry_pool(app, model, only, exclude, codex_client) {
+    match dry_pool(app, model, scope) {
         Some(Dry::Refused(status, message)) if refusals => (status, formats::error_body(format, status, &message)),
         Some(Dry::Stalled(until)) => {
             let wait = seconds_until(until);
@@ -2026,23 +2060,69 @@ fn no_account_left(
         }
         Some(Dry::Limit(back, claim)) => {
             let wait = seconds_until(back);
+            if matches!(format, Format::Chat | Format::Responses) {
+                if is_usage_limit(&body["error"]) {
+                    body["error"]["type"] = "usage_limit_reached".into();
+                    set_reset(&mut body["error"], back, wait);
+                } else if wait > ADVERTISED_WAIT_LIMIT {
+                    let message = error_message(&body.to_string());
+                    body =
+                        json!({"error":{"type":"usage_limit_reached","code":"usage_limit_reached","message":message}});
+                    set_reset(&mut body["error"], back, wait);
+                }
+            }
             if wait <= ADVERTISED_WAIT_LIMIT {
                 (status, with_retry_after(body, wait))
             } else if let (Format::Claude, Some(claim)) = (format, claim) {
                 (status, with_limit_headers(body, claim, back))
-            } else if matches!(format, Format::Chat | Format::Responses)
-                && body["error"]["type"] != "usage_limit_reached"
-            {
-                let message = error_message(&body.to_string());
-                let error = json!({"type": "usage_limit_reached", "code": "usage_limit_reached", "message": message,
-                    "resets_at": back.timestamp(), "resets_in_seconds": wait});
-                (status, json!({ "error": error }))
             } else {
                 (status, body)
             }
         }
         _ => (status, body),
     }
+}
+
+fn is_usage_limit(error: &Value) -> bool {
+    error["type"] == "usage_limit_reached" || error["code"] == "usage_limit_reached"
+}
+
+fn set_reset(error: &mut Value, back: chrono::DateTime<Utc>, wait: u64) {
+    error["resets_at"] = back.timestamp().into();
+    error["resets_in_seconds"] = wait.into();
+}
+
+/// A native stream that already sent content cannot switch accounts. Keep
+/// its event shape but give the next turn the same deadline as an HTTP 429.
+pub(crate) fn update_limit_frame(
+    app: &App,
+    model: &str,
+    scope: &LimitScope,
+    frame: &mut Value,
+    websocket: bool,
+) -> bool {
+    let path = if frame["response"]["error"].is_object() {
+        "/response/error"
+    } else if frame["error"].is_object() {
+        "/error"
+    } else {
+        ""
+    };
+    let Some(error) = frame.pointer_mut(path).filter(|e| is_usage_limit(e)) else { return false };
+    let Some(Dry::Limit(back, _)) = dry_pool(app, model, scope) else { return false };
+    let wait = seconds_until(back);
+    set_reset(error, back, wait);
+    if websocket {
+        for path in ["/headers", "/response/error/headers", "/error/headers", "/body/headers"] {
+            if let Some(headers) = frame.pointer_mut(path).and_then(Value::as_object_mut) {
+                headers.retain(|key, _| !key.eq_ignore_ascii_case("retry-after"));
+            }
+        }
+        if wait <= ADVERTISED_WAIT_LIMIT && (frame["headers"].is_null() || frame["headers"].is_object()) {
+            frame["headers"]["retry-after"] = wait.to_string().into();
+        }
+    }
+    true
 }
 
 /// The failure a stream opened with, before any content: its error object, to match
@@ -2492,11 +2572,12 @@ fn quota_question(app: &App, call: &Call) -> Option<Reply> {
             return Some(Reply::Json(answer));
         }
         if refused.is_none() {
-            refused = Some(match dry_pool(app, &model, only.as_ref(), &[], codex_client) {
+            let scope = LimitScope { only, codex_client, ..Default::default() };
+            refused = Some(match dry_pool(app, &model, &scope) {
                 Some(_) => {
                     let message = format!("all accounts for {model} are rate limited");
                     let body = formats::error_body(Format::Claude, 429, &message);
-                    no_account_left(app, Format::Claude, &model, only.as_ref(), &[], 429, body, true, codex_client)
+                    no_account_left(app, Format::Claude, &model, &scope, 429, body, true)
                 }
                 None => {
                     let message = format!("no available account serves model `{model}`");
@@ -3832,20 +3913,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     return Reply::Error(503, with_retry_after(formats::error_body(call.format, 503, &msg), wait));
                 }
                 // Judged by the accounts this request could reach, including those it tried.
-                let unreachable: Vec<_> = residency_excluded.iter().chain(&budget.skipped).cloned().collect();
-                let left = |status, body, refusals| {
-                    no_account_left(
-                        &app,
-                        call.format,
-                        &model,
-                        only.as_ref(),
-                        &unreachable,
-                        status,
-                        body,
-                        refusals,
-                        codex_client,
-                    )
-                };
+                let scope = LimitScope::for_call(&call, only.as_ref(), &residency_excluded, budget, codex_client);
+                let left =
+                    |status, body, refusals| no_account_left(&app, call.format, &model, &scope, status, body, refusals);
                 if let Some((s, b)) = last_error {
                     let (s, b) = left(s, b, false);
                     tracker.finish(s, &Usage::default(), Some(error_message(&b.to_string())));
@@ -4804,7 +4874,16 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     }
                     app.broadcast("accounts", Value::Null);
                     tried.push(acct.id.clone());
-                    let body = formats::translated_error_body(call.format, native, status, &message);
+                    let mut body = formats::translated_error_body(call.format, native, status, &message);
+                    if status == 429
+                        && passthrough
+                        && call.format == Format::Responses
+                        && let Some(error) = first_error.as_ref()
+                        && let Ok(detail) = serde_json::from_str::<Value>(&error.raw)
+                        && is_usage_limit(&detail)
+                    {
+                        body["error"] = detail;
+                    }
                     // A capacity shortage passes its wait on, as over plain HTTP, should no
                     // other account answer.
                     let error =
@@ -4904,6 +4983,15 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         if passthrough {
             if let Some(body) = body {
                 if call.stream {
+                    if native == Format::Responses {
+                        tracker.limit_scope = Some(Box::new(LimitScope::for_call(
+                            &call,
+                            only.as_ref(),
+                            &residency_excluded,
+                            budget,
+                            codex_client,
+                        )));
+                    }
                     return Reply::Stream {
                         frames: passthrough_stream_with_restore(
                             body,
@@ -5043,9 +5131,8 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     let (status, body) = last_error.unwrap_or_else(|| {
         (404, formats::error_body(call.format, 404, &format!("no available account serves model `{model}`")))
     });
-    let unreachable: Vec<_> = residency_excluded.iter().chain(&budget.skipped).cloned().collect();
-    let (status, body) =
-        no_account_left(&app, call.format, &model, only.as_ref(), &unreachable, status, body, false, codex_client);
+    let scope = LimitScope::for_call(&call, only.as_ref(), &residency_excluded, budget, codex_client);
+    let (status, body) = no_account_left(&app, call.format, &model, &scope, status, body, false);
     tracker.finish(status, &Usage::default(), Some(error_message(&body.to_string())));
     Reply::Error(status, body)
 }
@@ -5811,6 +5898,17 @@ fn passthrough_stream_with_restore(
                     let data = match parsed {
                         Some(mut v) => {
                             let mut modified = this.drop_private && this.sequence.adjust(sse.event.as_deref(), &mut v);
+                            if matches!(this.tracker.stream_error, Some((429, _)))
+                                && let Some(scope) = &this.tracker.limit_scope
+                            {
+                                modified |= update_limit_frame(
+                                    &this.tracker.app,
+                                    &this.tracker.log.model,
+                                    scope,
+                                    &mut v,
+                                    false,
+                                );
+                            }
                             if this.unwrap {
                                 v = crate::antigravity::unwrap(v);
                                 modified = true;

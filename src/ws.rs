@@ -899,7 +899,23 @@ async fn native_turn(
                 } else {
                     (status, message)
                 };
-                let result = send(tx, error_event(status, &json!({"error":{"message":message}}))).await;
+                let scope = proxy::LimitScope {
+                    only,
+                    exclude: residency_excluded,
+                    codex_client,
+                    session: sess.key.clone(),
+                    pinned: None,
+                };
+                let (status, error) = proxy::no_account_left(
+                    app,
+                    Format::Responses,
+                    &model,
+                    &scope,
+                    status,
+                    json!({"error":{"message":message}}),
+                    true,
+                );
+                let result = send(tx, error_event(status, &error)).await;
                 return if result.is_ok() { Native::Done } else { Native::Gone };
             }
         };
@@ -1515,7 +1531,18 @@ async fn native_turn(
             }
         }
         let completed = matches!(kind, "response.completed" | "response.incomplete");
-        let text = if drop_private && sequence.adjust(None, &mut v) { v.to_string().into() } else { text };
+        let mut modified = drop_private && sequence.adjust(None, &mut v);
+        if matches!(error, Some((429, _))) {
+            let scope = proxy::LimitScope {
+                only: only.clone(),
+                exclude: residency_excluded.clone(),
+                codex_client,
+                session: None,
+                pinned: kept.then(|| acct.id.clone()),
+            };
+            modified |= proxy::update_limit_frame(app, &model, &scope, &mut v, true);
+        }
+        let text = if modified { v.to_string().into() } else { text };
         let cf_1010 = error.as_ref().is_some_and(|(s, m)| proxy::cloudflare_signature_block(*s, m));
         if error.is_none()
             && completed

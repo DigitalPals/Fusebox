@@ -1076,6 +1076,81 @@ async fn a_turn_limit_inside_a_stream_is_a_429_that_pauses_nothing() {
 }
 
 #[tokio::test]
+async fn first_and_cached_quota_errors_agree_on_the_earliest_eligible_reset() {
+    for (soon, stream) in [(3600, false), (30, false), (3600, true), (30, true)] {
+        let f = Fixture::new(Routing::FillFirst, false).await;
+        let (provider, calls) = scripted(move |account| {
+            let seconds = if account == "a" { soon } else { 86400 };
+            let error = json!({"code":"usage_limit_reached","type":"usage_limit_reached",
+                "message":"quota exceeded","plan_type":"test","resets_in_seconds":seconds,
+                "resets_at":chrono::Utc::now().timestamp()+seconds});
+            if stream {
+                let frame = json!({"type":"response.failed","response":{"status":"failed","error":error}});
+                ([("content-type", "text/event-stream")], format!("data: {frame}\n\n")).into_response()
+            } else {
+                (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":error}))).into_response()
+            }
+        })
+        .await;
+        codex_keys_at(&f, &provider, 2);
+        let mut request = prompt();
+        request["stream"] = stream.into();
+        let (status, body, retry) = ask(&f, None, request.clone()).await;
+        assert_eq!(status, 429, "{body}");
+        let error = &body["error"];
+        assert_eq!(error["plan_type"], "test", "{body}");
+        assert_eq!(error["type"], "usage_limit_reached");
+        let wait = error["resets_in_seconds"].as_i64().unwrap();
+        assert!((soon - 2..=soon).contains(&wait), "{body}");
+        assert_eq!(retry, (soon <= 60).then_some(wait as u64));
+        let accounts = f.app.pool.all();
+        let reset = |label: &str| {
+            accounts.iter().find(|a| a.label == label).unwrap().cooling_until("gpt-6.1-sol").unwrap().timestamp()
+        };
+        assert_eq!(error["resets_at"], reset("a"));
+        assert!(reset("b") - reset("a") > 80000);
+        let (next_status, cached, next_retry) = ask(&f, None, request).await;
+        assert_eq!(next_status, 429);
+        if soon <= 60 {
+            assert!(next_retry.is_some_and(|s| (28..=30).contains(&s)));
+        } else {
+            assert_eq!(cached["error"]["resets_at"], error["resets_at"]);
+            assert_eq!(next_retry, None);
+        }
+        assert_eq!(calls.lock().as_slice(), ["a", "b"]);
+    }
+}
+
+#[tokio::test]
+async fn a_kept_session_waits_for_its_account_over_http_and_websocket() {
+    for native in [false, true] {
+        let f = Fixture::new(Routing::FillFirst, native).await;
+        let mut cfg = f.cfg.clone();
+        cfg.session_affinity_rebind_on_models = vec!["gpt-6.1-*".into()];
+        f.app.set_config(cfg);
+        assert_eq!(answer(&f.request(Some("kept"), prompt()).await.1), "a");
+        let now = chrono::Utc::now();
+        for a in f.app.pool.all() {
+            let seconds = if a.label == "a" { 3600 } else { 30 };
+            a.exhaust("gpt-6.1-sol", now + chrono::Duration::seconds(seconds), "quota exhausted");
+        }
+        let (status, body, retry) = ask(&f, Some("kept"), prompt()).await;
+        assert_eq!((status, retry), (429, None), "{body}");
+        assert_eq!(body["error"]["resets_at"], now.timestamp() + 3600, "{body}");
+        let mut socket = f.socket("kept").await;
+        let mut request = prompt();
+        request["type"] = "response.create".into();
+        socket.send(tungstenite::Message::Text(request.to_string().into())).await.unwrap();
+        let frame = ws_event(&mut socket).await;
+        assert_eq!(frame["error"]["resets_at"], now.timestamp() + 3600, "{frame}");
+        assert!(frame["headers"]["retry-after"].is_null());
+        let (_, _, retry) = ask(&f, None, prompt()).await;
+        assert!(retry.is_some_and(|s| (28..=30).contains(&s)), "{retry:?}");
+        assert_eq!(f.mock.calls.lock().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_dry_pool_advertises_only_short_waits_that_limits_impose() {
     let fixture = Fixture::new(Routing::RoundRobin, false).await;
     let mut cfg = fixture.cfg.clone();
