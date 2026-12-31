@@ -103,6 +103,15 @@ fn events(response: &Value, omit_output: bool) -> Vec<Value> {
     ]
 }
 
+fn late_quota_events() -> [Value; 2] {
+    [
+        json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"partial"}),
+        json!({"type":"response.failed","response":{"status":"failed","error":{
+            "type":"usage_limit_reached","message":"quota exceeded","resets_in_seconds":3600
+        }}}),
+    ]
+}
+
 fn rich_events(response: &mut Value) -> Vec<Value> {
     let message = response["output"][0].clone();
     response["output"] = json!([
@@ -287,6 +296,15 @@ async fn mock_ws(State(mock): State<Arc<Mock>>, headers: HeaderMap, upgrade: Web
             };
             let body: Value = serde_json::from_str(&text).unwrap();
             mock.calls.lock().push((account.clone(), body.clone(), "ws"));
+            if mock.mode.load(Ordering::Relaxed) == 10 {
+                for mut event in late_quota_events() {
+                    if event["type"] == "response.failed" {
+                        event["headers"] = json!({"Retry-After":"3600","x-other":"keep"});
+                    }
+                    if tx.send(Message::Text(event.to_string().into())).await.is_err() { return; }
+                }
+                continue;
+            }
             if account == "a" && mock.mode.load(Ordering::Relaxed) == 6 {
                 for event in [
                     json!({"type":"response.created","response":{"id":"stale"}}),
@@ -1118,6 +1136,57 @@ async fn first_and_cached_quota_errors_agree_on_the_earliest_eligible_reset() {
             assert_eq!(next_retry, None);
         }
         assert_eq!(calls.lock().as_slice(), ["a", "b"]);
+    }
+}
+
+#[tokio::test]
+async fn late_quota_errors_preserve_the_stream_and_correct_its_reset() {
+    for native in [true, false] {
+        let f = Fixture::new(Routing::FillFirst, native).await;
+        let (provider, calls) = scripted(|_| {
+            let sse: String = late_quota_events().iter().map(|event| format!("data: {event}\n\n")).collect();
+            ([("content-type", "text/event-stream")], sse).into_response()
+        })
+        .await;
+        if native {
+            f.mock.mode.store(10, Ordering::Relaxed);
+        } else {
+            codex_keys_at(&f, &provider, 2);
+        }
+        let soon = chrono::Utc::now() + chrono::Duration::seconds(30);
+        let b = f.app.pool.all().into_iter().find(|a| a.label == "b").unwrap();
+        b.exhaust("gpt-6.1-sol", soon, "quota exhausted");
+        let (first, last) = if native {
+            let mut socket = f.socket("late").await;
+            let mut request = prompt();
+            request["type"] = "response.create".into();
+            socket.send(tungstenite::Message::Text(request.to_string().into())).await.unwrap();
+            (ws_event(&mut socket).await, ws_event(&mut socket).await)
+        } else {
+            let mut request = prompt();
+            request["stream"] = true.into();
+            let response = reqwest::Client::new()
+                .post(format!("{}/v1/responses", f.proxy.url))
+                .bearer_auth("client-one")
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let frames = crate::sse::SseDecoder::default().push(&response.bytes().await.unwrap());
+            assert_eq!(frames.len(), 2);
+            (serde_json::from_str(&frames[0].data).unwrap(), serde_json::from_str(&frames[1].data).unwrap())
+        };
+        assert_eq!(first["delta"], "partial");
+        assert_eq!(last["type"], "response.failed");
+        let error = &last["response"]["error"];
+        assert_eq!(error["resets_at"], soon.timestamp(), "{last}");
+        let wait = error["resets_in_seconds"].as_u64().unwrap();
+        assert!((28..=30).contains(&wait));
+        if native {
+            assert_eq!(last["headers"], json!({"retry-after":wait.to_string(),"x-other":"keep"}));
+        }
+        assert_eq!(f.mock.calls.lock().len() + calls.lock().len(), 1);
     }
 }
 
